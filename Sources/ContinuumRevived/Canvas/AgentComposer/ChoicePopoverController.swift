@@ -431,6 +431,15 @@ final class ChoicePopoverController {
     var pageZoom: AgentPageZoom = .default
 
     var isPresented: Bool { panel?.isVisible == true }
+    /// How the panel appears, resizes and leaves. `.composer` is the shared
+    /// composer layer (`ComposerPopoverMotion`); every other menu keeps `.none`.
+    var motion: ChoicePopoverMotion = .none
+    /// The current owner's selection handler. `refresh` swaps it so a list
+    /// updated in place answers for the new query, not the one it opened on.
+    private var selectionHandler: ((ChoiceItem) -> Void)?
+    /// Refits an open `.commands` panel to its list: the panel frame for the
+    /// list's current content, from the region and anchor `present` resolved.
+    private var refitCommandsPanel: ((ChoiceListView, NSRect) -> NSRect)?
     /// Toggle triggers consume their closing click before it can reopen the menu.
     var dismissesOnAnchorClick = false
     /// Arrive and leave with `ChoicePanelMotion` (fade, slight blur, short rise)
@@ -500,8 +509,11 @@ final class ChoicePopoverController {
         let screenFrame = FilmScene.isRequested ? window.frame
             : window.screen?.visibleFrame ?? placementFrame ?? NSScreen.main?.visibleFrame ?? window.frame
         #else
+        // A window on no screen — a check fixture parked off every display —
+        // places its menu inside itself, never onto the user's main display.
         let screenFrame = window.screen?.visibleFrame
             ?? placementFrame
+            ?? (window.screen == nil && window.frame.minX < -10_000 ? window.frame : nil)
             ?? NSScreen.main?.visibleFrame
             ?? window.frame
         #endif
@@ -546,6 +558,32 @@ final class ChoicePopoverController {
         case .commands(let configuration):
             let safeFrame = Self.region(visibleFrame.insetBy(dx: 8, dy: 8), clearOf: obstacles, zoom: pageZoom)
             let container = CommandPopoverContentView(listView: list, zoom: pageZoom)
+            let refitZoom = pageZoom
+            let prefersAbove = motion == .composer
+            let refitRegion = Self.region(safeFrame, clearOf: obstacles, zoom: refitZoom)
+            // The side the menu opened on, decided once below (`opensAbove`): a
+            // list that shrinks while typing must not flip under the composer.
+            var opensAbove: Bool?
+            refitCommandsPanel = { [weak view] list, anchor in
+                guard let view, let window = view.window else { return .zero }
+                let size = Self.commandContentSize(
+                    list: list, configuration: configuration, visibleFrame: safeFrame, zoom: refitZoom)
+                var frame = Self.panelFrame(
+                    contentSize: size, anchor: anchor, relativeTo: view,
+                    visibleFrame: refitRegion, zoom: refitZoom, prefersAbove: prefersAbove)
+                let screenAnchor = window.convertToScreen(view.convert(anchor, to: nil))
+                let above = frame.minY >= screenAnchor.midY
+                if let opensAbove, opensAbove != above {
+                    let gap = CGFloat(refitZoom.scaled(Space.s))
+                    frame.origin.y = opensAbove ? screenAnchor.maxY + gap : screenAnchor.minY - size.height - gap
+                    frame.origin.y = min(max(frame.origin.y, refitRegion.minY),
+                                         max(refitRegion.minY, refitRegion.maxY - size.height))
+                } else if opensAbove == nil {
+                    opensAbove = above
+                }
+                return frame
+            }
+            _ = refitCommandsPanel?(list, anchor)
             contentView = container
             contentSize = Self.commandContentSize(
                 list: list,
@@ -575,12 +613,14 @@ final class ChoicePopoverController {
         let margin = ChoicePanelShadowView.margin
         let region = Self.region(placementFrame, clearOf: obstacles, zoom: pageZoom)
         let zoom = pageZoom
+        let composerCommands: Bool
+        if case .commands = layout { composerCommands = motion == .composer } else { composerCommands = false }
         panel.setFrame(Self.panelFrame(
             contentSize: contentSize,
             anchor: anchor,
             relativeTo: view,
             visibleFrame: region,
-            zoom: zoom, submenu: submenu
+            zoom: zoom, submenu: submenu, prefersAbove: composerCommands
         ).insetBy(dx: -margin, dy: -margin), display: false)
         // An anchor given as the view's whole bounds follows the view: a trigger
         // whose label grows on a toggle re-anchors rather than pointing at the
@@ -614,10 +654,12 @@ final class ChoicePopoverController {
         panel.setAccessibilityLabel(accessibilityLabel)
         anchorWasPostingFrameChanges = view.postsFrameChangedNotifications
 
+        selectionHandler = onSelection
         list.onSelection = { [weak self] item in
             // A checkbox reports and stays: the owner answers with `update(items:)`.
+            let handler = self?.selectionHandler
             if !item.keepsOpen { self?.dismiss() }
-            onSelection(item)
+            handler?(item)
         }
         list.onAccessory = onAccessory
         list.onFocusChange = onFocusChange
@@ -625,6 +667,10 @@ final class ChoicePopoverController {
 
         window.addChildWindow(panel, ordered: .above)
         installDismissalObservers(for: window, anchor: view, takesFocus: takesFocus)
+        if motion == .composer {
+            ComposerPopoverMotion.animateOpen(
+                panel: panel, surface: chrome, placedBelow: panel.frame.midY < screenAnchor.midY)
+        }
         panel.orderFront(nil)
         if animatesPresentation { ChoicePanelMotion.enter(chrome) }
         if takesFocus {
@@ -766,6 +812,36 @@ final class ChoicePopoverController {
         reframeToContent()
     }
 
+    /// New rows for an open `.commands` panel — the slash menu filtering as
+    /// the user types. The list, its focus (back on the first enabled row: a
+    /// new query has a new best match) and the selection handler change NOW;
+    /// only the panel's height eases toward the new content. Returns false
+    /// when nothing suitable is open, and the owner presents instead.
+    @discardableResult
+    func refresh(
+        items: [ChoiceItem],
+        anchor: NSRect,
+        onSelection: @escaping (ChoiceItem) -> Void
+    ) -> Bool {
+        guard isPresented, !items.isEmpty, let panel, let listView,
+              let refitCommandsPanel else { return false }
+        listView.replace(items: items, refocusFirst: true)
+        selectionHandler = onSelection
+        listView.invalidateIntrinsicContentSize()
+        let margin = ChoicePanelShadowView.margin
+        let frame = refitCommandsPanel(listView, anchor).insetBy(dx: -margin, dy: -margin)
+        if frame != panel.frame {
+            if motion == .composer {
+                ComposerPopoverMotion.setFrame(frame, of: panel)
+            } else {
+                panel.setFrame(frame, display: true)
+            }
+        }
+        panel.contentView?.needsLayout = true
+        listView.scrollFocusedRowToVisible()
+        return true
+    }
+
     private var reframeScheduled = false
 
     private func scheduleReframe() {
@@ -799,9 +875,13 @@ final class ChoicePopoverController {
         let onClose = closeHandler
         closeHandler = nil
         reframeIntrinsicPanel = nil
+        refitCommandsPanel = nil
+        selectionHandler = nil
         removeDismissalObservers()
         if let panel {
-            if animatesPresentation, let chrome = panel.contentView, ChoicePanelMotion.shouldAnimate {
+            if motion == .composer {
+                ComposerPopoverMotion.animateClose(panel: panel, parent: parentWindow)
+            } else if animatesPresentation, let chrome = panel.contentView, ChoicePanelMotion.shouldAnimate {
                 // The controller lets go now; the panel plays its exit and is
                 // ordered out after it, taking no clicks meanwhile.
                 finishLeaving()
@@ -889,7 +969,8 @@ final class ChoicePopoverController {
         relativeTo view: NSView,
         visibleFrame: NSRect,
         zoom: AgentPageZoom = .default,
-        submenu: Bool = false
+        submenu: Bool = false,
+        prefersAbove: Bool = false
     ) -> NSRect {
         guard let window = view.window else { return NSRect(origin: .zero, size: contentSize) }
         let windowAnchor = view.convert(anchor, to: nil)
@@ -906,7 +987,10 @@ final class ChoicePopoverController {
         }
         let roomBelow = screenAnchor.minY - visibleFrame.minY
         let roomAbove = visibleFrame.maxY - screenAnchor.maxY
-        let placeBelow = roomBelow >= contentSize.height + gap || roomBelow >= roomAbove
+        // A composer surface rises out of the composer: above unless it cannot fit.
+        let placeBelow = prefersAbove
+            ? !(roomAbove >= contentSize.height + gap || roomAbove >= roomBelow)
+            : roomBelow >= contentSize.height + gap || roomBelow >= roomAbove
         var origin = NSPoint(
             x: screenAnchor.minX,
             y: placeBelow ? screenAnchor.minY - contentSize.height - gap : screenAnchor.maxY + gap

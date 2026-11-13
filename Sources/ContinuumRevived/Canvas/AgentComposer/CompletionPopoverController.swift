@@ -23,6 +23,9 @@ final class CompletionPopoverController {
     /// The generation still waiting on its provider, if any.
     private var pendingGeneration: UInt64?
     private(set) var qaRequestStartCount = 0
+    /// Return/Tab arrived while a slash filter was still on its way: accept the
+    /// new best match the moment it lands rather than a row of the old query.
+    private var deferredAccept = false
 
     /// WS5: the page zoom the completion panel draws at.
     ///
@@ -90,10 +93,18 @@ final class CompletionPopoverController {
         currentQuery = query
         currentAnchor = anchor
 
-        // Hide old-query rows immediately instead of leaving actionable stale
-        // content visible while a slower replacement provider runs.
-        popover.dismiss()
-        textView.suggestionsAreVisible = false
+        // A slash menu that is already open keeps its rows while the next
+        // filter runs, so typing reads as one surface narrowing rather than a
+        // panel blinking per keystroke. Those rows are inert in the meantime:
+        // their selection handler is generation-guarded, and Return/Tab is
+        // deferred to the new rows (`deferredAccept`). Any other surface still
+        // hides old-query rows at once.
+        let keepsOpenSlashMenu = query.trigger == "/" && popover.isPresented && popover.motion == .composer
+        if !keepsOpenSlashMenu {
+            popover.dismiss()
+            textView.suggestionsAreVisible = false
+        }
+        deferredAccept = false
         pendingGeneration = requestedGeneration
         requestTask = Task { [weak self, weak textView] in
             defer {
@@ -144,7 +155,8 @@ final class CompletionPopoverController {
             // A nested directory can legitimately contain no referenceable
             // children. The synthetic parent row is still actionable in that
             // state, so decide whether to dismiss only after adding it.
-            guard !displayedSuggestions.isEmpty else {
+            let slashEmptyState = query.trigger == "/" && displayedSuggestions.isEmpty && !query.text.isEmpty
+            guard !displayedSuggestions.isEmpty || slashEmptyState else {
                 self.dismissSurface()
                 return
             }
@@ -153,8 +165,8 @@ final class CompletionPopoverController {
             }
             let byKey = Dictionary(uniqueKeysWithValues: keyed.map { ($0.key, $0.completion) })
             self.completionsByChoiceID = byKey
-            let items = keyed.map {
-                ChoiceItem(
+            var items = keyed.map {
+                var item = ChoiceItem(
                     id: $0.key,
                     title: Self.rowTitle(for: $0.completion),
                     detail: query.trigger == "@" ? Self.fileRowDetail(for: $0.completion) : $0.completion.detail,
@@ -162,6 +174,21 @@ final class CompletionPopoverController {
                     enabled: $0.completion.isEnabled,
                     destructive: Self.isDestructive($0.completion)
                 )
+                if query.trigger == "/" {
+                    item.trailing = Self.commandSourceLabel(for: $0.completion)
+                    item.titleEmphasis = Self.matchedRanges(of: query.text, in: item.title)
+                }
+                return item
+            }
+            if slashEmptyState {
+                // Disabled, so it is never focused or accepted: Return falls
+                // through to the composer and sends the text as typed.
+                items = [ChoiceItem(
+                    id: Self.emptyStateID,
+                    title: "No commands match \u{201C}/\(query.text)\u{201D}",
+                    detail: "Keep typing, or press Esc to close",
+                    enabled: false
+                )]
             }
             let popoverLayout: ChoicePopoverLayout
             let listPresentation: ChoiceListPresentation
@@ -180,15 +207,7 @@ final class CompletionPopoverController {
                 listPresentation = .slashCommands
             }
             self.popover.pageZoom = self.pageZoom
-            self.popover.present(
-                items: items,
-                selectedID: nil,
-                presentation: listPresentation,
-                layout: popoverLayout,
-                anchor: anchor,
-                relativeTo: textView,
-                takesFocus: false
-            ) { [weak self, weak textView] item in
+            let accept: (ChoiceItem) -> Void = { [weak self, weak textView] item in
                 guard let self,
                       let textView,
                       self.generation == requestedGeneration,
@@ -202,18 +221,62 @@ final class CompletionPopoverController {
                 }
                 self.insertionInProgress = false
             }
+            if query.trigger == "/",
+               self.popover.motion == .composer,
+               self.popover.refresh(items: items, anchor: anchor, onSelection: accept) {
+                textView.suggestionsAreVisible = true
+                self.flushDeferredAccept()
+                return
+            }
+            self.popover.motion = query.trigger == "/" ? .composer : .none
+            self.popover.present(
+                items: items,
+                selectedID: nil,
+                presentation: listPresentation,
+                layout: popoverLayout,
+                anchor: anchor,
+                relativeTo: textView,
+                takesFocus: false,
+                onSelection: accept
+            )
             textView.suggestionsAreVisible = self.popover.isPresented
+            self.flushDeferredAccept()
         }
+    }
+
+    private func flushDeferredAccept() {
+        guard deferredAccept else { return }
+        deferredAccept = false
+        popover.perform(.accept)
     }
 
     /// Routes keyboard navigation while the passive panel leaves the native
     /// editor first responder so typing and IME continue through TextKit.
     @discardableResult
     func perform(_ command: ChoiceListCommand) -> Bool {
+        let accepting = command == .accept || command == .open
+        // Nothing actionable (the slash empty state): Return and Tab belong to
+        // the composer again, so the draft sends as typed.
+        if accepting, popover.isPresented,
+           popover.listView?.items.contains(where: \.enabled) == false {
+            return false
+        }
+        // The rows on screen answer an older query; the new ones are a
+        // provider hop away. Accept those, not these.
+        if accepting, popover.isPresented, popover.motion == .composer,
+           pendingGeneration == generation {
+            deferredAccept = true
+            return true
+        }
         if command == .open,
            let focusedID = popover.listView?.focusedID,
            let completion = completionsByChoiceID[focusedID] {
-            guard case .directory = completion.payload else { return true }
+            switch completion.payload {
+            case .directory: break
+            // Tab (and Right) completes a slash command, as it does in a shell.
+            case .command: return popover.perform(.accept)
+            default: return true
+            }
         }
         return popover.perform(command)
     }
@@ -357,6 +420,59 @@ final class CompletionPopoverController {
         }
     }
 
+    static let emptyStateID = "completion-empty-state"
+
+    /// Where a command comes from, in a word or two: the row's trailing caption.
+    static func commandSourceLabel(for completion: AgentCompletion) -> String? {
+        guard case let .command(invocation) = completion.payload else { return nil }
+        let scope: String?
+        switch completion.provenance.scope {
+        case .project: scope = "Project"
+        case .personal: scope = "Personal"
+        case .plugin: scope = "Plugin"
+        case .package: scope = "Package"
+        default: scope = nil
+        }
+        switch invocation.surface {
+        case .array: return "Array"
+        case .skill: return scope.map { "\($0) skill" } ?? "Skill"
+        case .promptTemplate: return scope.map { "\($0) prompt" } ?? "Prompt"
+        case .extensionCommand: return "Extension"
+        case .cli: return "Shell"
+        case .providerSlash: return "CLI"
+        }
+    }
+
+    /// The characters of `query` found in order in `title`, case-insensitively,
+    /// as UTF-16 ranges (runs merged). A prefix match comes out as one run; a
+    /// fuzzy one as several. An unmatched query returns no ranges at all, so a
+    /// row the provider kept for another reason is drawn plainly.
+    static func matchedRanges(of query: String, in title: String) -> [NSRange] {
+        let needle = Array(query.lowercased().utf16)
+        guard !needle.isEmpty else { return [] }
+        let haystack = Array(title.lowercased().utf16)
+        guard haystack.count == title.utf16.count else { return [] }
+        // Prefer a contiguous run (after the leading slash) over scattered hits.
+        if let range = title.lowercased().range(of: query.lowercased()) {
+            var match = NSRange(range, in: title)
+            // `/re` in `/review`: the typed slash is part of what matched.
+            if match.location == 1, title.hasPrefix("/") { match = NSRange(location: 0, length: match.length + 1) }
+            return [match]
+        }
+        var ranges: [NSRange] = []
+        var index = 0
+        for (position, unit) in haystack.enumerated() where index < needle.count {
+            guard unit == needle[index] else { continue }
+            if let last = ranges.last, NSMaxRange(last) == position {
+                ranges[ranges.count - 1].length += 1
+            } else {
+                ranges.append(NSRange(location: position, length: 1))
+            }
+            index += 1
+        }
+        return index == needle.count ? ranges : []
+    }
+
     private static func rowTitle(for completion: AgentCompletion) -> String {
         if case .command = completion.payload { return completion.insertionText }
         return completion.title
@@ -391,4 +507,8 @@ final class CompletionPopoverController {
     var qaBreadcrumb: String? { popover.qaCompletionBreadcrumb }
     var qaFooter: String? { popover.qaCompletionFooter }
     var qaFocusedRowIsVisible: Bool { popover.listView?.qaFocusedRowIsVisible ?? false }
+    var qaPanel: NSPanel? { popover.panel }
+    var qaList: ChoiceListView? { popover.listView }
+    var qaEmphasis: [[NSRange]] { popover.listView?.items.map(\.titleEmphasis) ?? [] }
+    var qaTrailing: [String?] { popover.listView?.items.map(\.trailing) ?? [] }
 }

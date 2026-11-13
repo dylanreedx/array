@@ -6069,6 +6069,37 @@ enum ContinuumApp {
             }
         }
 
+        if CommandLine.arguments.contains("--composer-popover-film-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                        .appendingPathComponent("qa-runs/composer-popover-film", isDirectory: true)
+                    print(try await ComposerPopoverFilm.run(outputDirectory: out))
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
+        if CommandLine.arguments.contains("--composer-popover-motion-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await ComposerPopoverMotionChecks.run()
+                    print("ComposerPopoverMotionChecks passed")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--choice-geometry-check") {
             do {
                 _ = NSApplication.shared

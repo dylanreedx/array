@@ -1,0 +1,395 @@
+import AppKit
+import ContinuumRevivedCore
+
+/// `--composer-popover-motion-check`: the shared composer popover layer, driven
+/// through a real `AgentComposerView`, its real text view key path and the
+/// real `CompletionPopoverController` / `ChoicePopoverController` pair.
+///
+/// What it holds: motion is paint, never state. Mid-open, a keyboard move and
+/// Return act on the final rows at once; a filter narrows the SAME panel and
+/// refocuses its best match before any height eases; Return that beats the
+/// provider accepts the new query's row; Escape closes at once; Reduce Motion
+/// drops the rise, the glide and the height ease. Plus the slash rows'
+/// hierarchy (source caption, matched-character emphasis) and the empty state
+/// that gives Return back to the composer.
+@MainActor
+enum ComposerPopoverMotionChecks {
+    struct CheckError: Error, CustomStringConvertible { let description: String }
+
+    private final class ProbeSource: AgentCompletionSuggestionSource, @unchecked Sendable {
+        /// Nanoseconds each answer waits — long enough for a key to beat it.
+        var delay: UInt64 = 0
+        func suggestions(for query: AgentCompletionQuery) async -> [AgentCompletion] {
+            if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+            guard query.trigger == "/" else { return [] }
+            let all: [AgentCompletion] = [
+                AgentCompletion(id: "help", title: "help", detail: "Show help", insertionText: "/help"),
+                AgentCompletion(id: "hello", title: "hello", detail: "Say hello", insertionText: "/hello"),
+                AgentCompletion(id: "history", title: "history", detail: "Past prompts", insertionText: "/history"),
+                AgentCompletion(
+                    id: "review", title: "review", detail: "Review the diff", insertionText: "/review",
+                    payload: .command(AgentCommandInvocation(
+                        descriptorID: "skill.review", name: "review", surface: .skill)),
+                    provenance: AgentCompletionProvenance(scope: .project, sourceIdentifier: "probe")),
+            ]
+            let needle = query.text.lowercased()
+            return needle.isEmpty ? all : all.filter { $0.title.hasPrefix(needle) }
+        }
+    }
+
+    static func run() async throws {
+        func fail(_ message: String) -> CheckError { CheckError(description: "composer popover motion: \(message)") }
+        func key(_ code: UInt16, _ characters: String, _ window: NSWindow) throws -> NSEvent {
+            guard let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code
+            ) else { throw fail("could not make a key event") }
+            return event
+        }
+        func waitUntil(_ condition: () -> Bool) async -> Bool {
+            let timeout: TimeInterval = 2
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if condition() { return true }
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            return condition()
+        }
+
+        ComposerPopoverMotion.animationsEnabledInChecks = true
+        ComposerPopoverMotion.reduceMotionOverride = false
+        defer {
+            ComposerPopoverMotion.animationsEnabledInChecks = false
+            ComposerPopoverMotion.reduceMotionOverride = nil
+        }
+
+        let composer = AgentComposerView(frame: NSRect(x: 0, y: 0, width: 480, height: 200))
+        let textView = composer.textView
+        let source = ProbeSource()
+        composer.qaBindCompletionSource(source)
+        // Room above the composer, as a tile has: the menu opens there.
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 480),
+            styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 480))
+        host.addSubview(composer)
+        window.contentView = host
+        window.orderFrontOffscreenForChecks()
+        window.makeKey()
+        defer { composer.removeFromSuperview(); window.orderOut(nil); window.close() }
+        guard window.makeFirstResponder(textView), composer.isEditorFocused else {
+            throw fail("the composer editor would not take first responder")
+        }
+        let completion = composer.qaCompletionController
+
+        func setText(_ value: String) {
+            let all = NSRange(location: 0, length: (textView.string as NSString).length)
+            textView.insertText(value, replacementRange: all)
+            textView.setSelectedRange(NSRange(location: (value as NSString).length, length: 0))
+            textView.textDidChange(Notification(name: NSText.didChangeNotification, object: textView))
+            textView.textViewDidChangeSelection(
+                Notification(name: NSTextView.didChangeSelectionNotification, object: textView))
+        }
+
+        // 1. Open: the panel is on screen at once (model state), still fading in,
+        //    and its surface carries the rise.
+        setText("/")
+        guard await waitUntil({ completion.isPresented }), let panel = completion.qaPanel else {
+            throw fail("typing / did not present the slash menu")
+        }
+        guard panel.alphaValue < 1 else {
+            throw fail("the open was not animated: panel alpha already \(panel.alphaValue) at present")
+        }
+        guard panel.contentView?.layer?.animation(forKey: "composerPopover.rise") != nil else {
+            throw fail("the open carried no rise while motion is allowed")
+        }
+
+        // 2. Hierarchy: the command row says where it comes from; no query, no emphasis.
+        guard completion.qaTitles == ["help", "hello", "history", "/review"] else {
+            throw fail("unexpected rows \(completion.qaTitles)")
+        }
+        guard completion.qaTrailing == [nil, nil, nil, "Project skill"] else {
+            throw fail("source captions were \(completion.qaTrailing)")
+        }
+        guard completion.qaEmphasis.allSatisfy(\.isEmpty) else {
+            throw fail("an empty query emphasised characters: \(completion.qaEmphasis)")
+        }
+
+        // 3. Mid-open keyboard: Down moves focus and the shared highlight NOW, gliding.
+        window.sendEvent(try key(125, "", window))
+        guard completion.qaFocusedTitle == "hello" else {
+            throw fail("Down mid-open focused \(completion.qaFocusedTitle ?? "nil"), not hello")
+        }
+        guard let list = completion.qaList, let highlight = list.qaFocusHighlightFrame,
+              let focusedRow = list.focusedID.flatMap(list.rowView(id:)),
+              highlight == focusedRow.frame else {
+            throw fail("the gliding highlight's model frame is not on the focused row")
+        }
+
+        // 4. Filter in place: same panel, new rows, best match refocused at once.
+        setText("/he")
+        guard await waitUntil({ completion.qaTitles == ["help", "hello"] }) else {
+            throw fail("filtering to /he showed \(completion.qaTitles)")
+        }
+        guard completion.qaPanel === panel else {
+            throw fail("filtering re-opened a new panel instead of narrowing the open one")
+        }
+        guard completion.qaFocusedTitle == "help" else {
+            throw fail("the filtered list did not refocus its best match: \(completion.qaFocusedTitle ?? "nil")")
+        }
+        guard completion.qaEmphasis == [[NSRange(location: 0, length: 2)], [NSRange(location: 0, length: 2)]] else {
+            throw fail("matched characters were \(completion.qaEmphasis)")
+        }
+
+        // 5. Return that beats the provider accepts the NEW query's best row.
+        source.delay = 80_000_000
+        setText("/hel")
+        window.sendEvent(try key(36, "\r", window))
+        guard textView.string == "/hel" else {
+            throw fail("Return accepted a row of the stale query: \(textView.string)")
+        }
+        guard await waitUntil({ textView.string == "/help" }) else {
+            throw fail("the deferred Return never accepted the new best match: \(textView.string)")
+        }
+        source.delay = 0
+
+        // 6. Escape closes at once, whatever the fade is doing.
+        setText("/h")
+        guard await waitUntil({ completion.isPresented }) else { throw fail("/h did not reopen") }
+        window.sendEvent(try key(53, "\u{1b}", window))
+        guard !completion.isPresented else { throw fail("Escape left the menu presented") }
+
+        // 7. Empty state: shown, never focused, and Return falls through.
+        setText("/h")
+        guard await waitUntil({ completion.qaTitles.count == 3 }) else { throw fail("/h did not reopen") }
+        setText("/hzz")
+        guard await waitUntil({ completion.qaTitles.first?.hasPrefix("No commands match") == true }) else {
+            throw fail("an unmatched query showed no empty state")
+        }
+        guard completion.qaTitles.first?.hasPrefix("No commands match") == true,
+              completion.qaFocusedTitle == nil else {
+            throw fail("empty state was \(completion.qaTitles), focused \(completion.qaFocusedTitle ?? "nil")")
+        }
+        // The one-row empty state stays on the side the full menu opened on.
+        guard let emptyPanel = completion.qaPanel,
+              let triggerY = Optional(textView.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil).maxY),
+              emptyPanel.frame.minY + ChoicePanelShadowView.margin >= triggerY else {
+            throw fail("the shrunken menu flipped below the composer")
+        }
+        guard !composer.composerRequestedCompletionCommand(textView, command: .accept) else {
+            throw fail("the empty state swallowed Return instead of leaving it to the composer")
+        }
+        completion.dismiss()
+
+        // 8. Reduce Motion: no rise, no glide, and the height lands at once.
+        ComposerPopoverMotion.reduceMotionOverride = true
+        setText("/")
+        guard await waitUntil({ completion.isPresented && completion.qaTitles.count == 4 }),
+              let calmPanel = completion.qaPanel else {
+            throw fail("Reduce Motion: / did not present")
+        }
+        guard calmPanel.contentView?.layer?.animation(forKey: "composerPopover.rise") == nil else {
+            throw fail("Reduce Motion still rose the surface")
+        }
+        window.sendEvent(try key(125, "", window))
+        guard let calmList = completion.qaList, let calmRow = calmList.focusedID.flatMap(calmList.rowView(id:)),
+              calmList.qaFocusHighlightFrame == calmRow.frame,
+              calmList.layer?.sublayers?.contains(where: { $0.animationKeys()?.isEmpty == false }) != true else {
+            throw fail("Reduce Motion: the highlight glided or missed the focused row")
+        }
+        let before = calmPanel.frame
+        setText("/he")
+        guard await waitUntil({ completion.qaTitles == ["help", "hello"] }) else {
+            throw fail("Reduce Motion: filter failed")
+        }
+        let landed = calmPanel.frame
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        guard landed.height < before.height, landed == calmPanel.frame else {
+            throw fail("Reduce Motion: the height eased (\(before.height) → \(landed.height) → \(calmPanel.frame.height))")
+        }
+        completion.dismiss()
+    }
+}
+
+/// `--composer-popover-film-check`: not a gate. Films the slash menu's open,
+/// filter-while-typing, arrow navigation and close in light and dark, from the
+/// real composer window and its real panel. The fixture window is parked off
+/// every display; nothing takes the screen.
+@MainActor
+enum ComposerPopoverFilm {
+    private final class Source: AgentCompletionSuggestionSource, @unchecked Sendable {
+        func suggestions(for query: AgentCompletionQuery) async -> [AgentCompletion] {
+            guard query.trigger == "/" else { return [] }
+            func command(_ name: String, _ detail: String, _ surface: AgentCommandSurface,
+                         _ scope: AgentCompletionScope = .system) -> AgentCompletion {
+                AgentCompletion(
+                    id: name, title: name, detail: detail, insertionText: "/\(name)",
+                    payload: .command(AgentCommandInvocation(descriptorID: name, name: name, surface: surface)),
+                    provenance: AgentCompletionProvenance(scope: scope, sourceIdentifier: "film"))
+            }
+            let all = [
+                command("compact", "Summarise the conversation to free context", .providerSlash),
+                command("clear", "Start a fresh conversation", .providerSlash),
+                command("model", "Choose the model for this agent", .array),
+                command("review", "Review the current diff", .skill, .project),
+                command("release-notes", "Draft notes from merged commits", .promptTemplate, .personal),
+                command("rename", "Rename this agent", .array),
+                command("context", "Show what fills the context window", .providerSlash),
+                command("exit", "End this session", .providerSlash),
+            ]
+            let needle = query.text.lowercased()
+            return needle.isEmpty ? all : all.filter {
+                ComposerPopoverMotionCompletionMatch.matches(needle, $0.title)
+            }
+        }
+    }
+
+    static func run(outputDirectory: URL) async throws -> String {
+        ComposerPopoverMotion.animationsEnabledInChecks = true
+        defer { ComposerPopoverMotion.animationsEnabledInChecks = false }
+        try? FileManager.default.removeItem(at: outputDirectory)
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        var written = 0
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            written += try await film(appearance: NSAppearance(named: appearance)!,
+                                      directory: outputDirectory.appendingPathComponent(name))
+        }
+        return "composer popover film: \(written) frames in \(outputDirectory.path)"
+    }
+
+    private static func film(appearance: NSAppearance, directory: URL) async throws -> Int {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let composer = AgentComposerView(frame: NSRect(x: 0, y: 0, width: 560, height: 96))
+        composer.qaBindCompletionSource(Source())
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 520))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = (appearance.name == .darkAqua
+            ? NSColor(white: 0.11, alpha: 1) : NSColor(white: 0.96, alpha: 1)).cgColor
+        composer.frame.origin = NSPoint(x: 40, y: 24)
+        host.addSubview(composer)
+        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = appearance
+        window.contentView = host
+        window.orderFrontOffscreenForChecks()
+        window.makeKey()
+        defer { window.orderOut(nil); window.close() }
+        _ = window.makeFirstResponder(composer.textView)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let textView = composer.textView
+        let completion = composer.qaCompletionController
+        var index = 0
+
+        let scale = window.backingScaleFactor
+        // ScreenCaptureKit refuses this host's capture (-3811) and lists no
+        // off-display window, so each window's layer tree is rendered at its
+        // PRESENTATION values — mid-rise, mid-glide, mid-resize — and the
+        // window's own alpha (the fade) applied when compositing.
+        func render(_ target: NSWindow) -> CGImage? {
+            guard let view = target.contentView else { return nil }
+            view.layoutSubtreeIfNeeded()
+            view.displayIfNeeded()
+            CATransaction.flush()
+            guard let layer = view.layer else { return nil }
+            let size = target.frame.size
+            guard let context = CGContext(
+                data: nil, width: Int(size.width * scale), height: Int(size.height * scale),
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            context.scaleBy(x: scale, y: scale)
+            (layer.presentation() ?? layer).render(in: context)
+            return context.makeImage()
+        }
+        func grab(_ label: String) async {
+            guard let base = render(window) else { return }
+            let margin: CGFloat = 40
+            let canvas = window.frame.insetBy(dx: 0, dy: -margin)
+            let width = Int(canvas.width * scale), height = Int(canvas.height * scale)
+            guard let context = CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            context.setFillColor(gray: appearance.name == .darkAqua ? 0.11 : 0.96, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            func place(_ image: CGImage, _ frame: NSRect, alpha: CGFloat) {
+                context.setAlpha(alpha)
+                context.draw(image, in: CGRect(
+                    x: (frame.minX - canvas.minX) * scale, y: (frame.minY - canvas.minY) * scale,
+                    width: frame.width * scale, height: frame.height * scale))
+            }
+            place(base, window.frame, alpha: 1)
+            for child in window.childWindows ?? [] where child.isVisible {
+                if let image = render(child) { place(image, child.frame, alpha: child.alphaValue) }
+            }
+            guard let image = context.makeImage() else { return }
+            let url = directory.appendingPathComponent(String(format: "%03d-%@.png", index, label))
+            index += 1
+            guard let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)
+            else { return }
+            CGImageDestinationAddImage(destination, image, nil)
+            CGImageDestinationFinalize(destination)
+            try? await Task.sleep(nanoseconds: 16_000_000)
+        }
+        func roll(_ label: String, _ milliseconds: Int) async {
+            let steps = max(1, milliseconds / 16)
+            let start = Date()
+            var step = 0
+            while Date().timeIntervalSince(start) * 1000 < Double(milliseconds) || step == 0 {
+                await grab("\(label)-\(step)-\(Int(Date().timeIntervalSince(start) * 1000))ms")
+                step += 1
+            }
+            _ = steps
+        }
+        func type(_ value: String) {
+            textView.insertText(value, replacementRange: textView.selectedRange())
+            textView.textDidChange(Notification(name: NSText.didChangeNotification, object: textView))
+            textView.textViewDidChangeSelection(
+                Notification(name: NSTextView.didChangeSelectionNotification, object: textView))
+        }
+        func key(_ code: UInt16, _ characters: String = "") {
+            if let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) {
+                window.sendEvent(event)
+            }
+        }
+
+        await roll("rest", 32)
+        type("/")
+        while !completion.isPresented { try? await Task.sleep(nanoseconds: 1_000_000) }
+        await roll("open", 240)
+        type("r")
+        await roll("filter-r", 200)
+        type("e")
+        await roll("filter-re", 200)
+        type("x")
+        await roll("filter-empty", 160)
+        textView.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+        textView.textDidChange(Notification(name: NSText.didChangeNotification, object: textView))
+        textView.textViewDidChangeSelection(Notification(name: NSTextView.didChangeSelectionNotification, object: textView))
+        await roll("filter-back", 200)
+        key(125)
+        await roll("down-1", 130)
+        key(125)
+        await roll("down-2", 130)
+        key(126)
+        await roll("up-1", 130)
+        key(53, "\u{1b}")
+        await roll("close", 160)
+        return index
+    }
+}
+
+/// The film's fixture filter: a subsequence match, the shape of a real
+/// provider's fuzzy filter.
+enum ComposerPopoverMotionCompletionMatch {
+    static func matches(_ needle: String, _ title: String) -> Bool {
+        var rest = Substring(needle)
+        for character in title.lowercased() where rest.first == character { rest = rest.dropFirst() }
+        return rest.isEmpty
+    }
+}
+

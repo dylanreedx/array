@@ -19475,11 +19475,13 @@ private func runCompletionComposerChecks() async throws -> Int {
     guard let panelFrame = composer.qaCompletionPanelFrame else {
         throw fail("the real completion panel has no frame")
     }
-    let caretFrame = textView.firstRect(
-        forCharacterRange: textView.selectedRange(), actualRange: nil
+    // The panel anchors at the query's trigger character, not the caret, so it
+    // holds still while the query is typed.
+    let triggerFrame = textView.firstRect(
+        forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil
     )
-    guard abs(panelFrame.minX - caretFrame.minX) <= 1 else {
-        throw fail("panel x \(panelFrame.minX) is not anchored to caret x \(caretFrame.minX)")
+    guard abs(panelFrame.minX - triggerFrame.minX) <= 1 else {
+        throw fail("panel x \(panelFrame.minX) is not anchored to trigger x \(triggerFrame.minX)")
     }
     guard await waitUntil(timeout: 1, pollInterval: 0.01, {
         state.returnedCount >= firstStaleRequestCount

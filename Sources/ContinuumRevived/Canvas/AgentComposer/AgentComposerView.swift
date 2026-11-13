@@ -1365,7 +1365,12 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     private func completionAnchor() -> NSRect {
         guard let window else { return .zero }
         let length = (textView.string as NSString).length
-        let location = min(max(textView.selectedRange().location, 0), length)
+        // Anchor at the trigger character, not the caret: a menu pinned to the
+        // caret slid sideways under the reader with every letter typed.
+        let triggerLocation = AgentCompletionQueryDetector.activeQuery(
+            in: textView.string, selection: textView.selectedRange()
+        )?.replacementRange.location
+        let location = min(max(triggerLocation ?? textView.selectedRange().location, 0), length)
         let screenRect = textView.firstRect(
             forCharacterRange: NSRange(location: location, length: 0),
             actualRange: nil
@@ -2164,6 +2169,8 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     var qaCompletionSource: any AgentCompletionSuggestionSource { completionSource }
     /// The context the editor last asked its completion source to prepare.
     private(set) var qaPreparedCompletionContext: AgentCompletionContext?
+
+    var qaCompletionController: CompletionPopoverController { completionController }
 
     func qaBindCompletionSource(_ source: any AgentCompletionSuggestionSource) {
         bindCompletionSource(source)
