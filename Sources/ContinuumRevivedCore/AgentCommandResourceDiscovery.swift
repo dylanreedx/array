@@ -107,7 +107,6 @@ public enum AgentCommandResourceDiscovery {
         let metadata = isExtension ? Metadata() : parseMetadata(url: url)
         let name = metadata.name ?? commandName(for: url)
         guard !name.isEmpty else { return nil }
-        let relative = url.path == root.path ? url.lastPathComponent : String(url.path.dropFirst(root.path.count + 1))
         let normalizedName = name.replacingOccurrences(of: " ", with: "-").lowercased()
         let prefix: String
         switch harness {
@@ -127,7 +126,8 @@ public enum AgentCommandResourceDiscovery {
             ? .requiresTrust("Trust this extension before loading executable code")
             : .available
         return AgentCommandDescriptor(
-            id: "\(prefix):\(normalizedName):\(stablePath(relative))",
+            // Full source identity keeps equal relative paths in different roots distinct.
+            id: "\(prefix):\(normalizedName):\(url.standardizedFileURL.path)",
             name: normalizedName,
             detail: metadata.description ?? "Discovered \(surface.rawValue)",
             argumentHint: metadata.arguments,
@@ -185,12 +185,6 @@ public enum AgentCommandResourceDiscovery {
     private static func commandName(for url: URL) -> String {
         if url.lastPathComponent == "SKILL.md" { return url.deletingLastPathComponent().lastPathComponent }
         return url.deletingPathExtension().lastPathComponent
-    }
-
-    private static func stablePath(_ path: String) -> String {
-        path.replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: " ", with: "-")
-            .lowercased()
     }
 
     private static func isSymlink(_ url: URL) -> Bool {

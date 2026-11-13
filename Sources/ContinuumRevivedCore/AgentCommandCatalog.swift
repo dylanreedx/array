@@ -315,7 +315,7 @@ public enum AgentCommandCatalog {
         let active = context?.backend
         let discovered = AgentCommandResourceDiscovery.discover(context: context)
         let manifests = AgentHarnessCommandManifestDiscovery.discover(context: context)
-        return (allBaselines() + discovered + manifests).map { offered($0, activeHarness: active) }
+        return (allBaselines() + discovered + manifests).map { offered($0, activeHarness: active, capabilities: context?.commandCapabilities ?? .oneShotProse) }
     }
 
     /// One descriptor by id, carrying the same verdict the menu showed.
@@ -329,7 +329,8 @@ public enum AgentCommandCatalog {
     /// The menu transform, applied identically wherever a descriptor is read.
     static func offered(
         _ descriptor: AgentCommandDescriptor,
-        activeHarness: AgentHarness?
+        activeHarness: AgentHarness?,
+        capabilities: AgentSessionCommandCapabilities
     ) -> AgentCommandDescriptor {
         var copy = descriptor
         if descriptor.surface == .cli {
@@ -340,6 +341,9 @@ public enum AgentCommandCatalog {
         }
         if let harness = descriptor.harness, harness != activeHarness {
             copy = copy.withAvailability(.unavailable("Requires \(harness.rawValue)"))
+        }
+        if case let .unavailable(reason) = AgentCommandExecutionPlanner.resolve(copy, capabilities: capabilities) {
+            copy = copy.withAvailability(.unavailable(reason))
         }
         return copy
     }

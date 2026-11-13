@@ -123,3 +123,54 @@ func runAgentCommandDiscoveryChecks() throws {
 
     print("Agent command discovery checks passed: claude's slash_commands parsed off the real init line without disturbing session id or model, an absent key left undiscovered rather than empty, the narrowing branch reachable at last, and pi's unmeasured get_commands parse failing open")
 }
+
+func runSlashCommandDataChecks() async throws {
+    struct Failure: Error { let message: String }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let checkout = root.appendingPathComponent("checkout")
+    for folder in [".claude/commands", "checkout/.claude/commands", "checkout/.claude/skills/collision"] {
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
+    }
+    try "---\nname: collision\n---\nfirst".write(to: root.appendingPathComponent(".claude/commands/collision.md"), atomically: true, encoding: .utf8)
+    try "---\nname: collision\n---\nsecond".write(to: checkout.appendingPathComponent(".claude/skills/collision/SKILL.md"), atomically: true, encoding: .utf8)
+    try "---\nname: collision\n---\nthird".write(to: checkout.appendingPathComponent(".claude/commands/collision.md"), atomically: true, encoding: .utf8)
+    var capabilityFailures = 0
+    for backend in AgentHarness.allCases {
+        for capabilities in [AgentSessionCommandCapabilities.oneShotProse,
+            AgentSessionCommandCapabilities(interpretsLeadingSlash: true, canDelegateCommands: false, advertisedNames: [])] {
+            let scoped = AgentCompletionContext(agentID: AgentID(rawValue: UUID()), backend: backend,
+                checkoutRoot: checkout, arrayProjectRoot: root, trustState: .trusted, commandCapabilities: capabilities)
+            let rows = await AgentCommandCompletionProvider().suggestions(for: AgentCompletionQuery(
+                trigger: "/", text: "", replacementRange: NSRange(location: 0, length: 0), context: scoped))
+            let candidates = rows.filter { $0.provenance.backend == backend && $0.provenance.scope == .system && $0.title != "compact" }.prefix(1)
+            guard !candidates.isEmpty else { throw Failure(message: "missing active harness fixture row") }
+            let mismatches = candidates.filter { row in
+                guard row.isEnabled, case let .command(invocation) = row.payload,
+                    let descriptor = AgentCommandCatalog.resolve(descriptorID: invocation.descriptorID, context: scoped) else { return false }
+                if case .unavailable = AgentCommandExecutionPlanner.resolve(descriptor, capabilities: capabilities) { return true }
+                return false
+            }
+            if !mismatches.isEmpty { capabilityFailures += 1; print("Capability mismatch: \(backend) enabled \(mismatches.map(\.title))") }
+        }
+    }
+    let context = AgentCompletionContext(agentID: AgentID(rawValue: UUID()), backend: .claudeCode,
+        checkoutRoot: checkout, arrayProjectRoot: root, trustState: .trusted, commandCapabilities: .claudeOneShot)
+    let registry = AgentCompletionProviderRegistry(providers: [AgentCommandCompletionProvider()])
+    let rows = await registry.suggestions(for: AgentCompletionQuery(trigger: "/", text: "collision", replacementRange: NSRange(location: 0, length: 0), context: context))
+    let picked = rows.filter { $0.title == "collision" }
+    guard picked.count == 3, Set(picked.map(\.id)).count == 3 else {
+        throw Failure(message: "all same-name sources must survive discovery and registry merge")
+    }
+    for row in picked {
+        guard case let .command(invocation) = row.payload,
+              let descriptor = AgentCommandCatalog.resolve(descriptorID: invocation.descriptorID, context: context),
+              descriptor.sourceIdentifier == row.provenance.sourceIdentifier,
+              AgentCommandExecutionPlanner.resolve(descriptor, capabilities: .claudeOneShot) == .skillTemplate else {
+            throw Failure(message: "selected source did not resolve to its executable descriptor")
+        }
+    }
+    guard capabilityFailures == 0 else { throw Failure(message: "menu/planner capability mismatch") }
+    print("Slash command source identity and capability witnesses passed")
+}

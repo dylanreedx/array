@@ -57,7 +57,8 @@ func runAgentCommandSurfaceTruthChecks() throws {
         backend: .claudeCode,
         checkoutRoot: FileManager.default.temporaryDirectory,
         arrayProjectRoot: FileManager.default.temporaryDirectory,
-        trustState: .trusted
+        trustState: .trusted,
+        commandCapabilities: .claudeOneShot
     )
     for descriptor in AgentCommandCatalog.offeredDescriptors(context: context)
     where descriptor.surface == .cli && descriptor.harness == nil {
@@ -98,7 +99,8 @@ func runAgentCommandSurfaceTruthChecks() throws {
         backend: .claudeCode,
         checkoutRoot: root,
         arrayProjectRoot: root,
-        trustState: .trusted
+        trustState: .trusted,
+        commandCapabilities: .claudeOneShot
     )
     let offered = AgentCommandCatalog.offeredDescriptors(context: discoveredContext)
     guard offered.contains(where: { $0.name == "tr04-project-command" }) else {
