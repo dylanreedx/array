@@ -103,11 +103,53 @@ enum MarkdownVisibleRowsChecks {
 
     static func run() throws {
         let markdown = fixtureMarkdown()
+        try linksAndUpdates(markdown: markdown)
         try pixelIdentity(markdown: markdown)
         try scrolling(markdown: markdown)
         try selectionAndCopy(markdown: markdown)
         try accessibility(markdown: markdown)
         try findReport(markdown: markdown)
+    }
+
+    /// Exercise the preview's real link delegate after jumping to rows that
+    /// were initially detached, and verify a draft update becomes visible.
+    static func linksAndUpdates(markdown: String) throws {
+        let input = markdown + "\n[Remote target](https://example.com/final) and [Local target](Sources/Example.swift).\n"
+        let off = try Fixture(enabled: false, theme: .dark, markdown: input)
+        let on = try Fixture(enabled: true, theme: .dark, markdown: input)
+        defer { off.close(); on.close() }
+        func verify(_ fixture: Fixture, virtualized: Bool) throws -> [String] {
+            guard let target = fixture.document.richInlineTextViewsInSelectionOrder().first(where: { $0.string.contains("Remote target") }) else {
+                throw Failure(description: "link fixture did not render")
+            }
+            if virtualized { try expect(target.window == nil, "link row was already attached before the jump") }
+            guard let row = fixture.document.qaBlockViews.first(where: { target.isDescendant(of: $0) }) else {
+                throw Failure(description: "link row has no document block")
+            }
+            fixture.scroll(toY: row.frame.minY)
+            try expect(target.window != nil, "jump did not attach the link row")
+            let destinations = target.linkRanges.map(\.destination)
+            for destination in ["https://example.com/final", "Sources/Example.swift"] {
+                guard let link = target.linkRanges.first(where: { $0.destination == destination }) else {
+                    throw Failure(description: "missing link \(destination)")
+                }
+                try expect(target.textView(target, clickedOnLink: destination, at: link.range.location),
+                           "the preview's link delegate did not recognize \(destination)")
+            }
+            return destinations
+        }
+        let expected = try verify(off, virtualized: false)
+        let actual = try verify(on, virtualized: true)
+        try expect(actual == expected, "link destinations changed with visible rows")
+        let updated = input + "\nLive update sentinel.\n"
+        off.surface.replaceDraft(updated); on.surface.replaceDraft(updated)
+        off.settle(); on.settle()
+        off.scroll(toY: off.maxScrollY); on.scroll(toY: on.maxScrollY)
+        try expect(off.document.qaVisibleText().contains("Live update sentinel")
+                   && on.document.qaVisibleText().contains("Live update sentinel"),
+                   "updated preview did not show its new last paragraph")
+        try expect(on.visibleButUnmounted().isEmpty, "updated preview has an unattached visible row")
+        print("[markdown-visible-rows] links and draft update: remounted remote and local links; appended paragraph is visible")
     }
 
     // MARK: 1. Pixel identity
@@ -129,7 +171,7 @@ enum MarkdownVisibleRowsChecks {
             // fixture checks that the pixel comparison itself is stable.
             let pixel = 1 / max(1, on.window.backingScaleFactor)
             func aligned(_ y: CGFloat) -> CGFloat { (y / pixel).rounded() * pixel }
-            for y in [0, aligned(maxY * 0.37), aligned(maxY * 0.5 + 13), aligned(maxY * 0.5 + 13) + pixel / 2, maxY] {
+            for y in [0, aligned(maxY * 0.37), aligned(maxY * 0.5 + 13), aligned(maxY * 0.5 + 13) + pixel / 4, aligned(maxY * 0.5 + 13) + pixel / 2, aligned(maxY * 0.5 + 13) + 3 * pixel / 4, maxY] {
                 off.scroll(toY: y)
                 on.scroll(toY: y)
                 control.scroll(toY: y)
