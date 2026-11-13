@@ -254,7 +254,7 @@ final class CompletionPopoverController {
     /// editor first responder so typing and IME continue through TextKit.
     @discardableResult
     func perform(_ command: ChoiceListCommand) -> Bool {
-        let accepting = command == .accept || command == .open
+        let accepting = command == .accept || command == .complete
         // Nothing actionable (the slash empty state): Return and Tab belong to
         // the composer again, so the draft sends as typed.
         if accepting, popover.isPresented,
@@ -268,17 +268,23 @@ final class CompletionPopoverController {
             deferredAccept = true
             return true
         }
-        if command == .open,
-           let focusedID = popover.listView?.focusedID,
-           let completion = completionsByChoiceID[focusedID] {
-            switch completion.payload {
-            case .directory: break
-            // Tab (and Right) completes a slash command, as it does in a shell.
-            case .command: return popover.perform(.accept)
-            default: return true
-            }
+        let focused = popover.listView?.focusedID.flatMap { completionsByChoiceID[$0] }
+        let focusedIsDirectory: Bool = {
+            if case .directory? = focused?.payload { return true }
+            return false
+        }()
+        switch command {
+        case .open:
+            // Right opens a focused folder; on any other row it is the editor's
+            // key and moves the caret.
+            guard popover.isPresented, focusedIsDirectory else { return false }
+            return popover.perform(.open)
+        case .complete:
+            // Tab completes the row, as in a shell; on a folder it opens it.
+            return popover.perform(focusedIsDirectory ? .open : .accept)
+        default:
+            return popover.perform(command)
         }
-        return popover.perform(command)
     }
 
     /// Called for Escape, caret movement that has no active query, and tile

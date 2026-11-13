@@ -1378,6 +1378,11 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         var localRect = textView.convert(window.convertFromScreen(screenRect), from: nil)
         localRect.size.width = max(localRect.width, 1)
         localRect.size.height = max(localRect.height, textView.font?.pointSize ?? 1)
+        // Vertically the anchor is the whole composer: a menu opening above or
+        // below it then clears the composer and its text, never covers it.
+        let composerSpan = textView.convert(bounds, from: self)
+        localRect.origin.y = composerSpan.minY
+        localRect.size.height = composerSpan.height
         return localRect
     }
 

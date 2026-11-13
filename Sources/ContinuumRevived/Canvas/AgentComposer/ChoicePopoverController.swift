@@ -567,7 +567,9 @@ final class ChoicePopoverController {
             refitCommandsPanel = { [weak view] list, anchor in
                 guard let view, let window = view.window else { return .zero }
                 let size = Self.commandContentSize(
-                    list: list, configuration: configuration, visibleFrame: safeFrame, zoom: refitZoom)
+                    list: list, configuration: configuration, visibleFrame: safeFrame, zoom: refitZoom,
+                    screenAnchor: window.convertToScreen(view.convert(anchor, to: nil)),
+                    prefersAbove: prefersAbove, side: opensAbove)
                 var frame = Self.panelFrame(
                     contentSize: size, anchor: anchor, relativeTo: view,
                     visibleFrame: refitRegion, zoom: refitZoom, prefersAbove: prefersAbove)
@@ -589,7 +591,9 @@ final class ChoicePopoverController {
                 list: list,
                 configuration: configuration,
                 visibleFrame: safeFrame,
-                zoom: pageZoom
+                zoom: pageZoom,
+                screenAnchor: screenAnchor,
+                prefersAbove: motion == .composer
             )
             container.frame = NSRect(origin: .zero, size: contentSize)
             container.layoutSubtreeIfNeeded()
@@ -1046,7 +1050,10 @@ final class ChoicePopoverController {
         list: ChoiceListView,
         configuration: CommandPopoverLayout,
         visibleFrame: NSRect,
-        zoom: AgentPageZoom = .default
+        zoom: AgentPageZoom = .default,
+        screenAnchor: NSRect? = nil,
+        prefersAbove: Bool = false,
+        side opensAbove: Bool? = nil
     ) -> NSSize {
         // The caller's width band is a CONTENT bound, so it scales with the rung;
         // the screen's available width does not.
@@ -1060,7 +1067,29 @@ final class ChoicePopoverController {
         let rowHeight = list.layoutRowHeight
         let maxHeight = CGFloat(configuration.maximumVisibleRows) * rowHeight
             + ChoiceListView.verticalPadding(zoom: zoom) * 2
-        let height = min(maxHeight, visibleFrame.height, max(1, list.intrinsicContentSize.height))
+        var height = min(maxHeight, visibleFrame.height, max(1, list.intrinsicContentSize.height))
+        // Fit the room on the side the panel opens (the side `panelFrame` will
+        // pick, or the side it already opened on), so clamping never pushes it
+        // back over its anchor. A cut list ends on a whole row and scrolls.
+        if let screenAnchor {
+            let gap = CGFloat(zoom.scaled(Space.s))
+            let roomAbove = max(0, visibleFrame.maxY - screenAnchor.maxY - gap)
+            let roomBelow = max(0, screenAnchor.minY - visibleFrame.minY - gap)
+            let above: Bool
+            if let opensAbove {
+                above = opensAbove
+            } else if prefersAbove {
+                above = roomAbove >= height || roomAbove >= roomBelow
+            } else {
+                above = !(roomBelow >= height || roomBelow >= roomAbove)
+            }
+            let room = above ? roomAbove : roomBelow
+            if height > room {
+                let padding = ChoiceListView.verticalPadding(zoom: zoom) * 2
+                let rows = max(1, floor((room - padding) / rowHeight))
+                height = min(height, rows * rowHeight + padding)
+            }
+        }
         return NSSize(width: max(1, width), height: max(1, height))
     }
 

@@ -127,6 +127,9 @@ enum ChoiceListCommand {
     /// Backspace in a passive completion panel. The composer decides whether
     /// it climbs out of a folder or deletes text; a list has nothing to do.
     case deleteBackward
+    /// Tab in a passive completion panel: complete the focused row (or open a
+    /// focused folder). A standalone list treats it as accept.
+    case complete
 }
 
 /// Token-painted choice rows with one keyboard and accessibility selection path.
@@ -429,7 +432,7 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
             scrollFocusedRowToVisible()
             announceFocusedChoice()
             onFocusChange?(focusedID)
-        case .accept, .open:
+        case .accept, .open, .complete:
             guard let item = items.first(where: { $0.id == focusedID && $0.enabled }) else { return }
             if command == .open, let onOpenSubmenu {
                 if item.hasSubmenu { onOpenSubmenu(item) }

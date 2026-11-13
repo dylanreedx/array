@@ -37,6 +37,14 @@ enum ComposerPopoverMotionChecks {
         }
     }
 
+    /// `NSApp.sendEvent` delivers keys to the app's key window; this inactive
+    /// check app never activates (that would take the user's keyboard), so the
+    /// fixture window holds key itself.
+    private final class KeyWindow: NSWindow {
+        override var canBecomeKey: Bool { true }
+        override var isKeyWindow: Bool { true }
+    }
+
     static func run() async throws {
         func fail(_ message: String) -> CheckError { CheckError(description: "composer popover motion: \(message)") }
         func key(_ code: UInt16, _ characters: String, _ window: NSWindow) throws -> NSEvent {
@@ -69,7 +77,7 @@ enum ComposerPopoverMotionChecks {
         let source = ProbeSource()
         composer.qaBindCompletionSource(source)
         // Room above the composer, as a tile has: the menu opens there.
-        let window = NSWindow(
+        let window = KeyWindow(
             contentRect: NSRect(x: 0, y: 0, width: 480, height: 480),
             styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -118,7 +126,7 @@ enum ComposerPopoverMotionChecks {
         }
 
         // 3. Mid-open keyboard: Down moves focus and the shared highlight NOW, gliding.
-        window.sendEvent(try key(125, "", window))
+        NSApp.sendEvent(try key(125, "", window))
         guard completion.qaFocusedTitle == "hello" else {
             throw fail("Down mid-open focused \(completion.qaFocusedTitle ?? "nil"), not hello")
         }
@@ -146,7 +154,7 @@ enum ComposerPopoverMotionChecks {
         // 5. Return that beats the provider accepts the NEW query's best row.
         source.delay = 80_000_000
         setText("/hel")
-        window.sendEvent(try key(36, "\r", window))
+        NSApp.sendEvent(try key(36, "\r", window))
         guard textView.string == "/hel" else {
             throw fail("Return accepted a row of the stale query: \(textView.string)")
         }
@@ -158,7 +166,7 @@ enum ComposerPopoverMotionChecks {
         // 6. Escape closes at once, whatever the fade is doing.
         setText("/h")
         guard await waitUntil({ completion.isPresented }) else { throw fail("/h did not reopen") }
-        window.sendEvent(try key(53, "\u{1b}", window))
+        NSApp.sendEvent(try key(53, "\u{1b}", window))
         guard !completion.isPresented else { throw fail("Escape left the menu presented") }
 
         // 7. Empty state: shown, never focused, and Return falls through.
@@ -183,6 +191,40 @@ enum ComposerPopoverMotionChecks {
         }
         completion.dismiss()
 
+        // 7b. Keys through the real application event path. Right on a command
+        //     row is the editor's: the caret moves, nothing is accepted.
+        setText("/he")
+        guard await waitUntil({ completion.qaTitles == ["help", "hello"] }) else { throw fail("/he did not reopen") }
+        textView.setSelectedRange(NSRange(location: 2, length: 0))
+        textView.textViewDidChangeSelection(
+            Notification(name: NSTextView.didChangeSelectionNotification, object: textView))
+        guard await waitUntil({ completion.isPresented }) else { throw fail("/h|e showed no menu") }
+        NSApp.sendEvent(try key(124, "\u{F703}", window))
+        guard textView.string == "/he", textView.selectedRange().location == 3 else {
+            throw fail("Right on a command row did not move the caret: \(textView.string) @\(textView.selectedRange())")
+        }
+        // Tab completes the focused command row.
+        guard await waitUntil({ completion.qaTitles == ["help", "hello"] }) else { throw fail("menu lost after Right") }
+        NSApp.sendEvent(try key(48, "\t", window))
+        guard await waitUntil({ textView.string == "/help" }) else {
+            throw fail("Tab did not complete the focused row: \(textView.string)")
+        }
+        completion.dismiss()
+
+        // 7c. Little room above: the panel fits the side it opens on and never
+        //     covers the composer.
+        composer.setFrameOrigin(NSPoint(x: 0, y: 480 - 200 - 60))
+        setText("/")
+        guard await waitUntil({ completion.isPresented && completion.qaTitles.count == 4 }),
+              let cramped = completion.qaPanel else { throw fail("cramped: / did not present") }
+        let composerOnScreen = window.convertToScreen(composer.convert(composer.bounds, to: nil))
+        let surface = cramped.frame.insetBy(dx: ChoicePanelShadowView.margin, dy: ChoicePanelShadowView.margin)
+        guard !surface.intersects(composerOnScreen) else {
+            throw fail("cramped: panel \(surface) covers the composer \(composerOnScreen)")
+        }
+        completion.dismiss()
+        composer.setFrameOrigin(.zero)
+
         // 8. Reduce Motion: no rise, no glide, and the height lands at once.
         ComposerPopoverMotion.reduceMotionOverride = true
         setText("/")
@@ -193,7 +235,7 @@ enum ComposerPopoverMotionChecks {
         guard calmPanel.contentView?.layer?.animation(forKey: "composerPopover.rise") == nil else {
             throw fail("Reduce Motion still rose the surface")
         }
-        window.sendEvent(try key(125, "", window))
+        NSApp.sendEvent(try key(125, "", window))
         guard let calmList = completion.qaList, let calmRow = calmList.focusedID.flatMap(calmList.rowView(id:)),
               calmList.qaFocusHighlightFrame == calmRow.frame,
               calmList.layer?.sublayers?.contains(where: { $0.animationKeys()?.isEmpty == false }) != true else {
