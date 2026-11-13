@@ -559,15 +559,26 @@ enum MarkdownVisibleRowsChecks {
     }
 
     static func findReport(markdown: String) throws {
+        let off = try Fixture(enabled: false, theme: .dark, markdown: markdown)
         let on = try Fixture(enabled: true, theme: .dark, markdown: markdown)
-        defer { on.close() }
+        defer { off.close(); on.close() }
+        let reference = off.document.richInlineTextViewsInSelectionOrder()
         let views = on.document.richInlineTextViewsInSelectionOrder()
+        try expect(views.map(\.usesFindBar) == reference.map(\.usesFindBar)
+                   && views.map(\.usesFindPanel) == reference.map(\.usesFindPanel),
+                   "row find configuration changed with visible rows")
         let findBar = views.filter(\.usesFindBar).count
         let findPanel = views.filter(\.usesFindPanel).count
-        // No NSTextFinder exists for the rendered preview: there is no document
-        // find. A per-row find panel acts on the first-responder row, which is
-        // always attached.
-        print("[markdown-visible-rows] find: no document-wide find in the preview; rows usesFindBar=\(findBar) usesFindPanel=\(findPanel) of \(views.count), and a find acts on the first-responder row, which stays attached")
+        try expect(findBar == 0 && findPanel == 0,
+                   "preview find behavior changed; update the witness to exercise the new path")
+        guard let focused = views.first(where: { $0.window != nil && !$0.string.isEmpty }) else {
+            throw Failure(description: "find fixture has no visible text row")
+        }
+        try expect(on.window.makeFirstResponder(focused), "find fixture could not focus its row")
+        on.scroll(toY: on.maxScrollY)
+        try expect(on.window.firstResponder === focused && focused.window != nil,
+                   "scrolling detached the focused row that would receive a find action")
+        print("[markdown-visible-rows] find: preview has no document-wide find; row settings match and the focused row stays attached")
     }
 }
 #endif
