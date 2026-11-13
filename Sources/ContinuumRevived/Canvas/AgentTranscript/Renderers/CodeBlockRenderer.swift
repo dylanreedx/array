@@ -193,6 +193,7 @@ final class CodeBlockView: NSView {
         languageLabel.textColor = context.tokens.secondaryText.color.nsColor(for: theme)
         streamingLabel.textColor = context.tokens.secondaryText.color.nsColor(for: theme)
         copyButton.contentTintColor = context.tokens.secondaryText.color.nsColor(for: theme)
+        copyButton.syncStableTitleColour()
         codeTextView.applyTheme(theme)
     }
 
@@ -307,9 +308,57 @@ final class CodeBlockClipView: NSClipView {
     }
 }
 
+/// The label is purely visual; the enclosing native button owns the hit target.
+@MainActor
+private final class StableCopyTitle: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// Borderless native hit testing and keyboard behavior with no Aqua bezel.
 @MainActor
 final class CodeCopyButton: NSButton {
+    private var stableLabel: NSTextField?
+    private var stableIntrinsicSize: NSSize?
+
+    /// A remounted Markdown row can make AppKit place its internal label at
+    /// a different subpixel origin. Keep a locally positioned title at rest;
+    /// the native title still supplies AppKit's highlighted appearance.
+    func useStableTitle() {
+        guard stableLabel == nil else { return }
+        stableIntrinsicSize = super.intrinsicContentSize
+        let label = StableCopyTitle(labelWithString: title)
+        label.font = font
+        label.textColor = contentTintColor
+        label.alignment = .center
+        label.isSelectable = false
+        title = ""
+        stableLabel = label
+        addSubview(label)
+        invalidateIntrinsicContentSize()
+        needsLayout = true
+    }
+
+    func syncStableTitleColour() { stableLabel?.textColor = contentTintColor }
+
+    override func highlight(_ flag: Bool) {
+        if let label = stableLabel {
+            label.isHidden = flag
+            title = flag ? label.stringValue : ""
+        }
+        super.highlight(flag)
+    }
+
+    override var intrinsicContentSize: NSSize { stableIntrinsicSize ?? super.intrinsicContentSize }
+
+    override func layout() {
+        super.layout()
+        guard let label = stableLabel else { return }
+        let height = label.intrinsicContentSize.height
+        // Match the native borderless button label's horizontal text inset.
+        let frame = NSRect(x: -4, y: (bounds.height - height) / 2, width: bounds.width + 8, height: height)
+        if label.frame != frame { label.frame = frame }
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         title = "Copy"
@@ -331,7 +380,22 @@ final class CodeCopyButton: NSButton {
     /// was constructed at.
     func applyZoom(_ zoom: AgentPageZoom) {
         font = NSFont.token(.label, zoom: zoom)
+        if let label = stableLabel {
+            let previousTitle = title
+            title = label.stringValue
+            stableIntrinsicSize = super.intrinsicContentSize
+            title = previousTitle
+            label.font = font
+            needsLayout = true
+        }
         invalidateIntrinsicContentSize()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard stableLabel != nil else { return super.accessibilityPerformPress() }
+        guard isEnabled else { return false }
+        performClick(nil)
+        return true
     }
 
     override func accessibilityChildren() -> [Any]? { [] }

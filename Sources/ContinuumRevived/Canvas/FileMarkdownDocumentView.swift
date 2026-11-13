@@ -16,6 +16,11 @@ enum MarkdownVisibleRowsConfig {
     static let enabledKey = "markdownVisibleRows"
     /// Checks set this instead of touching a defaults domain.
     static var qaOverride: Bool?
+    #if ARRAY_CHECKS
+    static var qaNativeCopyTitle = false
+    #else
+    static let qaNativeCopyTitle = false
+    #endif
 
     static var isEnabled: Bool {
         if let qaOverride { return qaOverride }
@@ -272,6 +277,9 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
         /// The scroll clip's rect in this view's coordinates.
         var visibleDocumentRect: () -> NSRect? = { nil }
         private var mounted = IndexSet()
+        /// Once an accessibility client traverses this document, retain its real
+        /// rows so their screen frames, focus, and actions remain AppKit-owned.
+        private var accessibilityRequiresAllRows = false
         private(set) var mountChangeCount = 0
         var mountedRowIndices: [Int] { Array(mounted) }
         private var context = AgentRenderContext(actions: .disabled, tokens: .transcript, appearance: .dark)
@@ -318,6 +326,9 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
                 let view = renderer.makeView()
                 renderer.update(view: view, block: block, context: context)
                 renderer.updateAccessibility(view: view, block: block, context: context)
+                if !MarkdownVisibleRowsConfig.qaNativeCopyTitle, let code = view as? CodeBlockView {
+                    code.copyButton.useStableTitle()
+                }
                 return Row(block: block, renderer: renderer, view: view)
             }
             if truncatedBlockCount > 0, let notice = makeTruncationRow(entryID: entryID, registry: registry) {
@@ -358,7 +369,7 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
         /// Off, every row is attached as soon as it is built, as it always was.
         /// On, rows attach once layout has given them frames.
         private func mountBuiltRows() {
-            guard !virtualizesRows else {
+            guard !virtualizesRows || accessibilityRequiresAllRows else {
                 // An unattached row has no superview to name its parent.
                 for row in rows { row.view.setAccessibilityParent(self) }
                 return
@@ -376,6 +387,16 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
         /// `force` recomputes the set even when every row the clip shows is
         /// attached: switching on a live, fully attached document.
         func updateMountedRows(force: Bool = false) {
+            if accessibilityRequiresAllRows {
+                // Do not remove an already mounted row: it may own the first
+                // responder and a document-wide selection.
+                let all = IndexSet(integersIn: rows.indices)
+                guard mounted != all else { return }
+                for index in all.subtracting(mounted) { addSubview(rows[index].view) }
+                mounted = all
+                mountChangeCount += 1
+                return
+            }
             guard virtualizesRows else {
                 // Switched off on a live document: re-attach everything in
                 // document order, the order the unswitched body always had.
@@ -435,7 +456,7 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
         /// thread. Prepare no further than the attached region, so the overdraw
         /// never holds a stretch whose rows are not attached.
         override func prepareContent(in rect: NSRect) {
-            guard virtualizesRows, let visible = visibleDocumentRect(), visible.height > 0 else {
+            guard virtualizesRows && !accessibilityRequiresAllRows, let visible = visibleDocumentRect(), visible.height > 0 else {
                 super.prepareContent(in: rect)
                 return
             }
@@ -449,12 +470,20 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
             rows[index].view.removeFromSuperview()
         }
 
-        /// Accessibility reaches every row, attached or not, in document order.
-        /// An unattached row has no window, so its accessibility frame is not
-        /// meaningful until it is scrolled into the clip.
+        /// Detached NSViews have no window and report incorrect screen frames.
+        /// Before an accessibility client can retain any row, attach the real
+        /// document in order and keep it attached for this body's lifetime. This
+        /// preserves native text, focus, actions and geometry through later scrolls
+        /// and edits; there are no synthetic accessibility proxies to go stale.
         override func accessibilityChildren() -> [Any]? {
-            guard virtualizesRows else { return super.accessibilityChildren() }
-            return NSAccessibility.unignoredChildren(from: rows.map(\.view))
+            if virtualizesRows && !accessibilityRequiresAllRows {
+                accessibilityRequiresAllRows = true
+                updateMountedRows(force: true)
+            }
+            if accessibilityRequiresAllRows {
+                return NSAccessibility.unignoredChildren(from: rows.map(\.view))
+            }
+            return super.accessibilityChildren()
         }
 
         private func invalidateMeasurements() {
