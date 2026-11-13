@@ -116,22 +116,25 @@ enum MarkdownVisibleRowsChecks {
         for theme in TokenTheme.allCases {
             let off = try Fixture(enabled: false, theme: theme, markdown: markdown)
             let on = try Fixture(enabled: true, theme: theme, markdown: markdown)
-            defer { off.close(); on.close() }
+            let control = try Fixture(enabled: false, theme: theme, markdown: markdown)
+            defer { off.close(); on.close(); control.close() }
             try expect(off.document.qaMountedRowIndices.count == off.document.qaRowCount,
                        "switch off must attach every row; attached \(off.document.qaMountedRowIndices.count) of \(off.document.qaRowCount)")
             try expect(on.document.qaDocumentHeight == off.document.qaDocumentHeight,
                        "\(theme): document height changed with the switch on: \(on.document.qaDocumentHeight) vs \(off.document.qaDocumentHeight)")
             let maxY = off.maxScrollY
             try expect(maxY > off.document.qaClipHeight * 4, "fixture must scroll several clips; max offset \(maxY)")
-            // Device-pixel-aligned offsets. KNOWN GAP: at a fractional offset, a
-            // code block's Copy label attached at that offset renders one device
-            // pixel apart from the switch-off document (identical geometry; the
-            // switch-off document is stable under any scroll history).
+            // Include a fractional device-pixel offset: a newly attached code
+            // block's Copy label has previously differed there. The second off
+            // fixture checks that the pixel comparison itself is stable.
             let pixel = 1 / max(1, on.window.backingScaleFactor)
             func aligned(_ y: CGFloat) -> CGFloat { (y / pixel).rounded() * pixel }
-            for y in [0, aligned(maxY * 0.37), aligned(maxY * 0.5 + 13), maxY] {
+            for y in [0, aligned(maxY * 0.37), aligned(maxY * 0.5 + 13), aligned(maxY * 0.5 + 13) + pixel / 2, maxY] {
                 off.scroll(toY: y)
                 on.scroll(toY: y)
+                control.scroll(toY: y)
+                try expect(off.pixels() == control.pixels(),
+                           "\(theme) y=\(y): two switch-off controls rendered different pixels")
                 try expect(on.document.qaScrollOffsetY == off.document.qaScrollOffsetY,
                            "\(theme) y=\(y): scroll offsets differ \(on.document.qaScrollOffsetY) vs \(off.document.qaScrollOffsetY)")
                 let mounted = on.document.qaMountedRowIndices.count
