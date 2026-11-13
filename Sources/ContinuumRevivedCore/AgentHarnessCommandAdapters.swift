@@ -192,6 +192,8 @@ public enum AgentHarnessExecutableProbe {
 /// prompt text, skill bodies, environment values, or secrets.  Entries are
 /// keyed by harness, executable, version, checkout, and resource fingerprint.
 public enum AgentHarnessCommandCache {
+    /// A completed catalogue probe, including when its on-disk cache is unwritable.
+    public static let didChangeNotification = Notification.Name("ArrayAgentCommandCatalogueDidChange")
     private struct Record: Codable {
         let harness: AgentHarness
         let executablePath: String?
@@ -235,6 +237,11 @@ public enum AgentHarnessCommandCache {
 
     public static func store(snapshot: AgentCommandProbeSnapshot, context: AgentCompletionContext?) {
         let checkout = context?.checkoutRoot.standardizedFileURL.path
+        defer {
+            var info = ["harness": snapshot.harness.rawValue]
+            if let checkout { info["checkoutRoot"] = checkout }
+            NotificationCenter.default.post(name: didChangeNotification, object: nil, userInfo: info)
+        }
         let fingerprint = resourceFingerprint(context: context)
         let record = Record(
             harness: snapshot.harness,

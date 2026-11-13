@@ -17,15 +17,19 @@ public struct AgentSessionCommandCapabilities: Equatable, Sendable {
     /// said. claude publishes `slash_commands` on `system/init`; nil means "not
     /// discovered yet", and the baseline catalogue answers instead.
     public var advertisedNames: Set<String>?
+    /// Native source path or synthetic source ID selected by the running CLI, keyed by invocation name.
+    public var commandSourcePaths: [String: String]?
 
     public init(
         interpretsLeadingSlash: Bool,
         canDelegateCommands: Bool,
-        advertisedNames: Set<String>? = nil
+        advertisedNames: Set<String>? = nil,
+        commandSourcePaths: [String: String]? = nil
     ) {
         self.interpretsLeadingSlash = interpretsLeadingSlash
         self.canDelegateCommands = canDelegateCommands
         self.advertisedNames = advertisedNames
+        self.commandSourcePaths = commandSourcePaths
     }
 
     /// `claude -p`, measured 2026-08-24: `/help`, `/status` and `/compact` come
@@ -113,11 +117,8 @@ public enum AgentCommandExecutionPlanner {
                 return .unavailable(
                     reason: "This agent's CLI doesn't run slash commands outside its own terminal.")
             }
-            if let advertised = capabilities.advertisedNames {
-                let names = [descriptor.name] + descriptor.aliases
-                guard names.contains(where: { advertised.contains(Self.bareName($0)) }) else {
-                    return .unavailable(reason: "This agent doesn't have that command.")
-                }
+            guard Self.invocationName(descriptor, capabilities: capabilities) != nil else {
+                return .unavailable(reason: "This agent doesn't have that command.")
             }
             // else: nothing discovered yet. The baseline catalogue is the best
             // answer available and refusing on a missing list would disable every
@@ -129,6 +130,16 @@ public enum AgentCommandExecutionPlanner {
                 return .harnessDelegated
             }
         }
+    }
+
+    /// The same advertised-name rule supplies both availability and dispatch.
+    /// An alias-only advertisement must send that alias, not an absent canonical name.
+    static func invocationName(
+        _ descriptor: AgentCommandDescriptor,
+        capabilities: AgentSessionCommandCapabilities
+    ) -> String? {
+        guard let advertised = capabilities.advertisedNames else { return bareName(descriptor.name) }
+        return ([descriptor.name] + descriptor.aliases).map(bareName).first { advertised.contains($0) }
     }
 
     /// `slash_commands` entries arrive bare (`"compact"`), sometimes plugin-scoped

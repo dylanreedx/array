@@ -126,7 +126,7 @@ func runAgentCommandDiscoveryChecks() throws {
 
 func runSlashCommandDataChecks() async throws {
     struct Failure: Error { let message: String }
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let checkout = root.appendingPathComponent("checkout")
@@ -144,15 +144,9 @@ func runSlashCommandDataChecks() async throws {
                 checkoutRoot: checkout, arrayProjectRoot: root, trustState: .trusted, commandCapabilities: capabilities)
             let rows = await AgentCommandCompletionProvider().suggestions(for: AgentCompletionQuery(
                 trigger: "/", text: "", replacementRange: NSRange(location: 0, length: 0), context: scoped))
-            let candidates = rows.filter { $0.provenance.backend == backend && $0.provenance.scope == .system && $0.title != "compact" }.prefix(1)
-            guard !candidates.isEmpty else { throw Failure(message: "missing active harness fixture row") }
-            let mismatches = candidates.filter { row in
-                guard row.isEnabled, case let .command(invocation) = row.payload,
-                    let descriptor = AgentCommandCatalog.resolve(descriptorID: invocation.descriptorID, context: scoped) else { return false }
-                if case .unavailable = AgentCommandExecutionPlanner.resolve(descriptor, capabilities: capabilities) { return true }
-                return false
-            }
-            if !mismatches.isEmpty { capabilityFailures += 1; print("Capability mismatch: \(backend) enabled \(mismatches.map(\.title))") }
+            let candidates = rows.filter { $0.provenance.backend == backend && $0.provenance.scope == .system && $0.title != "compact" }
+            if !candidates.isEmpty { capabilityFailures += 1; print("Capability mismatch: unavailable provider rows remain visible for \(backend)") }
+
         }
     }
     let context = AgentCompletionContext(agentID: AgentID(rawValue: UUID()), backend: .claudeCode,
@@ -160,8 +154,8 @@ func runSlashCommandDataChecks() async throws {
     let registry = AgentCompletionProviderRegistry(providers: [AgentCommandCompletionProvider()])
     let rows = await registry.suggestions(for: AgentCompletionQuery(trigger: "/", text: "collision", replacementRange: NSRange(location: 0, length: 0), context: context))
     let picked = rows.filter { $0.title == "collision" }
-    guard picked.count == 3, Set(picked.map(\.id)).count == 3 else {
-        throw Failure(message: "all same-name sources must survive discovery and registry merge")
+    guard picked.count == 1, FileManager.default.contentsEqual(atPath: picked[0].provenance.sourceIdentifier, andPath: checkout.appendingPathComponent(".claude/skills/collision/SKILL.md").path) else {
+        throw Failure(message: "unaddressable Claude duplicates must collapse to the winning skill source: \(picked.map(\.provenance.sourceIdentifier))")
     }
     for row in picked {
         guard case let .command(invocation) = row.payload,
@@ -171,6 +165,187 @@ func runSlashCommandDataChecks() async throws {
             throw Failure(message: "selected source did not resolve to its executable descriptor")
         }
     }
+    for folder in [".pi/skills/collision", ".pi/prompts"] {
+        try FileManager.default.createDirectory(at: checkout.appendingPathComponent(folder), withIntermediateDirectories: true)
+    }
+    try "---\nname: collision\ndescription: skill witness\n---\nskill".write(
+        to: checkout.appendingPathComponent(".pi/skills/collision/SKILL.md"), atomically: true, encoding: .utf8)
+    try "---\ndescription: prompt witness\n---\nprompt".write(
+        to: checkout.appendingPathComponent(".pi/prompts/collision.md"), atomically: true, encoding: .utf8)
+    let piContext = AgentCompletionContext(agentID: AgentID(rawValue: UUID()), backend: .pi,
+        checkoutRoot: checkout, arrayProjectRoot: root, trustState: .trusted,
+        commandCapabilities: .init(interpretsLeadingSlash: false, canDelegateCommands: true))
+    let piRows = await registry.suggestions(for: .init(trigger: "/", text: "collision",
+        replacementRange: NSRange(location: 0, length: 0), context: piContext))
+    let piCommands = piRows.filter { $0.provenance.backend == .pi }.compactMap { row -> String? in
+        guard case let .command(invocation) = row.payload,
+              let descriptor = AgentCommandCatalog.resolve(descriptorID: invocation.descriptorID, context: piContext),
+              descriptor.sourceIdentifier == row.provenance.sourceIdentifier else { return nil }
+        return invocation.nativeSlashText
+    }
+    guard Set(piCommands) == ["/collision", "/skill:collision"] else {
+        throw Failure(message: "Pi prompt and skill must retain their distinct native namespaces: \(piCommands)")
+    }
+    // Presentation may use a common short label while payloads remain native.
+    // Feed real catalogue/provider rows through that registry boundary and prove
+    // display text cannot discard a selected command's identity.
+    let shortLabels = piRows.filter { $0.provenance.backend == .pi }.map { row in
+        AgentCompletion(id: row.id, title: "collision", insertionText: "/collision",
+            payload: row.payload, provenance: row.provenance, isEnabled: row.isEnabled)
+    }
+    let shortLabelRegistry = AgentCompletionProviderRegistry(providers: [StaticAgentCompletionProvider(
+        providerID: "check.short-labels", trigger: "/", completions: shortLabels)])
+    let retained = await shortLabelRegistry.suggestions(for: .init(trigger: "/", text: "collision",
+        replacementRange: NSRange(location: 0, length: 0), context: piContext))
+    guard retained.count == 2, Set(retained.map(\.id)).count == 2 else {
+        throw Failure(message: "same display insertion discarded a distinct command source")
+    }
+    for row in retained {
+        guard case let .command(invocation) = row.payload,
+              let descriptor = AgentCommandCatalog.resolve(descriptorID: invocation.descriptorID, context: piContext),
+              descriptor.sourceIdentifier == row.provenance.sourceIdentifier,
+              AgentCommandExecutionPlanner.resolve(descriptor, capabilities: piContext.commandCapabilities) == .skillTemplate else {
+            throw Failure(message: "short-label acceptance resolved the wrong source or execution plan")
+        }
+    }
+    let skillPath = checkout.appendingPathComponent(".pi/skills/collision/SKILL.md").path
+    guard PiRpcAgentRunner.parseCommandSourcePaths(["commands": [
+        ["name": "skill:collision", "sourceInfo": ["path": skillPath]]
+    ]]) == ["skill:collision": skillPath] else {
+        throw Failure(message: "Pi native source path lost at discovery")
+    }
+    for plugin in ["first", "second"] {
+        let directory = checkout.appendingPathComponent(".claude/plugins/\(plugin)")
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent(".claude-plugin"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("skills/collision"), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["name": plugin]).write(to: directory.appendingPathComponent(".claude-plugin/plugin.json"))
+        try "---\nname: collision\ndescription: plugin witness\n---\nplugin".write(
+            to: directory.appendingPathComponent("skills/collision/SKILL.md"), atomically: true, encoding: .utf8)
+    }
+    let pluginRows = await registry.suggestions(for: .init(trigger: "/", text: "collision",
+        replacementRange: NSRange(location: 0, length: 0), context: context))
+    let pluginNames = pluginRows.filter { $0.provenance.scope == .plugin }.compactMap { row -> String? in
+        guard case let .command(invocation) = row.payload else { return nil }
+        return invocation.nativeSlashText
+    }
+    guard Set(pluginNames) == ["/first:collision", "/second:collision"] else {
+        throw Failure(message: "Claude plugin manifest namespaces lost: \(pluginNames); discovered \(AgentCommandResourceDiscovery.discover(context: context).filter { $0.sourceIdentifier.contains("plugins") })")
+    }
+    let alternate = root.appendingPathComponent(".pi/prompts/collision.md")
+    try FileManager.default.createDirectory(at: alternate.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try "---\ndescription: configured source witness\n---\nalternate".write(to: alternate, atomically: true, encoding: .utf8)
+    let unresolved = await registry.suggestions(for: .init(trigger: "/", text: "collision",
+        replacementRange: NSRange(location: 0, length: 0), context: piContext))
+    guard !unresolved.contains(where: { row in
+        guard case let .command(invocation) = row.payload else { return false }
+        return invocation.harness == .pi && invocation.name == "collision"
+    }) else { throw Failure(message: "ambiguous Pi source winner must wait for CLI evidence") }
+    let authoritative = AgentCompletionContext(agentID: piContext.agentID, backend: .pi,
+        checkoutRoot: checkout, arrayProjectRoot: root, trustState: .trusted,
+        commandCapabilities: .init(interpretsLeadingSlash: false, canDelegateCommands: true,
+            advertisedNames: ["collision", "skill:collision"], commandSourcePaths:
+                PiRpcAgentRunner.parseCommandSourcePaths(["commands": [["name": "collision", "sourceInfo": ["path": alternate.path]]]])))
+    let authoritativeRows = await registry.suggestions(for: .init(trigger: "/", text: "collision",
+        replacementRange: NSRange(location: 0, length: 0), context: authoritative))
+    let winningRows = authoritativeRows.filter { $0.title == "collision" }
+    guard winningRows.count == 1,
+          FileManager.default.contentsEqual(atPath: winningRows[0].provenance.sourceIdentifier, andPath: alternate.path) else {
+        throw Failure(message: "live CLI source selection must outrank inferred resource precedence: \(winningRows.map(\.provenance.sourceIdentifier)); expected \(alternate.path)")
+    }
+    let rootSkill = root.appendingPathComponent(".claude/skills/collision/SKILL.md")
+    try FileManager.default.createDirectory(at: rootSkill.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try "---\nname: collision\ndescription: root skill\n---\nroot skill".write(to: rootSkill, atomically: true, encoding: .utf8)
+    let nested = AgentCompletionContext(agentID: context.agentID, backend: .claudeCode,
+        checkoutRoot: checkout, arrayProjectRoot: root, trustState: .trusted,
+        commandCapabilities: .init(interpretsLeadingSlash: true, canDelegateCommands: false,
+            advertisedNames: ["collision", "checkout:collision"]))
+    let nestedRows = await registry.suggestions(for: .init(trigger: "/", text: "collision",
+        replacementRange: NSRange(location: 0, length: 0), context: nested))
+    guard Set(nestedRows.map(\.insertionText)) == ["/collision", "/checkout:collision"] else {
+        throw Failure(message: "advertised nested Claude namespace lost: \(nestedRows.map(\.insertionText))")
+    }
+    guard let shadowed = AgentCommandCatalog.baseline(for: .claudeCode).first(where: { $0.surface == .providerSlash && $0.name != "compact" }) else {
+        throw Failure(message: "missing provider baseline fixture")
+    }
+    let shadowSource = checkout.appendingPathComponent(".claude/skills/\(shadowed.name)/SKILL.md")
+    try FileManager.default.createDirectory(at: shadowSource.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try "---\nname: \(shadowed.name)\ndescription: shadow witness\n---\nshadow".write(to: shadowSource, atomically: true, encoding: .utf8)
+    let shadowRows = await registry.suggestions(for: .init(trigger: "/", text: shadowed.name,
+        replacementRange: NSRange(location: 0, length: 0), context: context))
+    guard !shadowRows.contains(where: { $0.id == shadowed.id }),
+          shadowRows.contains(where: { FileManager.default.contentsEqual(atPath: $0.provenance.sourceIdentifier, andPath: shadowSource.path) }) else {
+        throw Failure(message: "source-shadowed baseline must not remain a second selectable row")
+    }
+    guard let piNative = AgentCommandCatalog.baseline(for: .pi).first(where: { $0.surface == .providerSlash && $0.name != "compact" }) else {
+        throw Failure(message: "missing Pi native baseline fixture")
+    }
+    let untrusted = checkout.appendingPathComponent(".pi/extensions/\(piNative.name).ts")
+    try FileManager.default.createDirectory(at: untrusted.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try "export {}".write(to: untrusted, atomically: true, encoding: .utf8)
+    let trustedRows = await registry.suggestions(for: .init(trigger: "/", text: piNative.name,
+        replacementRange: NSRange(location: 0, length: 0), context: piContext))
+    guard trustedRows.contains(where: { $0.id == piNative.id }) else {
+        throw Failure(message: "an unavailable resource must not shadow an executable native command")
+    }
+    let shared = checkout.appendingPathComponent(".agents/skills/collision/SKILL.md")
+    try FileManager.default.createDirectory(at: shared.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try "---\nname: collision\ndescription: shared skill\n---\nshared".write(to: shared, atomically: true, encoding: .utf8)
+    let sharedContext = AgentCompletionContext(agentID: piContext.agentID, backend: .pi,
+        checkoutRoot: checkout, arrayProjectRoot: root, trustState: .trusted,
+        commandCapabilities: .init(interpretsLeadingSlash: false, canDelegateCommands: true,
+            advertisedNames: ["skill:collision"], commandSourcePaths:
+                PiRpcAgentRunner.parseCommandSourcePaths(["commands": [["name": "skill:collision", "sourceInfo": ["path": shared.path]]]])))
+    let sharedRows = await registry.suggestions(for: .init(trigger: "/", text: "collision",
+        replacementRange: NSRange(location: 0, length: 0), context: sharedContext))
+    guard sharedRows.count == 1,
+          FileManager.default.contentsEqual(atPath: sharedRows[0].provenance.sourceIdentifier, andPath: shared.path) else {
+        throw Failure(message: "CLI-owned shared skill must replace same-name provider resources")
+    }
+    var ownershipFailures: [String] = []
+    let virtualSource = checkout.appendingPathComponent(".pi/prompts/virtual-source.md")
+    try "---\ndescription: virtual source witness\n---\nlocal file".write(to: virtualSource, atomically: true, encoding: .utf8)
+    let virtualContext = AgentCompletionContext(agentID: piContext.agentID, backend: .pi,
+        checkoutRoot: checkout, arrayProjectRoot: root, trustState: .trusted,
+        commandCapabilities: .init(interpretsLeadingSlash: false, canDelegateCommands: true,
+            advertisedNames: ["virtual-source"], commandSourcePaths:
+                PiRpcAgentRunner.parseCommandSourcePaths(["commands": [["name": "virtual-source", "sourceInfo": ["path": "builtin:virtual-source"]]]])))
+    let virtualRows = await registry.suggestions(for: .init(trigger: "/", text: "virtual-source",
+        replacementRange: NSRange(location: 0, length: 0), context: virtualContext))
+    if !virtualRows.isEmpty { ownershipFailures.append("a CLI-owned synthetic source must not expose a same-named filesystem row") }
+    let compactSource = checkout.appendingPathComponent(".claude/skills/compact/SKILL.md")
+    try FileManager.default.createDirectory(at: compactSource.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try "---\nname: compact\ndescription: custom compact witness\n---\ncustom resource".write(to: compactSource, atomically: true, encoding: .utf8)
+    let compactRows = await registry.suggestions(for: .init(trigger: "/", text: "compact",
+        replacementRange: NSRange(location: 0, length: 0), context: context))
+    if !compactRows.contains(where: { FileManager.default.contentsEqual(atPath: $0.provenance.sourceIdentifier, andPath: compactSource.path) }) {
+        ownershipFailures.append("a custom compact resource must remain separate from Array's typed operation")
+    }
+    let registered = checkout.appendingPathComponent(".pi/extensions/registered-owner.ts")
+    try "export default 'registered native source'".write(to: registered, atomically: true, encoding: .utf8)
+    let registeredContext = AgentCompletionContext(agentID: piContext.agentID, backend: .pi,
+        checkoutRoot: checkout, arrayProjectRoot: root, trustState: .trusted,
+        commandCapabilities: .init(interpretsLeadingSlash: false, canDelegateCommands: true,
+            advertisedNames: [piNative.name], commandSourcePaths:
+                PiRpcAgentRunner.parseCommandSourcePaths(["commands": [["name": piNative.name, "sourceInfo": ["path": registered.path]]]])))
+    let registeredRows = await registry.suggestions(for: .init(trigger: "/", text: piNative.name,
+        replacementRange: NSRange(location: 0, length: 0), context: registeredContext))
+    if !registeredRows.contains(where: { $0.id != piNative.id && FileManager.default.contentsEqual(atPath: $0.provenance.sourceIdentifier, andPath: registered.path) })
+        || AgentCommandCatalog.resolve(descriptorID: piNative.id, context: registeredContext) != nil {
+        ownershipFailures.append("a CLI registration must replace same-name baseline identity with its actual source")
+    }
+    if let aliased = AgentCommandCatalog.allBaselines().first(where: { $0.surface == .providerSlash && !$0.aliases.isEmpty }),
+       let backend = aliased.harness, let alias = aliased.aliases.first {
+        let aliasContext = AgentCompletionContext(agentID: context.agentID, backend: backend,
+            checkoutRoot: root.appendingPathComponent("alias-checkout"), arrayProjectRoot: root, trustState: .trusted,
+            commandCapabilities: .init(interpretsLeadingSlash: true, canDelegateCommands: false, advertisedNames: [alias]))
+        let aliasRows = await registry.suggestions(for: .init(trigger: "/", text: alias,
+            replacementRange: NSRange(location: 0, length: 0), context: aliasContext))
+        if !aliasRows.contains(where: { row in
+            guard row.id == aliased.id, case let .command(invocation) = row.payload else { return false }
+            return invocation.name == alias && invocation.nativeSlashText == "/" + alias
+        }) { ownershipFailures.append("an alias-only advertisement must dispatch the advertised native name") }
+    } else { ownershipFailures.append("missing aliased command fixture") }
+    guard ownershipFailures.isEmpty else { throw Failure(message: ownershipFailures.joined(separator: "; ")) }
     guard capabilityFailures == 0 else { throw Failure(message: "menu/planner capability mismatch") }
     print("Slash command source identity and capability witnesses passed")
 }

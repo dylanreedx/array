@@ -137,6 +137,15 @@ public struct AgentCommandDescriptor: Codable, Equatable, Sendable, Identifiable
     public var invocationNames: [String] { [name] + aliases }
 
     /// The same descriptor with a different availability verdict.
+    public func withInvocationName(_ name: String) -> AgentCommandDescriptor {
+        AgentCommandDescriptor(id: id, name: name, aliases: aliases, detail: detail,
+            argumentHint: argumentHint, harness: harness, scope: scope,
+            sourceIdentifier: sourceIdentifier, surface: surface, capabilities: capabilities,
+            availability: availability, supportsArguments: supportsArguments,
+            supportsQueueing: supportsQueueing, runsImmediately: runsImmediately,
+            userInvocable: userInvocable, modelInvocable: modelInvocable, contextFork: contextFork)
+    }
+
     ///
     /// Exists so the MENU transform and the DISPATCH transform are one piece of
     /// code. They were two: the completion provider re-built a descriptor field
@@ -315,7 +324,88 @@ public enum AgentCommandCatalog {
         let active = context?.backend
         let discovered = AgentCommandResourceDiscovery.discover(context: context)
         let manifests = AgentHarnessCommandManifestDiscovery.discover(context: context)
-        return (allBaselines() + discovered + manifests).map { offered($0, activeHarness: active, capabilities: context?.commandCapabilities ?? .oneShotProse) }
+        let capabilities = context?.commandCapabilities ?? .oneShotProse
+        let namedResources = discovered.map { descriptor -> AgentCommandDescriptor in
+            if active == .pi, descriptor.harness == nil, descriptor.surface == .skill {
+                return descriptor.withInvocationName("skill:" + descriptor.name)
+            }
+            // Nested Claude skills are separately addressable only under the
+            // exact directory-qualified form the running CLI advertised.
+            if active == .claudeCode, descriptor.harness == .claudeCode,
+               descriptor.scope == .project, let context,
+               let marker = descriptor.sourceIdentifier.range(of: "/.claude/", options: .backwards) {
+                let resourceRoot = URL(fileURLWithPath: String(descriptor.sourceIdentifier[..<marker.lowerBound]))
+                    .resolvingSymlinksInPath().path
+                let projectRoot = context.arrayProjectRoot.resolvingSymlinksInPath().path
+                if resourceRoot.hasPrefix(projectRoot + "/") {
+                    let relative = String(resourceRoot.dropFirst(projectRoot.count + 1))
+                    let qualified = relative + ":" + descriptor.name
+                    if capabilities.advertisedNames?.contains(qualified) == true {
+                        return descriptor.withInvocationName(qualified)
+                    }
+                }
+            }
+            return descriptor
+        }
+        let resources = namedResources.filter { descriptor in
+            // Shared skill directories need positive CLI source ownership. Codex
+            // still passes through its transport gate below (currently disabled).
+            if descriptor.harness == nil, descriptor.surface == .skill, active != .codex,
+               capabilities.commandSourcePaths?[descriptor.name] == nil { return false }
+            guard descriptor.harness == active || descriptor.harness == nil,
+                  let winner = capabilities.commandSourcePaths?[descriptor.name] else { return true }
+            guard winner.hasPrefix("/") else { return false }
+            return URL(fileURLWithPath: descriptor.sourceIdentifier).resolvingSymlinksInPath().path
+                == URL(fileURLWithPath: winner).resolvingSymlinksInPath().path
+        }
+        // Pi's winner depends on its own project trust and configuration. Never
+        // guess between same-invocation sources before get_commands identifies it.
+        let piGroups = Dictionary(grouping: resources.filter {
+            active == .pi && ($0.harness == .pi || $0.harness == nil)
+        }, by: \.name)
+        let uncertainPiNames = Set(piGroups.compactMap { name, values in
+            values.count > 1 && capabilities.commandSourcePaths?[name] == nil ? name : nil
+        })
+        // Claude local names use its documented precedence; independently
+        // addressable plugin and advertised nested names retain separate rows.
+        let sorted = resources.filter {
+            !(active == .pi && ($0.harness == .pi || $0.harness == nil)
+                && uncertainPiNames.contains($0.name))
+        }.sorted { lhs, rhs in
+            if lhs.harness == .claudeCode, rhs.harness == .claudeCode {
+                let leftLegacy = lhs.sourceIdentifier.contains("/.claude/commands/")
+                let rightLegacy = rhs.sourceIdentifier.contains("/.claude/commands/")
+                if leftLegacy != rightLegacy { return !leftLegacy }
+            }
+            if lhs.scope != rhs.scope {
+                if active == .pi { return lhs.scope == .project }
+                return lhs.scope == .personal
+            }
+            if lhs.surface != rhs.surface { return lhs.surface == .skill }
+            if lhs.sourceIdentifier.count != rhs.sourceIdentifier.count {
+                return active == .claudeCode
+                    ? lhs.sourceIdentifier.count < rhs.sourceIdentifier.count
+                    : lhs.sourceIdentifier.count > rhs.sourceIdentifier.count
+            }
+            return lhs.sourceIdentifier < rhs.sourceIdentifier
+        }
+        var seen = Set<String>()
+        let addressable = sorted.filter { descriptor in
+            guard let harness = descriptor.harness ?? active, harness == .claudeCode || harness == .pi else { return true }
+            return seen.insert("\(harness.rawValue):\(descriptor.name)").inserted
+        }
+        let replacedNames = Set(addressable.compactMap { descriptor -> String? in
+            guard descriptor.isEnabled, descriptor.userInvocable, let harness = descriptor.harness else { return nil }
+            return harness.rawValue + ":" + descriptor.name
+        })
+        let baselines = allBaselines().filter { descriptor in
+            guard let harness = descriptor.harness else { return true }
+            let native = AgentCommandExecutionPlanner.invocationName(descriptor, capabilities: capabilities) ?? descriptor.name
+            return !replacedNames.contains(harness.rawValue + ":" + native)
+        }
+        return (baselines + addressable + manifests).map {
+            offered($0, activeHarness: active, capabilities: capabilities)
+        }
     }
 
     /// One descriptor by id, carrying the same verdict the menu showed.
@@ -344,6 +434,22 @@ public enum AgentCommandCatalog {
         }
         if case let .unavailable(reason) = AgentCommandExecutionPlanner.resolve(copy, capabilities: capabilities) {
             copy = copy.withAvailability(.unavailable(reason))
+        } else if copy.surface != .array {
+            if let native = AgentCommandExecutionPlanner.invocationName(copy, capabilities: capabilities) {
+                copy = copy.withInvocationName(native)
+            }
+            if copy.scope == .system, copy.surface == .providerSlash, copy.harness == activeHarness,
+               let source = capabilities.commandSourcePaths?[copy.name], source != "builtin:" + copy.name {
+                // The CLI registration, not the old baseline's name, owns this
+                // invocation. A changed source changes identity, so a stale row
+                // cannot execute a replacement registration.
+                copy = AgentCommandDescriptor(
+                    id: copy.id + ":" + source, name: copy.name,
+                    detail: "Command from \(activeHarness?.rawValue ?? "this agent")",
+                    harness: copy.harness, scope: .runtime, sourceIdentifier: source,
+                    surface: .providerSlash, capabilities: [], availability: copy.availability,
+                    supportsArguments: true, supportsQueueing: copy.supportsQueueing)
+            }
         }
         return copy
     }
@@ -605,11 +711,13 @@ public struct AgentCommandCompletionProvider: AgentCompletionProvider {
         let arrayNames = Set(AgentCommandCatalog.arrayCommands().flatMap { [$0.name] + $0.aliases })
         return descriptors.compactMap { descriptor in
             guard descriptor.userInvocable else { return nil }
+            // Provider rows are offered only when the bound runner can execute them.
+            guard descriptor.surface == .array || descriptor.isEnabled else { return nil }
             // `/compact` is an Array-owned typed operation for every provider.
             // Keep the legacy provider descriptors addressable by ID for old
             // persisted invocations, but do not offer duplicate menu rows that
             // could be mistaken for prompt-delegated slash commands.
-            guard !(descriptor.name == "compact" && descriptor.harness != nil) else { return nil }
+            guard !(descriptor.name == "compact" && descriptor.harness != nil && descriptor.scope == .system) else { return nil }
             let compactionAvailability = descriptor.id == "array:compact"
                 ? query.context?.compaction
                 : nil
@@ -631,7 +739,9 @@ public struct AgentCommandCompletionProvider: AgentCompletionProvider {
             // needed. Repeating it here made the useful explanation truncate.
             let effectiveDetail = compactionAvailability?.detail ?? descriptor.detail
             let effectiveDisabledReason = compactionAvailability?.disabledReason ?? descriptor.disabledReason
-            let detail = [effectiveDetail, effectiveDisabledReason]
+            let source = descriptor.sourceIdentifier.hasPrefix("/")
+                ? "\(descriptor.scope.rawValue): \(descriptor.sourceIdentifier)" : nil
+            let detail = [effectiveDetail, source, effectiveDisabledReason]
                 .compactMap { $0 }.joined(separator: " · ")
             let arguments: String
             if descriptor.supportsArguments,

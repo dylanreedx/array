@@ -107,7 +107,28 @@ public enum AgentCommandResourceDiscovery {
         let metadata = isExtension ? Metadata() : parseMetadata(url: url)
         let name = metadata.name ?? commandName(for: url)
         guard !name.isEmpty else { return nil }
-        let normalizedName = name.replacingOccurrences(of: " ", with: "-").lowercased()
+        var normalizedName = name.replacingOccurrences(of: " ", with: "-").lowercased()
+        if harness == .pi, url.lastPathComponent == "SKILL.md" {
+            normalizedName = "skill:" + normalizedName
+        }
+        if harness == .claudeCode, scope == .plugin {
+            // A plugin's published manifest, never a guessed namespace.
+            let pluginRoot = root.resolvingSymlinksInPath().path
+            var directory = url.deletingLastPathComponent().resolvingSymlinksInPath()
+            while directory.path.hasPrefix(pluginRoot) {
+                let manifest = directory.appendingPathComponent(".claude-plugin/plugin.json")
+                if let data = try? Data(contentsOf: manifest),
+                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let pluginName = object["name"] as? String, !pluginName.isEmpty {
+                    normalizedName = pluginName + ":" + normalizedName
+                    break
+                }
+                guard directory.path != pluginRoot else { return nil }
+                directory.deleteLastPathComponent()
+            }
+            // An unregistered plugin cannot be addressed by its bare local name.
+            guard normalizedName.contains(":") else { return nil }
+        }
         let prefix: String
         switch harness {
         case .claudeCode: prefix = "claude"

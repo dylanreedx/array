@@ -31,6 +31,7 @@ public struct AgentCompletionContext: Equatable, Sendable {
     /// Snapshot from the bound runner, including session-advertised names.
     /// Callers without a runner stay conservatively unavailable.
     public let commandCapabilities: AgentSessionCommandCapabilities
+    public let commandCatalogueRevision: UInt64
     public let compaction: AgentCompactionCommandAvailability?
 
     public init(
@@ -41,6 +42,7 @@ public struct AgentCompletionContext: Equatable, Sendable {
         arrayProjectRoot: URL,
         trustState: ProviderTrustState,
         commandCapabilities: AgentSessionCommandCapabilities = .oneShotProse,
+        commandCatalogueRevision: UInt64 = 0,
         compaction: AgentCompactionCommandAvailability? = nil
     ) {
         precondition(checkoutRoot.isFileURL, "AgentCompletionContext requires a local checkout root")
@@ -53,6 +55,7 @@ public struct AgentCompletionContext: Equatable, Sendable {
         self.arrayProjectRoot = arrayProjectRoot
         self.trustState = trustState
         self.commandCapabilities = commandCapabilities
+        self.commandCatalogueRevision = commandCatalogueRevision
         self.compaction = compaction
     }
 }

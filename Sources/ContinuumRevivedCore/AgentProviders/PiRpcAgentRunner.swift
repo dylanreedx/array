@@ -91,6 +91,8 @@ public final class PiRpcAgentRunner: @unchecked Sendable {
     private var compactionOutcomeError: Error?
     private var observedAutomaticCompactionPolicy: AgentAutomaticCompactionPolicy?
     private var observedAdvertisedCommands: Set<String>?
+    private var observedCommandSourcePaths: [String: String]?
+    public var advertisedCommandSourcePaths: [String: String]? { queue.sync { observedCommandSourcePaths } }
     /// T5 — steers pi has accepted into its steering queue and not yet taken,
     /// oldest first. pi drains that queue FIFO and says so with `queue_update`.
     private var pendingSteerIDs: [UUID] = []
@@ -550,7 +552,11 @@ public final class PiRpcAgentRunner: @unchecked Sendable {
         }
         if let response = try? transport.sendAndAwait(type: "get_commands"),
            let names = Self.parseAdvertisedCommands(response), !names.isEmpty {
-            queue.sync { observedAdvertisedCommands = names }
+            queue.sync {
+                observedAdvertisedCommands = names
+                observedCommandSourcePaths = Self.parseCommandSourcePaths(response)
+                translator.onRuntimeObservation?(.advertisedCommands(Array(names).sorted()))
+            }
         }
     }
 
@@ -565,6 +571,23 @@ public final class PiRpcAgentRunner: @unchecked Sendable {
     /// set on a shape we guessed wrong would disable EVERY pi slash command,
     /// which is strictly worse than the frozen baseline it replaces. Widen this
     /// only against a captured fixture.
+    public static func parseCommandSourcePaths(_ response: [String: Any]) -> [String: String]? {
+        let body = (response["result"] as? [String: Any]) ?? response
+        guard let commands = body["commands"] as? [[String: Any]] else { return nil }
+        var sources: [String: String] = [:]
+        for command in commands {
+            guard let name = command["name"] as? String,
+                  let info = command["sourceInfo"] as? [String: Any],
+                  let path = info["path"] as? String, !path.isEmpty else { continue }
+            if sources[name] == nil {
+                sources[name] = path.hasPrefix("/")
+                    ? URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+                    : path
+            }
+        }
+        return sources.isEmpty ? nil : sources
+    }
+
     public static func parseAdvertisedCommands(_ response: [String: Any]) -> Set<String>? {
         let candidates: [Any]?
         if let direct = response["commands"] as? [Any] {

@@ -1765,6 +1765,8 @@ run_leg .build/debug/ContinuumRevivedCoreChecks --untrusted-input-check
 # Live-usage profile 2026-11-12: the activity fold copied every agent entry per
 # event (a rebuild went quadratic in agents). Scaling ratio at 575 vs 2,300 agents.
 run_leg .build/debug/ContinuumRevivedCoreChecks --activity-snapshot-scaling-check
+run_leg scripts/check-slash-command-data.sh .build/debug/ContinuumRevivedCoreChecks --slash-command-data-check
+run_app_check scripts/check-slash-command-data.sh .build/debug/Array --slash-command-supervisor-check
 # .plans/116 part 16: the project standards parser over fixtures it writes,
 # with explicit issues for broken standards and nothing read outside the checkout.
 run_leg .build/debug/ContinuumRevivedCoreChecks --project-standards-index-check

@@ -4213,6 +4213,21 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--slash-command-supervisor-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    print(try await checkCommandDispatchTruth(
+                        config: AgentModelConfig.resolvedFromDefaults(),
+                        cwd: URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
+                        fail: { NSError(domain: "slash-command-supervisor", code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: $0]) }))
+                    Foundation.exit(0)
+                } catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--agent-supervisor-check") {
             _ = NSApplication.shared
             Task { @MainActor in
