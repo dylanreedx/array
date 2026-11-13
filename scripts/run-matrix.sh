@@ -1767,6 +1767,7 @@ run_leg .build/debug/ContinuumRevivedCoreChecks --untrusted-input-check
 run_leg .build/debug/ContinuumRevivedCoreChecks --activity-snapshot-scaling-check
 run_leg scripts/check-slash-command-data.sh .build/debug/ContinuumRevivedCoreChecks --slash-command-data-check
 run_app_check scripts/check-slash-command-data.sh .build/debug/Array --slash-command-supervisor-check
+run_app_check scripts/check-slash-command-data.sh .build/debug/Array --command-resource-watch-check
 # .plans/116 part 16: the project standards parser over fixtures it writes,
 # with explicit issues for broken standards and nothing read outside the checkout.
 run_leg .build/debug/ContinuumRevivedCoreChecks --project-standards-index-check

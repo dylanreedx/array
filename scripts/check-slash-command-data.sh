@@ -6,7 +6,7 @@ set -euo pipefail
 # and the explicit app-support directory, not on HOME.
 slash_check_binary=${1:-}
 case "${slash_check_binary##*/}:${2:-}" in
-  ContinuumRevivedCoreChecks:--slash-command-data-check|Array:--slash-command-supervisor-check) ;;
+  ContinuumRevivedCoreChecks:--slash-command-data-check|Array:--slash-command-supervisor-check|Array:--command-resource-watch-check) ;;
   *) echo 'usage: check-slash-command-data.sh <binary> <slash command check flag>' >&2; exit 64 ;;
 esac
 slash_check_home=$(mktemp -d /tmp/array-slash-command-check.XXXXXX)

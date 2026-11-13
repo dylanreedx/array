@@ -4213,6 +4213,17 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--command-resource-watch-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    print(try await checkCommandResourceWatch())
+                    Foundation.exit(0)
+                } catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--slash-command-supervisor-check") {
             _ = NSApplication.shared
             Task { @MainActor in

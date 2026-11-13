@@ -2799,6 +2799,9 @@ final class AgentSupervisor {
     private var advertisedCommandNames: [AgentID: Set<String>] = [:]
     private var commandCatalogueRevisions: [AgentID: UInt64] = [:]
     private var commandCatalogueObservation: AgentCommandCatalogueObservation?
+    private lazy var commandResourceWatcher = AgentCommandResourceWatcher { [weak self] id in
+        self?.invalidateCommandCatalogue(for: id)
+    }
     /// TR-04 — how many Array-owned notices this agent has been given, so each
     /// one gets a distinct transcript entry id. `appendNotice` de-dupes by id
     /// (correctly — it protects replay), and the id used to be a constant per
@@ -9029,6 +9032,7 @@ final class AgentSupervisor {
         guard let record = records[agentID], let harness = record.harness else { return nil }
         observeCommandCatalogueChangesIfNeeded()
         let checkoutRoot = URL(fileURLWithPath: record.checkoutRoot, isDirectory: true).standardizedFileURL
+        commandResourceWatcher.observe(agent: agentID, checkout: checkoutRoot, harness: harness)
         return AgentCompletionContext(
             agentID: agentID,
             backend: harness,
@@ -9655,6 +9659,7 @@ final class AgentSupervisor {
         chooserAtLaunch.remove(id)
         chooserRequests[id] = nil
         chooserWriteFences[id] = nil
+        commandResourceWatcher.remove(agent: id)
         setRecord(nil, for: id)
         pendingModeRestarts.remove(id)
         runningModes.removeValue(forKey: id)

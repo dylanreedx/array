@@ -8,7 +8,31 @@ public enum AgentCommandResourceDiscovery {
         homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
     ) -> [AgentCommandDescriptor] {
         let fileManager = FileManager.default
-        var roots: [(URL, AgentHarness?, AgentCompletionScope)] = []
+        let roots = resourceRoots(context: context, homeDirectory: homeDirectory)
+
+        var results: [AgentCommandDescriptor] = []
+        var seen = Set<String>()
+        for (root, harness, scope) in roots {
+            guard fileManager.fileExists(atPath: root.path), !isSymlink(root) else { continue }
+            for url in resourceURLs(in: root, fileManager: fileManager) {
+                guard let descriptor = descriptor(for: url, root: root, harness: harness, scope: scope) else { continue }
+                guard seen.insert(descriptor.id).inserted else { continue }
+                results.append(descriptor)
+            }
+        }
+        return results.sorted {
+            if $0.scope != $1.scope { return scopeRank($0.scope) < scopeRank($1.scope) }
+            if $0.name != $1.name { return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            return $0.sourceIdentifier < $1.sourceIdentifier
+        }
+    }
+
+    /// Shared discovery/watch inventory; no command names are maintained here.
+    public static func resourceRoots(
+        context: AgentCompletionContext?,
+        homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    ) -> [(url: URL, harness: AgentHarness?, scope: AgentCompletionScope)] {
+        var roots: [(url: URL, harness: AgentHarness?, scope: AgentCompletionScope)] = []
 
         if let checkout = context?.checkoutRoot.standardizedFileURL {
             // A checkout can inherit provider resources from a parent project
@@ -46,21 +70,7 @@ public enum AgentCommandResourceDiscovery {
             (homeDirectory.appendingPathComponent(".codex/skills", isDirectory: true), .codex, .personal),
         ]
 
-        var results: [AgentCommandDescriptor] = []
-        var seen = Set<String>()
-        for (root, harness, scope) in roots {
-            guard fileManager.fileExists(atPath: root.path), !isSymlink(root) else { continue }
-            for url in resourceURLs(in: root, fileManager: fileManager) {
-                guard let descriptor = descriptor(for: url, root: root, harness: harness, scope: scope) else { continue }
-                guard seen.insert(descriptor.id).inserted else { continue }
-                results.append(descriptor)
-            }
-        }
-        return results.sorted {
-            if $0.scope != $1.scope { return scopeRank($0.scope) < scopeRank($1.scope) }
-            if $0.name != $1.name { return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            return $0.sourceIdentifier < $1.sourceIdentifier
-        }
+        return roots
     }
 
     private static func resourceURLs(in root: URL, fileManager: FileManager) -> [URL] {

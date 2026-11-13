@@ -159,6 +159,7 @@ check --collaboration-full-access-check
 check --collaboration-native-check
 check --collaboration-usage-telemetry-check
 check --command-center-check
+check --command-resource-watch-check
 check --compact-status-row-skip-check
 check --compaction-stall-check
 check --companion-agent-destination-check
@@ -1264,6 +1265,7 @@ leg run_app_check .build/debug/Array --zone-tile-detach-sweep-check
 leg run_app_check .build/debug/Array --zone-tile-hydration-check
 leg run_app_check .build/debug/Array --zone-unacquired-project-check
 leg run_app_check .build/debug/Array --zoom-reflow-check
+leg run_app_check scripts/check-slash-command-data.sh .build/debug/Array --command-resource-watch-check
 leg run_app_check scripts/check-slash-command-data.sh .build/debug/Array --slash-command-supervisor-check
 leg run_ios_build
 leg run_leg .build/debug/ContinuumRevivedAgentContentChecks
