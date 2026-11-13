@@ -567,6 +567,38 @@ enum CanvasZoomStepCostChecks {
         guard documents.count >= 4 else {
             throw Failure(description: "positive control: expected the scene's Markdown documents, found \(documents.count)")
         }
+        // Drive the production camera at both clamps and intermediate scales.
+        // Compare actual preview pixels in the same document with the switch
+        // flipped; require virtualization to remain active in every arm.
+        let originalViewport = canvas.viewport
+        func previewPixels(_ document: FileMarkdownDocumentView) -> Data {
+            document.layoutSubtreeIfNeeded()
+            let rep = document.bitmapImageRepForCachingDisplay(in: document.bounds)!
+            document.cacheDisplay(in: document.bounds, to: rep)
+            return Data(bytes: rep.bitmapData!, count: rep.bytesPerPlane)
+        }
+        for zoom in [0.1, 0.2, 0.35, 0.5, 1.0, 2.0, 4.0] {
+            canvas.setViewport(CanvasViewport(x: originalViewport.x, y: originalViewport.y, zoom: zoom))
+            await spin(0.2)
+            guard let document = documents.first(where: { $0.window != nil && $0.qaRowCount > 10 && $0.bounds.width > 0 && $0.bounds.height > 0 }) else {
+                throw Failure(description: "zoom \(zoom): no attached Markdown preview to compare")
+            }
+            document.setVirtualizesRows(false)
+            await spin(0.1)
+            let reference = previewPixels(document)
+            document.setVirtualizesRows(true)
+            await spin(0.1)
+            let mounted = document.qaMountedRowIndices.count
+            guard mounted > 0, mounted < document.qaRowCount else {
+                throw Failure(description: "zoom \(zoom): virtualization inactive (\(mounted)/\(document.qaRowCount))")
+            }
+            guard previewPixels(document) == reference else {
+                throw Failure(description: "zoom \(zoom): visible-row preview pixels differ from fully attached preview")
+            }
+            print("[visible-rows-zoom] pixel parity at \(zoom)x, \(mounted)/\(document.qaRowCount) rows attached")
+        }
+        canvas.setViewport(originalViewport)
+        await spin(0.5)
         let pairs = max(6, Int(env["MARKDOWN_VISIBLE_ROWS_PAIRS"] ?? "") ?? 6)
         let posts = 48
         struct Arm { var ms: Double; var displays: Double; var inline: Double; var layouts: Double; var churn: Int; var attached: Int }
