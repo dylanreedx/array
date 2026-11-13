@@ -312,6 +312,16 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
         positionFocusHighlight(animated: false)
     }
 
+    /// Showing or hiding the highlight is instant: CALayer's implicit 0.25 s
+    /// fade on `isHidden` is slower than anything else on this layer.
+    private func setFocusHighlightHidden(_ hidden: Bool) {
+        guard focusHighlight.isHidden != hidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        focusHighlight.isHidden = hidden
+        CATransaction.commit()
+    }
+
     /// Where the shared highlight sits: on the focused row's frame, gliding
     /// there for a keyboard or pointer move and snapping for a relayout. A row
     /// not yet laid out (fresh from a filter) hides it until layout places it.
@@ -320,11 +330,11 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
         guard let focusedID,
               let row = rows.first(where: { $0.item.id == focusedID && $0.item.enabled }),
               !row.frame.isEmpty else {
-            focusHighlight.isHidden = true
+            setFocusHighlightHidden(true)
             return
         }
         let wasHidden = focusHighlight.isHidden
-        focusHighlight.isHidden = false
+        setFocusHighlightHidden(false)
         ComposerPopoverMotion.glide(focusHighlight, to: row.frame, animated: animated && !wasHidden)
     }
 
@@ -566,6 +576,15 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     func replace(items next: [ChoiceItem], refocusFirst: Bool = false) {
         if refocusFirst, presentation != .checklist {
             focusedID = next.first(where: \.enabled)?.id
+        }
+        // New rows are a new list, not a move: the highlight lands on the new
+        // best match instead of sliding there from where the old rows sat.
+        if glidesFocus {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            focusHighlight.removeAllAnimations()
+            focusHighlight.isHidden = true
+            CATransaction.commit()
         }
         guard next != items else { updateRows(); return }
         let inPlace = rows.count == next.count && zip(rows, next).allSatisfy { $0.refresh(with: $1) }

@@ -6090,6 +6090,7 @@ enum ContinuumApp {
                 do {
                     let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
                         .appendingPathComponent("qa-runs/composer-popover-film", isDirectory: true)
+                    guard #available(macOS 14.4, *) else { throw CancellationError() }
                     print(try await ComposerPopoverFilm.run(outputDirectory: out))
                     Foundation.exit(0)
                 } catch {

@@ -1,5 +1,6 @@
 import AppKit
 import ContinuumRevivedCore
+import ScreenCaptureKit
 
 /// `--composer-popover-motion-check`: the shared composer popover layer, driven
 /// through a real `AgentComposerView`, its real text view key path and the
@@ -154,6 +155,15 @@ enum ComposerPopoverMotionChecks {
         guard completion.qaFocusedTitle == "help" else {
             throw fail("the filtered list did not refocus its best match: \(completion.qaFocusedTitle ?? "nil")")
         }
+        // ... and the highlight lands there without sliding in from the old rows.
+        guard let filtered = completion.qaList, let best = filtered.focusedID.flatMap(filtered.rowView(id:)) else {
+            throw fail("the filtered list has no focused row")
+        }
+        filtered.layoutSubtreeIfNeeded()
+        guard filtered.qaFocusHighlightFrame == best.frame,
+              filtered.layer?.sublayers?.contains(where: { $0.animationKeys()?.isEmpty == false }) != true else {
+            throw fail("after a filter the highlight slid in instead of landing on the best match: highlight \(String(describing: filtered.qaFocusHighlightFrame)) row \(best.frame) animating \(filtered.layer?.sublayers?.compactMap { $0.animationKeys() } ?? [])")
+        }
         guard completion.qaEmphasis == [[NSRange(location: 0, length: 2)], [NSRange(location: 0, length: 2)]] else {
             throw fail("matched characters were \(completion.qaEmphasis)")
         }
@@ -284,9 +294,17 @@ enum ComposerPopoverMotionChecks {
 /// real composer window and its real panel. The fixture window is parked off
 /// every display; nothing takes the screen.
 @MainActor
+@available(macOS 14.4, *)
 enum ComposerPopoverFilm {
     private final class Source: AgentCompletionSuggestionSource, @unchecked Sendable {
         func suggestions(for query: AgentCompletionQuery) async -> [AgentCompletion] {
+            if query.trigger == "@" {
+                let files = ["README.md", "RELEASE.md", "Package.swift", "Sources/", "scripts/", "docs/"].map {
+                    AgentCompletion(id: $0, title: $0, detail: $0, insertionText: "@\($0)")
+                }
+                let needle = query.text.lowercased()
+                return needle.isEmpty ? files : files.filter { $0.title.lowercased().hasPrefix(needle) }
+            }
             guard query.trigger == "/" else { return [] }
             func command(_ name: String, _ detail: String, _ surface: AgentCommandSurface,
                          _ scope: AgentCompletionScope = .system) -> AgentCompletion {
@@ -329,74 +347,82 @@ enum ComposerPopoverFilm {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let composer = AgentComposerView(frame: NSRect(x: 0, y: 0, width: 560, height: 96))
         composer.qaBindCompletionSource(Source())
-        let host = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 520))
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 560))
         host.wantsLayer = true
         host.layer?.backgroundColor = (appearance.name == .darkAqua
             ? NSColor(white: 0.11, alpha: 1) : NSColor(white: 0.96, alpha: 1)).cgColor
-        composer.frame.origin = NSPoint(x: 40, y: 24)
+        composer.frame.origin = NSPoint(x: 40, y: 48)
         host.addSubview(composer)
+        // A composer footer picker, the intrinsic menu family on the same layer.
+        let footer = AgentComposerFooterView()
+        footer.frame = NSRect(x: 40, y: 12, width: 560, height: AgentComposerFooterView.height)
+        host.addSubview(footer)
         let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = appearance
         window.contentView = host
-        window.orderFrontOffscreenForChecks()
-        window.makeKey()
+        // ScreenCaptureKit lists no off-display window, so the film window is on
+        // a real screen but at desktop level, under every other window, and so
+        // is its panel: the film covers nothing and takes no focus.
+        let desktopLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+        window.level = desktopLevel
+        ChoicePopoverController.qaPanelLevelOverride = desktopLevel
+        defer { ChoicePopoverController.qaPanelLevelOverride = nil }
+        // `NSScreen.main` follows the key window, which this inactive process lacks.
+        if let screen = NSScreen.screens.first?.visibleFrame {
+            window.setFrameOrigin(NSPoint(x: screen.minX + 40, y: screen.minY + 80))
+        }
+        window.orderFrontRegardless()
         defer { window.orderOut(nil); window.close() }
         _ = window.makeFirstResponder(composer.textView)
+        try? await Task.sleep(nanoseconds: 400_000_000)
         try? await Task.sleep(nanoseconds: 300_000_000)
         let textView = composer.textView
         let completion = composer.qaCompletionController
         var index = 0
 
         let scale = window.backingScaleFactor
-        // ScreenCaptureKit refuses this host's capture (-3811) and lists no
-        // off-display window, so each window's layer tree is rendered at its
-        // PRESENTATION values — mid-rise, mid-glide, mid-resize — and the
-        // window's own alpha (the fade) applied when compositing.
-        func render(_ target: NSWindow) -> CGImage? {
-            guard let view = target.contentView else { return nil }
-            view.layoutSubtreeIfNeeded()
-            view.displayIfNeeded()
-            CATransaction.flush()
-            guard let layer = view.layer else { return nil }
-            let size = target.frame.size
-            guard let context = CGContext(
-                data: nil, width: Int(size.width * scale), height: Int(size.height * scale),
-                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-            context.scaleBy(x: scale, y: scale)
-            (layer.presentation() ?? layer).render(in: context)
-            return context.makeImage()
-        }
+        var failures = 0
+        // Window-server frames: the display filter includes only this film's
+        // windows (composer + panels), composited by the server at their real
+        // levels and alpha, so the fade, rise and glide are the server's own.
         func grab(_ label: String) async {
-            guard let base = render(window) else { return }
-            let margin: CGFloat = 40
-            let canvas = window.frame.insetBy(dx: 0, dy: -margin)
-            let width = Int(canvas.width * scale), height = Int(canvas.height * scale)
-            guard let context = CGContext(
-                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
-            context.setFillColor(gray: appearance.name == .darkAqua ? 0.11 : 0.96, alpha: 1)
-            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            func place(_ image: CGImage, _ frame: NSRect, alpha: CGFloat) {
-                context.setAlpha(alpha)
-                context.draw(image, in: CGRect(
-                    x: (frame.minX - canvas.minX) * scale, y: (frame.minY - canvas.minY) * scale,
-                    width: frame.width * scale, height: frame.height * scale))
+            do {
+                let content = try await SCShareableContent.currentProcess
+                let ids = Set([CGWindowID(window.windowNumber)]
+                    + (window.childWindows ?? []).map { CGWindowID($0.windowNumber) })
+                let windows = content.windows.filter { ids.contains($0.windowID) }
+                guard let display = content.displays.first(where: {
+                    $0.frame.contains(CGPoint(x: window.frame.midX, y: $0.frame.minY + 1)) }) ?? content.displays.first
+                else { throw ComposerPopoverMotionChecks.CheckError(description: "no display") }
+                let filter = SCContentFilter(display: display, including: windows)
+                let config = SCStreamConfiguration()
+                // The window and the room above it, in display points (top-left origin).
+                let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? 0
+                let area = window.frame.insetBy(dx: 0, dy: 0)
+                config.sourceRect = CGRect(x: area.minX - display.frame.minX,
+                                           y: primaryMaxY - area.maxY - display.frame.minY,
+                                           width: area.width, height: area.height)
+                config.width = Int(area.width * scale)
+                config.height = Int(area.height * scale)
+                config.showsCursor = false
+                config.colorSpaceName = CGColorSpace.sRGB
+                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                let url = directory.appendingPathComponent(String(format: "%03d-%@.png", index, label))
+                index += 1
+                if let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) {
+                    CGImageDestinationAddImage(destination, image, nil)
+                    CGImageDestinationFinalize(destination)
+                }
+            } catch {
+                failures += 1
+                if failures == 1 {
+                    fputs("film: window-server capture failed: \(error); window \(window.frame) screens \(NSScreen.screens.map(\.frame))\n", stderr)
+                    if let content = try? await SCShareableContent.currentProcess {
+                        fputs("film: displays \(content.displays.map { "\($0.displayID) \($0.frame)" }) windows \(content.windows.map { "\($0.windowID) \($0.frame)" })\n", stderr)
+                    }
+                }
             }
-            place(base, window.frame, alpha: 1)
-            for child in window.childWindows ?? [] where child.isVisible {
-                if let image = render(child) { place(image, child.frame, alpha: child.alphaValue) }
-            }
-            guard let image = context.makeImage() else { return }
-            let url = directory.appendingPathComponent(String(format: "%03d-%@.png", index, label))
-            index += 1
-            guard let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)
-            else { return }
-            CGImageDestinationAddImage(destination, image, nil)
-            CGImageDestinationFinalize(destination)
-            try? await Task.sleep(nanoseconds: 16_000_000)
         }
         func roll(_ label: String, _ milliseconds: Int) async {
             let steps = max(1, milliseconds / 16)
@@ -445,6 +471,30 @@ enum ComposerPopoverFilm {
         await roll("up-1", 130)
         key(53, "\u{1b}")
         await roll("close", 160)
+
+        // The @ file picker on the same layer.
+        textView.string = ""
+        type("@")
+        for _ in 0..<2000 where !completion.isPresented { try? await Task.sleep(nanoseconds: 1_000_000) }
+        await roll("files-open", 220)
+        type("R")
+        await roll("files-filter", 200)
+        key(53, "\u{1b}")
+        await roll("files-close", 160)
+
+        // A footer choice menu (harness).
+        let picker = footer.harnessButton
+        if picker.items.isEmpty {
+            picker.items = [
+                ChoiceItem(id: "claude", title: "Claude Code"),
+                ChoiceItem(id: "codex", title: "Codex"),
+                ChoiceItem(id: "pi", title: "Pi"),
+            ]
+        }
+        picker.presentPopover()
+        await roll("menu-open", 220)
+        picker.dismissPresentedPopover()
+        await roll("menu-close", 160)
         return index
     }
 }
