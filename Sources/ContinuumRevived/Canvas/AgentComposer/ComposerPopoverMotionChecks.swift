@@ -20,6 +20,8 @@ enum ComposerPopoverMotionChecks {
     private final class ProbeSource: AgentCompletionSuggestionSource, @unchecked Sendable {
         /// Nanoseconds each answer waits — long enough for a key to beat it.
         var delay: UInt64 = 0
+        /// Rows a catalogue change adds ahead of the others.
+        var extra: [AgentCompletion] = []
         func suggestions(for query: AgentCompletionQuery) async -> [AgentCompletion] {
             if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
             if query.trigger == "@" {
@@ -41,7 +43,7 @@ enum ComposerPopoverMotionChecks {
                     provenance: AgentCompletionProvenance(scope: .project, sourceIdentifier: "probe")),
             ]
             let needle = query.text.lowercased()
-            return needle.isEmpty ? all : all.filter { $0.title.hasPrefix(needle) }
+            return (extra + all).filter { needle.isEmpty || $0.title.hasPrefix(needle) }
         }
     }
 
@@ -256,6 +258,100 @@ enum ComposerPopoverMotionChecks {
         }
         guard completion.qaPanel === filePanel, completion.qaFocusedTitle == "README.md" else {
             throw fail("the @ picker re-opened or lost its best match while filtering")
+        }
+        completion.dismiss()
+
+        // 9. Review defects, each through the real key / mouse path.
+        // 9a. Return while a filter is pending never sends the draft, even
+        //     with the empty state still on screen.
+        setText("/hzz")
+        guard await waitUntil({ completion.qaTitles.first?.hasPrefix("No commands match") == true }) else {
+            throw fail("9a: no empty state")
+        }
+        source.delay = 150_000_000
+        setText("/he")
+        let sendsBefore = composer.qaSendRequestCount
+        NSApp.sendEvent(try key(36, "\r", window))
+        guard composer.qaSendRequestCount == sendsBefore else {
+            throw fail("9a: Return over a pending filter sent the draft")
+        }
+        guard await waitUntil({ textView.string == "/help" }) else {
+            throw fail("9a: the pending Return never accepted the new best row: \(textView.string)")
+        }
+        source.delay = 0
+        completion.dismiss()
+
+        // 9b. A dismissal cancels a deferred acceptance.
+        setText("/h")
+        guard await waitUntil({ completion.qaTitles.count == 3 }) else { throw fail("9b: /h did not open") }
+        source.delay = 150_000_000
+        setText("/he")
+        NSApp.sendEvent(try key(36, "\r", window))
+        // The host window losing key is how an outside click closes a passive panel.
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        guard !completion.isPresented else { throw fail("9b: losing key left the menu open") }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        guard textView.string == "/he", !completion.isPresented else {
+            throw fail("9b: a row was accepted after the panel dismissed: \(textView.string), presented \(completion.isPresented)")
+        }
+        source.delay = 0
+
+        // 9c. A same-query catalogue change keeps the highlighted row.
+        func context(_ revision: UInt64) -> AgentCompletionContext {
+            AgentCompletionContext(
+                agentID: AgentID(rawValue: UUID(uuidString: "C0C0C0C0-AAAA-AAAA-AAAA-AAAAAAAAAAAA")!),
+                backend: .claudeCode,
+                checkoutRoot: URL(fileURLWithPath: "/tmp/composer-motion-check", isDirectory: true),
+                arrayProjectRoot: URL(fileURLWithPath: "/tmp/composer-motion-check", isDirectory: true),
+                trustState: .trusted, commandCatalogueRevision: revision)
+        }
+        composer.qaBindCompletionContext(context(0))
+        setText("/he")
+        guard await waitUntil({ completion.qaTitles == ["help", "hello"] }) else { throw fail("9c: /he did not open") }
+        NSApp.sendEvent(try key(125, "", window))
+        guard completion.qaFocusedTitle == "hello" else { throw fail("9c: Down did not reach hello") }
+        source.extra = [AgentCompletion(id: "heap", title: "heap", detail: "Heap", insertionText: "/heap")]
+        composer.qaBindCompletionContext(context(1))
+        guard await waitUntil({ completion.qaTitles == ["heap", "help", "hello"] }) else {
+            throw fail("9c: the catalogue change did not requery: \(completion.qaTitles)")
+        }
+        guard completion.qaFocusedTitle == "hello" else {
+            throw fail("9c: a same-query refresh moved the highlight to \(completion.qaFocusedTitle ?? "nil")")
+        }
+        NSApp.sendEvent(try key(36, "\r", window))
+        guard await waitUntil({ textView.string == "/hello" }) else {
+            throw fail("9c: Return accepted \(textView.string), not the highlighted hello")
+        }
+        source.extra = []
+        composer.qaBindCompletionContext(nil)
+        completion.dismiss()
+
+        // 9d. A click on a stale row is refused and leaves the menu open.
+        setText("/he")
+        guard await waitUntil({ completion.qaTitles == ["help", "hello"] }),
+              let clickPanel = completion.qaPanel else { throw fail("9d: /he did not open") }
+        source.delay = 300_000_000
+        setText("/hel")
+        guard let staleList = completion.qaList, let staleRow = staleList.rowView(id: "hello") else {
+            throw fail("9d: no stale hello row")
+        }
+        staleList.layoutSubtreeIfNeeded()
+        let point = staleRow.convert(NSPoint(x: staleRow.bounds.midX, y: staleRow.bounds.midY), to: nil)
+        // AppKit swallows a first click on a non-key panel of this inactive
+        // check app, so the real event goes to the view the panel hit-tests.
+        guard let event = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: clickPanel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
+              let target = clickPanel.contentView?.hitTest(point), target === staleRow
+        else { throw fail("9d: the click does not hit the stale row") }
+        target.mouseDown(with: event)
+        guard completion.isPresented, completion.qaPanel === clickPanel, textView.string == "/hel" else {
+            throw fail("9d: a stale click closed the menu or accepted: \(textView.string), presented \(completion.isPresented)")
+        }
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        source.delay = 0
+        guard completion.qaTitles == ["help", "hello"], completion.isPresented, textView.string == "/hel" else {
+            throw fail("9d: the menu did not survive to show the new rows")
         }
         completion.dismiss()
 

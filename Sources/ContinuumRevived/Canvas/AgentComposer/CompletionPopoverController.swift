@@ -29,6 +29,9 @@ final class CompletionPopoverController {
     /// The trigger of the rows on screen: an in-place refresh never turns a
     /// slash menu into a file picker or back.
     private var presentedTrigger: Character?
+    /// The query text of the rows on screen: a refresh for the same text (a
+    /// catalogue change) keeps the highlighted row; a new text refocuses.
+    private var presentedQueryText: String?
 
     /// WS5: the page zoom the completion panel draws at.
     ///
@@ -164,8 +167,15 @@ final class CompletionPopoverController {
                 self.dismissSurface()
                 return
             }
-            let keyed = displayedSuggestions.enumerated().map { index, completion in
-                (key: "completion-\(index)", completion: completion)
+            // A row is its completion's own identity, not its position: a
+            // same-query catalogue refresh keeps the user's highlighted row,
+            // and same-named commands from two sources stay two rows.
+            var seenKeys = Set<String>()
+            let keyed = displayedSuggestions.map { completion in
+                var key = completion.id
+                var suffix = 1
+                while !seenKeys.insert(key).inserted { suffix += 1; key = "\(completion.id)#\(suffix)" }
+                return (key: key, completion: completion)
             }
             let byKey = Dictionary(uniqueKeysWithValues: keyed.map { ($0.key, $0.completion) })
             self.completionsByChoiceID = byKey
@@ -211,10 +221,14 @@ final class CompletionPopoverController {
                 listPresentation = .slashCommands
             }
             self.popover.pageZoom = self.pageZoom
+            let accepts: (ChoiceItem) -> Bool = { [weak self] item in
+                guard let self else { return false }
+                return self.generation == requestedGeneration && byKey[item.id] != nil
+            }
             let accept: (ChoiceItem) -> Void = { [weak self, weak textView] item in
                 guard let self,
                       let textView,
-                      self.generation == requestedGeneration,
+                      accepts(item),
                       let completion = byKey[item.id] else { return }
                 textView.suggestionsAreVisible = false
                 self.insertionInProgress = true
@@ -230,7 +244,10 @@ final class CompletionPopoverController {
             if self.presentedTrigger == query.trigger,
                self.popover.motion == .composer,
                self.popover.refresh(
-                   items: items, completionLayout: completionLayout, anchor: anchor, onSelection: accept) {
+                   items: items, completionLayout: completionLayout, anchor: anchor,
+                   refocusFirst: self.presentedQueryText != query.text,
+                   accepts: accepts, onSelection: accept) {
+                self.presentedQueryText = query.text
                 textView.suggestionsAreVisible = true
                 self.flushDeferredAccept()
                 return
@@ -238,6 +255,7 @@ final class CompletionPopoverController {
             // Every composer completion surface shares the composer layer.
             self.popover.motion = .composer
             self.presentedTrigger = query.trigger
+            self.presentedQueryText = query.text
             self.popover.present(
                 items: items,
                 selectedID: nil,
@@ -246,8 +264,12 @@ final class CompletionPopoverController {
                 anchor: anchor,
                 relativeTo: textView,
                 takesFocus: false,
-                onSelection: accept
+                onSelection: accept,
+                // The panel closed itself (outside click, Escape, window
+                // change): nothing still pending may accept after it.
+                onDismiss: { [weak self] in self?.dismiss() }
             )
+            self.popover.acceptsSelection = accepts
             textView.suggestionsAreVisible = self.popover.isPresented
             self.flushDeferredAccept()
         }
@@ -264,18 +286,20 @@ final class CompletionPopoverController {
     @discardableResult
     func perform(_ command: ChoiceListCommand) -> Bool {
         let accepting = command == .accept || command == .complete
+        // The rows on screen answer an older query; the new ones are a
+        // provider hop away. Accept those, not these. This comes first: an
+        // empty state on screen says nothing about the results in flight, so
+        // Return must never fall through and send the draft meanwhile.
+        if accepting, popover.isPresented, popover.motion == .composer,
+           pendingGeneration == generation {
+            deferredAccept = true
+            return true
+        }
         // Nothing actionable (the slash empty state): Return and Tab belong to
         // the composer again, so the draft sends as typed.
         if accepting, popover.isPresented,
            popover.listView?.items.contains(where: \.enabled) == false {
             return false
-        }
-        // The rows on screen answer an older query; the new ones are a
-        // provider hop away. Accept those, not these.
-        if accepting, popover.isPresented, popover.motion == .composer,
-           pendingGeneration == generation {
-            deferredAccept = true
-            return true
         }
         let focused = popover.listView?.focusedID.flatMap { completionsByChoiceID[$0] }
         let focusedIsDirectory: Bool = {
@@ -302,12 +326,15 @@ final class CompletionPopoverController {
         requestTask?.cancel()
         requestTask = nil
         generation &+= 1
+        pendingGeneration = nil
+        deferredAccept = false
         dismissSurface()
     }
 
     private func dismissSurface() {
         popover.dismiss()
         presentedTrigger = nil
+        presentedQueryText = nil
         textView?.suggestionsAreVisible = false
         textView = nil
         completionsByChoiceID = [:]
@@ -453,9 +480,10 @@ final class CompletionPopoverController {
         case .array: return "Array"
         case .skill: return scope.map { "\($0) skill" } ?? "Skill"
         case .promptTemplate: return scope.map { "\($0) prompt" } ?? "Prompt"
-        case .extensionCommand: return "Extension"
+        case .extensionCommand: return scope.map { "\($0) extension" } ?? "Extension"
         case .cli: return "Shell"
-        case .providerSlash: return "CLI"
+        // Two same-named commands from different sources must read differently.
+        case .providerSlash: return scope.map { "\($0) command" } ?? "CLI"
         }
     }
 

@@ -447,6 +447,8 @@ final class ChoicePopoverController {
     static var qaPanelLevelOverride: NSWindow.Level?
 
     var isPresented: Bool { panel?.isVisible == true }
+    /// Optional owner veto, asked before a selection dismisses the panel.
+    var acceptsSelection: ((ChoiceItem) -> Bool)?
     /// How the panel appears, resizes and leaves. `.composer` is the shared
     /// composer layer (`ComposerPopoverMotion`); every other menu keeps `.none`.
     var motion: ChoicePopoverMotion = .none
@@ -695,6 +697,9 @@ final class ChoicePopoverController {
 
         selectionHandler = onSelection
         list.onSelection = { [weak self] item in
+            // A row the owner no longer accepts (a stale click while new rows
+            // load) is refused before anything closes: the menu stays open.
+            if let accepts = self?.acceptsSelection, !accepts(item) { return }
             // A checkbox reports and stays: the owner answers with `update(items:)`.
             let handler = self?.selectionHandler
             if !item.keepsOpen { self?.dismiss() }
@@ -861,6 +866,8 @@ final class ChoicePopoverController {
         items: [ChoiceItem],
         completionLayout: CompletionPopoverLayout? = nil,
         anchor: NSRect,
+        refocusFirst: Bool = true,
+        accepts: ((ChoiceItem) -> Bool)? = nil,
         onSelection: @escaping (ChoiceItem) -> Void
     ) -> Bool {
         guard isPresented, !items.isEmpty, let panel, let listView,
@@ -871,8 +878,9 @@ final class ChoicePopoverController {
             currentCompletionLayout = completionLayout
             completionContentView?.update(layout: completionLayout)
         }
-        listView.replace(items: items, refocusFirst: true)
+        listView.replace(items: items, refocusFirst: refocusFirst)
         selectionHandler = onSelection
+        acceptsSelection = accepts
         listView.invalidateIntrinsicContentSize()
         let margin = ChoicePanelShadowView.margin
         let frame = refitCommandsPanel(listView, anchor).insetBy(dx: -margin, dy: -margin)
@@ -924,6 +932,7 @@ final class ChoicePopoverController {
         refitCommandsPanel = nil
         currentCompletionLayout = nil
         selectionHandler = nil
+        acceptsSelection = nil
         removeDismissalObservers()
         if let panel {
             if motion == .composer {
