@@ -58,7 +58,7 @@ dmg() { # slug relative-dir name
 }
 
 for slug in idle live-cwd open-file unpublished published candidate unnamed \
-  recent build-lock matrix-lock dirty; do
+  recent build-lock matrix-lock dirty locked locked-bare; do
   bench "$slug"
 done
 dmg unpublished qa-runs/run/release Array-1.1.0.dmg
@@ -71,6 +71,9 @@ echo scratch >"$REPO/.worktrees/dirty/untracked.txt"
 
 find "$REPO/.worktrees" -exec touch -h -t 202001010000 {} +
 echo fresh >"$REPO/.worktrees/recent/.build/object.o"
+
+git -C "$REPO" worktree lock --reason 'baseline for the gate | keep' "$REPO/.worktrees/locked"
+git -C "$REPO" worktree lock "$REPO/.worktrees/locked-bare"
 
 wait_for() { # pid lsof-selector expected-path
   local attempt out
@@ -143,6 +146,8 @@ expect_in_use unnamed 'unpublished release: Array\.dmg'
 expect_in_use recent 'modified in the last 48h'
 expect_in_use build-lock 'holds build\.lock'
 expect_in_use matrix-lock 'holds matrix\.lock'
+expect_in_use locked 'git-locked: baseline for the gate / keep'
+expect_in_use locked-bare 'git-locked: \(no reason given\)'
 # Uncommitted work blocks removal, not deleting regenerable build output.
 expect_absent "$SAFE" --safe dirty
 expect_listed "$STRIP" --strippable dirty

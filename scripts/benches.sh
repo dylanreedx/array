@@ -17,10 +17,11 @@
 #
 # WHY IN USE. On 2026-11-26 a cleanup stripped a release bench ~80s after its
 # build finished, with the release still unpublished: "no live process right now"
-# was the only test. A bench is IN USE, and neither mode below offers it, when a
-# process has its cwd or an open file inside it, the build or matrix lock is held
-# from inside it, it holds a release DMG whose version is not in the appcast on
-# origin/main (as last fetched), or a file in it changed in the last 48h.
+# was the only test. A bench is IN USE, and neither mode below offers it, when
+# git has it locked, a process has its cwd or an open file inside it, the build
+# or matrix lock is held from inside it, it holds a release DMG whose version is
+# not in the appcast on origin/main (as last fetched), or a file in it changed in
+# the last 48h.
 #
 #   scripts/benches.sh               # report
 #   scripts/benches.sh --safe        # print only the paths safe to remove
@@ -143,6 +144,20 @@ process_use() {
     }' "$OPEN_FILES"
 }
 
+WORKTREES=$(git worktree list --porcelain)
+
+# `git worktree lock` marks a bench as deliberately kept; empty if unlocked.
+lock_use() {
+  BENCH="$1" awk '
+    /^worktree / { here = substr($0, 10) == ENVIRON["BENCH"] }
+    here && /^locked( |$)/ {
+      why = substr($0, 8)
+      gsub(/\|/, "/", why)  # "|" separates the fields of a bench record
+      if (why == "") why = "(no reason given)"
+      printf "git-locked: %s", why
+    }' <<<"$WORKTREES"
+}
+
 benches=() safe=() review=() busy=() strippable=()
 
 # The first entry is the main checkout, which is never strippable.
@@ -165,6 +180,8 @@ while IFS= read -r path; do
   fi
 
   files=$(file_use "$path")
+  locked=$(lock_use "$path")
+  [[ -n "$locked" ]] && files="$locked${files:+; $files}"
   dirty=$(git -C "$path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
   ref=$(git -C "$path" rev-parse HEAD 2>/dev/null || echo "")
   branch=$(git -C "$path" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "detached")
@@ -178,7 +195,7 @@ while IFS= read -r path; do
   [[ "$path" != "$HOME_DIR"/* ]] && reason="${reason:+$reason; }off-home"
 
   benches+=("$slug|$reason|$files|$path|$branch")
-done < <(git worktree list --porcelain | sed -n 's/^worktree //p')
+done < <(sed -n 's/^worktree //p' <<<"$WORKTREES")
 
 # A clone under .worktrees/ never appears in `git worktree list`, which is
 # precisely why six of them sat there unnoticed until a full-disk audit. Scan
