@@ -1679,6 +1679,8 @@ run_leg python3 scripts/check-appcast-append.py
 run_leg python3 scripts/check-wait-live-release.py
 run_leg python3 scripts/check-ship-release.py
 run_leg python3 scripts/check-leg-coverage.py
+# A bench in use is never offered for removal or stripping.
+run_leg scripts/check-benches.sh
 run_leg .build/debug/ContinuumRevivedCollaborationChecks
 run_leg .build/debug/ContinuumRevivedCollaborationServiceChecks
 run_leg .build/debug/ContinuumRevivedCoreChecks --workspace-tool-context-check

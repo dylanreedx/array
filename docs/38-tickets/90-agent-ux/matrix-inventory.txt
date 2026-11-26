@@ -1230,6 +1230,7 @@ leg run_leg python3 scripts/check-wait-live-release.py
 leg run_leg python3 Tools/IOSPreviewProof/check-command-process-tree.py
 leg run_leg scripts/capture-cli-fixtures.sh check
 leg run_leg scripts/check-app-bundle.sh --configuration debug --bundle "$MATRIX_RESULTS/Array.app"
+leg run_leg scripts/check-benches.sh
 leg run_leg scripts/check-candidate-prepass.sh
 leg run_leg scripts/check-color-hygiene.sh
 leg run_leg scripts/check-cursor-contrast.sh

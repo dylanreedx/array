@@ -366,6 +366,8 @@ the ticket rather than a chore after it.
 
 `scripts/benches.sh` reports every bench and whether it is safe to return. Run
 it when you pick work up, and again before calling a ticket done.
+A cleanup removes only what `--safe` prints and strips build output only from
+what `--strippable` prints; a bench listed IN USE is left alone.
 
 - **Benches live at `<repo>/.worktrees/<slug>`**, slug named for the ticket
   (`tr04-slash-dispatch`). One home means one inventory. Spreading them over
