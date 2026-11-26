@@ -6,7 +6,8 @@ import ContinuumRevivedCore
 //
 // `--sidebar-character-check`, on the real `AgentInboxView` in Aqua and Dark Aqua:
 // the character's slot beside the provider mark, clear of every label; it fades
-// with the mark under hover; recycled cells never keep another agent's character;
+// with the mark under hover; helper marks share the lead's trailing edge and tint;
+// recycled cells never keep another agent's character;
 // a scroll with characters on lays out exactly as often as one with them off;
 // occlusion holds them still; and off leaves no sprite. Captures both appearances
 // to qa-runs/agent-characters for review.
@@ -50,6 +51,15 @@ enum SidebarCharacterChecks {
         ]
     }
 
+    static func helperRow(parentID: UUID) -> AgentInboxRow {
+        let ended = now.addingTimeInterval(-60)
+        return AgentInboxRow(id: id(8), title: "Trace the session handoff", projectName: "Array", state: .ready,
+                             model: "openai-codex/gpt-5.5", lastActiveAt: ended, depth: 1, createdAt: ended,
+                             parentId: parentID,
+                             terminalEvent: AgentTerminalEvent(sequence: 1, turnID: "t", outcome: .succeeded, endedAt: ended),
+                             hasTile: false)
+    }
+
     static func run() throws -> String {
         let suite = "ArraySidebarCharacterChecks-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -85,7 +95,8 @@ enum SidebarCharacterChecks {
         // 1. Geometry, clearance, motion and the right character, in both appearances.
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             let rows = stillsRows()
-            let inbox = makeInbox(rows, height: 760, appearance: appearance)
+            let helper = helperRow(parentID: rows[0].id)
+            let inbox = makeInbox(rows + [helper], height: 760, appearance: appearance)
             let tone: AgentCharacterAtlas.Appearance = appearance == .darkAqua ? .dark : .light
             for row in rows {
                 guard let cell = inbox.cellForQA(id: row.id) else { throw Failure(description: "no card for \(row.title)") }
@@ -123,6 +134,14 @@ enum SidebarCharacterChecks {
             _ = inbox.hoverRowForQA(id: nil)
             inbox.layoutForQA()
             try expect(hovered.characterLayerForQA.opacity == 1, "and returns when the pointer leaves")
+            guard let leadCell = inbox.cellForQA(id: rows[0].id), let leadMark = leadCell.providerMarkRectForQA,
+                  let helperCell = inbox.cellForQA(id: helper.id), let helperMark = helperCell.providerMarkRectForQA else {
+                throw Failure(description: "\(appearance.rawValue): no lead or helper provider mark")
+            }
+            try expect(abs(helperCell.convert(helperMark, to: inbox).maxX - leadCell.convert(leadMark, to: inbox).maxX) <= 0.5,
+                       "\(appearance.rawValue): the helper provider mark aligns with the lead's right edge")
+            try expect(helperCell.qaProviderMarkColourForQA == leadCell.qaProviderMarkColourForQA,
+                       "\(appearance.rawValue): the helper uses the lead's provider mark colour")
             try capture(inbox.window!, to: out.appendingPathComponent("sidebar-\(tone.rawValue).png"))
         }
 
@@ -200,7 +219,7 @@ enum SidebarCharacterChecks {
                    "a list built while off makes no sprite")
         try expect(layoutsOn == layoutsOff,
                    "scrolling 60 rows: \(layoutsOn) card layouts with characters vs \(layoutsOff) without")
-        return "Sidebar character checks passed: \(placed) placed cards in Aqua + Dark Aqua (4 pt left of the mark, centred, clear of every label), hover fade, 60 rows recycled twice (\(installsOn) installs, one per re-keyed card), \(layoutsOn) = \(layoutsOff) scroll layouts on vs off, occlusion pause, off leaves none"
+        return "Sidebar character checks passed: \(placed) placed cards in Aqua + Dark Aqua (4 pt left of the mark, centred, clear of every label), aligned helper mark with matching colour, hover fade, 60 rows recycled twice (\(installsOn) installs, one per re-keyed card), \(layoutsOn) = \(layoutsOff) scroll layouts on vs off, occlusion pause, off leaves none"
     }
 
     static func capture(_ window: NSWindow, to url: URL) throws {

@@ -9,14 +9,16 @@ import ContinuumRevivedCore
 ///
 /// - G1 no row draws two characters;
 /// - G2 one status signal per row (character, plate, gyro, dots, status glyph,
-///   provider mark and fold glyph are all signals);
+///   and fold glyph are all signals);
 /// - G3 a nested helper is shifted by exactly one step: its character and its
 ///   title move by the same amount, and that amount is the depth-1 row's
 ///   distance from its character column to its title;
 /// - G4 a title beside a pill keeps at least `pillTitleRoom` pt;
 /// - G5 truncated helper titles all end at one x, whatever sits after them;
 /// - G6 the lead's summary line leads with what is live, not the lifetime total;
-/// - G7 every lead title starts at one x, identity colour or not.
+/// - G7 every lead title starts at one x, identity colour or not;
+/// - G8 helper provider marks share a right edge at every depth and give way
+///   to hover actions and the settle nudge.
 ///
 /// `ARRAY_ROW_STATES_OUT` writes one contact sheet per kind (lead, helper,
 /// nested) with columns icons-on light/dark, icons-off light/dark, and an
@@ -26,8 +28,8 @@ enum SidebarRowGrammarChecks {
     struct Failure: Error, CustomStringConvertible { let description: String }
     static let now = Date(timeIntervalSinceReferenceDate: 820_000_000)
     static let width: CGFloat = 300
-    /// At a 300 pt sidebar: a depth-1 helper keeps ~140 pt, a depth-2 one ~110.
-    static let pillTitleRoom: CGFloat = 100
+    /// At 300 pt with a provider slot, depth 1 keeps about 122 pt and depth 2 about 92 pt.
+    static let pillTitleRoom: CGFloat = 90
     static func id(_ n: Int) -> UUID { UUID(uuidString: String(format: "2E000000-0000-4000-8000-%012X", n))! }
 
     enum Kind: String, CaseIterable { case lead, helper, nested }
@@ -64,7 +66,7 @@ enum SidebarRowGrammarChecks {
             lastActiveAt: ended, depth: s.depth, createdAt: now.addingTimeInterval(-Double(5000 - s.n)),
             parentId: s.parent.map(id), isUnconfirmed: s.unconfirmed,
             terminalEvent: s.outcome.map { AgentTerminalEvent(sequence: 1, turnID: "t", outcome: $0, endedAt: ended) },
-            terminalIsUnread: s.unread, identityColor: s.colour, selfReport: s.report,
+            terminalIsUnread: s.unread, identityColor: s.colour, selfReport: s.report, hasTile: s.depth == 0,
             characterActivity: AgentCharacterActivity(
                 action: s.state == .working ? .read : nil, lastOutputAt: now.addingTimeInterval(-5),
                 promptSentAt: now.addingTimeInterval(-300),
@@ -134,7 +136,8 @@ enum SidebarRowGrammarChecks {
             var specs = [Spec(n: 300, title: "Array release lead", state: .working, colour: "teal", branch: "array/integration")]
             specs.append(Spec(n: 310, title: "Sidebar polish (has subagents)", state: .working, parent: 300, depth: 1,
                               report: InboxSelfReport(now: "critiquing stills")))
-            specs.append(Spec(n: 311, title: "Cold critique of drawer stills", state: .working, parent: 310, depth: 2))
+            specs.append(Spec(n: 311, title: "Cold critique of drawer stills", state: .working, parent: 310, depth: 2,
+                              model: "gpt-5.5"))
             specs.append(Spec(n: 312, title: "Measure the cell layout", state: .ready, parent: 310, depth: 2,
                               outcome: .succeeded, age: 120))
             specs.append(Spec(n: 313, title: "Unconfirmed: " + longTitle, state: .ready, parent: 310, depth: 2,
@@ -145,7 +148,9 @@ enum SidebarRowGrammarChecks {
                               outcome: .succeeded, age: 300))
             specs.append(Spec(n: 321, title: "Its finished subagent", state: .ready, parent: 320, depth: 2,
                               outcome: .succeeded, age: 400))
-            specs.append(Spec(n: 330, title: "Plain helper beside them", state: .working, parent: 300, depth: 1))
+            specs.append(Spec(n: 330, title: "Plain helper: " + longTitle, state: .working, parent: 300, depth: 1))
+            specs.append(Spec(n: 331, title: "Unbranded helper: " + longTitle, state: .working, parent: 300, depth: 1,
+                              model: "mistralai/mistral-large-3"))
             return specs.map(row)
         }
     }
@@ -172,7 +177,8 @@ enum SidebarRowGrammarChecks {
         }
         var windows: [NSWindow] = []
         defer { windows.forEach { $0.orderOut(nil) } }
-        func makeInbox(_ kind: Kind, _ appearance: NSAppearance.Name, style: SidebarActiveIndicatorStyle? = nil) -> (AgentInboxView, NSWindow) {
+        func makeInbox(_ kind: Kind, _ appearance: NSAppearance.Name, style: SidebarActiveIndicatorStyle? = nil,
+                       fixtureRows: [AgentInboxRow]? = nil) -> (AgentInboxView, NSWindow) {
             if let style { defaults.set(style.rawValue, forKey: SidebarActiveIndicatorStyle.defaultsKey) }
             else { defaults.removeObject(forKey: SidebarActiveIndicatorStyle.defaultsKey) }
             let height: CGFloat = kind == .lead ? 1180 : kind == .helper ? 760 : 560
@@ -187,7 +193,7 @@ enum SidebarRowGrammarChecks {
             window.contentView = inbox
             window.orderFrontOffscreenForChecks()
             windows.append(window)
-            inbox.reload(rows: rows(kind))
+            inbox.reload(rows: fixtureRows ?? rows(kind))
             inbox.layoutForQA()
             CATransaction.flush()
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
@@ -231,9 +237,29 @@ enum SidebarRowGrammarChecks {
                     try? SidebarHelperHoverChecks.move(to: point, in: window)
                     RunLoop.current.run(until: Date().addingTimeInterval(0.3))
                 }
+                if kind != .lead, inbox.cellForQA(id: id(targets.hover))?.hoverActionsShownForQA != true {
+                    report.violations.append("G8 \(kind.rawValue) \(tone) fixture did not show helper hover actions")
+                }
                 audit(inbox, kind: kind, label: "\(kind.rawValue) interaction \(tone)", report: &report)
                 if out != nil { sheets[kind, default: []].append(("selected + hover · classic · \(tone)", try capture(window))) }
             }
+        }
+
+        configure(icons: true)
+        let settleRows = [
+            row(Spec(n: 400, title: "Active lead", state: .working)),
+            row(Spec(n: 401, title: "Read helper result", state: .ready, parent: 400, depth: 1,
+                     outcome: .succeeded, age: 600)),
+        ]
+        let (settleInbox, _) = makeInbox(.helper, .aqua, fixtureRows: settleRows)
+        if let helper = settleInbox.cellForQA(id: id(401)), let nudge = helper.settleNudgeViewForQA {
+            let frame = nudge.convert(nudge.bounds, to: helper)
+            if frame.isEmpty || abs(frame.maxX - (helper.qaCardFrameForQA.maxX - 6)) > 0.5
+                || helper.providerMarkRectForQA != nil {
+                report.violations.append("G8 the visible settle nudge \(frame) must replace the helper's right-edge mark")
+            }
+        } else {
+            report.violations.append("G8 fixture did not show a helper settle nudge")
         }
 
         var written: [String] = []
@@ -252,7 +278,7 @@ enum SidebarRowGrammarChecks {
             throw Failure(description: "\(report.violations.count) grammar violations:\n  "
                           + report.violations.prefix(40).joined(separator: "\n  "))
         }
-        return "sidebar row grammar: G1-G7 hold over \(Kind.allCases.count) kinds x icons on/off x light/dark + interaction \(written.joined(separator: " "))"
+        return "sidebar row grammar: G1-G8 hold over \(Kind.allCases.count) kinds x icons on/off x light/dark + interaction \(written.joined(separator: " "))"
     }
 
     // MARK: Audit
@@ -279,6 +305,42 @@ enum SidebarRowGrammarChecks {
                 }
             }
         }
+        // G8: the provider is separate from the leading status signal and the
+        // fixed clock/pill column. Compare inbox coordinates across depths.
+        let helpers = cells.filter { $0.row.depth > 0 }
+        if kind != .lead, helpers.isEmpty || (kind == .nested && !helpers.contains { $0.row.depth > 1 }) {
+            report.violations.append("G8 \(label) did not render its helper depths")
+        }
+        var markEdge: CGFloat?
+        for (row, cell) in helpers {
+            let mark = cell.providerMarkRectForQA
+            if cell.hoverActionsShownForQA {
+                if mark != nil { report.violations.append("G8 mark under hover actions: \(name(row))") }
+                continue
+            }
+            if row.id == id(331) {
+                if mark != nil { report.violations.append("G8 unexpected mark for the unbranded model: \(name(row))") }
+                continue
+            }
+            guard let mark, !mark.isEmpty else {
+                report.violations.append("G8 missing provider mark: \(name(row))")
+                continue
+            }
+            let card = cell.qaCardFrameForQA
+            if abs(mark.maxX - (card.maxX - 6)) > 0.5 || abs(mark.midY - card.midY) > 0.5 {
+                report.violations.append("G8 provider mark \(mark) is off the right edge of \(card): \(name(row))")
+            }
+            let right = cell.convert(mark, to: inbox).maxX
+            if let markEdge, abs(right - markEdge) > 0.5 {
+                report.violations.append("G8 provider mark ends at \(right), expected \(markEdge): \(name(row))")
+            }
+            markEdge = markEdge ?? right
+            let clock = cell.qaStateLabel.isEmpty ? nil : cell.qaGeometry.elementFrames["state"]
+            let telemetry = cell.reportPillFrameForQA ?? clock
+            if let telemetry, !telemetry.isEmpty, abs(mark.minX - telemetry.maxX - 7) > 0.5 {
+                report.violations.append("G8 clock or pill \(telemetry) is off the trailing column beside \(mark): \(name(row))")
+            }
+        }
         // G3: nested shift. Every nested row against its parent helper.
         let byId = Dictionary(uniqueKeysWithValues: cells.map { ($0.row.id, $0.cell) })
         for (row, cell) in cells where row.depth >= 2 {
@@ -298,15 +360,15 @@ enum SidebarRowGrammarChecks {
             }
             if shift < 8 { report.violations.append("G3 nested title not indented (shift \(shift)): \(name(row))") }
         }
-        // G5: truncated helper titles end at one x per depth.
-        var ends: [Int: [(CGFloat, String)]] = [:]
-        for (row, cell) in cells where row.depth > 0 && cell.titleNaturalWidthForQA > cell.titleFrameForQA.width + 1 {
-            ends[row.depth, default: []].append((cell.titleFrameForQA.maxX, name(row)))
-        }
-        for (depth, list) in ends {
-            guard let first = list.first else { continue }
-            for (x, who) in list where abs(x - first.0) > 0.5 {
-                report.violations.append("G5 depth \(depth) truncated title ends at \(x), not \(first.0): \(who)")
+        // G5: truncated helper titles share one right edge across depths.
+        let truncated = helpers.filter { $0.cell.titleNaturalWidthForQA > $0.cell.titleFrameForQA.width + 1 }
+        if let first = truncated.first {
+            let edge = first.cell.convert(first.cell.titleFrameForQA, to: inbox).maxX
+            for (row, cell) in truncated.dropFirst() {
+                let right = cell.convert(cell.titleFrameForQA, to: inbox).maxX
+                if abs(right - edge) > 0.5 {
+                    report.violations.append("G5 truncated title ends at \(right), expected \(edge): \(name(row))")
+                }
             }
         }
         // G7: lead titles start at one x.

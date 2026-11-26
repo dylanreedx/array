@@ -2249,8 +2249,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         return true
     }
     var tailTextForQA: String? { tailLabel.isHidden ? nil : tailLabel.stringValue }
-    /// The row grammar witness: everything this row draws that reads as a
-    /// status or identity signal, by name, as drawn now.
+    /// The row grammar witness: the row's status signals as drawn now.
     var rowSignalsForQA: [String] {
         var out: [String] = []
         if characterRectForQA != nil { out.append("character") }
@@ -2260,7 +2259,6 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         if !statusGlyph.isHidden, statusGlyph.superview != nil, statusGlyph.frame.width > 0, let symbol = statusGlyph.symbol {
             out.append("status:\(symbol)")
         }
-        if isSubagentRow, decorations.markSlot != nil { out.append("mark") }
         if isSubagentRow, foldGlyphVisibleForQA, disclosureButton.frame.width > 0 { out.append("fold") }
         return out
     }
@@ -2572,7 +2570,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     //
     // One grammar for every helper and nested-subagent row:
     //
-    //   [indent = (depth - 1) x step] [leading column] [title ...] [trailing column]
+    //   [indent = (depth - 1) x step] [leading column] [title ...] [clock/pill] [provider]
     //
     // - The leading column holds the row's ONE status signal: its character
     //   (agent icons on), or its dots / fold glyph (icons off). A helper that
@@ -2582,8 +2580,8 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     //   nested row's column starts exactly under its parent's title.
     // - The trailing column has one fixed width for the clock, the state word or
     //   the report pill, so every title truncates at the same x.
-    // - No provider mark: on a one-line helper it read as an activity glyph.
-    //   The model stays on the title's tooltip and in the hover card.
+    // - The provider slot stays reserved at the right edge for every helper.
+    //   Hover actions and the settle nudge replace the resting chrome there.
 
     /// Where a depth-1 helper's leading column starts in its card: the
     /// character's room with icons on, the dots' (closer to the stem) off.
@@ -2646,39 +2644,47 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         }
         decorations.identityDot = nil
         decorations.branchSlot = nil
-        decorations.markSlot = nil
         projectIcon.frame = .zero
         placementLabel.frame = .zero
         branchLabel.frame = .zero
-        settleNudge.frame = .zero
         statusGlyph.isHidden = true
         let dots = InboxPulseDotsView.size
         pulseDots.frame = leftIcon || folds ? .zero
             : inCard(NSRect(x: columnX + (columnWidth - dots.width) / 2, y: snapped(mid - dots.height / 2),
                             width: dots.width, height: dots.height))
-        var actionsLeft = right
-        if !hoverPopOut.isHidden || !hoverStop.isHidden {
-            var cx = right
-            for button in [hoverPopOut, hoverStop] where !button.isHidden {
-                let size = button.intrinsicContentSize
-                let top = snapped(mid - size.height / 2)
-                button.opticalCentreY = mid - top
-                button.frame = inCard(NSRect(x: cx - size.width, y: top, width: size.width, height: size.height))
-                cx -= size.width + 4
-            }
-            actionsLeft = cx + 4
+        var actionRight = right
+        if settleNudge.isHidden {
+            settleNudge.frame = .zero
+        } else {
+            let size = settleNudge.intrinsicContentSize
+            let top = snapped(mid - size.height / 2)
+            settleNudge.opticalCentreY = mid - top
+            settleNudge.frame = inCard(NSRect(x: right - size.width, y: top, width: size.width, height: size.height))
+            actionRight -= size.width + 6
         }
-        let showsResting = hoverPopOut.isHidden && hoverStop.isHidden
-        // The trailing column: fixed, whatever it holds.
+        for button in [hoverPopOut, hoverStop] where !button.isHidden {
+            let size = button.intrinsicContentSize
+            let top = snapped(mid - size.height / 2)
+            button.opticalCentreY = mid - top
+            button.frame = inCard(NSRect(x: actionRight - size.width, y: top, width: size.width, height: size.height))
+            actionRight -= size.width + 4
+        }
+        let showsResting = hoverPopOut.isHidden && hoverStop.isHidden && settleNudge.isHidden
+        let markSide = min((11 * AgentCharacterController.shared.layoutFactor).rounded(),
+                           InboxOwnershipChrome.subagentHeight - 2)
+        decorations.markSlot = showsResting && decorations.mark != nil
+            ? NSRect(x: right - markSide, y: snapped(mid - markSide / 2), width: markSide, height: markSide) : nil
+        // The clock/pill column has a fixed width and ends before the provider slot.
+        let trailingRight = right - markSide - 7
         let trailing = Self.helperTrailingWidth
         if let pill = reportPillText {
             let width = min(trailing, ceil((pill as NSString).size(withAttributes: [.font: Self.pillFont]).width) + 12)
             decorations.reportPill = showsResting
-                ? (NSRect(x: right - width, y: snapped(mid - 7.5), width: width, height: 15), pill) : nil
+                ? (NSRect(x: trailingRight - width, y: snapped(mid - 7.5), width: width, height: 15), pill) : nil
             stateLabel.frame = .zero
         } else if !stateLabel.isHidden {
             let width = min(trailing, Self.width(of: stateLabel))
-            place(stateLabel, x: right - width, centre: mid, width: width)
+            place(stateLabel, x: trailingRight - width, centre: mid, width: width)
         }
         stateLabel.alphaValue = showsResting ? CGFloat(shown?.emphasis.accentOpacity ?? 1) : 0
         var used = trailing
@@ -2689,7 +2695,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
             if showsResting {
                 statusGlyph.isHidden = false
                 if statusGlyph.superview == nil { card.addSubview(statusGlyph) }
-                statusGlyph.frame = inCard(NSRect(x: right - trailing - 6 - side, y: snapped(mid - side / 2),
+                statusGlyph.frame = inCard(NSRect(x: trailingRight - trailing - 6 - side, y: snapped(mid - side / 2),
                                                   width: side, height: side))
             }
             used += 6 + side
@@ -2703,12 +2709,12 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         } else {
             decorations.setCharacterSlot(nil)
         }
-        defer { fadeTextUnderActions(leftEdge: actionsLeft) }
+        defer { fadeTextUnderActions(leftEdge: actionRight + 4) }
         let inset = CGFloat(Metrics.cellTextInset)
         // The label's own inset sits before its glyphs: start the frame that much
         // early so the INK begins one step from the column.
         let titleX = columnX + Self.helperStep(iconsOn: iconsOn) - inset
-        let titleMax = max(0, right - used - Self.helperTitleGap - titleX)
+        let titleMax = max(0, trailingRight - used - Self.helperTitleGap - titleX)
         let titleNatural = Self.width(of: titleLabel)
         place(titleLabel, x: titleX, centre: mid, width: min(titleNatural, titleMax))
         titleLabel.toolTip = row.model

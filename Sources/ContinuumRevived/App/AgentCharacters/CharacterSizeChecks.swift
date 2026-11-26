@@ -20,6 +20,7 @@ import ContinuumRevivedCore
 // - a tile with no character (a note) keeps today's bar;
 // - the sidebar lead row's second line grows by 16 × (factor − 1), its
 //   character is crisp and centred with its mark, and its title keeps its size;
+// - the helper mark scales up to 16 pt and stays within its one-line row;
 // - Small is pixel-identical to the state before any size was ever written.
 // Captures every size in both appearances to qa-runs/agent-characters/size-*.
 @MainActor
@@ -99,7 +100,7 @@ enum CharacterSizeChecks {
         canvas.layoutSubtreeIfNeeded()
         try expect(pump(until: { view.qaCharacterRect != nil }), "the header shows a character for an attached agent")
 
-        // The sidebar: one lead row for the same agent.
+        // The sidebar: a lead row and one helper.
         let inbox = AgentInboxView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
         let inboxWindow = NSWindow(contentRect: inbox.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         inboxWindow.contentView = inbox
@@ -110,8 +111,9 @@ enum CharacterSizeChecks {
         // captures of one state differ).
         let sidebarRow = SidebarCharacterChecks.stillsRows()[4]
         let rowID = sidebarRow.id
+        let helperRow = SidebarCharacterChecks.helperRow(parentID: rowID)
         inbox.clock = { SidebarCharacterChecks.now }
-        inbox.reload(rows: [sidebarRow])
+        inbox.reload(rows: [sidebarRow, helperRow])
         inbox.layoutForQA()
 
         let backing = window.backingScaleFactor
@@ -260,6 +262,15 @@ enum CharacterSizeChecks {
                        "\(name): the row's character starts on a device pixel (\(rowInWindow.origin))")
             try expect(abs(rowMark.width - (12 * factor).rounded()) < 0.01, "\(name): the row's mark is \((12 * factor).rounded()) pt")
             try expect(abs(rowSprite.midY - rowMark.midY) <= 1, "\(name): the row's character is centred with its mark")
+            guard let helperCell = inbox.cellForQA(id: helperRow.id), let helperMark = helperCell.providerMarkRectForQA else {
+                throw Failure(description: "\(name): the helper has no provider mark")
+            }
+            let helperMarkSide = min((11 * factor).rounded(), 16)
+            try expect(helperMark.size == NSSize(width: helperMarkSide, height: helperMarkSide)
+                       && helperCell.bounds.contains(helperMark),
+                       "\(name): the helper mark is \(helperMarkSide) pt and fits its own row (\(helperMark))")
+            try expect(abs(helperCell.convert(helperMark, to: inbox).maxX - cell.convert(rowMark, to: inbox).maxX) <= 0.5,
+                       "\(name): changing the size keeps the helper provider mark aligned with the lead")
             try expect(titleHeight() == todayTitleHeight, "\(name): the row's title keeps its type size")
             for neighbour in cell.characterNeighboursForQA where neighbour.frame.intersects(rowSprite) {
                 throw Failure(description: "\(name): the row's character covers the \(neighbour.name)")
