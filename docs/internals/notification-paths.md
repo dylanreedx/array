@@ -354,33 +354,33 @@ The resume leaves the lead a progress NOTE (`resumed after the Claude usage
 reset, on the same session`), which never starts a lead turn. Witness:
 `--agent-usage-resume-check`.
 
-The notice names WHOSE limit it was, so a lead never reads one account's limit
-as global: it appends `That is account Work's limit only: <other> has room …`,
-or `…and no other Claude account has room`, and when Array already moved the
-helper (automatic account fallback: every agent paused on the spent account
-moves to the other account of the same CLI with the most headroom under 95%,
-resumes its SAME session there, and shows one quiet line in its tile;
-Settings > Agents > Accounts toggle, on by default with 2+ accounts) it reads
-`paused for Claude usage on account Work (limit until 1:40 AM), then Array
-moved it to Default and is resuming it there on the same session … do not
-restart or re-brief it`. An account switch in Settings, or a stop whose account
-is no longer the one in use, ends the pause the same way. A lead's `retryOf` on a
-helper with a Claude session continues THAT agent; a spawned replacement marks
-the old one `supersededBy`, cancelling its queue with a note to each sender.
-Witnesses: `--usage-pause-account-switch-check`,
-`--usage-account-fallback-check`, `--helper-retry-session-check`.
+The notice names the account that reached its limit. If the Settings pick
+changed, the lead also hears which login is now selected for the CLI and
+whether its helper is resuming there on the same session. Otherwise the lead
+hears whether another account has room. With automatic fallback enabled, a
+usage stop on the current pick or a delegation that finds the pick exhausted
+uses the same account switch as Settings. Array selects the verified signed-in
+login with the most headroom and posts one workspace notice (MAC-16). Running
+turns finish on their original login. The new pick's own usage controls resume.
+A newer quota reading with a reset for the same exhausted window supersedes
+that account's older stop deadline. The pick stays selected when the previous
+account resets. A lead's `retryOf` on a helper with a Claude session continues
+that agent. A replacement
+marks the old one `supersededBy` and cancels its queue with a note to each sender.
+Witnesses include `--delegation-account-check`, `--usage-pause-account-switch-check`,
+`--usage-account-fallback-check` and `--helper-retry-session-check`.
 
 One verdict, every path (2026-11-25). `AgentSupervisor.usagePauseVerdict` is
 the single answer to whether a usage-paused agent runs: `resumes` (its next
 turn's account has room and nothing holds it), `waitsForLead` (usage is back on
 its own account but a helper with a live lead waits for that lead, so one reset
 does not resume everything), or `waitsForUsage`. The resume tick, the lead's
-"moved … and is resuming it there" line, the lead NOTE `Usage is back, but
+"switched … and is resuming it there" line, the lead NOTE `Usage is back, but
 Array left these helpers paused … Each resumes on its own session when you
 message it, or from its Resume button`, message delivery and the rail's Resume
-all read it. A helper Array moved to an account with room is `resumes`, never
-held for its lead, so the "is resuming it there" line is true; if the target
-has no room either the line says so and gives the reset instead. A message (not
+all read it. When the Settings pick changes to a login with room, a helper
+with automatic resume enabled is `resumes`. If the pick is spent, the notice
+says the helper waits for room on that login. A message (not
 a note) waiting in a usage-paused agent's queue is an ask: when the account its
 next turn uses has room the message resumes it at once on its own session
 (continuation, then the message) and is delivered `queued`, never `held`; the
@@ -802,6 +802,7 @@ step 6c. The full permission inventory is in
 | MAC-13 | Every MAC-10…12 event that does not sound | Quiet, recorded with its reason in `AgentCharacterSoundCenter.outcomes` | Toggle off (default) `off`; agent sound master off `masterOff`; characters hidden `charactersHidden`; tile override mutes the matching event `muted`; Array's alert sound played for the same signal `alertPlayed`; gap `tooSoon`; no clip and no bundled file `noSound`. A headless agent (no tile) and a shared agent's guest are never fed. Player failure: logged to stderr, nothing retried; a playing alert of higher priority keeps playing and the character sound is dropped |
 | MAC-14 | Workspace API result tile fully outside the canvas | Local canvas edge indicator, silent; click or Return visits via `revealTileForWork` | Visible tiles stay quiet; indicator clears on visibility or visit. Missing/unmounted tile has no indicator. No push, retry, sound or startup presentation. Behavioral leg: `--workspace-api-agent-camera-check` |
 | MAC-15 | A sidebar row's semantic status changes during a row push | `AgentInboxView.updateStatusSnapshots` reads the shared sidebar truth and posts `NSAccessibility.announcementRequested` to local assistive technology. The message carries the title and Working, Done or the lead's live human ask. A quota pause with automatic resume retains Working. Respond on a Needs-you incident opens the source of the pending provider request, or its lead for a declared ask | Initial snapshot, elapsed-only changes, repeated status and removed identities are quiet. Usage and watchdog details do not announce. No phone push, local banner, sound or retry is sent by this path. Framework delivery has no acknowledgement. `--sidebar-quiet-inbox-check` drives a routed provider question, Respond and resolution. `--sidebar-dogfood-check` drives quota entry and exit on the mounted sidebar. Actual VoiceOver audio is not witnessed |
+| MAC-16 | Automatic usage fallback successfully saves a different Settings account for Claude or Codex | `AgentSupervisor.switchAccountForUsage` → `AppDelegate.setWorkspaceManagementMessage` → workspace success notice and its accessibility announcement. Names the CLI, both accounts and the previous account's reset when reported | One notice per saved automatic switch. It replaces the current workspace notice and can be dismissed or expires after six seconds. Manual switches, finishing turns on the old login, disabled fallback, exhausted alternatives and failed saves are quiet on this path. Local only, with no sound or push. `--delegation-account-check` witnesses the app notice on the mounted workspace. `--usage-account-fallback-check` witnesses one notice per switch and quiet outcomes |
 
 Character sounds (MAC-10…13) are Settings › Notifications & Sounds › Sounds from agent icons
 (formerly Icon sounds), off by default, under the same master switch and volume, through the same

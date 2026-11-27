@@ -3244,11 +3244,9 @@ final class AgentSupervisor {
             advertisedCommandNames[id] = Set(names)
             return
         }
-        // An account quota belongs to the signed-in harness, not to this agent:
-        // file it by harness so every agent on the same login reads one value,
-        // then still fan the observation out so their tiles repaint.
+        // File quota by the login that ran the turn, so every agent using
+        // that account reads one value, and fan out to those agents' tiles.
         if case let .accountQuota(snapshot) = observation {
-            // The login this agent's live runner signed in as owns the reading.
             let accountId = account(forAgent: id)?.id ?? AgentAccount.defaultAccountId(for: snapshot.harness)
             restoreAccountQuotasIfNeeded()
             accountQuotas[accountId] = snapshot.replacing(accountQuotas[accountId])
@@ -3324,19 +3322,20 @@ final class AgentSupervisor {
     /// nil there is "unsupported" rather than "not yet observed".
     func accountQuota(for id: AgentID) -> AgentAccountQuotaSnapshot? {
         guard let account = account(forAgent: id) else { return nil }
-        restoreAccountQuotasIfNeeded()
-        return accountQuotas[account.id]
+        return accountQuota(accountId: account.id)
     }
 
-    // MARK: - .plans/101 accounts: one login per CLI for the whole app
+    // MARK: - .plans/101 accounts and launch routing
 
     /// Each account's login, by account id. In memory only: re-read on demand.
     private var accountIdentities: [String: AgentAccountIdentity] = [:]
     /// Accounts whose CLI answered "not signed in" on the last read.
     private var signedOutAccounts: Set<String> = []
-    /// Agents automatic fallback moved off a spent account: id -> account id.
-    /// In memory; cleared per CLI by a person's switch.
-    private(set) var accountOverrides: [AgentID: String] = [:]
+    /// The CLI's own limit stops also count when it did not send quota telemetry.
+    private var accountUsageStops: [String: AgentUsagePause] = [:]
+    /// A spent pick waiting for the CLI to verify its alternate logins.
+    private var pendingAccountFallbacks: [AgentHarness: String] = [:]
+    var onAccountFallbackNotice: ((String) -> Void)?
     /// Settings > Agents > Accounts "Move to another account when one runs
     /// out". nil = the default, on; it only ever acts with 2+ accounts.
     var accountFallbackPreference: Bool?
@@ -3387,9 +3386,8 @@ final class AgentSupervisor {
         return account
     }
 
-    /// THE account a CLI uses, for every one of its agents. Falls back to the
-    /// CLI's own login only when the saved choice names an account that no
-    /// longer exists — which is the CLI's own default, not another account.
+    /// The app-wide account preference for a CLI. The CLI's default login
+    /// stands in when there is no saved account choice.
     func activeAccount(for harness: AgentHarness) -> AgentAccount {
         let chosen = accountState.active[harness.rawValue]
         return accounts.first { $0.id == chosen && $0.harness == harness }
@@ -3444,22 +3442,11 @@ final class AgentSupervisor {
         runners[id] != nil || idleSessionRunners[id] != nil
     }
 
-    /// The account this agent is spending NOW: its live runner's, else the
-    /// CLI's account in use. Mid-switch a running turn shows the old account,
-    /// because that is the login the turn is using.
+    /// A live or pooled runner keeps its own login. Otherwise the agent is
+    /// shown with the account its next launch will use.
     func account(forAgent id: AgentID) -> AgentAccount? {
         guard let harness = records[id]?.harness, harness != .pi else { return nil }
-        if hasLiveRunner(id), let live = runnerAccounts[id] { return live }
-        return effectiveAccount(for: id, harness: harness)
-    }
-
-    /// The account an agent's NEXT launch signs in as: where automatic
-    /// fallback moved it, else the CLI's account in use. A person's switch
-    /// (`switchAccount`) clears every move for that CLI.
-    func effectiveAccount(for id: AgentID, harness: AgentHarness) -> AgentAccount {
-        if let moved = accountOverrides[id], let account = accounts.first(where: { $0.id == moved && $0.harness == harness }) {
-            return account
-        }
+        if hasLiveRunner(id), let live = runnerAccounts[id], live.harness == harness { return live }
         return activeAccount(for: harness)
     }
 
@@ -3472,8 +3459,8 @@ final class AgentSupervisor {
     /// running turn finishes there, then their next turn moves.
     func agentsFinishingOnPreviousAccount(_ harness: AgentHarness) -> [AgentID] {
         let active = activeAccount(for: harness)
-        return records.keys.filter { id in
-            records[id]?.harness == harness && hasLiveRunner(id) && runnerAccounts[id].map { $0.id != active.id } == true
+        return runners.keys.filter { id in
+            records[id]?.harness == harness && runnerAccounts[id].map { $0.id != active.id } == true
         }
     }
 
@@ -3509,13 +3496,12 @@ final class AgentSupervisor {
             return .refused("\(account.label) is not signed in. Sign in first.")
         }
         let harness = account.harness
-        guard activeAccount(for: harness).id != account.id else { return .unchanged }
+        guard current.id != account.id else { return .unchanged }
         var state = accountState
         state.active[harness.rawValue] = account.isDefault ? nil : account.id
         do { try accountStore.save(state) } catch { return .refused("Couldn't save the account choice.") }
         accountState = state
-        // A person's choice outranks every automatic move for this CLI.
-        accountOverrides = accountOverrides.filter { records[$0.key]?.harness != harness }
+        pendingAccountFallbacks[harness] = nil
         var finishing = 0
         for (id, record) in records where record.harness == harness {
             if runners[id] != nil {
@@ -3528,18 +3514,17 @@ final class AgentSupervisor {
         }
         NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
         refreshAccountUsage(account: account, minimumInterval: 30)
-        // Pauses held on the account just left are due on this one.
+        // Recheck pauses against the new choice.
         if !usagePauses.isEmpty { DispatchQueue.main.async { [weak self] in self?.runUsageResumeTick() } }
         return .switched(finishingTurns: finishing)
     }
 
-    /// Every runner launch passes through here: it signs the launch in as the
-    /// CLI's account in use and, for Claude, makes the agent's conversation
-    /// resumable there first when it last ran under another account.
+    /// Every runner launch signs in as the Settings pick. For Claude,
+    /// make the conversation resumable there when it last ran elsewhere.
     private func accountLaunch(_ launch: AgentRunnerLaunch) -> AgentRunnerLaunch {
         let id = launch.record.id
         guard let harness = launch.record.harness, harness != .pi else { return launch }
-        let active = effectiveAccount(for: id, harness: harness)
+        let active = activeAccount(for: harness)
         if harness == .claudeCode, let previous = runnerAccounts[id], previous.id != active.id {
             let location = Self.claudeSessionLocation(for: launch.record)
             _ = try? AgentAccountSetup.ensureSessionVisible(
@@ -3623,6 +3608,7 @@ final class AgentSupervisor {
         guard (try? accountStore.save(state)) != nil else { return false }
         accountState = state
         signedOutAccounts.remove(accountId)
+        accountUsageStops[accountId] = nil
         let folder = accountStore.root.appendingPathComponent(accountId, isDirectory: true)
         try? FileManager.default.removeItem(at: folder)
         NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
@@ -3750,11 +3736,29 @@ final class AgentSupervisor {
         return true
     }
 
-    /// The account in use of every CLI an agent here runs on, at most once per
-    /// `minimumInterval`. App activation and the slow poll call this.
+    /// Poll the picks and any finishing turns. With fallback on, discover
+    /// alternate logins before the pick hits its limit.
     func refreshAccountUsageForAgents(minimumInterval: TimeInterval) {
-        for harness in Set(records.values.compactMap(\.harness)) where harness != .pi {
-            refreshAccountUsage(account: activeAccount(for: harness), minimumInterval: minimumInterval)
+        var seen: Set<String> = []
+        var harnesses: Set<AgentHarness> = []
+        for record in records.values {
+            guard let harness = record.harness, harness != .pi else { continue }
+            harnesses.insert(harness)
+            let id = record.id
+            if hasLiveRunner(id), let live = runnerAccounts[id], seen.insert(live.id).inserted {
+                refreshAccountUsage(account: live, minimumInterval: minimumInterval)
+            }
+        }
+        for harness in harnesses {
+            let picked = activeAccount(for: harness)
+            if seen.insert(picked.id).inserted {
+                refreshAccountUsage(account: picked, minimumInterval: minimumInterval)
+            }
+            if accountFallbackOn {
+                for alternate in alternateAccounts(to: picked) where needsFallbackReading(alternate) {
+                    refreshAccountUsage(account: alternate, minimumInterval: minimumInterval)
+                }
+            }
         }
     }
 
@@ -3768,6 +3772,7 @@ final class AgentSupervisor {
             if reading.signedOut, !signedOutAccounts.contains(accountId) || accountIdentities[accountId] != nil {
                 signedOutAccounts.insert(accountId)
                 accountIdentities[accountId] = nil
+                accountUsageStops[accountId] = nil
                 if accountQuotas.removeValue(forKey: accountId) != nil { accountQuotaStore?.save(accountQuotas) }
                 NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
             }
@@ -3776,16 +3781,27 @@ final class AgentSupervisor {
         signedOutAccounts.remove(accountId)
         let previous = accountIdentities[accountId]
         accountIdentities[accountId] = identity
+        let identityChanged = previous.map { $0.organizationId != identity.organizationId || $0.email != identity.email } ?? false
+        if identityChanged { accountUsageStops[accountId] = nil }
         if let quota = reading.quota {
             accountQuotas[accountId] = quota
             accountQuotaStore?.save(accountQuotas)
             usageReadingArrived(accountId: accountId, quota: quota)
-        } else if let previous,
-                  previous.organizationId != identity.organizationId || previous.email != identity.email {
+        } else if identityChanged {
             accountQuotas[accountId] = nil
             accountQuotaStore?.save(accountQuotas)
         }
         NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
+        if let pending = pendingAccountFallbacks[identity.harness] {
+            let picked = activeAccount(for: identity.harness)
+            let now = usagePauseNow()
+            let limits = accountLimitResets(picked.id, now: now)
+            if pending == picked.id, !limits.isEmpty {
+                _ = switchAccountForUsage(from: picked, resets: limits, now: now)
+            } else {
+                pendingAccountFallbacks[identity.harness] = nil
+            }
+        }
     }
 
     /// Five minutes, and only while the app is in front: the row's numbers stay
@@ -3800,19 +3816,62 @@ final class AgentSupervisor {
         }
     }
 
-    /// Refuse only a fresh, unexpired account-wide exhausted window of the
-    /// account a new agent of `harness` would start on.
-    func delegationQuotaRefusal(for harness: AgentHarness, now: Date = Date()) -> String? {
-        restoreAccountQuotasIfNeeded()
-        guard let quota = accountQuotas[activeAccount(for: harness).id],
-              now.timeIntervalSince(quota.observedAt) < 300,
-              quota.windows.contains(where: { window in
-                  guard window.kind == .fiveHour || window.kind == .sevenDay || window.kind == .spendLimit,
-                        let used = window.utilization, used >= 1,
-                        let reset = window.resetsAt, reset > now else { return false }
-                  return true
-              }) else { return nil }
-        return "\(harness.rawValue) has exhausted its reported account usage window. Wait for its reset or explicitly choose another harness."
+    /// Admission reads the same Settings pick the child will use. A quota
+    /// probe can report exhaustion before a runner stops, so use the same
+    /// app-wide switch here before admitting the launch.
+    func delegationQuotaRefusal(for harness: AgentHarness) -> String? {
+        guard harness != .pi else { return nil }
+        let picked = activeAccount(for: harness)
+        if signedOutAccounts.contains(picked.id) {
+            return "\(picked.label) is signed out. Choose a signed-in \(harness.rawValue) account in Settings."
+        }
+        let now = usagePauseNow()
+        let resets = accountLimitResets(picked.id, now: now)
+        guard !resets.isEmpty else { return nil }
+        switch switchAccountForUsage(from: picked, resets: resets, now: now) {
+        case .switched: return nil
+        case .refused(let reason): return reason
+        case .unchanged: break
+        }
+
+        let signedIn = [picked] + accounts.filter {
+            $0.harness == harness && $0.id != picked.id && !signedOutAccounts.contains($0.id)
+                && (accountIdentities[$0.id] != nil || accountUsageStops[$0.id] != nil)
+        }
+        let limits = signedIn.compactMap { account -> String? in
+            let resets = accountLimitResets(account.id, now: now)
+            guard !resets.isEmpty else { return nil }
+            var times = Set(resets.compactMap { $0 }).sorted().map { AgentUsagePause.clock($0, now: now) }
+            if resets.contains(nil) { times.append("reset time unknown") }
+            return "\(account.label) (\(account.id), \(times.joined(separator: ", ")))"
+        }.joined(separator: ", ")
+        if !accountFallbackOn, fallbackAccount(from: picked, now: now) != nil {
+            return "Automatic account fallback is off. \(limits). Choose another \(harness.rawValue) account in Settings."
+        }
+        if pendingAccountFallbacks[harness] == picked.id {
+            return "\(picked.label) is at its usage limit. Array is checking alternate \(harness.rawValue) accounts. \(limits)."
+        }
+        return "\(harness.rawValue) has no eligible signed-in account with usage left. \(limits)."
+    }
+
+    /// A known account-wide limit comes from quota telemetry or a real stop.
+    /// Keep the stop even after its agent resumes on another login.
+    private func accountLimitResets(_ accountId: String, now: Date) -> [Date?] {
+        let recentlyObserved = accountQuota(accountId: accountId).map { now.timeIntervalSince($0.observedAt) < 300 } ?? false
+        // Only an account-wide limit can close the account already in use.
+        // Without a stated reset, rely on the reading for a short time.
+        var resets = openAccountWindows(for: accountId, now: now).filter { window in
+            guard (window.utilization ?? 0) >= 1, window.resetsAt != nil || recentlyObserved else { return false }
+            switch window.kind {
+            case .fiveHour, .sevenDay, .spendLimit: return true
+            case .unknown: return false
+            }
+        }.map(\.resetsAt)
+        if let stop = accountUsageStops[accountId], stop.resetsAt.map({ $0 > now }) ?? true,
+           !resets.contains(stop.resetsAt) {
+            resets.append(stop.resetsAt)
+        }
+        return resets
     }
 
     /// Loads the persisted readings once per process, on first ask.
@@ -5249,9 +5308,12 @@ final class AgentSupervisor {
         // once per turn — not on any per-delta path.
         let runner: AgentRunning
         if let idle = idleSessionRunners.removeValue(forKey: id) {
+            let accountMatches = record.harness.map {
+                $0 == .pi || runnerAccounts[id]?.id == activeAccount(for: $0).id
+            } ?? true
             // A strict-lead toggle since this runner launched restarts it, so
             // the switch applies at the next turn, never "at some later launch".
-            if idle.canAcceptAnotherTurn && !pendingModeRestarts.contains(id)
+            if idle.canAcceptAnotherTurn && accountMatches && !pendingModeRestarts.contains(id)
                 && chooserAtLaunch.contains(id) == chooserEnabled(for: id)
                 && launchedStrict[id, default: false] == strictDecision(for: record) {
                 runner = idle
@@ -7628,6 +7690,8 @@ final class AgentSupervisor {
         case refused
         /// The caller's gate closed before the child was created: nothing exists.
         case gateClosed(String)
+        /// Account availability changed while the child's checkout was prepared.
+        case accountUnavailable(String)
     }
 
     /// `handleSpawnRequest` with its git step (`rev-parse HEAD`, and `worktree
@@ -7645,12 +7709,14 @@ final class AgentSupervisor {
     func handleSpawnRequestAsync(_ request: SpawnRequest, from parentId: AgentID, childSelection: AgentLaunchSelection? = nil, mode: AgentMode = .free, retryOf: AgentID? = nil, originalBrief: String? = nil, contract: AgentDelegationContract? = nil, checkoutOffMain: Bool = true, gate: @escaping () -> String?, completion: @escaping (SpawnOutcome) -> Void) {
         guard checkoutOffMain else {
             return startSpawn(request, from: parentId, childSelection: childSelection, mode: mode, retryOf: retryOf,
-                              originalBrief: originalBrief, contract: contract, checkoutOffMain: false, gate: gate, completion: completion)
+                              originalBrief: originalBrief, contract: contract, checkoutOffMain: false,
+                              checksDelegationAccount: true, gate: gate, completion: completion)
         }
         queuedSpawns.append { [weak self] in
             guard let self else { return }
             self.startSpawn(request, from: parentId, childSelection: childSelection, mode: mode, retryOf: retryOf,
-                            originalBrief: originalBrief, contract: contract, checkoutOffMain: true, gate: gate) { [weak self] outcome in
+                            originalBrief: originalBrief, contract: contract, checkoutOffMain: true,
+                            checksDelegationAccount: true, gate: gate) { [weak self] outcome in
                 completion(outcome)
                 self?.spawnInFlight = false
                 self?.runNextQueuedSpawn()
@@ -7703,7 +7769,7 @@ final class AgentSupervisor {
         }
     }
 
-    private func startSpawn(_ request: SpawnRequest, from parentId: AgentID, childSelection: AgentLaunchSelection?, mode: AgentMode, retryOf: AgentID?, originalBrief: String?, contract: AgentDelegationContract?, checkoutOffMain: Bool, gate: @escaping () -> String?, completion: @escaping (SpawnOutcome) -> Void) {
+    private func startSpawn(_ request: SpawnRequest, from parentId: AgentID, childSelection: AgentLaunchSelection?, mode: AgentMode, retryOf: AgentID?, originalBrief: String?, contract: AgentDelegationContract?, checkoutOffMain: Bool, checksDelegationAccount: Bool = false, gate: @escaping () -> String?, completion: @escaping (SpawnOutcome) -> Void) {
         func answer(_ id: AgentID?) {
             completion(id.map(SpawnOutcome.spawned) ?? .refused)
         }
@@ -7859,12 +7925,19 @@ final class AgentSupervisor {
                     return resolveThenCommit(makePlan(overlapping: true))
                 }
             }
-            answer(self.commitSpawn(
+            // The Settings pick or its quota can change during checkout.
+            if checksDelegationAccount,
+               let reason = self.delegationQuotaRefusal(for: childSelection?.harness ?? parentHarness) {
+                self.discard(checkoutResult.worktree, repo: plan.worktreeRepo)
+                return completion(.accountUnavailable(reason))
+            }
+            let spawned = self.commitSpawn(
                 request, from: parentId, parent: parent, parentHarness: parentHarness,
                 childID: childID, childPrompt: childPrompt, childSelection: childSelection,
                 resolvedRole: resolvedRole, mode: mode, retryOf: retryOf, originalBrief: originalBrief, contract: contract,
                 managed: managed, checkout: checkout, projectRoot: projectRoot,
-                overlapping: overlapping, isolationTitle: isolationTitle, resolved: checkoutResult))
+                overlapping: overlapping, isolationTitle: isolationTitle, resolved: checkoutResult)
+            answer(spawned)
         }
         resolveThenCommit(makePlan(overlapping: isolateEveryHelper || checkoutBusy()))
     }
@@ -10036,13 +10109,13 @@ final class AgentSupervisor {
             logNamingRefusal("harness=\(harness) titler unavailable (CLI not resolved or no model); no process spawned", agentID: id)
             return false
         }
-        // Titling spends the agent's own account, never the ambient default. A
+        // Titling is a new process and spends the Settings pick. A
         // limited account titles nothing until it frees: the existing name
         // stays and no process is spawned (2026-11-23: 89 one-shots met a limit).
         if titler.harness != .pi {
-            let account = account(forAgent: id)
-            titler.configDirectory = account?.configDirectory
-            if let account, accountIsLimited(account.id) {
+            let account = activeAccount(for: titler.harness)
+            titler.configDirectory = account.configDirectory
+            if accountIsLimited(account.id) {
                 logNamingRefusal("harness=\(titler.harness.rawValue) account \(account.id) is usage-limited; titling skipped, no process spawned", agentID: id)
                 return false
             }
@@ -10266,8 +10339,8 @@ final class AgentSupervisor {
         let accountId = runnerAccounts[id]?.id ?? account(forAgent: id)?.id
         if stop.resetsAt == nil, let accountId {
             // The CLI's stated reset wins; else its rejected reading's.
-            stop.resetsAt = accountQuotas[accountId]?.windows
-                .filter { ($0.utilization ?? 0) >= AgentUsagePause.exhaustedFraction && !$0.isExpired(at: now) }
+            stop.resetsAt = openAccountWindows(for: accountId, now: now)
+                .filter { ($0.utilization ?? 0) >= AgentUsagePause.exhaustedFraction }
                 .compactMap(\.resetsAt).max()
         }
         // A reset already past (a just-passed minute, or a window that did not
@@ -10278,8 +10351,17 @@ final class AgentSupervisor {
         usagePauses[id] = AgentUsagePause(harness: harness, accountId: accountId, stop: stop, stoppedAt: now,
                                           resumesAutomatically: previous?.resumesAutomatically ?? usageAutoResumeDefault)
         usageFreed.remove(id)
-        if let accountId { usageResumeAllowance[accountId] = nil }
-        if let accountId { applyAccountFallback(harness: harness, held: accountId, now: now) }
+        if let accountId {
+            usageResumeAllowance[accountId] = nil
+            accountUsageStops[accountId] = usagePauses[id]
+            let picked = activeAccount(for: harness)
+            if picked.id == accountId {
+                let outcome = switchAccountForUsage(from: picked, resets: accountLimitResets(accountId, now: now), now: now)
+                if case .switched = outcome {
+                    appendAgentDiagnostics("usage fallback: account \(accountId) -> \(activeAccount(for: harness).id)", agentID: id)
+                }
+            }
+        }
         appendAgentDiagnostics("harness=\(harness.rawValue) usage-paused account=\(accountId ?? "none") resets=\(stop.resetsAt.map { "\($0.timeIntervalSince1970)" } ?? "unknown")", agentID: id)
         // After this delivery, never inside it.
         DispatchQueue.main.async { [weak self] in
@@ -10293,7 +10375,8 @@ final class AgentSupervisor {
     /// A turn on this agent's account succeeded: that window is open, so every
     /// other agent paused on the same account is due now.
     private func usageWindowProvedOpen(by id: AgentID, now: Date) {
-        guard !usagePauses.isEmpty, let accountId = runnerAccounts[id]?.id ?? account(forAgent: id)?.id else { return }
+        guard let accountId = runnerAccounts[id]?.id ?? account(forAgent: id)?.id else { return }
+        if let stop = accountUsageStops[accountId], stop.stoppedAt < now { accountUsageStops[accountId] = nil }
         let freed = usagePauses.filter { $0.key != id && $0.value.accountId == accountId && $0.value.stoppedAt < now }.map(\.key)
         guard !freed.isEmpty else { return }
         usageFreed.formUnion(freed)
@@ -10302,11 +10385,29 @@ final class AgentSupervisor {
     }
 
     /// A usage reading (the CLI's probe, or a live runner's) for one account.
-    /// Under 100% and taken after the stop frees that account's pauses.
+    /// It can update the account's reset or free its paused agents.
     private func usageReadingArrived(accountId: String, quota: AgentAccountQuotaSnapshot) {
         let now = usagePauseNow()
+        if let stop = accountUsageStops[accountId], quota.observedAt > stop.stoppedAt {
+            // A newer, dated reading for the same window replaces the reset
+            // remembered from the stop, even when the window is still spent.
+            let datedLimit = quota.windows.contains { window in
+                guard let used = window.utilization, used >= 1, window.resetsAt != nil else { return false }
+                switch (stop.stop.window?.lowercased(), window.kind) {
+                case ("5-hour", .fiveHour), ("weekly", .sevenDay), ("7-day", .sevenDay):
+                    return true
+                default:
+                    return false
+                }
+            }
+            if datedLimit || stop.readingFreesUsage(quota, now: now) { accountUsageStops[accountId] = nil }
+        }
         let freed = usagePauses.filter { $0.value.accountId == accountId && $0.value.readingFreesUsage(quota, now: now) }.map(\.key)
-        guard !freed.isEmpty else { return }
+        let affectsNextLaunch = usagePauses.values.contains { pause in
+            pause.resumesAutomatically && pause.accountId != accountId
+                && activeAccount(for: pause.harness).id == accountId
+        }
+        guard !freed.isEmpty || affectsNextLaunch else { return }
         usageFreed.formUnion(freed)
         DispatchQueue.main.async { [weak self] in self?.runUsageResumeTick() }
     }
@@ -10315,11 +10416,23 @@ final class AgentSupervisor {
         pause.resumesAutomatically && usageRoomNow(id, pause, now: now)
     }
 
-    /// The account this agent's next turn signs in as has room: the pause was
-    /// freed, it was left behind on another account, or its reset passed.
+    /// A reset or proof of room releases the login that produced it. When
+    /// the next launch uses another login, only that login's usage counts.
     private func usageRoomNow(_ id: AgentID, _ pause: AgentUsagePause, now: Date) -> Bool {
-        if usagePauseFreedNow(id, pause) { return true }
-        return pause.resetsAt.map { $0 <= now } ?? false
+        usageResumeTiming(id, pause, now: now)?.readyAt.map { $0 <= now } ?? false
+    }
+
+    private func usageResumeTiming(_ id: AgentID, _ pause: AgentUsagePause, now: Date) -> (account: AgentAccount, readyAt: Date?)? {
+        guard pause.harness != .pi else { return nil }
+        let next = activeAccount(for: pause.harness)
+        if signedOutAccounts.contains(next.id) { return (next, nil) }
+        if let held = pause.accountId, held != next.id {
+            let blocked = accountLimitResets(next.id, now: now)
+            if blocked.isEmpty { return (next, now) }
+            let resets = blocked.compactMap { $0 }
+            return (next, resets.count == blocked.count ? resets.max() : nil)
+        }
+        return (next, usageFreed.contains(id) ? now : pause.resetsAt)
     }
 
     /// Where a usage-paused agent stands. The ONE answer every path reads: the
@@ -10389,67 +10502,66 @@ final class AgentSupervisor {
         return resumeUsagePaused(id)
     }
 
-    /// A pause belongs to the account that ran out. Once the CLI's account in
-    /// use is another one with room, the pause no longer describes where the
-    /// agent's next turn runs: its launch signs in as the active account and
-    /// makes the same session visible there (`accountLaunch`). The 2026-11-20
-    /// incident: three helpers held Work at 100% while Array had already moved
-    /// to Personal at 21%, and nothing noticed for 3 hours.
+    /// An agent can leave its pause behind when its resolved launch account
+    /// has room and differs from the account that ran out.
     private func usagePauseLeftBehind(_ id: AgentID, _ pause: AgentUsagePause, now: Date) -> Bool {
-        guard pause.harness != .pi, let held = pause.accountId else { return false }
-        let active = effectiveAccount(for: id, harness: pause.harness)
-        guard active.id != held else { return false }
-        let open = accountQuotas[active.id]?.windows.filter { !$0.isExpired(at: now) } ?? []
-        return !open.contains { ($0.utilization ?? 0) >= Self.accountFallbackCeiling }
+        guard let held = pause.accountId, let timing = usageResumeTiming(id, pause, now: now),
+              timing.account.id != held, let readyAt = timing.readyAt else { return false }
+        return readyAt <= now
     }
 
-    private func usagePauseFreedNow(_ id: AgentID, _ pause: AgentUsagePause) -> Bool {
-        usageFreed.contains(id) || usagePauseLeftBehind(id, pause, now: usagePauseNow())
+    private func openAccountWindows(for accountId: String, now: Date) -> [AgentQuotaWindow] {
+        (accountQuota(accountId: accountId)?.windows ?? []).filter { !$0.isExpired(at: now) }
     }
 
-    /// Automatic fallback never picks an account this full.
-    static let accountFallbackCeiling = 0.95
-
-    /// Another signed-in account of the CLI with room, most headroom first: by
-    /// its live reading, skipping any window at the ceiling. An account never
-    /// read counts as half free, behind every account that was read lower.
-    private func fallbackAccount(for harness: AgentHarness, excluding held: String, now: Date) -> AgentAccount? {
-        func headroom(_ account: AgentAccount) -> Double? {
-            let used = (accountQuotas[account.id]?.windows ?? []).filter { !$0.isExpired(at: now) }.compactMap(\.utilization)
-            guard let top = used.max() else { return 0.5 }
-            return top >= Self.accountFallbackCeiling ? nil : 1 - top
+    private func alternateAccounts(to picked: AgentAccount) -> [AgentAccount] {
+        accounts.filter {
+            $0.harness == picked.harness && $0.id != picked.id && !signedOutAccounts.contains($0.id)
+                && isDifferentLogin($0.id, from: picked.id) != false
         }
-        return accounts
-            .filter { $0.harness == harness && $0.id != held && !signedOutAccounts.contains($0.id) }
+    }
+
+    private func needsFallbackReading(_ account: AgentAccount) -> Bool {
+        accountIdentities[account.id] == nil || accountUsageStops[account.id].map { $0.resetsAt == nil } == true
+    }
+
+    /// A verified login with room, ordered by headroom. A signed-in login
+    /// whose CLI hasn't reported utilization ranks as half free.
+    private func fallbackAccount(from picked: AgentAccount, now: Date) -> AgentAccount? {
+        func headroom(_ account: AgentAccount) -> Double? {
+            guard accountIdentities[account.id] != nil,
+                  accountLimitResets(account.id, now: now).isEmpty else { return nil }
+            let used = openAccountWindows(for: account.id, now: now).compactMap(\.utilization)
+            return used.max().map { 1 - $0 } ?? 0.5
+        }
+        return alternateAccounts(to: picked)
             .compactMap { account in headroom(account).map { (account, $0) } }
             .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.id < $1.0.id }
             .first?.0
     }
 
-    /// A stop on `held`: every agent paused on it moves to the account with
-    /// the most room and resumes there on the same session. Quiet: one line in
-    /// each tile. All accounts spent: nothing moves, the pause waits for the
-    /// earliest reset as before.
-    private func applyAccountFallback(harness: AgentHarness, held: String, now: Date) {
-        guard accountFallbackOn, harness != .pi,
-              let target = fallbackAccount(for: harness, excluding: held, now: now) else { return }
-        let from = accounts.first { $0.id == held }?.label ?? "That account"
-        for (id, pause) in usagePauses where pause.harness == harness && pause.accountId == held
-            && pause.resumesAutomatically && accountOverrides[id] == nil {
-            accountOverrides[id] = target.id
-            // A pooled session keeps the login it started with: retire it, as a
-            // person's switch does, so the resume launches on the new account.
-            if runners[id] != nil {
-                retireSessionAfterTurn.insert(id)
-            } else if let idle = idleSessionRunners.removeValue(forKey: id) {
-                idleReapTokens[id] = nil
-                idle.stop()
-            }
-            let until = pause.resetsAt.map { " until \(AgentUsagePause.clock($0, now: now))" } ?? ""
-            appendLocalNotice(id: id, key: "account-moved", title: "Moved to \(target.label)",
-                              body: "\(from) is at its limit\(until).")
-            appendAgentDiagnostics("usage fallback: account \(held) -> \(target.id)", agentID: id)
+    /// Automatic fallback changes the same pick as the Settings action. A
+    /// late stop on a finishing runner can only describe its old login.
+    private func switchAccountForUsage(from picked: AgentAccount, resets: [Date?], now: Date) -> AccountSwitchOutcome {
+        let harness = picked.harness
+        guard accountFallbackOn, !resets.isEmpty, activeAccount(for: harness).id == picked.id else {
+            return .unchanged
         }
+        guard let target = fallbackAccount(from: picked, now: now) else {
+            let needsReading = alternateAccounts(to: picked).filter(needsFallbackReading)
+            pendingAccountFallbacks[harness] = needsReading.isEmpty ? nil : picked.id
+            for account in needsReading {
+                refreshAccountUsage(account: account, minimumInterval: 60, now: now)
+            }
+            return .unchanged
+        }
+        let outcome = switchAccount(to: target.id)
+        if case .switched = outcome {
+            let provider = harness == .claudeCode ? "Claude" : harness.rawValue
+            let until = resets.compactMap { $0 }.max().map { " until \(AgentUsagePause.clock($0, now: now))" } ?? ""
+            onAccountFallbackNotice?("Switched \(provider) to \(target.label): \(picked.label) is at its limit\(until)")
+        }
+        return outcome
     }
 
     /// What a lead is told about a helper's usage stop: whose limit it is, and
@@ -10459,13 +10571,15 @@ final class AgentSupervisor {
         let now = usagePauseNow()
         let held = accounts.first { $0.id == pause.accountId }
         let name = held?.label ?? "its account"
-        if let moved = accountOverrides[id], moved != pause.accountId, let target = accounts.first(where: { $0.id == moved }) {
+        let target = activeAccount(for: pause.harness)
+        if let held, target.id != held.id {
             let until = pause.resetsAt.map { " (limit until \(AgentUsagePause.clock($0, now: now)))" } ?? ""
-            let head = "paused for \(pause.providerName) usage on account \(name)\(until), then Array moved it to \(target.label)"
+            let head = "paused for \(pause.providerName) usage on account \(name)\(until). Array switched \(pause.providerName) to \(target.label)"
             if usagePauseVerdict(id, pause, now: now) == .resumes {
-                return head + " and is resuming it there on the same session. That is one account's limit, not all of \(pause.providerName): do not restart or re-brief it."
+                return head + " and is resuming it there on the same session."
             }
-            return head + ", which has no room either. Array resumes it on the same session when usage returns; do not restart or re-brief it."
+            if !pause.resumesAutomatically { return head + ". This helper waits for someone to resume it." }
+            return head + ". The helper resumes on the same session when \(target.label) has room."
         }
         // A helper with a live lead is never resumed by a reset alone
         // (`usagePauseVerdict`): promising "Array resumes it at 3:50 PM" and
@@ -10478,8 +10592,8 @@ final class AgentSupervisor {
         } else {
             base = pause.leadStatus(now: now)
         }
-        guard pause.harness != .pi, held != nil else { return base }
-        if let room = fallbackAccount(for: pause.harness, excluding: pause.accountId ?? "", now: now) {
+        guard pause.harness != .pi, let held else { return base }
+        if let room = fallbackAccount(from: held, now: now) {
             let route = leadHeld ? "Settings > Agents > Accounts, or message it" : "Settings > Agents > Accounts, or leave it to resume"
             return base + ". That is account \(name)'s limit only: \(room.label) has room (\(route)). It resumes on the same session; do not restart it."
         }
@@ -10516,7 +10630,7 @@ final class AgentSupervisor {
         noteHeldHelpers(heldByLead)
         if let first = due.first(where: { !isRunning($0.key) && runners[$0.key] == nil && usageResumeAllowed($0.key, now: now) }),
            usageResumeNotBefore.map({ $0 <= now }) ?? true {
-            let account = effectiveAccount(for: first.key, harness: first.value.harness).id
+            let account = activeAccount(for: first.value.harness).id
             if resumeUsagePaused(first.key) {
                 usageResumeNotBefore = now.addingTimeInterval(usageResumeStagger)
                 usageResumeAllowance[account] = (usageResumeAllowance[account] ?? Self.usageResumesPerOpening) - 1
@@ -10525,14 +10639,12 @@ final class AgentSupervisor {
         }
         // Agents left waiting on the budget need a fresh reading to go on.
         for entry in due where !usageResumeAllowed(entry.key, now: now) {
-            let id = effectiveAccount(for: entry.key, harness: entry.value.harness)
-            refreshAccountUsage(account: id, minimumInterval: usageProbeInterval, now: now)
+            refreshAccountUsage(account: activeAccount(for: entry.value.harness), minimumInterval: usageProbeInterval, now: now)
         }
-        // No stated reset: ask the CLI (its own usage probe, no model turn).
-        for pause in usagePauses.values where pause.resetsAt == nil && pause.resumesAutomatically {
-            if let accountId = pause.accountId, let account = accounts.first(where: { $0.id == accountId }) {
-                refreshAccountUsage(account: account, minimumInterval: usageProbeInterval, now: now)
-            }
+        // Without a useful reset for the next login, ask its CLI for usage.
+        for (id, pause) in usagePauses where pause.resumesAutomatically {
+            guard let timing = usageResumeTiming(id, pause, now: now), timing.readyAt == nil else { continue }
+            refreshAccountUsage(account: timing.account, minimumInterval: usageProbeInterval, now: now)
         }
         scheduleUsageResume()
     }
@@ -10547,10 +10659,10 @@ final class AgentSupervisor {
     /// first `usageResumesPerOpening` are free; each further one needs a reading
     /// taken after the last resume that shows the 5-hour window under the ceiling.
     private func usageResumeAllowed(_ id: AgentID, now: Date) -> Bool {
-        guard let harness = usagePauses[id]?.harness else { return false }
-        let account = effectiveAccount(for: id, harness: harness).id
+        guard let harness = usagePauses[id]?.harness, harness != .pi else { return false }
+        let account = activeAccount(for: harness).id
         if (usageResumeAllowance[account] ?? Self.usageResumesPerOpening) > 0 { return true }
-        guard let quota = accountQuotas[account], quota.observedAt > (usageLastResumeAt[account] ?? .distantPast),
+        guard let quota = accountQuota(accountId: account), quota.observedAt > (usageLastResumeAt[account] ?? .distantPast),
               let used = quota.windows.first(where: { $0.kind == .fiveHour && !$0.isExpired(at: now) })?.utilization,
               used < Self.usageResumeReadingCeiling else { return false }
         usageResumeAllowance[account] = 1
@@ -10607,9 +10719,10 @@ final class AgentSupervisor {
         retireFoldedBacklog(backlog, for: id, reason: "Delivered as a note with its usage resume turn, not as a turn of its own.")
         resumeQueue(for: id)
         appendAgentDiagnostics("usage resumed on the same session", agentID: id)
+        let resumedOn = account(forAgent: id).flatMap { $0.id != pause.accountId ? $0.label : nil }
         for lead in helperParents(id) where records[lead] != nil {
             upsertHelperNote(.progress, helper: id, lead: lead,
-                text: accountOverrides[id].flatMap { moved in accounts.first { $0.id == moved }?.label }.map { "resumed on account \($0) after the \(pause.providerName) usage stop, on the same session" } ?? "resumed after the \(pause.providerName) usage reset, on the same session")
+                text: resumedOn.map { "resumed on account \($0) after the \(pause.providerName) usage stop, on the same session" } ?? "resumed after the \(pause.providerName) usage reset, on the same session")
         }
         usagePausesChanged(id)
         return true
@@ -10629,10 +10742,10 @@ final class AgentSupervisor {
         let now = usagePauseNow()
         if usagePauseLeftBehind(id, pause, now: now) {
             DispatchQueue.main.async { [weak self] in self?.runUsageResumeTick() }
-        } else if let held = pause.accountId, let account = accounts.first(where: { $0.id == held }) {
+        } else {
             // The CLI's own usage probe (no model turn); a reading with room
             // frees the pause through `usageReadingArrived`.
-            _ = refreshAccountUsage(account: account, minimumInterval: 60, now: now)
+            _ = refreshAccountUsage(account: activeAccount(for: pause.harness), minimumInterval: 60, now: now)
         }
     }
 
@@ -10737,25 +10850,28 @@ final class AgentSupervisor {
         usageResumeTask = nil
         let now = usagePauseNow()
         // Everything the tick will resume (a moved helper too), and every
-        // pause still waiting for usage except a lead's helper nobody has
-        // asked for: its reset resumes nothing, so it wakes nothing.
+        // pause still waiting for usage. A helper waiting for its lead on
+        // the same login needs a request before its reset can wake it.
         let live = usagePauses.filter { entry in
             guard records[entry.key] != nil, entry.value.resumesAutomatically else { return false }
             switch usagePauseVerdict(entry.key, entry.value, now: now) {
             case .resumes: return true
             case .waitsForLead: return false
-            case .waitsForUsage: return usageHoldingLead(of: entry.key) == nil || usageResumeAsked(entry.key)
+            case .waitsForUsage:
+                if usageHoldingLead(of: entry.key) == nil || usageResumeAsked(entry.key) { return true }
+                guard let held = entry.value.accountId else { return false }
+                return activeAccount(for: entry.value.harness).id != held
             }
         }
         guard !live.isEmpty else { return }
-        var wake = live.compactMap { entry -> Date? in
-            guard usagePauseFreedNow(entry.key, entry.value) || (entry.value.resetsAt.map { $0 <= now } ?? false) else { return entry.value.resetsAt }
+        let wake = live.map { entry -> Date in
+            guard let readyAt = usageResumeTiming(entry.key, entry.value, now: now)?.readyAt else {
+                return now.addingTimeInterval(usageProbeInterval)
+            }
+            if readyAt > now { return readyAt }
             // Due but out of budget: wait for the next reading, never spin.
             return usageResumeAllowed(entry.key, now: now) ? now : now.addingTimeInterval(usageProbeInterval)
         }.min()
-        if live.values.contains(where: { $0.resetsAt == nil }) {
-            wake = min(wake ?? .distantFuture, now.addingTimeInterval(usageProbeInterval))
-        }
         guard var at = wake else { return }
         if let notBefore = usageResumeNotBefore { at = max(at, notBefore) }
         let delay = max(0.05, at.timeIntervalSince(Date()) + 1)
@@ -15038,19 +15154,17 @@ final class AgentSupervisor {
     /// paused on it.
     private func accountIsLimited(_ accountId: String) -> Bool {
         let now = usagePauseNow()
-        if usagePauses.values.contains(where: { $0.accountId == accountId }) { return true }
-        return accountQuotas[accountId]?.windows.contains {
-            !$0.isExpired(at: now) && ($0.utilization ?? 0) >= AgentUsagePause.exhaustedFraction
-        } ?? false
+        if !accountLimitResets(accountId, now: now).isEmpty { return true }
+        return openAccountWindows(for: accountId, now: now).contains {
+            ($0.utilization ?? 0) >= AgentUsagePause.exhaustedFraction
+        }
     }
 
     private func recipientHasUsage(_ id: AgentID) -> Bool {
         guard let record = records[id], let harness = record.harness else { return false }
         if usagePauses[id] != nil { return false }
-        let now = usagePauseNow()
-        let account = effectiveAccount(for: id, harness: harness)
-        let open = accountQuotas[account.id]?.windows.filter { !$0.isExpired(at: now) } ?? []
-        return !open.contains { ($0.utilization ?? 0) >= AgentUsagePause.exhaustedFraction }
+        guard harness != .pi else { return true }
+        return !accountIsLimited(activeAccount(for: harness).id)
     }
 
     private func relaunchWakeEntitled(_ id: AgentID, items: [AgentComposerQueuedWorkItem]) -> Bool {

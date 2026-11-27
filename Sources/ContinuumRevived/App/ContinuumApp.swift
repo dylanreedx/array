@@ -4625,6 +4625,20 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--delegation-account-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runDelegationAccountChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         // Every usage-pause path agrees: failover, "usage back" note, a lead's message.
         if CommandLine.arguments.contains("--usage-hold-truth-check") {
             _ = NSApplication.shared
@@ -26687,6 +26701,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             WorkspaceToolsConfig.permission(defaults: self?.settingsDefaults ?? .standard)
         }
         agentSupervisor.accountFallbackDefaults = settingsDefaults
+        agentSupervisor.onAccountFallbackNotice = { [weak self] message in
+            self?.setWorkspaceManagementMessage(message, kind: .success)
+        }
         agentSupervisor.configureManagedMode(defaults: settingsDefaults)
         // Performance at scale, item 4: on unless `agents.recordArchive.enabled` is false.
         agentSupervisor.recordArchiveDefaults = settingsDefaults

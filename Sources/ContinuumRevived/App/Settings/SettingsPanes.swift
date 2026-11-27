@@ -736,7 +736,7 @@ private struct SettingsAccountRows: View {
                             Toggle(isOn: Binding(get: { isOn() }, set: { set($0) })) {
                                 SettingsRowLabel(
                                     title: "Move to another account when one runs out",
-                                    help: "A tile moves to the account with the most room and continues its session there. All \(harness == .claudeCode ? "Claude" : "Codex") accounts spent: it waits for the reset.")
+                                    help: "If the selected account reaches its limit, Array picks the signed-in account with the most room for every \(harness == .claudeCode ? "Claude" : "Codex") agent. Running turns finish on their original account.")
                             }
                             .toggleStyle(.switch)
                             .settingsRenderedText("account.fallback.\(harness.rawValue)", isOn() ? "fallback on" : "fallback off", model: model)
