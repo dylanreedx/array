@@ -12,8 +12,9 @@ import Foundation
 /// account folder) and resume clock with two real accounts:
 /// 1. a pause on Work ends when the account in use becomes Personal: the SAME
 ///    session resumes, signed in as Personal, with a continuation turn;
-/// 2. the leg that must NOT resume: a pause on the account still in use waits
-///    for its reset, so a spent account is never looped on.
+/// 2. a pause on the account still in use waits for its reset;
+/// 3. after switching to another spent account, its latest reported reset
+///    controls resume even if an earlier stop gave a later deadline.
 @MainActor
 func runUsagePauseAccountSwitchChecks() async throws {
     struct Failure: Error, CustomStringConvertible { let description: String }
@@ -80,8 +81,14 @@ func runUsagePauseAccountSwitchChecks() async throws {
     func exhaust(_ folders: [String]) throws {
         try folders.map { $0 + "\n" }.joined().write(to: claudeBin.appendingPathComponent("exhausted.txt"), atomically: true, encoding: .utf8)
     }
-    try "You've hit your 5-hour limit · resets 1:40am (America/Toronto)"
+    try "You've hit your 5-hour limit"
         .write(to: claudeBin.appendingPathComponent("limit-line.txt"), atomically: true, encoding: .utf8)
+    func setLimitReset(_ reset: Date) throws {
+        try String(Int(reset.timeIntervalSince1970)).write(
+            to: claudeBin.appendingPathComponent("limit-reset.txt"), atomically: true, encoding: .utf8)
+    }
+    let olderPersonalReset = Date(timeIntervalSince1970: now.timeIntervalSince1970.rounded(.down) + 3600)
+    try setLimitReset(olderPersonalReset)
 
     let model = "anthropic/claude-haiku-4-5-20251001"
     let helper = supervisor.spawn(role: nil, prompt: nil, cwd: cwd, harness: .claudeCode, model: model, thinking: "low",
@@ -117,12 +124,72 @@ func runUsagePauseAccountSwitchChecks() async throws {
     try exhaust([personalFolder, workFolder])
     try require(supervisor.send("PLAIN on personal", to: helper), "second send refused")
     try await waitFor("the helper pauses on Personal") { !supervisor.isRunning(helper) && supervisor.usagePause(for: helper) != nil }
+    try require(supervisor.usagePause(for: helper)?.resetsAt == olderPersonalReset,
+                "Personal's stop must record the original reset")
     let atSecond = supervisor.usageResumeLogForQA.count
     now.addTimeInterval(60)
     supervisor.runUsageResumeTick()
     try await Task.sleep(for: .milliseconds(300))
     try require(supervisor.usageResumeLogForQA.count == atSecond && supervisor.usagePause(for: helper) != nil,
                 "a pause on the account in use waits for its reset, never loops")
+
+    // 3. Work's reset leaves the chosen Personal account exhausted.
+    supervisor.stop(helper)
+    try require(supervisor.switchAccount(to: work.id) == .switched(finishingTurns: 0), "switch to Work for the reset test")
+    let workResetEpoch = Int(now.timeIntervalSince1970) + 300
+    let workReset = Date(timeIntervalSince1970: Double(workResetEpoch))
+    let personalReset = workReset.addingTimeInterval(600)
+    try require(personalReset < olderPersonalReset, "the newer Personal reading must have an earlier reset")
+    try setLimitReset(workReset)
+    try require(supervisor.send("PLAIN wait for the chosen account reset", to: helper), "Work send refused")
+    try await waitFor("the helper pauses on Work again") {
+        !supervisor.isRunning(helper) && supervisor.usagePause(for: helper)?.accountId == work.id
+    }
+    try require(supervisor.usagePause(for: helper)?.resetsAt == workReset, "Work pause must record the fixture reset")
+    guard let personalIdentity = supervisor.accountIdentity(accountId: personal.id) else {
+        throw Failure(description: "Personal's signed-in fixture identity disappeared")
+    }
+    func readPersonalLimit(_ window: AgentQuotaWindowKind, reset: Date) {
+        supervisor.applyAccountUsageReading(.init(
+            identity: personalIdentity,
+            quota: .init(harness: .claudeCode,
+                         windows: [.init(kind: window, utilization: 1, resetsAt: reset)],
+                         observedAt: now, source: .claudeUsageRequest, accountId: personal.id)),
+            accountId: personal.id)
+    }
+    let personalWeeklyReset = workReset.addingTimeInterval(120)
+    readPersonalLimit(.sevenDay, reset: personalWeeklyReset)
+    let beforeWorkReset = supervisor.usageResumeLogForQA.count
+    let launchesBeforeWorkReset = AgentSteeringQAFakes.argvLog(in: claudeBin).filter { $0.argv.contains(session) }.count
+    try require(supervisor.switchAccount(to: personal.id) == .switched(finishingTurns: 0), "switch to the spent Personal account")
+    now = workReset.addingTimeInterval(1)
+    supervisor.runUsageResumeTick()
+    try await Task.sleep(for: .milliseconds(300))
+    try require(supervisor.usageResumeLogForQA.count == beforeWorkReset
+                    && supervisor.usagePause(for: helper)?.accountId == work.id
+                    && AgentSteeringQAFakes.argvLog(in: claudeBin).filter { $0.argv.contains(session) }.count == launchesBeforeWorkReset,
+                "Work's reset must leave the helper paused while its next launch account, Personal, is exhausted")
+
+    now = personalWeeklyReset.addingTimeInterval(1)
+    supervisor.runUsageResumeTick()
+    try await Task.sleep(for: .milliseconds(300))
+    try require(supervisor.usageResumeLogForQA.count == beforeWorkReset && supervisor.usagePause(for: helper) != nil,
+                "Personal's weekly reset must leave its earlier five-hour stop in force")
+
+    readPersonalLimit(.fiveHour, reset: personalReset)
+    try exhaust([workFolder])
+    now = personalReset.addingTimeInterval(1)
+    supervisor.runUsageResumeTick()
+    try await waitFor("Personal's reset must resume the helper once") {
+        supervisor.usageResumeLogForQA.count == beforeWorkReset + 1 && !supervisor.isRunning(helper)
+    }
+    let resetLaunches = AgentSteeringQAFakes.argvLog(in: claudeBin)
+        .filter { $0.argv.contains(session) }.dropFirst(launchesBeforeWorkReset)
+    try require(supervisor.usagePause(for: helper) == nil
+                    && supervisor.records[helper]?.latestTerminalEvent?.outcome == .succeeded
+                    && resetLaunches.count == 1 && resetLaunches.first?.configDir == personalFolder
+                    && resetLaunches.first?.argv.contains("--resume") == true,
+                "the chosen account's reset must resume the same session exactly once on Personal")
     print("usage-pause-account-switch-check: PASS")
 }
 
@@ -133,14 +200,15 @@ func runUsagePauseAccountSwitchChecks() async throws {
 /// Production supervisor, runner (fake `claude`, exhausted per account folder),
 /// helper-completion courier and resume clock, with four QA accounts and fake
 /// usage readings (Personal 50%, Spare 20%, Alt 96%, Work the spent one):
-/// 1. a stop on Work moves EVERY agent paused on Work (also the ones that
-///    stopped while the setting was off) to the account with the most headroom,
-///    skipping any at 95%, and resumes each on the same session signed in as
-///    it, staggered; one quiet notice line per tile;
-/// 2. the lead is told whose limit it was and that Array moved the helper;
-/// 3. all accounts spent: nothing moves, the pause waits for its reset and
-///    the lead hears no other account has room;
-/// 4. setting off: nothing moves; the lead is told another account has room.
+/// 1. a stop on Work switches the saved Settings pick to the account with the
+///    most headroom. Each pause on Work can resume on its own session using
+///    that pick, including pauses that opened while the setting was off.
+/// 2. the lead hears whose limit it was and which account the helper will use.
+///    Work's reset leaves the Settings pick on Spare.
+/// 3. When all accounts are spent, the pick and pause stay in place. The lead
+///    hears that every account is out of room.
+/// 4. With fallback off, the pick stays in place, and the lead hears which
+///    other account has room.
 @MainActor
 func runUsageAccountFallbackChecks() async throws {
     struct Failure: Error, CustomStringConvertible { let description: String }
@@ -190,8 +258,12 @@ func runUsageAccountFallbackChecks() async throws {
     func exhaust(_ folders: [String]) throws {
         try folders.map { $0 + "\n" }.joined().write(to: claudeBin.appendingPathComponent("exhausted.txt"), atomically: true, encoding: .utf8)
     }
-    try "You've hit your 5-hour limit · resets 1:40am (America/Toronto)"
+    try "You've hit your 5-hour limit"
         .write(to: claudeBin.appendingPathComponent("limit-line.txt"), atomically: true, encoding: .utf8)
+    func setLimitReset(_ reset: Date) throws {
+        try String(Int(reset.timeIntervalSince1970)).write(
+            to: claudeBin.appendingPathComponent("limit-reset.txt"), atomically: true, encoding: .utf8)
+    }
     func reading(_ account: AgentAccount, _ used: Double) {
         supervisor.applyAccountUsageReading(
             .init(identity: AgentAccountIdentity(harness: .claudeCode, email: "\(account.id)@example.com", organizationName: account.label,
@@ -201,7 +273,12 @@ func runUsageAccountFallbackChecks() async throws {
                       observedAt: now, source: .claudeUsageRequest, accountId: account.id)),
             accountId: account.id)
     }
-    reading(personal, 0.50); reading(spare, 0.20); reading(alt, 0.96)
+    reading(personal, 0.50)
+    reading(work, 0.80)
+    reading(spare, 0.20)
+    reading(alt, 0.96)
+    let workReset = Date(timeIntervalSince1970: Double(Int(now.timeIntervalSince1970) + 600))
+    try setLimitReset(workReset)
 
     func received(_ needle: String) -> Bool {
         AgentSteeringQAFakes.receivedFrames(in: claudeBin).contains { frame in
@@ -218,10 +295,8 @@ func runUsageAccountFallbackChecks() async throws {
         supervisor.spawn(role: nil, prompt: nil, cwd: cwd, harness: .claudeCode, model: model, thinking: "low",
                          parentAgentID: lead, displayName: "Helper \(i)")
     }
-    var notices: [AgentID: [String]] = [:]
-    for helper in helpers {
-        _ = supervisor.addLocalNoticeObserver(for: helper) { notices[helper, default: []].append("\($0.title) | \($0.body)") }
-    }
+    var switchNotices: [String] = []
+    supervisor.onAccountFallbackNotice = { switchNotices.append($0) }
     try require(supervisor.switchAccount(to: work.id) == .switched(finishingTurns: 0), "Work is the account in use")
     try exhaust([folder(work)])
 
@@ -232,22 +307,26 @@ func runUsageAccountFallbackChecks() async throws {
         try await waitFor("helper pauses on Work") { !supervisor.isRunning(helper) && supervisor.usagePause(for: helper) != nil }
         now.addTimeInterval(1)
     }
-    try require(supervisor.accountOverrides.isEmpty, "with the setting off nothing moves, got \(supervisor.accountOverrides)")
+    try require(supervisor.activeAccount(for: .claudeCode).id == work.id,
+                "with the setting off, the Settings pick stays on Work")
+    try require(switchNotices.isEmpty, "with the setting off, there is no automatic switch notice")
     now.addTimeInterval(30)
     await supervisor.flushHelperCompletions()
     try await waitFor("the lead must hear it was Work's limit and that Spare has room") {
         leadHeard(lead, "That is account Work's limit only: Spare has room")
     }
 
-    // 1. A later stop with the setting on moves EVERY agent paused on Work, to Spare.
+    // 1. A later stop switches the Settings pick and releases the pauses on Work.
     supervisor.accountFallbackPreference = nil
     let before = supervisor.usageResumeLogForQA.count
     try require(supervisor.send("PLAIN on", to: helpers[2]), "send refused")
-    try await waitFor("the third helper pauses on Work") { supervisor.accountOverrides[helpers[2]] != nil }
-    for helper in helpers {
-        try require(supervisor.accountOverrides[helper] == spare.id,
-                    "\(helper.rawValue.uuidString.prefix(4)) must move to Spare (most headroom; Alt at 96% skipped), got \(String(describing: supervisor.accountOverrides[helper]))")
+    try await waitFor("the third helper's stop selects Spare, the account with the most headroom") {
+        supervisor.activeAccount(for: .claudeCode).id == spare.id
     }
+    try require(supervisor.accountStore.load().active[AgentHarness.claudeCode.rawValue] == spare.id,
+                "automatic fallback must persist the Settings pick")
+    let expectedNotice = "Switched Claude to Spare: Work is at its limit until \(AgentUsagePause.clock(workReset, now: now))"
+    try require(switchNotices == [expectedNotice], "one app-wide notice names both accounts and Work's reset, got \(switchNotices)")
     try await waitFor("the first move resumes") { supervisor.usageResumeLogForQA.count > before }
     // The lead's own turn on Work moves and resumes too, taking a slot: tick
     // until every helper has had its resume, never more rounds than agents.
@@ -270,21 +349,29 @@ func runUsageAccountFallbackChecks() async throws {
         let mine = AgentSteeringQAFakes.argvLog(in: claudeBin).filter { $0.argv.contains(session) }
         try require(mine.last?.configDir == folder(spare) && mine.last?.argv.contains("--resume") == true,
                     "the move resumes the same session signed in as Spare, got \(String(describing: mine.last))")
-        try require(notices[helper]?.contains { $0.hasPrefix("Moved to Spare | Work is at its limit") } == true,
-                    "one quiet line in the tile, got \(notices[helper] ?? [])")
-        try require(notices[helper]?.count == 1, "exactly one line, got \(notices[helper] ?? [])")
     }
 
-    // 2. A helper that stops after the move is told, as the lead reads it.
+    // 2. The helper's completion tells the lead about the shared switch.
     now.addTimeInterval(30)
     await supervisor.flushHelperCompletions()
-    try require(leadHeard(lead, "then Array moved it to Spare") && leadHeard(lead, "one account's limit, not all of Claude"),
-                "the lead must hear Work's limit and that Array moved the helper")
+    try require(leadHeard(lead, "account Work")
+                    && leadHeard(lead, "Array switched Claude to Spare and is resuming it there on the same session"),
+                "the lead must hear Work's limit and that the helper resumes its session on Spare")
+    now = workReset.addingTimeInterval(1)
+    reading(work, 0.1)
+    supervisor.runUsageResumeTick()
+    try require(supervisor.activeAccount(for: .claudeCode).id == spare.id
+                    && supervisor.accountStore.load().active[AgentHarness.claudeCode.rawValue] == spare.id,
+                "Work's reset leaves the persisted pick on Spare")
 
-    // 3. Every account spent: nothing moves, the pause waits for the reset.
-    reading(personal, 0.97); reading(spare, 0.99); reading(work, 1.0)
-    try require(supervisor.switchAccount(to: personal.id) == .switched(finishingTurns: 0), "switch to Personal clears every move")
-    try require(supervisor.accountOverrides.isEmpty, "a person's switch clears automatic moves")
+    // 3. Every account spent: the pick stays in place and the pause waits.
+    reading(personal, 1.0)
+    reading(spare, 1.0)
+    reading(work, 1.0)
+    reading(alt, 1.0)
+    try await waitFor("the lead settles before the person switches") { !supervisor.isRunning(lead) }
+    try require(supervisor.switchAccount(to: personal.id) == .switched(finishingTurns: 0), "the person selects Personal")
+    try setLimitReset(now.addingTimeInterval(600))
     try exhaust([folder(work), folder(personal), folder(spare), folder(alt)])
     let helper = helpers[0]
     let atAll = supervisor.usageResumeLogForQA.count
@@ -293,8 +380,10 @@ func runUsageAccountFallbackChecks() async throws {
     now.addTimeInterval(60)
     supervisor.runUsageResumeTick()
     try await Task.sleep(for: .milliseconds(300))
-    try require(supervisor.accountOverrides[helper] == nil && supervisor.usageResumeLogForQA.count == atAll && supervisor.usagePause(for: helper) != nil,
-                "with every account spent the pause stays until its reset; override \(String(describing: supervisor.accountOverrides[helper])), resumed \(supervisor.usageResumeLogForQA.count - atAll), pause \(String(describing: supervisor.usagePause(for: helper)))")
+    try require(supervisor.activeAccount(for: .claudeCode).id == personal.id
+                    && supervisor.usageResumeLogForQA.count == atAll && supervisor.usagePause(for: helper)?.accountId == personal.id,
+                "with every account spent, the pick stays on Personal and its pause stays until the reset")
+    try require(switchNotices == [expectedNotice], "a refused fallback and a person's switch post no automatic switch notice")
     await supervisor.flushHelperCompletions()
     now.addTimeInterval(30)
     await supervisor.flushHelperCompletions()

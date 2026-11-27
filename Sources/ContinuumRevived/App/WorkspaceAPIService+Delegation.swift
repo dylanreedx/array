@@ -232,7 +232,9 @@ extension WorkspaceAPIService {
         if let reason = AgentSupervisor.readinessRefusal(for: childHarness, retry: "delegate again") {
             return completion(fail(.unsupported, reason))
         }
-        if let reason = supervisor.delegationQuotaRefusal(for: childHarness) { return completion(fail(.unsupported, reason)) }
+        if let reason = supervisor.delegationQuotaRefusal(for: childHarness) {
+            return completion(fail(.unsupported, reason))
+        }
         guard AgentModelCatalog.shared.models(for: childHarness).contains(childModel) else {
             return completion(fail(.unsupported, "The selected child model is no longer offered by \(childHarness.rawValue). Delegate again with an exact catalogue id."))
         }
@@ -476,6 +478,9 @@ extension WorkspaceAPIService {
             case .gateClosed("retryIneligible"):
                 _ = self.supervisor.chooserDelegated(agentId, source: requestId, pending: chooserPending, child: nil)
                 completion(fail(.invalidRequest, "retryOf must name your failed, stopped or errored child, with no active turn."))
+            case .accountUnavailable(let reason):
+                _ = self.supervisor.chooserDelegated(agentId, source: requestId, pending: chooserPending, child: nil)
+                completion(fail(.unsupported, reason, approvalRequestId: approvalRequestId))
             case .gateClosed:
                 _ = self.supervisor.chooserDelegated(agentId, source: requestId, pending: chooserPending, child: nil)
                 completion(fail(.permissionDenied, "Access was revoked before the child was created.", approvalRequestId: approvalRequestId))

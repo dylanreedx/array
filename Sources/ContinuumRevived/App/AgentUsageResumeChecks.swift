@@ -141,6 +141,9 @@ func runAgentUsageResumeChecks() async throws {
     try exhaust(false)
     let before = supervisor.usageResumeLogForQA.count
     try require(supervisor.send("PLAIN unrelated", to: other), "the unrelated agent refused")
+    try await waitFor("the unrelated turn succeeds") {
+        !supervisor.isRunning(other) && supervisor.records[other]?.latestTerminalEvent?.outcome == .succeeded
+    }
     try await waitFor("one success on the account must resume the oldest pause") {
         supervisor.usageResumeLogForQA.count == before + 1
     }
@@ -169,6 +172,10 @@ func runAgentUsageResumeChecks() async throws {
     }
     try await waitFor("the lead settles") { !supervisor.isRunning(lead) }
     supervisor.helperCompletionEnabled = { _ in false }
+    // The reset and probe cases must only receive the helpers' own turns.
+    // Retire both setup agents so a late success cannot release a new pause.
+    try require(supervisor.archive(lead).recordDeleted, "retire the lead after checking its notice")
+    try require(supervisor.archive(other).recordDeleted, "retire the unrelated agent after checking its success")
 
     // 4. Same session, same harness, same account folder; never a fresh one.
     let log = AgentSteeringQAFakes.argvLog(in: claudeBin)
