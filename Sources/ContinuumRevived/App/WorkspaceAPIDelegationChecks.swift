@@ -232,7 +232,9 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
             fixtureRunners[launch.record.id] = runner
             fixtureRunnerHistory[launch.record.id, default: []].append(runner)
             return runner
-        }, submissionRecoveryStore: AgentComposerDraftStore(applicationSupportDirectory: URL(fileURLWithPath: appSupportPath)),
+        }, nameTitlerCommand: { _ in nil },
+        claudeSessionTitle: { _, _ in nil },
+        submissionRecoveryStore: AgentComposerDraftStore(applicationSupportDirectory: URL(fileURLWithPath: appSupportPath)),
         transcriptStore: AgentTranscriptStore(root: appSupport.appendingPathComponent("transcripts")))
     delegate.agentSupervisor = supervisor
     // Agent permissions Off: new agents start without workspace tools and every
@@ -1594,11 +1596,11 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
                "the chip for a codex MCP delegation must name its callId, got \(String(describing: codexChipSource))")
     client.close()
 
-    // MARK: C2 — a helper's name: the lead's title, else a short fallback, never the brief's first line
+    // MARK: C2 — a helper's name: a valid delegate title or a title from the task
 
     let boilerplateBrief = "Array repo (Swift/AppKit, SwiftPM). Read CLAUDE.md first. Never call mcp__plan__* tools.\n\nTask: tidy the sidebar."
     let titledReply = try result(
-        dispatch("agent.delegate", ["task": boilerplateBrief, "title": "Settings: Sidebar & personalization pane",
+        dispatch("agent.delegate", ["task": boilerplateBrief, "title": "Tidy sidebar settings",
                                     "idempotencyKey": "name-titled", "presentation": ["camera": "preserve"]],
                  requestId: "op-name-titled"),
         "delegation with a title")
@@ -1606,8 +1608,8 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
           let titled = supervisor.records[AgentID(rawValue: titledUUID)] else {
         throw Failure(message: "titled delegation has no child record: \(titledReply)")
     }
-    try expect(titled.humanDisplayName == "Settings: Sidebar & personalization pane",
-               "an explicit delegate title is the helper's name straight away, got '\(titled.humanDisplayName)'")
+    try expect(titled.humanDisplayName == "Tidy sidebar settings",
+               "a valid delegate title is the helper's name straight away, got '\(titled.humanDisplayName)'")
     let untitledReply = try result(
         dispatch("agent.delegate", ["task": boilerplateBrief, "idempotencyKey": "name-untitled",
                                     "presentation": ["camera": "preserve"]], requestId: "op-name-untitled"),
@@ -1616,10 +1618,8 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
           let untitled = supervisor.records[AgentID(rawValue: untitledUUID)] else {
         throw Failure(message: "untitled delegation has no child record: \(untitledReply)")
     }
-    try expect(!untitled.humanDisplayName.contains("Array repo") && !untitled.humanDisplayName.contains("CLAUDE.md"),
-               "with no title and no titler the name must not be the brief's first line, got '\(untitled.humanDisplayName)'")
-    try expect(untitled.humanDisplayName.count <= 40 && !untitled.humanDisplayName.isEmpty,
-               "the fallback name is short and readable, got '\(untitled.humanDisplayName)'")
+    try expect(untitled.humanDisplayName == "Tidy sidebar",
+               "with no title and no titler the name comes from the task, got '\(untitled.humanDisplayName)'")
 
     // MARK: Scale — one delegation with 2,000 agents on record (2026-11-12)
     //

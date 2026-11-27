@@ -32,7 +32,7 @@
       "<tmp>/array-workspace-mcp-<uuid>.json"
     ],
     "delegationContext" : "{\"brief\":\"part O\",\"createdWorktree\":false}",
-    "displayName" : "part O",
+    "displayName" : "Review part O",
     "prompt" : "<array-agent-message from=\"<uuid>\" name=\"Lead\">\npart O\n</array-agent-message>\nuser\nuser",
     "recordKeys" : [
       "checkoutRoot",
@@ -42,6 +42,7 @@
       "displayName",
       "displayNameSource",
       "harness",
+      "helperNaming",
       "id",
       "lastActivityAtReferenceInterval",
       "lastObservedWhere",
@@ -115,7 +116,7 @@
       "app-server"
     ],
     "delegationContext" : "{\"brief\":\"part O\",\"createdWorktree\":false}",
-    "displayName" : "part O",
+    "displayName" : "Review part O 2",
     "prompt" : "<array-agent-message from=\"<uuid>\" name=\"Lead\">\npart O\n</array-agent-message>\ntext",
     "recordKeys" : [
       "checkoutRoot",
@@ -126,6 +127,7 @@
       "displayName",
       "displayNameSource",
       "harness",
+      "helperNaming",
       "id",
       "lastActivityAtReferenceInterval",
       "lastObservedWhere",

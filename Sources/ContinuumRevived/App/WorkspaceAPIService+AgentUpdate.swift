@@ -85,6 +85,10 @@ extension WorkspaceAPIService {
                 let who = target.displayNameSource == .manual ? "the user typed" : "was set on request"
                 return .error(WorkspaceAPIError(code: .targetConflict, message: "This name \(who), so a proactive rename may not replace it. Rename only when the user (or the agent that asked) explicitly requests it, with nameIntent requested. Nothing was changed."))
             }
+            if request.nameIntent == .proactive, let candidate = request.displayName,
+               !supervisor.acceptsProactiveHelperTitle(candidate, for: target) {
+                return .error(WorkspaceAPIError(code: .invalidRequest, message: "A helper title needs a brief-specific action and subject in two to five words."))
+            }
             return nil
         }
         if let refusal = nameRefusal(scopedTarget) { return refusal }

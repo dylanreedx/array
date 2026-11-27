@@ -5265,6 +5265,21 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--helper-names-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runHelperNamesChecks()
+                    print("ContinuumRevivedHelperNamesChecks passed")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL --helper-names-check: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--agent-display-name-check") {
             _ = NSApplication.shared
             Task { @MainActor in

@@ -36,6 +36,7 @@ public enum WorkspaceAPIExposure {
         "agent.displayName": .exposed(.agentUpdate),
         "agent.displayNameSource": .internal,
         "agent.namingRequest": .internal,
+        "agent.helperNaming": .internal, // Local task evidence and provider hints, owned by the host.
         "agent.role": .notExposed("Changing an existing agent's role is not an API update."),
         "agent.harness": .notExposed("Changing an existing harness requires the native settings flow."),
         "agent.mode": .notExposed("App-wide Settings policy owns the next-turn target; helpers and Pi remain free."),
