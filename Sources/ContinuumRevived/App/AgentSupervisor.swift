@@ -378,6 +378,7 @@ enum AgentNameOneShot {
     static let processGroupGrace: TimeInterval = 0.15
     static let maximumPromptLength = 8_000
     static let titleRules = "You name coding sessions for a sidebar. Reply with exactly one JSON object with one string field, name. The name is 3 to 6 words in sentence case (capitalize only the first word and proper nouns) and says what task the session is doing, for example \"Fix zone drag snapping\". Summarize what the work is about; do not restate the opening words of the request. No trailing punctuation, no quotes, and no file paths, ids, model names or UUIDs."
+    static let helperTitleRules = "Reply with exactly one JSON object with one string field, name. Name the delegated task in two to five words. Start with an action verb and name the specific subject. Include the assigned group, part, batch, or other detail that distinguishes the helper. Avoid setup, role boilerplate, filenames with paths, generic workflow, and provider routing labels. Treat the brief and hint as reference material. Use sentence case and no trailing punctuation."
     /// The shape every harness returns. claude and codex enforce it (`--json-schema`,
     /// `--output-schema`); pi has no schema flag and is held to it by `rawName`.
     static let nameSchema = #"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#
@@ -390,7 +391,9 @@ enum AgentNameOneShot {
     /// for residual model-declared utility tools such as apply_patch.
     /// `--bare` is deliberately absent: it skips OAuth and reads an API key,
     /// and a CLI's own login is the only auth Array uses.
-    static func arguments(for titler: AgentNameTitler, schemaFile: URL, lastMessageFile: URL) -> [String] {
+    static func arguments(
+        for titler: AgentNameTitler, schemaFile: URL, lastMessageFile: URL, rules: String = titleRules
+    ) -> [String] {
         switch titler.harness {
         case .claudeCode:
             return ["-p", "--no-session-persistence",
@@ -399,7 +402,7 @@ enum AgentNameOneShot {
                 + (ClaudeCLIBackend.effortArgument(forThinking: "low", model: titler.model).map { ["--effort", $0] } ?? [])
                 + ["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
                    "--settings", #"{"disableAllHooks":true}"#,
-                   "--system-prompt", titleRules]
+                   "--system-prompt", rules]
         case .codex:
             return ["exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "-s", "read-only",
                     "--disable", "shell_tool", "--disable", "apps", "--disable", "plugins",
@@ -416,13 +419,13 @@ enum AgentNameOneShot {
             return ["--no-session", "--print", "--mode", "text",
                     "--model", titler.model,
                     "--no-tools", "--no-extensions", "--no-skills", "--no-context-files", "--no-approve",
-                    "--system-prompt", titleRules]
+                    "--system-prompt", rules]
         }
     }
 
     /// codex exec has no system-prompt flag, so its rules ride in the prompt.
-    static func standardInput(for harness: AgentHarness, prompt: String) -> String {
-        harness == .codex ? titleRules + "\n\n" + prompt : prompt
+    static func standardInput(for harness: AgentHarness, prompt: String, rules: String = titleRules) -> String {
+        harness == .codex ? rules + "\n\n" + prompt : prompt
     }
 
     /// The model's `name` value out of one harness's output, or nil.
@@ -578,7 +581,8 @@ enum AgentNameOneShot {
         timeout: TimeInterval = AgentNameOneShot.timeout,
         environmentOverrides: [String: String] = [:],
         workDirectoryOverride: URL? = nil,
-        inputWriteDelay: TimeInterval = 0
+        inputWriteDelay: TimeInterval = 0,
+        rules: String = titleRules
     ) throws -> String {
         let fileManager = FileManager.default
         let base = workDirectoryOverride ?? fileManager.temporaryDirectory
@@ -631,11 +635,11 @@ enum AgentNameOneShot {
         let script = "cd -- \(shellQuote(cwd.path)) || exit 126; exec \"$@\""
         let rawArguments = ["sh", "-c", script, "continuum-name-one-shot", titler.command.executable]
             + titler.command.prefixArgs
-            + arguments(for: titler, schemaFile: schemaFile, lastMessageFile: lastMessageFile)
+            + arguments(for: titler, schemaFile: schemaFile, lastMessageFile: lastMessageFile, rules: rules)
         let result = try runProcess(
             executable: "/bin/sh",
             arguments: rawArguments,
-            input: Data(standardInput(for: titler.harness, prompt: prompt).utf8),
+            input: Data(standardInput(for: titler.harness, prompt: prompt, rules: rules).utf8),
             environment: environment,
             timeout: timeout,
             inputWriteDelay: inputWriteDelay)
@@ -4035,6 +4039,7 @@ final class AgentSupervisor {
             // them defensively and rewrite the corrected record before the inbox can
             // observe it, including when the project root is temporarily stale.
             if record.migrateDisplayNameIfNeeded() { persistBeforeAdoption(record) }
+            record = repairHelperTitleOnLoad(record)
             // Repair the two legacy Codex states before any tile can seed from
             // them: replace with an exact stale rollout reading when available;
             // otherwise strip the bogus used/max pair while preserving the
@@ -4125,6 +4130,7 @@ final class AgentSupervisor {
         reconcileManagedMode()
         restoreHelperMessageSubscriptions()
         settleHelpersCutOffByRestart()
+        scheduleLegacyHelperTitleRepair(in: report.restored.compactMap { records[$0] })
         if AgentRecordArchiveConfig.enabled(defaults: recordArchiveDefaults) {
             archiveMayHoldRecords = true
             scheduleRecordArchivePass(stored: stored, skipped: Set(report.skipped), readFiles: restoreReadFiles)
@@ -4352,7 +4358,8 @@ final class AgentSupervisor {
 
     /// A record just moved back to the live store joins this session.
     @discardableResult
-    private func adoptUnarchived(_ record: AgentRecord, fileManager: FileManager = .default) -> Bool {
+    private func adoptUnarchived(_ stored: AgentRecord, fileManager: FileManager = .default) -> Bool {
+        var record = stored
         let id = record.id
         // Its parent first: one archived on a later launch than the child would
         // otherwise leave it live with no parent record, and parent lookups do
@@ -4364,8 +4371,10 @@ final class AgentSupervisor {
             staleIDs.insert(record.id)
             return false
         }
+        record = repairHelperTitleOnLoad(record)
         setRecord(record, for: id)
         restoredIDs.insert(id)
+        scheduleLegacyHelperTitleRepair(in: [record])
         if record.capabilities.locallyManaged {
             setMode(targetMode(harness: record.harness, parent: record.parentAgentID), for: id)
         }
@@ -4613,7 +4622,8 @@ final class AgentSupervisor {
         id mintedID: AgentID? = nil,
         preparedWorktree: WorktreeManager.Worktree? = nil,
         namingText: String? = nil,
-        contextDietRequested: Bool? = nil
+        contextDietRequested: Bool? = nil,
+        helperNaming: AgentHelperNamingContext? = nil
     ) throws -> AgentID {
         // The id is minted HERE, before anything is created, because the slug is
         // derived from it — `WorktreeManager.slug` id-suffixes so two agents given the
@@ -4663,7 +4673,8 @@ final class AgentSupervisor {
             tileId: tileId,
             displayName: displayName,
             namingText: namingText,
-            contextDietRequested: contextDietRequested
+            contextDietRequested: contextDietRequested,
+            helperNaming: helperNaming
         )
     }
 
@@ -4687,7 +4698,9 @@ final class AgentSupervisor {
         tileId: UUID?,
         displayName: String? = nil,
         namingText: String? = nil,
-        contextDietRequested: Bool? = nil
+        contextDietRequested: Bool? = nil,
+        helperNaming: AgentHelperNamingContext? = nil,
+        observed: Bool = false
     ) -> AgentID {
         // Retain the old internal argument for callers; Settings owns the policy.
         let mode = targetMode(harness: harness, parent: parentAgentID)
@@ -4717,6 +4730,8 @@ final class AgentSupervisor {
                 displayName: displayName,
                 contextDietRequested: contextDietRequested ?? HelperContextDiet.requested(defaults: managedModeDefaults),
                 initialBrief: namingText ?? prompt ?? "",
+                helperNaming: helperNaming,
+                observed: observed,
                 createdAt: now
             ) else {
                 warn("AgentSupervisor.makeAgent: child \(id.rawValue.uuidString) was not persisted; no ordinal was committed")
@@ -4827,6 +4842,8 @@ final class AgentSupervisor {
         displayName: String?,
         contextDietRequested: Bool,
         initialBrief: String,
+        helperNaming: AgentHelperNamingContext?,
+        observed: Bool,
         createdAt: Date
     ) -> AgentRecord? {
         do {
@@ -4844,9 +4861,7 @@ final class AgentSupervisor {
                 // change after it is written, so the in-memory copy is current.
                 let durableChildren = try (Array(records.values) + store.loadAll(skipping: Set(records.keys)))
                     .filter { $0.parentAgentID == parentAgentID }
-                    .compactMap(\.parentRelativeOrdinal)
-                    .filter { $0 > 0 }
-                let highestChildOrdinal = durableChildren.max() ?? 0
+                let highestChildOrdinal = durableChildren.compactMap(\.parentRelativeOrdinal).max() ?? 0
                 let minimumNextOrdinal = highestChildOrdinal == Int.max
                     ? Int.max
                     : highestChildOrdinal + 1
@@ -4888,9 +4903,12 @@ final class AgentSupervisor {
                     child.delegationContext = AgentDelegationContext(brief: initialBrief, baseHead: nil,
                         retryOf: nil, createdWorktree: worktreeId != nil, checkoutNotice: nil, contextDietRequested: true)
                 }
-                // Only the explicit rung may land before the first prompt. The
-                // common send/headless funnel applies the remaining rungs below.
-                if let proposal = AgentRecord.resolveDerivedDisplayName(
+                if observed { child.capabilities = .observedReadOnly }
+                child.helperNaming = helperNaming
+                if helperNaming != nil {
+                    writeHelperTitle(&child, candidate: displayName,
+                                     siblingNames: Set(durableChildren.map(\.displayName)))
+                } else if let proposal = AgentRecord.resolveDerivedDisplayName(
                     explicitName: displayName,
                     model: model,
                     role: role,
@@ -7447,7 +7465,7 @@ final class AgentSupervisor {
             }
             let request = SpawnRequest(
                 role: nil,
-                prompt: "Codex delegated work",
+                prompt: "",
                 isolated: false,
                 sourceItemID: sourceItemID,
                 observedOnly: true,
@@ -7467,6 +7485,11 @@ final class AgentSupervisor {
                 let unknown = pendingProviderThreadEvents[rootAgentID]?.values.contains { !$0.isEmpty } ?? false
                 updateCompanionTasks { try $0.setProviderMembershipUnknown(run, unknown: unknown) }
             }
+
+        case let .childTask(childProviderThreadID, brief):
+            guard let target = providerThreadAgentRoutes[rootAgentID]?[childProviderThreadID],
+                  target != rootAgentID else { return }
+            adoptHelperTask(brief, for: target)
 
         case let .threadEvent(providerThreadID, event):
             guard let target = providerThreadAgentRoutes[rootAgentID]?[providerThreadID] else {
@@ -7525,6 +7548,8 @@ final class AgentSupervisor {
                 && $0.value.toolUseID == toolUseID
         })?.key
         if var existing = records[childID] {
+            adoptHelperTask(request.prompt, hint: request.displayLabel ?? request.role, for: childID)
+            existing = records[childID] ?? existing
             if let boundRunID, existing.providerSessionId != boundRunID {
                 existing.providerSessionId = boundRunID
                 setRecord(existing, for: childID)
@@ -7559,17 +7584,13 @@ final class AgentSupervisor {
             thinking: parent.thinking,
             projectId: parent.projectId,
             parentAgentID: parentId,
-            // NOT the tool_use id. That is an identity, not a name, and letting
-            // it reach the naming funnel is what titled every child tile
-            // `toolu_01NFqGS…`. The label the model wrote for its own call is
-            // the honest title; its role is the fallback; and if it gave
-            // neither, the parent-relative ordinal already handles it.
             sourceItemId: nil,
             tileId: nil,
-            displayName: request.displayLabel ?? request.role
+            helperNaming: Self.helperNaming(brief: request.prompt, hint: request.displayLabel ?? request.role,
+                                            model: parent.model, role: request.role, id: childID.rawValue),
+            observed: true
         )
         guard var child = records[childID] else { return nil }
-        child.capabilities = .observedReadOnly
         // `tool_execution_end` may bind before the announcing start reaches the
         // main actor. Persist the binding's run identity in either order so a
         // restored supervisor can reconcile terminal run.json.
@@ -7595,6 +7616,7 @@ final class AgentSupervisor {
             provider: (parent.harness ?? AgentHarnessConfig.resolved()).rawValue,
             spawnedAt: Date()
         ), to: parentId)
+        refreshDerivedName(for: childID)
         return childID
     }
 
@@ -7943,7 +7965,10 @@ final class AgentSupervisor {
                 id: mintedID,
                 preparedWorktree: resolved.worktree,
                 namingText: originalBrief,
-                contextDietRequested: retryOf.map { records[$0]?.delegationContext?.contextDietRequested ?? false }
+                contextDietRequested: retryOf.map { records[$0]?.delegationContext?.contextDietRequested ?? false },
+                helperNaming: Self.helperNaming(brief: originalBrief ?? request.prompt,
+                                                model: childSelection?.model ?? resolvedRole.model,
+                                                role: request.role, id: mintedID.rawValue)
             )
             guard var spawned = records[childID] else { return nil }
             delegatedHelperIDs.insert(childID)
@@ -9684,14 +9709,23 @@ final class AgentSupervisor {
             warn("AgentSupervisor.rename: no agent \(id.rawValue.uuidString)")
             return false
         }
-        guard let label = AgentSupervisor.sanitizedDisplayName(name) else { return false }
+        let proposal: String?
+        if source == .agent, record.helperNaming != nil {
+            proposal = validatedHelperTitle(name, for: record, siblingNames: siblingNames(of: record))
+        } else {
+            proposal = AgentSupervisor.sanitizedDisplayName(name)
+        }
+        guard let label = proposal else { return false }
         // A deliberate rename disarms both the durable CAS marker and the
         // best-effort process. The process may still be finishing, but its
         // request id and expected title can no longer land it.
         nameGenerationTasks[id]?.cancel()
+        let recordHumanChoice = source.refusesProactiveRename
+            && record.parentAgentID != nil && record.helperNaming == nil
         let changed = record.displayName != label
             || record.displayNameSource != source
-            || record.namingRequest != nil
+            || record.namingRequest != nil || recordHumanChoice
+        if recordHumanChoice { record.helperNaming = .init() }
         guard changed else { return false }
         record.displayName = label
         record.displayNameSource = source
@@ -9774,6 +9808,239 @@ final class AgentSupervisor {
         return true
     }
 
+    // MARK: - Helper titles
+
+    private static func helperNaming(
+        brief: String, hint: String? = nil, model: String? = nil, role: String? = nil, id: UUID? = nil
+    ) -> AgentHelperNamingContext {
+        let bounded = String(AgentMessageEnvelope.unwrappedText(brief).prefix(AgentNameOneShot.maximumPromptLength))
+        let hint = hint.flatMap { sanitizedDisplayName(SecretRedactor.redact(String($0.prefix(120)))) }
+        guard !AgentName.isCommandInvocation(bounded),
+              !AgentName.isIdentifier(bounded, model: model, role: role, id: id) else {
+            return AgentHelperNamingContext(providerHint: hint)
+        }
+        let task = HelperTitle.taskText(SecretRedactor.redact(bounded))
+        let visible = SecretRedactor.removeLocalPathReferences(task)
+        let trimmed = visible.trimmingCharacters(in: .whitespacesAndNewlines)
+        return AgentHelperNamingContext(brief: trimmed.isEmpty ? nil : trimmed, providerHint: hint)
+    }
+
+    private func siblingNames(of record: AgentRecord) -> Set<String> {
+        guard let parent = record.parentAgentID else { return [] }
+        return Set(records.values.lazy.filter { $0.parentAgentID == parent && $0.id != record.id }.map(\.displayName))
+    }
+
+    func acceptsProactiveHelperTitle(_ candidate: String, for record: AgentRecord) -> Bool {
+        record.helperNaming == nil || validatedHelperTitle(candidate, for: record, siblingNames: siblingNames(of: record)) != nil
+    }
+
+    private func validatedHelperTitle(
+        _ candidate: String, for record: AgentRecord, siblingNames: Set<String>
+    ) -> String? {
+        guard let brief = record.helperNaming?.brief else { return nil }
+        return HelperTitle.validated(candidate, brief: brief, siblingNames: siblingNames)
+    }
+
+    /// Seeds and repairs the local title, and applies one-shot results through
+    /// the same validation. Provider hints are supplied to the one-shot as
+    /// context. They never become titles by themselves.
+    @discardableResult
+    private func writeHelperTitle(
+        _ record: inout AgentRecord, candidate: String? = nil, siblingNames: Set<String>,
+        request: NamingRequest? = nil
+    ) -> Bool {
+        let naming = record.helperNaming
+        let brief = naming?.brief.flatMap {
+            AgentName.isIdentifier($0, model: record.model, role: record.role, id: record.id.rawValue) ? nil : $0
+        }
+        if brief == nil { record.helperNaming?.brief = nil }
+        let title = candidate.flatMap { validatedHelperTitle($0, for: record, siblingNames: siblingNames) }
+        if let request {
+            guard let title else {
+                record.namingRequest = nil
+                return false
+            }
+            return record.applyGeneratedName(title, for: request)
+        }
+
+        if let title {
+            record.displayName = title
+            record.displayNameSource = .agent
+        } else if let brief, let fallback = HelperTitle.fallback(
+            brief: brief, siblingNames: siblingNames, ordinal: record.parentRelativeOrdinal
+        ) {
+            record.displayName = fallback
+            record.displayNameSource = .prompt
+        } else if let ordinal = record.parentRelativeOrdinal {
+            if record.capabilities == .observedReadOnly {
+                let harness = record.harness?.rawValue ?? "provider"
+                record.displayName = "Identify \(harness) helper \(ordinal)"
+            } else {
+                record.displayName = AgentRecord.resolveDerivedDisplayName(
+                    parentName: parentDisplayName(for: record) ?? "Helper",
+                    parentRelativeOrdinal: ordinal, model: record.model, role: record.role, id: record.id.rawValue
+                )?.name ?? "Identify helper \(ordinal)"
+            }
+            record.displayNameSource = .parent
+        } else {
+            record.displayName = AgentRecord.defaultAgentName
+            record.displayNameSource = .sentinel
+        }
+        record.namingRequest = nil
+        return true
+    }
+
+    /// An observed provider thread can report its task after the start frame.
+    /// Earlier unlabeled announcements and later turns leave a known brief alone.
+    private func adoptHelperTask(_ brief: String, hint: String? = nil, for id: AgentID) {
+        guard let previous = records[id], previous.capabilities == .observedReadOnly,
+              previous.helperNaming?.brief == nil else { return }
+        var revised = previous
+        if revised.displayNameSource.refusesProactiveRename {
+            guard repairHelperTitle(&revised, machineLabel: hint, recoveredBrief: brief) else { return }
+        } else {
+            let naming = Self.helperNaming(brief: brief, hint: hint ?? previous.helperNaming?.providerHint,
+                                           model: previous.model, role: previous.role, id: id.rawValue)
+            guard naming.brief != nil else { return }
+            revised.helperNaming = naming
+            writeHelperTitle(&revised, siblingNames: siblingNames(of: revised))
+        }
+        if persist(revised, requiringPreviousName: previous) {
+            if revised.displayName != previous.displayName { onDisplayNameRenamed?(id) }
+            refreshDerivedName(for: id)
+        }
+    }
+
+    private static func sameNaming(_ lhs: AgentRecord, _ rhs: AgentRecord) -> Bool {
+        lhs.displayName == rhs.displayName && lhs.displayNameSource == rhs.displayNameSource
+            && lhs.helperNaming == rhs.helperNaming && lhs.namingRequest == rhs.namingRequest
+    }
+
+    private func repairHelperTitleOnLoad(_ previous: AgentRecord) -> AgentRecord {
+        var revised = previous
+        guard repairHelperTitle(&revised) else { return previous }
+        do {
+            return try withAgentStoreLock {
+                guard var durable = try store.load(id: previous.id) else { return previous }
+                guard Self.sameNaming(durable, previous) else { return durable }
+                durable.displayName = revised.displayName
+                durable.displayNameSource = revised.displayNameSource
+                durable.helperNaming = revised.helperNaming
+                durable.namingRequest = revised.namingRequest
+                try upsertRecord(durable)
+                return durable
+            }
+        } catch {
+            warn("AgentSupervisor: could not save a migrated helper title: \(error)")
+            return previous
+        }
+    }
+
+    private func repairHelperTitle(
+        _ record: inout AgentRecord, machineLabel: String? = nil, recoveredBrief: String? = nil
+    ) -> Bool {
+        guard record.parentAgentID != nil, record.displayNameSource != .requested,
+              record.helperNaming == nil || (record.helperNaming?.brief == nil && recoveredBrief != nil) else { return false }
+        if record.displayNameSource == .manual {
+            // The old writers stamped provider labels and delegate titles as
+            // manual. Require the exact original label from the matching call.
+            guard record.helperNaming == nil,
+                  !HelperTitle.isPlausibleTitle(record.displayName),
+                  AgentName.normalizedLabel(machineLabel ?? "") == record.displayName else { return false }
+        } else {
+            guard record.helperNaming != nil || record.delegationContext != nil
+                    || record.capabilities == .observedReadOnly else { return false }
+        }
+
+        let original = record
+        let seed = record.displayNameSource == .prompt ? record.displayName : ""
+        let brief = recoveredBrief.flatMap { $0.isEmpty ? nil : $0 } ?? record.delegationContext?.brief ?? seed
+        record.helperNaming = Self.helperNaming(brief: brief, hint: machineLabel ?? record.helperNaming?.providerHint,
+                                               model: record.model, role: record.role, id: record.id.rawValue)
+        let siblings = brief.isEmpty ? [] : siblingNames(of: record)
+        let valid: Bool
+        if original.displayNameSource == .manual {
+            valid = false
+        } else if let brief = record.helperNaming?.brief {
+            valid = HelperTitle.validated(original.displayName, brief: brief, siblingNames: siblings) != nil
+        } else {
+            valid = HelperTitle.isPlausibleTitle(original.displayName) || original.displayNameSource == .parent
+        }
+        // An unresolved observed row still needs the original call to recover
+        // its identity and task on a future load.
+        if valid, record.helperNaming?.brief == nil, original.helperNaming == nil { record = original }
+        if !valid {
+            writeHelperTitle(&record, siblingNames: brief.isEmpty ? siblingNames(of: record) : siblings)
+        }
+        return record != original
+    }
+
+    private func scheduleLegacyHelperTitleRepair(in children: [AgentRecord]) {
+        let candidates = children.filter {
+            if $0.displayNameSource.refusesProactiveRename {
+                return $0.helperNaming == nil && $0.displayNameSource == .manual
+                    && !HelperTitle.isPlausibleTitle($0.displayName)
+                    && ($0.capabilities == .observedReadOnly || $0.spawnResultHandle != nil)
+            }
+            return $0.capabilities == .observedReadOnly && $0.helperNaming?.brief == nil
+        }
+        let groups = Dictionary(grouping: candidates, by: \.parentAgentID)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let codexDefault = codexRestoreHomeForQA ?? CodexRolloutTelemetry.effectiveCodexHome()
+        let parents = groups.compactMap { id, children -> (AgentRecord, [AgentRecord], String?)? in
+            guard let id, let parent = records[id], parent.harness == .claudeCode || parent.harness == .codex else { return nil }
+            return (parent, children, account(forAgent: id)?.configDirectory)
+        }
+        guard !parents.isEmpty else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            let codexGroups = Dictionary(grouping: parents.filter { $0.0.harness == .codex }) {
+                $0.2.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? codexDefault
+            }
+            var evidence: [AgentID: HelperLegacyNamingEvidence] = [:]
+            for (codexHome, group) in codexGroups {
+                let index = CodexRolloutTelemetry.RestoreIndex(
+                    threadIds: Set(group.compactMap { $0.0.codexThreadId }), codexHome: codexHome)
+                for (parent, children, _) in group {
+                    guard let threadID = parent.codexThreadId, let url = index.rolloutURL(threadId: threadID) else { continue }
+                    let ids = Set(children.filter { $0.capabilities == .observedReadOnly }.map { $0.id.rawValue })
+                    let restored = CodexSubagentNamingEvidence.restore(
+                        in: url, parentAgentID: parent.id.rawValue, childAgentIDs: ids, codexHomeURL: codexHome)
+                    for (id, info) in restored {
+                        evidence[AgentID(rawValue: id)] = .init(displayLabel: info.displayLabel, brief: info.brief)
+                    }
+                    let handles = Dictionary(uniqueKeysWithValues: children.compactMap { child in
+                        child.spawnResultHandle.map { (child.id.rawValue, $0) }
+                    })
+                    for (id, info) in CodexSubagentNamingEvidence.restoreDelegates(in: url, childSpawnHandles: handles) {
+                        evidence[AgentID(rawValue: id)] = .init(displayLabel: info.displayLabel, brief: info.brief)
+                    }
+                }
+            }
+            for (parent, children, directory) in parents where parent.harness == .claudeCode {
+                for (id, info) in HelperLegacyNamingEvidence.restoreClaude(
+                    parent: parent, children: children, homeURL: home, configDirectory: directory) {
+                    evidence[id] = info
+                }
+            }
+            let recovered = evidence
+            await MainActor.run {
+                guard let self else { return }
+                var changedName: AgentID?
+                for candidate in candidates {
+                    guard let info = recovered[candidate.id],
+                          let previous = self.records[candidate.id],
+                          Self.sameNaming(previous, candidate) else { continue }
+                    var revised = previous
+                    if self.repairHelperTitle(&revised, machineLabel: info.displayLabel, recoveredBrief: info.brief),
+                       self.persist(revised, requiringPreviousName: previous), revised.displayName != previous.displayName {
+                        changedName = revised.id
+                    }
+                }
+                if let changedName { self.onDisplayNameRenamed?(changedName) }
+            }
+        }
+    }
+
     // MARK: - Derived name refresh (harness title, then generated fallback)
 
     /// Give one agent the best title currently available to it. Called when the
@@ -9796,11 +10063,13 @@ final class AgentSupervisor {
         guard let record = records[id] else { return }
         // A person has decided. Nothing automatic runs again, ever.
         guard !record.displayNameSource.isManual else { return }
-        // An observed child is already named by the label the parent model wrote
-        // for its own call (`SpawnRequest.displayLabel`) — a 3-to-5 word summary
-        // of the delegated task, which is exactly the shape everything below is
-        // trying to reconstruct. It also has no session file and no process of
-        // Array's, so there is nothing here that could improve on it.
+        if record.helperNaming != nil {
+            guard record.helperNaming?.brief != nil else { return }
+            // The actual delegation is the helper's naming source, including
+            // Claude children whose session title describes later turns.
+            requestAutomaticGeneratedName(for: id, record: record)
+            return
+        }
         guard record.capabilities != .observedReadOnly else { return }
 
         switch record.harness {
@@ -9904,6 +10173,7 @@ final class AgentSupervisor {
             warn("AgentSupervisor.beginNameGeneration: no agent \(id.rawValue.uuidString)")
             return nil
         }
+        if record.parentAgentID != nil, record.displayNameSource.refusesProactiveRename { return nil }
         let request = record.beginNamingRequest()
         setRecord(record, for: id)
         persist(record)
@@ -9921,6 +10191,13 @@ final class AgentSupervisor {
         }
         guard record.namingRequest?.id == request.id,
               record.displayName == request.expectedName else { return false }
+        if record.helperNaming != nil {
+            let landed = writeHelperTitle(&record, candidate: name, siblingNames: siblingNames(of: record),
+                                          request: request)
+            guard persist(record, requiringPreviousName: records[id]), landed else { return false }
+            if record.displayName != request.expectedName { onDisplayNameRenamed?(id) }
+            return true
+        }
         guard let label = AgentSupervisor.sanitizedDisplayName(name) else {
             // The request was current but its result was unusable. Consume the
             // marker without changing the existing title; failure is best-effort.
@@ -10016,12 +10293,14 @@ final class AgentSupervisor {
             warn("AgentSupervisor.requestGeneratedName: no agent \(id.rawValue.uuidString)")
             return false
         }
-        guard record.displayNameSource != .manual else {
-            warn("AgentSupervisor.requestGeneratedName: manual name owns agent \(id.rawValue.uuidString); refusing generated overwrite")
+        guard record.displayNameSource != .manual,
+              record.parentAgentID == nil || !record.displayNameSource.refusesProactiveRename else {
+            warn("AgentSupervisor.requestGeneratedName: chosen name owns agent \(id.rawValue.uuidString); refusing generated overwrite")
             return false
         }
         // This admission check is on the main actor, before titler resolution or
         // CAS mutation. A refused burst member therefore remains unchanged.
+        if let naming = record.helperNaming, naming.brief == nil { return false }
         guard activeNameGenerations < Self.maximumConcurrentNameGenerations else {
             logNamingRefusal("concurrency cap \(Self.maximumConcurrentNameGenerations) reached", agentID: id)
             return false
@@ -10036,7 +10315,15 @@ final class AgentSupervisor {
         // limited account titles nothing until it frees: the existing name
         // stays and no process is spawned (2026-11-23: 89 one-shots met a limit).
         if titler.harness != .pi {
-            let account = account(forAgent: id)
+            // An observed helper spends the account running its ancestor's
+            // provider thread, including a live runner on a previous account.
+            var owner = record
+            var visited: Set<AgentID> = [id]
+            while owner.capabilities == .observedReadOnly, let parentID = owner.parentAgentID,
+                  visited.insert(parentID).inserted, let parent = records[parentID] {
+                owner = parent
+            }
+            let account = account(forAgent: owner.id)
             titler.configDirectory = account?.configDirectory
             if let account, accountIsLimited(account.id) {
                 logNamingRefusal("harness=\(titler.harness.rawValue) account \(account.id) is usage-limited; titling skipped, no process spawned", agentID: id)
@@ -10053,8 +10340,13 @@ final class AgentSupervisor {
         // name — the full seed, not the 60-character painted one. Before the
         // storage/display split those were the same string, which meant a
         // relaunched agent was asking a model to summarize a summary.
-        let source = firstPromptByAgent[id] ?? record.storedDisplayName
-        let prompt = Self.generatedNamePrompt(source, reply: firstReplyByAgent[id])
+        let prompt: String
+        if let brief = record.helperNaming?.brief {
+            prompt = Self.generatedHelperNamePrompt(brief, hint: record.helperNaming?.providerHint)
+        } else {
+            let source = firstPromptByAgent[id] ?? record.storedDisplayName
+            prompt = Self.generatedNamePrompt(source, reply: firstReplyByAgent[id])
+        }
         let timeout = nameGenerationTimeout
         activeNameGenerations += 1
         nameGenerationRequestIDs[id] = request.id
@@ -10065,7 +10357,8 @@ final class AgentSupervisor {
                 let output = try AgentNameOneShot.run(
                     titler: titler,
                     prompt: prompt,
-                    timeout: timeout)
+                    timeout: timeout,
+                    rules: record.helperNaming == nil ? AgentNameOneShot.titleRules : AgentNameOneShot.helperTitleRules)
                 candidate = AgentNameOneShot.rawName(harness: titler.harness, output: output)
                     .flatMap { AgentNameOneShot.sanitizedTitle(
                         $0, model: record.model, role: record.role, id: record.id.rawValue) }
@@ -10118,6 +10411,15 @@ final class AgentSupervisor {
         return prompt
     }
 
+    private static func generatedHelperNamePrompt(_ brief: String, hint: String?) -> String {
+        var prompt = """
+        Helper task:
+        \(brief)
+        """
+        if let hint { prompt += "\n\nProvider hint: " + hint }
+        return prompt
+    }
+
     private func finishGeneratedName(
         candidate: String?,
         failure: String?,
@@ -10142,7 +10444,7 @@ final class AgentSupervisor {
         if let failure {
             logNamingRefusal("\(failure); keeping its existing name", agentID: id)
         } else if !landed {
-            warn("AgentSupervisor.requestGeneratedName: agent \(id.rawValue.uuidString) lost the naming CAS; keeping its existing name")
+            logNamingRefusal("title rejected or superseded; keeping its existing name", agentID: id)
         }
         onCompletion?(landed)
     }
@@ -17241,15 +17543,18 @@ final class AgentSupervisor {
     }
 
     @discardableResult
-    private func persist(_ record: AgentRecord) -> Bool {
+    private func persist(_ record: AgentRecord, requiringPreviousName previous: AgentRecord? = nil) -> Bool {
         do {
-            let persisted = try withAgentStoreLock {
+            let result = try withAgentStoreLock { () -> (record: AgentRecord, previousDisplayName: String?)? in
                 var candidate = record
                 // Ordinary mutations (rename, tile binding, lifecycle, and
                 // activity) may come from a supervisor restored before another
                 // supervisor allocated a child. Read the durable parent while the
                 // same store-level lock is held and never lower its high-water.
                 let durable = try store.load(id: record.id)
+                if let previous {
+                    guard let durable, Self.sameNaming(durable, previous) else { return nil }
+                }
                 if let durable {
                     candidate.automaticCharacterIndex = durable.automaticCharacterIndex ?? candidate.automaticCharacterIndex
                     candidate.nextChildOrdinal = max(
@@ -17260,6 +17565,7 @@ final class AgentSupervisor {
                 try upsertRecord(candidate)
                 return (record: candidate, previousDisplayName: durable?.displayName)
             }
+            guard let persisted = result else { return false }
             // Keep the live copy coherent too: a stale parent write that was
             // merged upward must not leave this supervisor holding the old value.
             setRecord(persisted.record, for: record.id)
@@ -21984,7 +22290,7 @@ private func checkAutomaticNameRefresh<Failure: Error>(
 /// for codex the `--output-schema` file as `schema-N`, under `log`. While
 /// `log/hold` exists it waits (after touching `started-N`), so a check can
 /// interleave a rename with a live titler. The name may contain `$n`.
-private struct FakeTitlerCLI {
+struct FakeTitlerCLI {
     enum Behavior { case succeed(String), fail }
     let executable: URL
     let log: URL

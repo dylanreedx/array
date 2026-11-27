@@ -312,6 +312,8 @@ public enum ProviderSubagentActivity: Sendable {
         sourceItemID: String,
         displayLabel: String?
     )
+    /// Bounded task text correlated to a child announcement. Local naming only.
+    case childTask(childProviderThreadID: String, brief: String)
     case threadEvent(providerThreadID: String, event: AgentRuntimeEvent)
 }
 

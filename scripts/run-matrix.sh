@@ -1285,6 +1285,7 @@ fi
 if [[ "$SIDEBAR_REFINEMENTS_ONLY" -eq 1 ]]; then
   run_leg scripts/check-color-hygiene.sh
   run swift build --disable-sandbox --skip-update --product Array
+  run_app_check .build/debug/Array --helper-names-check
   run_app_check .build/debug/Array --sidebar-workspace-treatment-check
   run_app_check .build/debug/Array --inbox-parent-fold-check
   run_app_check .build/debug/Array --sidebar-ux-check
@@ -1981,6 +1982,7 @@ if [[ "${CONTINUUM_CHECK_CONTEXT_LIVE_COMPACTION:-0}" == "1" ]]; then
   run_app_check .build/debug/Array --agent-context-live-compaction-check
 fi
 run_app_check .build/debug/Array --agent-display-name-check
+run_app_check .build/debug/Array --helper-names-check
 # P2A.7: agents persisted by a previous launch are adopted at boot — idle, with
 # their identity/model/role intact, the tiled one re-resolved from its tileId and
 # carrying a previous-session notice — and a prompt is what starts them again.

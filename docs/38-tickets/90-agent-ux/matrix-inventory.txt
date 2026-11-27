@@ -204,6 +204,7 @@ check --helper-context-diet-check
 check --helper-evidence-provider-check
 check --helper-liveness-check
 check --helper-message-result-check
+check --helper-names-check
 check --helper-protected-paths-check
 check --helper-provider-retry-check
 check --helper-retry-check
@@ -786,6 +787,7 @@ leg run_app_check .build/debug/Array --helper-context-diet-check
 leg run_app_check .build/debug/Array --helper-evidence-provider-check
 leg run_app_check .build/debug/Array --helper-liveness-check
 leg run_app_check .build/debug/Array --helper-message-result-check
+leg run_app_check .build/debug/Array --helper-names-check
 leg run_app_check .build/debug/Array --helper-protected-paths-check
 leg run_app_check .build/debug/Array --helper-provider-retry-check
 leg run_app_check .build/debug/Array --helper-retry-check

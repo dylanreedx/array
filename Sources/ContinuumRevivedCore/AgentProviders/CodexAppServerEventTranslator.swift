@@ -110,6 +110,13 @@ public struct CodexAppServerEventTranslator {
     /// files it NAMES are checked then (`AgentShellMadeFiles`).
     private var shellCalls: [String: (command: String, directory: URL?, startedAt: Date)] = [:]
     private let now: @Sendable () -> Date
+    private struct SpawnKey: Hashable {
+        let parentThreadID: String
+        let callID: String
+    }
+    private var childrenBySpawn: [SpawnKey: String] = [:]
+    private var pendingBriefsBySpawn: [SpawnKey: String] = [:]
+    private var childrenAwaitingBrief: Set<String> = []
 
     public var onRuntimeObservation: (@Sendable (AgentRuntimeObservation) -> Void)?
     /// Where `TranscriptShellCommandConfig` is read, per command, so flipping
@@ -123,6 +130,11 @@ public struct CodexAppServerEventTranslator {
         _ sourceItemID: String,
         _ displayLabel: String?
     ) -> Void)?
+
+    /// The first unambiguous brief for a known child. The routing id may arrive
+    /// on a different frame from the task and neither becomes timeline data.
+    public var onSubagentTask: (@Sendable (_ childThreadID: String, _ brief: String) -> Void)?
+    var onSubagentRolloutLookup: (@Sendable (String, String, String, String?) -> Void)?
 
     public init(
         workingDirectory: URL? = nil,
@@ -191,6 +203,13 @@ public struct CodexAppServerEventTranslator {
             return translateItemStarted(params)
         case "item/agentMessage/delta":
             return translateAgentMessageDelta(params)
+        case "rawResponseItem/completed":
+            if let threadID = params["threadId"] as? String,
+               let item = params["item"] as? [String: Any],
+               let task = CodexSubagentNamingEvidence.rawSpawnBrief(item) {
+                observeSpawnBrief(task.brief, parentThreadID: threadID, callID: task.callID)
+            }
+            return []
         case "item/completed":
             return translateItemCompleted(params)
         case "thread/tokenUsage/updated":
@@ -308,14 +327,23 @@ public struct CodexAppServerEventTranslator {
                 observedAt: now()
             ))]
         case "subAgentActivity":
-            guard (item["kind"] as? String) == "started",
-                  let childThreadID = item["agentThreadId"] as? String,
-                  !childThreadID.isEmpty else { return [] }
-            let label = (item["agentPath"] as? String)
-                .map { URL(fileURLWithPath: $0).lastPathComponent }
-                .flatMap { $0.isEmpty ? nil : $0.replacingOccurrences(of: "_", with: " ") }
-            startedThreads.insert(childThreadID)
-            onSubagentAnnouncement?(threadId, childThreadID, itemId, label)
+            guard let spawn = CodexSubagentNamingEvidence.Spawn(item: item) else { return [] }
+            let key = SpawnKey(parentThreadID: threadId, callID: spawn.callID)
+            guard childrenBySpawn[key] == nil else { return [] }
+            childrenBySpawn[key] = spawn.childThreadID
+            startedThreads.insert(spawn.childThreadID)
+            childrenAwaitingBrief.insert(spawn.childThreadID)
+            let label = CodexSubagentNamingEvidence.pathLabel(spawn.path) ?? item["agentNickname"] as? String
+            onSubagentAnnouncement?(threadId, spawn.childThreadID, spawn.callID, label)
+            if let brief = pendingBriefsBySpawn.removeValue(forKey: key) {
+                deliverSubagentTask(brief, to: spawn.childThreadID)
+            } else {
+                onSubagentRolloutLookup?(threadId, spawn.childThreadID, spawn.callID, spawn.path)
+            }
+            return []
+
+        case "userMessage", "collabAgentToolCall":
+            observeSubagentTaskItem(item, type: itemType, threadID: threadId, itemID: itemId)
             return []
 
         case "webSearch":
@@ -425,13 +453,38 @@ public struct CodexAppServerEventTranslator {
             return [.itemStarted(threadId: threadId, itemId: itemId, kind: .mcpToolCall, title: title)]
 
         default:
-            // userMessage (our own prompt echoed back — exec has no
-            // equivalent), agentMessage/reasoning (no item.started analogue in
-            // exec either; content arrives via delta + item.completed), and
-            // any item kind outside the normalized timeline
-            // (collabAgentToolCall, dynamicToolCall, …).
+            // agentMessage/reasoning content arrives via delta + item.completed.
+            // Other items outside the normalized timeline are also inert.
             return []
         }
+    }
+
+    private mutating func observeSubagentTaskItem(
+        _ item: [String: Any], type: String, threadID: String, itemID: String
+    ) {
+        if type == "userMessage", childrenAwaitingBrief.contains(threadID),
+           let brief = CodexSubagentNamingEvidence.textBrief(item["content"]) {
+            deliverSubagentTask(brief, to: threadID)
+        } else if type == "collabAgentToolCall",
+                  item["tool"] as? String == "spawnAgent",
+                  item["senderThreadId"] as? String == threadID,
+                  let brief = CodexSubagentNamingEvidence.boundedBrief(item["prompt"] as? String) {
+            observeSpawnBrief(brief, parentThreadID: threadID, callID: itemID)
+        }
+    }
+
+    private mutating func observeSpawnBrief(_ brief: String, parentThreadID: String, callID: String) {
+        let key = SpawnKey(parentThreadID: parentThreadID, callID: callID)
+        if let childThreadID = childrenBySpawn[key] {
+            deliverSubagentTask(brief, to: childThreadID)
+        } else if pendingBriefsBySpawn.count < 128 {
+            pendingBriefsBySpawn[key] = brief
+        }
+    }
+
+    private mutating func deliverSubagentTask(_ brief: String, to childThreadID: String) {
+        guard childrenAwaitingBrief.remove(childThreadID) != nil else { return }
+        onSubagentTask?(childThreadID, brief)
     }
 
     /// exec's whole-message `contentDelta` becomes many small deltas here —
@@ -493,6 +546,10 @@ public struct CodexAppServerEventTranslator {
                 )),
                 .itemCompleted(threadId: threadId, itemId: itemId, kind: .compaction, status: .completed),
             ]
+        case "userMessage", "collabAgentToolCall":
+            observeSubagentTaskItem(item, type: itemType, threadID: threadId, itemID: itemId)
+            return []
+
         case "agentMessage":
             // Emit the whole text ONLY if this item never streamed. A streaming
             // item has already delivered every character (restructure #1) and

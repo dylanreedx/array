@@ -646,6 +646,14 @@ public final class CodexAgentRunner: @unchecked Sendable {
         let arguments = command.prefixArgs + CodexCLIBackend.appServerArguments(extraArgs: config.resolvedExtraArgs(), workspaceMCP: config.workspaceMCP, hookOverrides: hookOverrides(command: command))
 
         let drain = TrailingFrameDrain()
+        let environment = childEnvironment()
+        let codexHome = environment["CODEX_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+        let taskLookup = CodexSubagentTaskLookup(codexHomeURL: codexHome) { [weak self] child, brief in
+            self?.queue.async { [weak self] in
+                self?.providerSubagentActivityHandler?(.childTask(childProviderThreadID: child, brief: brief))
+            }
+        }
         queue.sync {
             appServerTranslator = CodexAppServerEventTranslator(workingDirectory: config.cwd)
             appServerTranslator.onRuntimeObservation = runtimeObservationHandler
@@ -664,6 +672,12 @@ public final class CodexAgentRunner: @unchecked Sendable {
                     displayLabel: label
                 ))
             }
+            appServerTranslator.onSubagentTask = { child, brief in
+                taskLookup.deliver(brief, to: child)
+            }
+            appServerTranslator.onSubagentRolloutLookup = { parent, child, call, path in
+                taskLookup.enqueue(.init(parentThreadID: parent, childThreadID: child, callID: call, path: path))
+            }
         }
 
         let spawned: ProcessGroupChild
@@ -671,7 +685,7 @@ public final class CodexAgentRunner: @unchecked Sendable {
             spawned = try ProcessGroupChild.spawn(
                 executable: command.executable,
                 arguments: arguments,
-                environment: childEnvironment(),
+                environment: environment,
                 currentDirectory: config.cwd,
                 standardInput: .pipe)
         } catch {
@@ -1300,6 +1314,8 @@ final class TrailingFrameDrain: @unchecked Sendable {
         // Its hooks write the runner's live state, which belongs to the next turn now.
         copy.onRuntimeObservation = nil
         copy.onSubagentAnnouncement = nil
+        copy.onSubagentTask = nil
+        copy.onSubagentRolloutLookup = nil
         (self.translator, self.thread) = (copy, thread)
     }
     /// Nil until the turn is over.

@@ -50,6 +50,19 @@ public struct AgentID: Hashable, Codable, Sendable {
     }
 }
 
+/// Bounded, host-local material for a delegated helper's title. Presence also
+/// distinguishes a current record from one whose machine label could have been
+/// written under the old manual source.
+public struct AgentHelperNamingContext: Codable, Equatable, Sendable {
+    public var brief: String?
+    public var providerHint: String?
+
+    public init(brief: String? = nil, providerHint: String? = nil) {
+        self.brief = brief
+        self.providerHint = providerHint
+    }
+}
+
 public enum AgentDisplayNameSource: String, Codable, Sendable {
     /// The shared sentinel is the only title the supervisor may replace
     /// automatically.
@@ -74,8 +87,8 @@ public enum AgentDisplayNameSource: String, Codable, Sendable {
     case harness
     /// A model was asked, on this conversation, for a short name for it.
     case generated
-    /// An agent named itself, or another agent, on its own initiative through
-    /// the workspace API (`agent.update` with `nameIntent: proactive`). It
+    /// An agent supplied a validated delegation title or named an agent on
+    /// its own initiative through `agent.update` with `nameIntent: proactive`. It
     /// outranks every automatic namer, so the titler never undoes it, and a
     /// person's rename still replaces it.
     case agent
@@ -378,6 +391,7 @@ public struct AgentRecord: Codable, Equatable, Sendable {
     public var spawnResultHandle: String? = nil
     /// Host-owned original brief and git baseline for retry handoffs.
     public var delegationContext: AgentDelegationContext? = nil
+    public var helperNaming: AgentHelperNamingContext? = nil
     /// CX-01 (§14.1): whether this agent may use Array's workspace tools
     /// (bounded self context, open/reveal within its own checkout). Persisted
     /// POLICY, read by the host grant table; the model can neither read nor
@@ -1039,7 +1053,7 @@ public struct AgentRecord: Codable, Equatable, Sendable {
         case schemaVersion, id, displayName, displayNameSource, namingRequest, role, harness, mode, model, thinking, cwd
         case projectRoot, checkoutRoot, homeRelativePath, lastObservedWhere, worktreeId
         case worktreeBranch, projectId, parentAgentID, supersededBy, capabilities, sourceItemId
-        case delegationContext, spawnResultHandle, workspaceToolsEnabled, identityColor, characterName, automaticCharacterIndex
+        case delegationContext, helperNaming, spawnResultHandle, workspaceToolsEnabled, identityColor, characterName, automaticCharacterIndex
         case parentRelativeOrdinal, nextChildOrdinal
         case createdAtReferenceInterval, lastActivityAtReferenceInterval
         case latestPromptAtReferenceInterval, latestTurnAtReferenceInterval
@@ -1114,6 +1128,7 @@ public struct AgentRecord: Codable, Equatable, Sendable {
             AgentCapabilities.self, forKey: .capabilities)) ?? .managed
         sourceItemId = try container.decodeIfPresent(String.self, forKey: .sourceItemId)
         delegationContext = try? container.decodeIfPresent(AgentDelegationContext.self, forKey: .delegationContext)
+        helperNaming = try? container.decodeIfPresent(AgentHelperNamingContext.self, forKey: .helperNaming)
         spawnResultHandle = (try? container.decodeIfPresent(String.self, forKey: .spawnResultHandle)) ?? nil
         workspaceToolsEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .workspaceToolsEnabled)) ?? false
         identityColor = (try? container.decodeIfPresent(String.self, forKey: .identityColor)) ?? nil
@@ -1230,6 +1245,7 @@ public struct AgentRecord: Codable, Equatable, Sendable {
         }
         try container.encodeIfPresent(sourceItemId, forKey: .sourceItemId)
         try container.encodeIfPresent(delegationContext, forKey: .delegationContext)
+        try container.encodeIfPresent(helperNaming, forKey: .helperNaming)
         try container.encodeIfPresent(spawnResultHandle, forKey: .spawnResultHandle)
         if workspaceToolsEnabled { try container.encode(true, forKey: .workspaceToolsEnabled) }
         try container.encodeIfPresent(identityColor, forKey: .identityColor)
