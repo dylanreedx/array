@@ -13,12 +13,12 @@ import ContinuumRevivedCore
 /// - G3 a nested helper is shifted by exactly one step: its character and its
 ///   title move by the same amount, and that amount is the depth-1 row's
 ///   distance from its character column to its title;
-/// - G4 a title beside a pill keeps at least `pillTitleRoom` pt;
+/// - G4 completed helpers keep a readable title and an ordinary age clock;
 /// - G5 truncated helper titles all end at one x, whatever sits after them;
-/// - G6 the lead's summary line leads with what is live, not the lifetime total;
+/// - G6 the lead's summary counts working and completed helpers;
 /// - G7 every lead title starts at one x, identity colour or not;
 /// - G8 helper provider marks share a right edge at every depth and give way
-///   to hover actions and the settle nudge.
+///   to hover actions. The automatic settle nudge belongs to a completed lead.
 ///
 /// `ARRAY_ROW_STATES_OUT` writes one contact sheet per kind (lead, helper,
 /// nested) with columns icons-on light/dark, icons-off light/dark, and an
@@ -29,7 +29,7 @@ enum SidebarRowGrammarChecks {
     static let now = Date(timeIntervalSinceReferenceDate: 820_000_000)
     static let width: CGFloat = 300
     /// At 300 pt with a provider slot, depth 1 keeps about 122 pt and depth 2 about 92 pt.
-    static let pillTitleRoom: CGFloat = 90
+    static let clockTitleRoom: CGFloat = 90
     static func id(_ n: Int) -> UUID { UUID(uuidString: String(format: "2E000000-0000-4000-8000-%012X", n))! }
 
     enum Kind: String, CaseIterable { case lead, helper, nested }
@@ -250,16 +250,16 @@ enum SidebarRowGrammarChecks {
             row(Spec(n: 400, title: "Active lead", state: .working)),
             row(Spec(n: 401, title: "Read helper result", state: .ready, parent: 400, depth: 1,
                      outcome: .succeeded, age: 600)),
+            row(Spec(n: 402, title: "Review release notes", state: .ready,
+                     outcome: .succeeded, age: 480)),
         ]
         let (settleInbox, _) = makeInbox(.helper, .aqua, fixtureRows: settleRows)
-        if let helper = settleInbox.cellForQA(id: id(401)), let nudge = helper.settleNudgeViewForQA {
-            let frame = nudge.convert(nudge.bounds, to: helper)
-            if frame.isEmpty || abs(frame.maxX - (helper.qaCardFrameForQA.maxX - 6)) > 0.5
-                || helper.providerMarkRectForQA != nil {
-                report.violations.append("G8 the visible settle nudge \(frame) must replace the helper's right-edge mark")
-            }
-        } else {
-            report.violations.append("G8 fixture did not show a helper settle nudge")
+        let helper = settleInbox.cellForQA(id: id(401))
+        if helper?.settleNudgeViewForQA != nil || helper?.providerMarkRectForQA == nil || helper?.clockTextForQA != "10m ago" {
+            report.violations.append("G8 the oldest completed helper must keep its clock and provider mark")
+        }
+        if settleInbox.cellForQA(id: id(402))?.settleNudgeViewForQA?.frame.isEmpty != false {
+            report.violations.append("G8 the completed lead must receive the automatic settle nudge")
         }
 
         var written: [String] = []
@@ -297,16 +297,23 @@ enum SidebarRowGrammarChecks {
             let characters = signals.filter { $0 == "character" || $0 == "plate" }.count
             if characters > 1 { report.violations.append("G1 two characters: \(name(row)) \(signals)") }
             if signals.count > 1 { report.violations.append("G2 \(signals.count) signals: \(name(row)) \(signals)") }
-            report.notes.append("\(name(row)) signals=\(signals) title=\(cell.titleFrameForQA) char=\(cell.characterRectForQA.map { "\($0)" } ?? "-") pill=\(cell.reportPillFrameForQA.map { "\($0)" } ?? "-")")
-            if let pill = cell.reportPillFrameForQA {
-                let need = min(pillTitleRoom, cell.titleNaturalWidthForQA)
+            report.notes.append("\(name(row)) signals=\(signals) title=\(cell.titleFrameForQA) char=\(cell.characterRectForQA.map { "\($0)" } ?? "-") clock=\(cell.clockTextForQA ?? "-")")
+            if cell.reportPillForQA != nil || cell.reportPillFrameForQA != nil {
+                report.violations.append("G4 a row shows a report pill: \(name(row))")
+            }
+            if row.depth > 0, row.terminalEvent != nil, !SidebarTruth.isWorking(row) {
+                let clock = cell.clockTextForQA ?? ""
+                if clock != "now" && !clock.hasSuffix(" ago") {
+                    report.violations.append("G4 completed helper has no ordinary age: \(name(row)) '\(clock)'")
+                }
+                let need = min(clockTitleRoom, cell.titleNaturalWidthForQA)
                 if cell.titleFrameForQA.width + 0.5 < need {
-                    report.violations.append("G4 title squeezed to \(Int(cell.titleFrameForQA.width)) pt beside a pill (needs \(Int(need))): \(name(row)) pill=\(pill)")
+                    report.violations.append("G4 title squeezed to \(Int(cell.titleFrameForQA.width)) pt beside a clock (needs \(Int(need))): \(name(row))")
                 }
             }
         }
         // G8: the provider is separate from the leading status signal and the
-        // fixed clock/pill column. Compare inbox coordinates across depths.
+        // fixed clock column. Compare inbox coordinates across depths.
         let helpers = cells.filter { $0.row.depth > 0 }
         if kind != .lead, helpers.isEmpty || (kind == .nested && !helpers.contains { $0.row.depth > 1 }) {
             report.violations.append("G8 \(label) did not render its helper depths")
@@ -314,8 +321,8 @@ enum SidebarRowGrammarChecks {
         var markEdge: CGFloat?
         for (row, cell) in helpers {
             let mark = cell.providerMarkRectForQA
-            if cell.hoverActionsShownForQA {
-                if mark != nil { report.violations.append("G8 mark under hover actions: \(name(row))") }
+            if cell.hoverActionsShownForQA || cell.settleNudgeViewForQA != nil {
+                if mark != nil { report.violations.append("G8 provider mark under a row action: \(name(row))") }
                 continue
             }
             if row.id == id(331) {
@@ -336,9 +343,8 @@ enum SidebarRowGrammarChecks {
             }
             markEdge = markEdge ?? right
             let clock = cell.qaStateLabel.isEmpty ? nil : cell.qaGeometry.elementFrames["state"]
-            let telemetry = cell.reportPillFrameForQA ?? clock
-            if let telemetry, !telemetry.isEmpty, abs(mark.minX - telemetry.maxX - 7) > 0.5 {
-                report.violations.append("G8 clock or pill \(telemetry) is off the trailing column beside \(mark): \(name(row))")
+            if let clock, !clock.isEmpty, abs(mark.minX - clock.maxX - 7) > 0.5 {
+                report.violations.append("G8 clock \(clock) is off the trailing column beside \(mark): \(name(row))")
             }
         }
         // G3: nested shift. Every nested row against its parent helper.
@@ -384,12 +390,13 @@ enum SidebarRowGrammarChecks {
             func descendants(_ parent: UUID) -> [AgentInboxRow] {
                 all.filter { $0.parentId == parent }.flatMap { [$0] + descendants($0.id) }
             }
-            let live = descendants(id).filter { $0.state == .working }.count
-            if live > 0, !line.hasPrefix("\(live) working") {
-                report.violations.append("G6 summary does not lead with what is live: \"\(line)\" (\(lead?.title ?? "?"))")
-            }
-            if line.range(of: #"^\d+ helpers?\b"#, options: .regularExpression) != nil, live > 0 {
-                report.violations.append("G6 summary leads with the lifetime total: \"\(line)\"")
+            let children = descendants(id)
+            let live = children.filter(SidebarTruth.isWorking).count
+            let done = children.filter { SidebarTruth.completionDate($0) != nil }.count
+            let expected = [live > 0 ? "\(live) working" : nil, done > 0 ? "\(done) done" : nil]
+                .compactMap { $0 }.joined(separator: " · ")
+            if line != expected {
+                report.violations.append("G6 summary for \(lead?.title ?? "?") says '\(line)', expected '\(expected)'")
             }
             report.notes.append("\(label) summary: \(line)")
         }

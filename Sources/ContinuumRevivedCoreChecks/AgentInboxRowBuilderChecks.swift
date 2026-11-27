@@ -51,6 +51,24 @@ private func runInboxStaleDeclaredNowCheck() {
     record.latestTerminalEvent = AgentTerminalEvent(sequence: 1, turnID: "t", outcome: .interrupted, endedAt: declared.addingTimeInterval(120))
     let past = AgentInboxRowBuilder.selfReport(for: record, now: inboxNow)
     expect(past?.now == "was: Applying changes, 2h ago", "a status whose turn ended after it was declared reads as past, got \(String(describing: past?.now))")
+
+    let question = "Which files should ship?"
+    record.declaredStatus = AgentDeclaredStatus(now: "Reviewing files", needsYou: question, declaredAt: declared)
+    expect(AgentInboxRowBuilder.selfReport(for: record, now: inboxNow)?.needsYou == question,
+           "a lead's unresolved question remains available after its turn ends")
+    record.latestPromptAt = declared.addingTimeInterval(180)
+    expect(AgentInboxRowBuilder.selfReport(for: record, now: inboxNow)?.needsYou == nil,
+           "a newer prompt ends the lead's earlier human request")
+    record.latestPromptAt = nil
+    record.latestTurnAt = declared.addingTimeInterval(180)
+    expect(AgentInboxRowBuilder.selfReport(for: record, now: inboxNow)?.needsYou == nil,
+           "a newer turn ends the lead's earlier human request")
+
+    record.latestTurnAt = declared.addingTimeInterval(-60)
+    record.parentAgentID = inboxHeadlessAgentId
+    record.helperWatchdogNeedsYou = "Watchdog: no recent output"
+    expect(AgentInboxRowBuilder.selfReport(for: record, now: inboxNow)?.needsYou == nil,
+           "helper status and watchdog reports belong to the lead")
 }
 
 // MARK: - Fixture
@@ -793,7 +811,7 @@ private func inboxAgentRecord(_ id: AgentID, name: String, spawnedAfter: TimeInt
 private func inboxRequest(_ kind: PendingRequest) -> AgentPendingRequest {
     AgentPendingRequest(
         requestID: "req-\(kind.rawValue)",
-        prompt: "PROMPT-MUST-NOT-REACH-THE-ROW",
+        prompt: "Review this change?",
         responseMode: .fixedChoice([]),
         kind: kind
     )
@@ -839,19 +857,24 @@ private func runInboxRowSnapshotIsTheOwnerCheck() {
     expect(Set(table.map(\.state.kindName)) == Set(["ready", "working", "queued", "needsAction", "failed", "restored"]),
            "AgentTileOperationalState.kindName's table and this one name the same six kinds — got \(Set(table.map(\.state.kindName)).sorted())")
 
-    // I5: the mapping reads the case and the kind, and NOTHING else. The request's
-    // prompt is provider text; it must not reach a row that renders on the desktop
-    // and feeds the phone's fold.
+    // A live request contributes its display sentence. Provider identifiers and
+    // response choices remain with the request owner.
+    let request = AgentPendingRequest(
+        requestID: "private-provider-request-id",
+        prompt: "  Approve\n the release candidate?  ",
+        responseMode: .fixedChoice(["private-provider-choice"]),
+        kind: .approval)
     let approvalRows = AgentInboxRowBuilder.rows(
         from: inboxSnapshot(),
         context: inboxIndex(),
-        turnSnapshots: [inboxIsolatedAgentId.rawValue: inboxTurnSnapshot(.needsAction(inboxRequest(.approval)))],
+        turnSnapshots: [inboxIsolatedAgentId.rawValue: inboxTurnSnapshot(.needsAction(request))],
         now: inboxNow
     )
-    expect(!approvalRows.contains { "\($0)".contains("PROMPT-MUST-NOT-REACH-THE-ROW") },
-           "a pending request's prompt must not reach any field of a row — \(approvalRows.map(\.title))")
-    expect(approvalRows.first { $0.id == inboxIsolatedAgentId.rawValue }?.state == .approval,
-           "an open approval reads as approval through the real builder")
+    let approval = approvalRows.first { $0.id == inboxIsolatedAgentId.rawValue }
+    expect(approval?.state == .approval && approval?.pendingHumanRequest == "Approve the release candidate?",
+           "an open approval carries its one-line question through the real builder")
+    expect(!approvalRows.contains { "\($0)".contains("private-provider-") },
+           "request identifiers and choices stay outside the row model")
 
     // BOTH DIRECTIONS. The ring says needsAttention 20s ago (the fixture's own
     // drafts); the snapshot says the turn is over. The row follows the snapshot.
@@ -876,8 +899,8 @@ private func runInboxRowSnapshotIsTheOwnerCheck() {
         turnSnapshots: [inboxIsolatedAgentId.rawValue: inboxTurnSnapshot(.ready)],
         now: inboxNow
     ).first { $0.id == inboxIsolatedAgentId.rawValue }
-    expect(settled?.state == .ready,
-           "the drafts-win arm is GONE: a stamped activity draft supplies the timeline, never the status — got \(String(describing: settled?.state))")
+    expect(settled?.state == .ready && settled?.pendingHumanRequest == nil,
+           "a stale activity draft cannot keep a human request on a finished agent — got \(String(describing: settled?.state))")
     expect(settled?.elapsed == nil,
            "a settled agent shows no clock however working its ring still looks — got \(String(describing: settled?.elapsed))")
 

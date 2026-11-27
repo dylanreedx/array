@@ -105,10 +105,9 @@ enum SidebarIndicatorTruthTableChecks {
                                        let strip = sheet.ownershipStrip {
                                         correct = correct && strip.roundsTop && strip.roundsBottom && sheet.bounds.contains(strip.rect)
                                     }
-                                    // Quiet: the lead's count and cause lines are rows of the same card.
+                                    // Quiet places the lead summary inside its card.
                                     let inCard = inbox.familyCauseCells.values.filter { line in
-                                        line.window != nil && (line.countTallyForQA?.leadId == lead
-                                            || line.causeIncidentForQA?.familyIDs == [lead])
+                                        line.window != nil && line.countTallyForQA?.leadId == lead
                                     }
                                     let actualHeight = visibleCells.reduce(CGFloat(0)) { $0 + $1.bounds.height }
                                         + inCard.reduce(CGFloat(0)) { $0 + $1.bounds.height }

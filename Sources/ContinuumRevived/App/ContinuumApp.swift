@@ -827,6 +827,24 @@ enum ContinuumApp {
         // Before anything can order a window or activate: a check run never takes
         // the user's focus or screen (CheckFocusGuard).
         CheckFocusGuard.installIfQARun()
+        #if DEBUG
+        if let index = CommandLine.arguments.firstIndex(of: SidebarTruthfulRowsCapture.flag) {
+            guard let path = CommandLine.arguments.dropFirst(index + 1).first, !path.hasPrefix("-") else {
+                fputs("usage: Array --sidebar-truthful-rows-capture <output directory>\n", stderr)
+                Foundation.exit(2)
+            }
+            CheckFocusGuard.install()
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            do {
+                print(try SidebarTruthfulRowsCapture.run(output: URL(fileURLWithPath: path, isDirectory: true)))
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: sidebar capture: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+        #endif
         // Plan 110: Dylan's agent-characters preview bundle (never prod, never a check).
         if AgentCharactersPreview.isRequested {
             AgentCharactersPreview.run()
@@ -5881,6 +5899,16 @@ enum ContinuumApp {
                 }
             }
             NSApp.run()
+        }
+        if CommandLine.arguments.contains("--sidebar-truthful-rows-check") {
+            _ = NSApplication.shared
+            do {
+                print(try SidebarTruthfulRowsChecks.run())
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: sidebar truthful rows: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
         }
         if CommandLine.arguments.contains("--sidebar-truth-check") {
             _ = NSApplication.shared
@@ -12748,8 +12776,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         )
         agentActivityChangeBase = agentActivity.snapshot
         applyAgentStatusesToCanvas()
-        updateAgentAttentionSurface(notify: notify)
         reloadWorkspaceSidebar(rebuildAgentActivity: false, reloadsTopBar: reloadsTopBar, chatterOnly: chatterOnly)
+        updateAgentAttentionSurface(notify: notify)
     }
 
     /// The coalesced push firing: chatter-only when nothing else asked.
@@ -12826,7 +12854,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 continue
             }
             guard let record = agentSupervisor.records[id],
-                  let snapshot = agentSupervisor.turnSnapshot(for: id),
+                  let snapshot = agentSupervisor.sidebarTurnSnapshot(for: id),
                   let updatedAt = agentActivity.snapshot.byAgent[agent]?.updatedAt,
                   let patched = AgentInboxRowBuilder.refreshingChatter(
                     rows[index], turnSnapshot: snapshot, record: record, boardUpdatedAt: updatedAt,
@@ -14280,11 +14308,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             }
     }
 
-    /// The dock/attention surface, read off the snapshot and NOT off the canvas:
-    /// an agent in another project, or with no tile at all, raises its hand the
-    /// same way one on screen does.
+    /// One human ask per managed lead across all workspaces, including families
+    /// with no tile. Terminal-hosted agents still use the observer's snapshot.
     private func updateAgentAttentionSurface(notify: Bool) {
-        let count = AgentsBoardProjection.attentionCount(from: agentActivity.snapshot)
+        let managed = agentActivity.managedAgentIdentities
+        let rows = lastInboxRows?.rows ?? (agentActivity.isReconciled ? buildAgentInboxRows() : [])
+        let managedRows = rows.filter { managed.contains($0.id) && $0.externalSession == nil && $0.sharedAgent == nil }
+        let terminalAsks = agentActivity.snapshot.byAgent.reduce(into: 0) { count, entry in
+            if !managed.contains(entry.key), entry.value.status == .needsAttention { count += 1 }
+        }
+        let count = SidebarTruth(rows: managedRows).asksByLead.count + terminalAsks
         NSApplication.shared.dockTile.badgeLabel = Self.dockBadgeLabel(needsAttentionCount: count)
         if notify, Self.shouldNotifyNeedsAttention(previousCount: lastNeedsAttentionCount, newCount: count, appIsActive: NSApplication.shared.isActive) {
             deliverNeedsAttentionNotification(count: count)
@@ -17581,10 +17614,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         agentSupervisor.onFailureDetailsLoaded = { [weak self] in
             self?.pushExternalSessionRows()
         }
-        // Sidebar round: a usage pause's "Open" reveals the paused agent; the
-        // other incident actions draw disabled this release.
+        // Respond reveals the provider request, or the lead's declaration.
         sidebar.agentInbox.onIncidentAction = { [weak self] incident in
             self?.performSidebarIncident(incident)
+        }
+        agentSupervisor.onSidebarQueuedTurnChanged = { [weak self] id in
+            self?.scheduleAgentSurfacePush(debounce: 0.05, stateFrom: id)
         }
         // A usage pause opened, resumed or cleared: its row follows.
         agentSupervisor.onUsagePausesChanged = { [weak self] in
@@ -17647,13 +17682,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// on you, nothing otherwise (and nothing for a row whose state is unconfirmed).
     func leaderJumpBadgeAccent(forTile tileId: UUID) -> AccentToken? {
         guard let agentId = agentSupervisor.agent(forTile: tileId),
-              let row = workspaceSidebarView?.agentInbox.row(forAgentId: agentId.rawValue),
+              let inbox = workspaceSidebarView?.agentInbox,
+              let row = inbox.row(forAgentId: agentId.rawValue),
               !row.isUnconfirmed else { return nil }
-        if AgentInbox96CellView.isUnseen(row) { return .accentReview }
-        switch row.state {
-        case .approval, .input: return .accentApproval
-        case .working, .failed, .ready: return nil
+        if inbox.hasHumanAsk(forAgentID: agentId.rawValue) { return .accentApproval }
+        if !inbox.isWorkingFamily(forAgentID: agentId.rawValue), AgentInbox96CellView.isUnseen(row) {
+            return .accentReview
         }
+        return nil
     }
 
     private func configureWorkspaceTopBar(_ topBar: WorkspaceTopBarView) {
@@ -17877,7 +17913,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             lifecycleFacts[record.id.rawValue] = AgentLifecycleFacts(
                 hasLiveRunner: agentSupervisor.isRunning(record.id),
                 tileUnreachable: inputs.tileIsUnreachable(record, reachable: reachableTiles))
-            if let snapshot = agentSupervisor.turnSnapshot(for: record.id) {
+            if let snapshot = agentSupervisor.sidebarTurnSnapshot(for: record.id) {
                 turnSnapshots[record.id.rawValue] = snapshot
             }
         }
@@ -17893,7 +17929,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // activity surface's observation fact can reach the rows. Stamping the
         // confidence modifier here preserves Core's pure join and keeps the
         // supervisor's turn snapshot as the sole state owner.
-        let unobserved = agentActivity.unobservedAgentIds
         var boardSnapshot = agentActivity.snapshot
         if let only { boardSnapshot.byAgent = boardSnapshot.byAgent.filter { only.contains($0.key) } }
         let builtRows = AgentInboxRowBuilder.rows(
@@ -17906,8 +17941,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             now: now
         )
         .filter { agentActivity.managedAgentIdentities.contains($0.id) }
-        // Usage-resume: "Paused · usage" is the agent's OWN pause, not the
-        // account in use's live reading; who resumes it is the supervisor's rule.
+        // A live supervisor turn, typed request or current lead declaration
+        // confirms its own sidebar state even when a headless agent has no
+        // mounted view or bound runner for the inventory observer to count.
+        var unobserved = agentActivity.unobservedAgentIds
+        for row in builtRows where unobserved.contains(row.id) && turnSnapshots[row.id] != nil {
+            if row.state == .working || row.pendingHumanRequest != nil || row.selfReport?.needsYou != nil {
+                unobserved.remove(row.id)
+            }
+        }
+        // The supervisor distinguishes pauses that will resume from an
+        // interrupted turn whose lead or operator must decide what to do.
         if only != nil {
             return agentSupervisor.stampSidebarUsage(
                 unconfirmedFreeze.apply(rows: builtRows, unobserved: unobserved))
@@ -18138,7 +18182,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             } else {
                 outcome = .none
             }
-        case .needsYou, .cause:
+        case .needsYou:
+            // Show an actual pending provider control when there is one. The
+            // incident belongs to the lead, but the request still owns its reply.
+            let pending = incident.agentIDs.first.flatMap { source -> UUID? in
+                if case .needsAction = agentSupervisor.turnSnapshot(for: AgentID(rawValue: source))?.state {
+                    return source
+                }
+                return nil
+            }
+            if let agent = pending ?? incident.ownerIDs.first, revealAgentFromInbox(agent) {
+                outcome = .revealedAgent(agent)
+            } else {
+                outcome = .none
+            }
+        case .cause:
             outcome = .none
         }
         lastSidebarIncidentOutcomeForQA = outcome
@@ -19126,7 +19184,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             var row = row
             if let pause = externalSessionPauses[agentId] {
                 // Edge case 1: paused on another app, waiting on you to close it.
+                row = row.withUnconfirmed(false)
                 row.state = .input
+                row.pendingHumanRequest = "Close this session in \(pause.hostName) to continue."
                 row.whereMarker = InboxWhereMarker(symbol: "pause.circle", text: pause.hostName)
             } else if agentFace(for: agentId, terminalFaceTiles: faceTiles) == .terminal {
                 row.whereMarker = ExternalSessionRows.terminalFaceMarker
@@ -39907,6 +39967,8 @@ extension AppDelegate {
     app.agentSupervisor.restore()
     try expect(app.agentSupervisor.records[headlessId] != nil,
                "the headless agent must be adopted, or the assertions below say nothing about it")
+    app.agentSupervisor.qaDeliver(.requestOpened(threadId: "review", requestId: "req-1",
+        kind: .commandExecutionApproval), to: headlessId, now: now.addingTimeInterval(20))
     app.managedAgentActivityByAgent[headlessId.rawValue] = [AgentActivityEventDraft(
         agentId: headlessId.rawValue,
         tileId: nil,
@@ -39998,7 +40060,7 @@ extension AppDelegate {
     // of which the old canvas-filtered count could not see.
     try expect(AgentsBoardProjection.attentionCount(from: snapshot) == 2,
                "the attention count must include the other project's agent and the headless one — got \(AgentsBoardProjection.attentionCount(from: snapshot))")
-    try expect(dockLabel == "2", "the dock badge must be the snapshot's attention count — got \(String(describing: dockLabel))")
+    try expect(dockLabel == "2", "the dock badge must count the terminal observer and the live managed request — got \(String(describing: dockLabel))")
     try expect(snapshot.byAgent[headlessId.rawValue]?.tileId == nil && rows[headlessId.rawValue] == nil,
                "a headless agent has no tile and therefore no sidebar row — it reaches the dock and the phone, which is the point of P2A.6")
 
@@ -40101,8 +40163,49 @@ extension AppDelegate {
     try expect(app.currentAgentTileIds(status: .working).isEmpty,
                "nothing is working here — an agent nobody is watching, whose record was written at spawn, is not a turn in flight — got \(app.currentAgentTileIds(status: .working))")
 
+    // The activity snapshot's historical raised hand remains, but only a live
+    // ask from this managed family can keep its one place in the Mac badge.
+    app.agentSupervisor.qaDeliver(.turnCompleted(threadId: "review", turnId: "closed",
+        outcome: .interrupted, errorMessage: nil), to: headlessId, now: now.addingTimeInterval(30))
+    let supervisor = app.agentSupervisor
+    let helper = supervisor.spawn(role: nil, prompt: nil, cwd: projectARoot, harness: .codex,
+        model: "openai-codex/gpt-5.6-sol", thinking: "medium", projectId: projectA,
+        parentAgentID: headlessId, displayName: "Check inventory")
+    let second = supervisor.spawn(role: nil, prompt: nil, cwd: projectARoot, harness: .codex,
+        model: "openai-codex/gpt-5.6-sol", thinking: "medium", projectId: projectA,
+        parentAgentID: headlessId, displayName: "Check notices")
+    let failedReport = AgentReport(summary: "A check failed.",
+        checks: [.init(what: "Inventory", result: .fail)])
+    try expect(supervisor.fileReport(failedReport, for: helper), "failed check fixture must be filed")
+    try expect(supervisor.declareStatus(.init(now: "Waiting", needsYou: "Choose a path?", declaredAt: Date()),
+        for: second), "helper's private declaration must be recorded")
+    supervisor.qaDeliver(.runtimeError(threadId: "helper", message: "fixture failure"), to: helper)
+    app.refreshAgentSurfaces(notify: false)
+    try expect(NSApplication.shared.dockTile.badgeLabel == "2",
+               "closed requests, a helper report failure, and its private declaration must leave the two terminal asks")
+    for child in [helper, second] {
+        supervisor.qaDeliver(.turnStarted(threadId: "provider", turnId: "active"), to: child)
+        supervisor.qaDeliver(.requestOpened(threadId: "provider", requestId: "approve",
+            kind: .commandExecutionApproval), to: child)
+    }
+    app.refreshAgentSurfaces(notify: false)
+    try expect(NSApplication.shared.dockTile.badgeLabel == "3",
+               "two live provider requests in one family must add a single managed lead to the Dock badge")
+    for child in [helper, second] {
+        supervisor.qaDeliver(.turnCompleted(threadId: "provider", turnId: "ended",
+            outcome: .interrupted, errorMessage: nil), to: child)
+    }
+    app.refreshAgentSurfaces(notify: false)
+    try expect(NSApplication.shared.dockTile.badgeLabel == "2",
+               "provider turns ending without requestResolved must remove their family ask")
+    try expect(supervisor.declareStatus(.init(now: "Waiting", needsYou: "Approve the release?", declaredAt: Date()),
+        for: headlessId), "lead's person-facing question must be recorded")
+    app.refreshAgentSurfaces(notify: false)
+    try expect(NSApplication.shared.dockTile.badgeLabel == "3",
+               "the lead's live declaration must add one managed ask")
+
     NSApplication.shared.dockTile.badgeLabel = nil
-    print("AgentInventoryWiring: 5 agents (2 projects, 1 managed, 1 headless, 1 shell excluded) agreed across sidebar/badge/dock/companion from one rebuild; a flipped status moved all four")
+    print("AgentInventoryWiring: agent inventory and terminal status reached all surfaces; Dock counted lead-owned and routed live requests, coalesced families, and ignored operational failures")
     }
 }
 
@@ -41684,6 +41787,7 @@ extension AppDelegate {
         createdAt: inboxCheckNow.addingTimeInterval(-120))
     let clockInbox = AgentInboxView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
     clockInbox.setSidebarLayoutForQA(.legacyLegLayoutForQA)
+    clockInbox.clock = { inboxCheckNow }
     let clockWindow = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: 320, height: 180),
         styleMask: [.borderless], backing: .buffered, defer: false)
@@ -41741,22 +41845,22 @@ extension AppDelegate {
     try expect(Set(sorted.map(\.state)) == Set(InboxState.allCases),
                "the fixture must cover every InboxState — got \(Set(sorted.map(\.state)).count)")
 
-    let terminalWords: [(AgentTerminalOutcome, String?)] = [
-        (.succeeded, "Done"), (.failed, "Failed"), (.runtimeError, "Failed"),
-        (.interrupted, "Interrupted"), (.cancelled, "Cancelled"),
-    ]
-    for (offset, pair) in terminalWords.enumerated() {
+    let terminalOutcomes: [AgentTerminalOutcome] = [.succeeded, .failed, .runtimeError, .interrupted, .cancelled]
+    for (offset, outcome) in terminalOutcomes.enumerated() {
         let terminalRow = AgentInboxRow(
-            id: UUID(), title: "Terminal \(pair.0.rawValue)", state: .ready,
+            id: UUID(), title: "Terminal \(outcome.rawValue)", state: outcome == .failed ? .failed : .ready,
             attention: .unread, lifecycle: .active,
             lastActiveAt: inboxCheckNow.addingTimeInterval(-60),
             createdAt: inboxCheckNow.addingTimeInterval(-120),
             terminalEvent: AgentTerminalEvent(
                 sequence: UInt64(offset + 1), turnID: "terminal-\(offset)",
-                outcome: pair.0, endedAt: inboxCheckNow.addingTimeInterval(-60)),
+                outcome: outcome, endedAt: inboxCheckNow.addingTimeInterval(-60)),
             terminalIsUnread: true)
-        try expect(AgentInbox96CellView.stateWord(terminalRow, now: inboxCheckNow) == pair.1,
-                   "\(pair.0.rawValue) must keep its precise terminal word")
+        clockInbox.reload(rows: [terminalRow])
+        clockInbox.layoutForQA()
+        try expect(clockInbox.stateLabelsForQA == ["1m ago"]
+                   && clockInbox.onScreenCardForQA(id: terminalRow.id)?.reportPillForQA == nil,
+                   "\(outcome.rawValue) must draw its completion clock without an outcome pill")
     }
     let acknowledgedSuccess = AgentInboxRow(
         id: UUID(), title: "Acknowledged success", state: .ready,
@@ -41832,9 +41936,8 @@ extension AppDelegate {
     let rebuilt = inbox.cellBuildCountForQA - buildsBefore
     try expect(rebuilt == 1, "one agent moved, so exactly 1 cell may be rebuilt — \(rebuilt) were")
     if SidebarDensityProposal.production.isTwoLine {
-        // Plan 106: an asking lead says it on line 2, in amber.
-        let asked = inbox.onScreenCardForQA(id: moved.id)?.selfReportTextForQA?.string
-        try expect(asked == "Needs you: approve a request",
+        let asked = inbox.onScreenCardForQA(id: moved.id)?.leadQuestionTextForQA
+        try expect(asked == "Needs you\nApprove a request.",
                    "…and that one cell must show the new state — got '\(asked ?? "nothing")'")
     } else {
     try expect(inbox.stateLabelsForQA[2] == InboxState.approval.label,
@@ -42283,19 +42386,25 @@ extension AppDelegate {
             try expect(abs(height - (AgentInboxView.slimRowHeight + gap)) < 0.5,
                        "'\(row.title)' is a \(wanted.rawValue), so it is \(AgentInboxView.slimRowHeight)pt tall plus its \(gap)pt group-end gap — laid out at \(height)pt")
         } else {
-            // P0.4: a card's height is no longer pinned to the fixed constant —
-            // P2.3 derives it from drawn content, and a gate that calls today's
-            // dead space correct would block that. What still holds regardless:
-            // a card is visibly taller than a slim row and never exceeds the
-            // fixed-height ceiling the constant now merely bounds.
+            // A card's base content is taller than a slim row and still has a
+            // ceiling. A real question earns the space of its rendered band.
             try expect(height > AgentInboxView.slimRowHeight + 0.5,
                        "'\(row.title)' is a card, so it is visibly taller than a \(AgentInboxView.slimRowHeight)pt slim row — laid out at \(height)pt")
-            // Confidence pass: the shipped card is T3 nightly's 82pt pitch.
             let cardCeiling = max(AgentInboxView.rowHeight,
                                   AgentInbox96CellView.rowHeight(for: .production))
-            // …plus the group-end gap a parent's last child carries.
-            try expect(height <= cardCeiling + Space.s + 0.5,
-                       "'\(row.title)' is a card, so it never exceeds the \(cardCeiling)pt ceiling — laid out at \(height)pt")
+            var questionHeight: CGFloat = 0
+            if SidebarDensityProposal.production.isTwoLine, row.parentId == nil,
+               row.state == .approval || row.state == .input {
+                guard let cell = parked.ownershipCellForQA(id: row.id),
+                      let card = cell.qaGeometry.elementFrames["card"],
+                      let question = cell.leadQuestionFrameForQA, question.height > 0,
+                      card.contains(question) else {
+                    throw CheckError.failed("'\(row.title)' must fit its live question inside the card")
+                }
+                questionHeight = question.height
+            }
+            try expect(height <= cardCeiling + Double(questionHeight) + Space.s + 0.5,
+                       "'\(row.title)' exceeded its base card and question-band allowance — laid out at \(height)pt")
         }
         // The packet's named regression, stated as its own assertion so its failure
         // says what it means: `ready` and `failed` are NOT collapsible.
@@ -42317,12 +42426,11 @@ extension AppDelegate {
                 != AgentInboxView.accessibilityIdentifier(for: parkedSorted.first { $0.id == collapsedId }!),
                "one agent's card and slim rows must not share a view key")
 
-    // WHAT A COLLAPSED ROW SAYS: the state as a glyph, the name, the branch, and
-    // how long ago it stopped — with the state's WORD gone, because a card's label
-    // column is exactly the room the collapse gives back.
+    // These parked, non-working fixtures share the quiet glyph. Their name,
+    // branch, and lifecycle time stay visible without a terminal status word.
     for (index, row) in parkedSorted.enumerated() where row.variant == .slim {
-        try expect(parked.glyphsForQA[index] == AgentInboxSlimCellView.glyph(for: row.state),
-                   "'\(row.title)' shows its state as a glyph — got '\(parked.glyphsForQA[index])'")
+        try expect(parked.glyphsForQA[index] == StatusChipPresenter.display(for: .idle).glyph,
+                   "'\(row.title)' must use the quiet parked glyph — got '\(parked.glyphsForQA[index])'")
         try expect(!parked.glyphsForQA[index].isEmpty && parked.stateLabelsForQA[index].isEmpty,
                    "a collapsed row says its state with the glyph and not with a word — got '\(parked.stateLabelsForQA[index])'")
         try expect(parked.titlesForQA[index] == row.displayTitle,
@@ -42668,12 +42776,21 @@ extension AppDelegate {
     nested.layoutForQA()
     try expect(!nested.rowIdsForQA.contains(childRow.id),
                "a folded child stays folded when its agent reports in — got \(nested.titlesForQA)")
+    if SidebarDensityProposal.production.isTwoLine {
+        try expect(nested.onScreenCardForQA(id: parentRow.id)?.leadQuestionTextForQA == "Needs you\nApprove a request.",
+                   "the folded lead must speak for its hidden helper's pending approval")
+    }
     try expect(nested.clickDisclosureForQA(id: parentRow.id), "unfold for the next section")
     nested.layoutForQA()
-    // Plan 106: an asking subagent reads "waiting"; its lead raises the ask.
-    let hiddenEventWord = SidebarDensityProposal.production.isTwoLine ? "waiting" : InboxState.approval.label
-    try expect(nested.stateLabelsForQA[childIndex] == hiddenEventWord,
-               "…and the event was not lost while it was hidden — got '\(nested.stateLabelsForQA[childIndex])'")
+    if SidebarDensityProposal.production.isTwoLine {
+        try expect(nested.onScreenCardForQA(id: parentRow.id)?.leadQuestionTextForQA == "Needs you\nApprove a request."
+                   && nested.onScreenCardForQA(id: childRow.id)?.leadQuestionTextForQA == nil
+                   && nested.stateLabelsForQA[childIndex].isEmpty,
+                   "the approval must stay on the lead without a second status on the helper")
+    } else {
+        try expect(nested.stateLabelsForQA[childIndex] == InboxState.approval.label,
+                   "the event was not lost while it was hidden — got '\(nested.stateLabelsForQA[childIndex])'")
+    }
 
     // A CHAIN, AND THE CAP. A grandchild indents twice; a great-grandchild — which
     // `AgentSupervisor` refuses to spawn, so it can only arrive off disk — stops at
@@ -42746,28 +42863,18 @@ extension AppDelegate {
     //      hidden children. The line vanishes at the only moment it matters; same
     //      shape as P2D.4's negative test 4, and the reason both are measured
     //      pre-fold.
-    //   5. the cell drawing the rollup whatever the disclosure says → an expanded
-    //      parent's children speak for themselves, without a second rollup line.
-    //   6. `metaText` appending the rollup instead of leading with it → the fold's
-    //      tally is no longer the first lower-band fact.
-    let foldedTopIndex = deep.rowIdsForQA.firstIndex(of: parentRow.id)!
-    let foldedTopLine = deep.metaLinesForQA[foldedTopIndex]
-    // P2.4 deliberately removes role/model prose from the lower band; this
-    // existing app-level expectation moves with that compiled assertion while
-    // the rollup remains the first fact on a folded parent.
-    try expect(foldedTopLine == "3 children · 3 working",
-               "a folded parent still says what it is hiding before lower-band metadata — got '\(foldedTopLine)'")
+    let foldedTopLine = deep.countLineTextForQA(id: parentRow.id) ?? ""
+    try expect(foldedTopLine.contains("3 working") && !foldedTopLine.contains("children"),
+               "the folded lead must count its three working descendants — got '\(foldedTopLine)'")
     try expect(deep.clickDisclosureForQA(id: parentRow.id), "unfold the chain again")
     deep.layoutForQA()
-    try expect(deep.metaLinesForQA[foldedTopIndex].isEmpty,
-               "an expanded parent's children speak for themselves — got '\(deep.metaLinesForQA[foldedTopIndex])'")
-    // …and the middle of the chain rolls up only what is under IT, so the tally is
-    // per-fold rather than one number copied down the tree.
+    try expect(deep.countLineTextForQA(id: parentRow.id)?.contains("3 working") == true,
+               "the lead summary must preserve the same count when expanded")
     try expect(deep.clickDisclosureForQA(id: childRow.id), "the middle of the chain must fold too")
     deep.layoutForQA()
-    let middleIndex = deep.rowIdsForQA.firstIndex(of: childRow.id)!
-    try expect(deep.metaLinesForQA[middleIndex] == "2 children · 2 working",
-               "the middle of the chain counts only what is below it — got '\(deep.metaLinesForQA[middleIndex])'")
+    try expect(deep.rowIdsForQA.filter(chainIds.contains) == [parentRow.id, childRow.id]
+               && deep.countLineTextForQA(id: parentRow.id)?.contains("3 working") == true,
+               "folding the middle must hide its two descendants without changing the lead summary")
     // A LEAF NEVER GAINS A LINE IT HAS NO GROUP FOR, which is what makes the tally a
     // statement rather than decoration on every row.
     let leafIndex = deep.rowIdsForQA.firstIndex(of: fixture.first { row in
@@ -42805,9 +42912,10 @@ extension AppDelegate {
     try expect(waiting.clickDisclosureForQA(id: parentRow.id), "fold the group that is waiting")
     waiting.layoutForQA()
     let waitingIndex = waiting.rowIdsForQA.firstIndex(of: parentRow.id)!
-    let waitingLine = waiting.metaLinesForQA[waitingIndex]
-    try expect(waitingLine == "2 children · 1 needs you · 1 working",
-               "a fold over an approval says so, loudest tally first — got '\(waitingLine)'")
+    let waitingLine = waiting.countLineTextForQA(id: parentRow.id) ?? ""
+    try expect(waitingLine.contains("1 working") && !waitingLine.localizedCaseInsensitiveContains("needs you")
+               && waiting.onScreenCardForQA(id: parentRow.id)?.leadQuestionTextForQA == "Needs you\nApprove a request.",
+               "the folded lead must show its question and count only working helpers — got '\(waitingLine)'")
     // THE LINE IS NOT CLIPPED AWAY by the card it has to live on: the rollup joins the
     // meta line rather than taking a fourth one, so the row height must not have moved
     // and the label must still be laid out with room in it. Asserted numerically —
@@ -43524,10 +43632,9 @@ extension AppDelegate {
     sidebar.inboxForQA.layoutForQA()
     let headlessIndex = sidebar.inboxForQA.rowIdsForQA.firstIndex(of: headlessId.rawValue)!
     if SidebarDensityProposal.production.isTwoLine {
-        // Plan 106: a lead asks in amber on line 2; a subagent reads "waiting".
         let headlessCard = sidebar.inboxForQA.onScreenCardForQA(id: headlessId.rawValue)
-        let said = headlessCard?.selfReportTextForQA?.string ?? headlessCard?.clockTextForQA ?? ""
-        try expect(said.hasPrefix("Needs you") || said == "waiting",
+        let said = headlessCard?.leadQuestionTextForQA ?? ""
+        try expect(said.hasPrefix("Needs you\n"),
                    "an agent's own event must reach its row — got '\(said)'")
     } else {
     try expect(sidebar.inboxForQA.stateLabelsForQA[headlessIndex] == InboxState.approval.label,
@@ -46550,7 +46657,7 @@ extension AppDelegate {
 
     NSApplication.shared.dockTile.badgeLabel = nil
     print("AgentInbox: " + (try runAgentInboxHoverGlanceCheck()))
-    print("AgentInbox: \(sorted.count) rows in InboxSort's frozen order, all 5 states labelled, emphasis painted per row (receded \(Opacity.receded) / full \(Opacity.full)) with every accent at full strength, hover and selection clearing recession; \(parkedSorted.filter { $0.variant == .slim }.count) parked rows collapsed to \(AgentInboxView.slimRowHeight)pt (glyph, name, branch, relative time; dimmed \(Opacity.receded) at rest and full on hover) with the other \(parkedSorted.filter { $0.variant == .card }.count) left as \(AgentInboxView.rowHeight)pt cards, and a settling row re-heighted in place; 1 cell rebuilt for 1 agent's change and \(withoutOne.count) for a changed agent set; the scope popup offering \(scoped.scopeTitlesForQA.count) scopes (all agents, 2 projects, 2 workspaces), every one of them selecting exactly its own agents, a project and a workspace of the same name kept apart, the open agent surviving a scope that excludes it, the selection cleared by a scope flip while its row stays on screen, and the scope persisted and restored; a spawned child drawn one \(AgentInboxView.indentPerLevel)pt level in and a chain drawn 0/1/2 levels with the great-grandchild held at the cap of \(AgentInboxRow.maxDepth) (= AgentSupervisor.maxSpawnDepth), the disclosure triangle on the \(InboxSort.parentIds(in: sorted).count) parent row only, and a fold hiding the whole subtree, surviving a push about a hidden child and restoring it in place; a FOLDED parent still naming what it hid, transitively and ahead of its own role ('\(foldedTopLine)' at the top of the chain, '\(waitingLine)' over an approval), with the line gone the moment the group is open and the card's height unmoved at \(AgentInboxView.rowHeight)pt, and SETTLE REFUSED on that parent by the same predicates the bar and the menu use ('\(settleReason ?? "")'), offered again once only a failed child is left, and swept over all \(InboxState.allCases.count) states with \(holdsOpenStates.count) of them holding a parent open; and through the app, the sidebar's default content is \(ids.count) agent rows — a headless one, a tiled one and an orchestrator child — with the plain shell filtered out, the terminal-hosted agent listed for every other surface but not here (P3.16, force-included as the focused tile and still not a row), a legacy managed session no AgentRecord claims left out too, the count of the terminal-hosted ones reaching the list's empty state, and the workspace tree built but not shown; and a CLICKED row revealing its agent — the tile focused in place with the unread mark cleared and no lifecycle moved, a second click spawning no second tile, a headless agent handed a managed-agent tile bound to itself (\(revealSupervisor.records.count) records before and after) and focused — including one belonging to another project, whose view lands in its owning workspace while its record stays put — and an agent in another workspace switching to \(revealRegistry.workspaces.last?.name ?? "") first and then landing; and ⌘1–⌘9 jumping: \(InboxJump.maximumRows) pills on a 10-row list with none on the tenth and no status label moving a point, ⌘3 and ⌘9 selecting-and-revealing the third and ninth rows on screen, ⌘⇧3 / a bare 3 / ⌘0 revealing nothing, ⌘9 over a five-row list left for its other meaning, the pills coming down on the jump, and through the app the same ⌘ chord jumping only while the list holds first responder — ⌘1 on the canvas still resolving to spawn profile 1, the focused jump landing on its agent's tile with \(tilesBeforeJump) tiles before and after, and the app's own modifier monitor raising the pills on ⌘, dropping them on ⌘⇧, and dropping them when focus leaves with ⌘ still down; and a SELECTION SET: two rows selected are two rows outlined at full strength with a bar offering all \(InboxBulkAction.allCases.count) actions and naming the branch a delete keeps, one row offering none, a blocked member removing Settle, Snooze and Mark Unread, a running one removing Archive and Delete, the two together leaving no bulk action, an archived row leaving only Delete, an empty selection leaving nothing, every rule reachable and none inert, a withheld action unpickable and silent, a push that stopped an agent handing its selection Delete back, and a scope flip and a fold each clearing the selection and taking the bar down — with shift- and ⌘-clicks revealing nothing; and a CUSTOM ROW CONTEXT MENU showing \(expectedQuietMenu.count) live capabilities through the tile's choice family, both right-click and Control-click taking the production event path, a background click offering nothing, a click outside a selection retargeting to that row and one inside preserving all selected targets, plural Open and blocked Settle absent rather than dead, Open live through P3.9's callback, Rename opening the targeted inline editor, stale actions refused after a push, keyboard focus announced to VoiceOver, and dismissal returning focus to the originating table; and an INLINE RENAME on the name only — Enter committing, Esc reverting, blur committing, empty/whitespace/unchanged refused, a streamed push about the very agent leaving the half-typed field alone and a list-identity change committing it, and through the app a double-click typed name landing trimmed on the record, on disk, on the row's cell, and back after a relaunch, with a host-local path reduced to '\(AgentSupervisor.sanitizedDisplayName(pathish) ?? "")' before it can reach a synced summary; and the DESTRUCTIVE ACTIONS WIRED (P3.15): the gate is per-action, so \(AppDelegate.wiredInboxRowActions.count) row items and \(AppDelegate.wiredInboxBulkActions.count) bar items are live with Phase 6 lifecycle/read actions reaching the custom row menu and bulk bar, the shipped sidebar's own list agrees and the production configureWorkspaceSidebar is source-scanned for the assignment that was missing for eleven tickets, a cancelled confirmation leaves the record file on disk, a confirmed one takes it off disk and off the list and a relaunched supervisor does not restore it, a deleted agent's managed TILE is removed while durable suppression keeps a stale restored copy from minting a replacement, a mid-turn delete stops the runner first and the record stays gone, a selection holding a row that is not a managed agent performs on the ones that are and says the other was left alone, and a kept branch is named in what the user is told ('\(strandedMessage)'); and a PAGED settled tail (P4.8): \(InboxSort.settledPageSize) of 30 finished agents on screen under a footer reading '\(pagedFooterTitle)', one press bringing the rest and taking the footer away, and the agent open in the focused tile drawn at 27 of 30 where the page would have ended; and READING IS FREE (P4.9): a settled agent opened by a real click keeps its override, its clear reason, its settle date and its stored record, and survives a second open — while a prompt through the tile's own closure un-settles it in memory and on disk; its SECTION is read from the shipped row list through `InboxSort.partition` after the builder derives lifecycle at read time, History \(afterOpening.history.count) / active \(afterOpening.active.count) while open, still drawn with the page closed because it is the one you have open, and active \(afterPrompt.active.count) after the prompt; and the POST-ACTION ADVANCE (P4.10): \(advancingRowActions.count) of \(InboxRowAction.allCases.count) row verbs move the cursor, settling row 2 of 5 through its own menu lands on the row that was 3 — with an unrelated push landing first, moving nothing and leaving the advance armed for the one that files — settling the last row falls back to the previous one, a pair settled together clears the whole affected set rather than stopping after the first, a one-row list lands on no selection, Mark Unread arms nothing, a refused action leaves the cursor where it was and is spent rather than firing on the next push, an action on a row that is NOT the cursor arms nothing, a cancelled one whose row merely ticked over is not read as completed, a partial completion that left one target unfiled moves nothing, and — the witness — a person who selected another row while the settle was in flight is left exactly there; and an UNDO TOAST (P4.11): \(undoableRowActions.count) of \(InboxRowAction.allCases.count) row verbs may raise one, a snooze on a keep-active PINNED agent saying '\(undoToastText)' and putting all four stored facts back exactly as captured (the pin included, which a reconstructed undo flattens), a bulk snooze of 3 reporting its count and undoing as ONE call with an already-settled member settled again on its own date, no toast for a refused action, for an archive whose record is gone, for a verb that moves no lifecycle fact, or for a host with no restore path, the second action replacing the first rather than queueing behind it, the card dismissing itself and taking the restore with it, a later lifecycle action retiring a stale card even when it earns none of its own while a non-lifecycle one leaves it alone, and toast and bulk bar laid out clear of each other; and a LIFECYCLE MOVE CROSSFADING IN PLACE (P4.12): a settle holding the outgoing card at the exact rect it was drawn at (\(fadeWasAt)) while the slim row arrives at its settled position and fades up, one view per id:variant throughout, no orphaned card once the \(AgentInboxView.crossfadeDuration)s fade ends, three moves in a row replacing the ghost rather than stacking, Reduce Motion swapping instantly with nothing lifted, and neither a full reload, a first render nor a row that merely ticked over animating anything")
+    print("AgentInbox: \(sorted.count) rows in InboxSort's frozen order, five runtime states drawn with quiet clocks and lead questions, emphasis painted per row (receded \(Opacity.receded) / full \(Opacity.full)) with every accent at full strength, hover and selection clearing recession; \(parkedSorted.filter { $0.variant == .slim }.count) parked rows collapsed to \(AgentInboxView.slimRowHeight)pt (glyph, name, branch, relative time; dimmed \(Opacity.receded) at rest and full on hover) with the other \(parkedSorted.filter { $0.variant == .card }.count) left as \(AgentInboxView.rowHeight)pt cards, and a settling row re-heighted in place; 1 cell rebuilt for 1 agent's change and \(withoutOne.count) for a changed agent set; the scope popup offering \(scoped.scopeTitlesForQA.count) scopes (all agents, 2 projects, 2 workspaces), every one of them selecting exactly its own agents, a project and a workspace of the same name kept apart, the open agent surviving a scope that excludes it, the selection cleared by a scope flip while its row stays on screen, and the scope persisted and restored; a spawned child drawn one \(AgentInboxView.indentPerLevel)pt level in and a chain drawn 0/1/2 levels with the great-grandchild held at the cap of \(AgentInboxRow.maxDepth) (= AgentSupervisor.maxSpawnDepth), the disclosure triangle on the \(InboxSort.parentIds(in: sorted).count) parent row only, and a fold hiding the whole subtree, surviving a push about a hidden child and restoring it in place; a lead retaining its descendant summary ('\(foldedTopLine)') across folds and showing a pending helper approval as its own question, and SETTLE REFUSED on that parent by the same predicates the bar and the menu use ('\(settleReason ?? "")'), offered again once only a failed child is left, and swept over all \(InboxState.allCases.count) states with \(holdsOpenStates.count) of them holding a parent open; and through the app, the sidebar's default content is \(ids.count) agent rows — a headless one, a tiled one and an orchestrator child — with the plain shell filtered out, the terminal-hosted agent listed for every other surface but not here (P3.16, force-included as the focused tile and still not a row), a legacy managed session no AgentRecord claims left out too, the count of the terminal-hosted ones reaching the list's empty state, and the workspace tree built but not shown; and a CLICKED row revealing its agent — the tile focused in place with the unread mark cleared and no lifecycle moved, a second click spawning no second tile, a headless agent handed a managed-agent tile bound to itself (\(revealSupervisor.records.count) records before and after) and focused — including one belonging to another project, whose view lands in its owning workspace while its record stays put — and an agent in another workspace switching to \(revealRegistry.workspaces.last?.name ?? "") first and then landing; and ⌘1–⌘9 jumping: \(InboxJump.maximumRows) pills on a 10-row list with none on the tenth and no status label moving a point, ⌘3 and ⌘9 selecting-and-revealing the third and ninth rows on screen, ⌘⇧3 / a bare 3 / ⌘0 revealing nothing, ⌘9 over a five-row list left for its other meaning, the pills coming down on the jump, and through the app the same ⌘ chord jumping only while the list holds first responder — ⌘1 on the canvas still resolving to spawn profile 1, the focused jump landing on its agent's tile with \(tilesBeforeJump) tiles before and after, and the app's own modifier monitor raising the pills on ⌘, dropping them on ⌘⇧, and dropping them when focus leaves with ⌘ still down; and a SELECTION SET: two rows selected are two rows outlined at full strength with a bar offering all \(InboxBulkAction.allCases.count) actions and naming the branch a delete keeps, one row offering none, a blocked member removing Settle, Snooze and Mark Unread, a running one removing Archive and Delete, the two together leaving no bulk action, an archived row leaving only Delete, an empty selection leaving nothing, every rule reachable and none inert, a withheld action unpickable and silent, a push that stopped an agent handing its selection Delete back, and a scope flip and a fold each clearing the selection and taking the bar down — with shift- and ⌘-clicks revealing nothing; and a CUSTOM ROW CONTEXT MENU showing \(expectedQuietMenu.count) live capabilities through the tile's choice family, both right-click and Control-click taking the production event path, a background click offering nothing, a click outside a selection retargeting to that row and one inside preserving all selected targets, plural Open and blocked Settle absent rather than dead, Open live through P3.9's callback, Rename opening the targeted inline editor, stale actions refused after a push, keyboard focus announced to VoiceOver, and dismissal returning focus to the originating table; and an INLINE RENAME on the name only — Enter committing, Esc reverting, blur committing, empty/whitespace/unchanged refused, a streamed push about the very agent leaving the half-typed field alone and a list-identity change committing it, and through the app a double-click typed name landing trimmed on the record, on disk, on the row's cell, and back after a relaunch, with a host-local path reduced to '\(AgentSupervisor.sanitizedDisplayName(pathish) ?? "")' before it can reach a synced summary; and the DESTRUCTIVE ACTIONS WIRED (P3.15): the gate is per-action, so \(AppDelegate.wiredInboxRowActions.count) row items and \(AppDelegate.wiredInboxBulkActions.count) bar items are live with Phase 6 lifecycle/read actions reaching the custom row menu and bulk bar, the shipped sidebar's own list agrees and the production configureWorkspaceSidebar is source-scanned for the assignment that was missing for eleven tickets, a cancelled confirmation leaves the record file on disk, a confirmed one takes it off disk and off the list and a relaunched supervisor does not restore it, a deleted agent's managed TILE is removed while durable suppression keeps a stale restored copy from minting a replacement, a mid-turn delete stops the runner first and the record stays gone, a selection holding a row that is not a managed agent performs on the ones that are and says the other was left alone, and a kept branch is named in what the user is told ('\(strandedMessage)'); and a PAGED settled tail (P4.8): \(InboxSort.settledPageSize) of 30 finished agents on screen under a footer reading '\(pagedFooterTitle)', one press bringing the rest and taking the footer away, and the agent open in the focused tile drawn at 27 of 30 where the page would have ended; and READING IS FREE (P4.9): a settled agent opened by a real click keeps its override, its clear reason, its settle date and its stored record, and survives a second open — while a prompt through the tile's own closure un-settles it in memory and on disk; its SECTION is read from the shipped row list through `InboxSort.partition` after the builder derives lifecycle at read time, History \(afterOpening.history.count) / active \(afterOpening.active.count) while open, still drawn with the page closed because it is the one you have open, and active \(afterPrompt.active.count) after the prompt; and the POST-ACTION ADVANCE (P4.10): \(advancingRowActions.count) of \(InboxRowAction.allCases.count) row verbs move the cursor, settling row 2 of 5 through its own menu lands on the row that was 3 — with an unrelated push landing first, moving nothing and leaving the advance armed for the one that files — settling the last row falls back to the previous one, a pair settled together clears the whole affected set rather than stopping after the first, a one-row list lands on no selection, Mark Unread arms nothing, a refused action leaves the cursor where it was and is spent rather than firing on the next push, an action on a row that is NOT the cursor arms nothing, a cancelled one whose row merely ticked over is not read as completed, a partial completion that left one target unfiled moves nothing, and — the witness — a person who selected another row while the settle was in flight is left exactly there; and an UNDO TOAST (P4.11): \(undoableRowActions.count) of \(InboxRowAction.allCases.count) row verbs may raise one, a snooze on a keep-active PINNED agent saying '\(undoToastText)' and putting all four stored facts back exactly as captured (the pin included, which a reconstructed undo flattens), a bulk snooze of 3 reporting its count and undoing as ONE call with an already-settled member settled again on its own date, no toast for a refused action, for an archive whose record is gone, for a verb that moves no lifecycle fact, or for a host with no restore path, the second action replacing the first rather than queueing behind it, the card dismissing itself and taking the restore with it, a later lifecycle action retiring a stale card even when it earns none of its own while a non-lifecycle one leaves it alone, and toast and bulk bar laid out clear of each other; and a LIFECYCLE MOVE CROSSFADING IN PLACE (P4.12): a settle holding the outgoing card at the exact rect it was drawn at (\(fadeWasAt)) while the slim row arrives at its settled position and fades up, one view per id:variant throughout, no orphaned card once the \(AgentInboxView.crossfadeDuration)s fade ends, three moves in a row replacing the ghost rather than stacking, Reduce Motion swapping instantly with nothing lifted, and neither a full reload, a first render nor a row that merely ticked over animating anything")
     }
 }
 

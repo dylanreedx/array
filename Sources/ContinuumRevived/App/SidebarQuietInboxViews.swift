@@ -187,11 +187,12 @@ final class SidebarQuietNeedsYouView: NSTableCellView {
         }
         while lines.count > incidents.count { lines.removeLast().removeFromSuperview() }
         for (line, incident) in zip(lines, incidents) {
-            line.apply(incident, actionEnabled: actionEnabled && incident.kind == .cause(.usageLimit))
+            line.apply(incident, actionEnabled: actionEnabled && incident.kind == .needsYou)
             line.onAction = { [weak self] in self?.onAction?(incident) }
             line.onDismiss = { [weak self] in self?.onDismiss?(incident) }
         }
-        setAccessibilityLabel("Needs you, \(incidents.count)")
+        let leadCount = Set(incidents.flatMap(\.familyIDs)).count
+        setAccessibilityLabel("Needs you, \(leadCount)")
         applyTokens()
         needsLayout = true
     }

@@ -83,6 +83,7 @@ struct InboxDisplayModel: Sendable {
     var marksWorkspaces = false
     var parentsWithChildren: Set<UUID> = []
     var ownershipAskByLead: [UUID: String] = [:]
+    var workingFamilyIDs: Set<UUID> = []
     var fanoutRemaindersByParent: [UUID: FanoutRemainder] = [:]
     var fanoutRemaindersByAfterRow: [UUID: [FanoutRemainder]] = [:]
     var rollupsByParent: [UUID: ChildRollup] = [:]
@@ -90,7 +91,6 @@ struct InboxDisplayModel: Sendable {
     var sidebarClearIDs: [UUID] = []
     var sidebarIncidents: [SidebarIncident] = []
     var sidebarTallies: [UUID: SidebarLeadTally] = [:]
-    var sidebarFamilyChips: [SidebarQuietInbox.FamilyChip] = []
     var historyEntryHelpers: [UUID: Int] = [:]
     var historyEntryDates: [UUID: Date] = [:]
     var quietHistoryCache: InboxQuietHistoryProjection?
@@ -116,12 +116,19 @@ struct InboxDisplayModel: Sendable {
 nonisolated enum InboxDisplayBuilder {
     static func build(_ input: InboxDisplayInputs) -> InboxDisplayModel {
         var model = InboxDisplayModel()
+        let cleared = SidebarClearMarks.apply(input.clearMarks, to: input.rows)
+        model.releasedClearMarks = Array(cleared.released)
+        let truth = SidebarTruth(rows: cleared.rows)
+        model.ownershipAskByLead = truth.asksByLead.mapValues(\.text)
+        model.workingFamilyIDs = truth.workingFamilyIDs
         // Scans of every incoming row that only read the row: the host applies the
         // answers instead of walking 2,000+ rows on main.
         model.statusSummaries.reserveCapacity(input.rows.count)
         var wakeEarliest: Date?
-        for row in input.rows {
-            model.statusSummaries[row.id] = AgentInboxView.statusAccessibilitySummary(for: row)
+        for row in truth.rows {
+            model.statusSummaries[row.id] = AgentInboxView.statusAccessibilitySummary(
+                for: row, humanAsk: truth.asksByLead[row.id]?.text,
+                familyWorking: truth.workingFamilyIDs.contains(row.id))
             let wake: Date?
             if case .snoozed(let until) = row.lifecycle, until > input.now { wake = until }
             else { wake = InboxSort.subagentFoldsAt(row).flatMap { $0 > input.now ? $0 : nil } }
@@ -136,9 +143,7 @@ nonisolated enum InboxDisplayBuilder {
         }
         // Sidebar round: Clear's marks, then Standing, both sidebar preferences
         // stamped on the rows. A mark new activity released is dropped.
-        let cleared = SidebarClearMarks.apply(input.clearMarks, to: input.rows)
-        model.releasedClearMarks = Array(cleared.released)
-        let newRows = SidebarStandingLeads.apply(input.standingLeadIDs, to: cleared.rows)
+        let newRows = SidebarStandingLeads.apply(input.standingLeadIDs, to: truth.rows)
         let hiddenKeys = input.hiddenKeys
         func isHidden(_ row: AgentInboxRow) -> Bool {
             row.externalSession.map { hiddenKeys.contains($0.sessionKey) } ?? false
@@ -181,7 +186,6 @@ nonisolated enum InboxDisplayBuilder {
         // lifecycle blocker disappear together.
         let parentsWithChildren = InboxSort.parentIds(in: sorted)
         model.parentsWithChildren = parentsWithChildren
-        model.ownershipAskByLead = AgentInboxView.asksByLead(in: sorted)
         var fullRollups = InboxSort.rollups(in: sorted)
         let bounded = InboxSort.boundedForInbox(
             rows: sorted, expandedParents: input.expandedFanoutParents, now: input.now)
@@ -198,6 +202,7 @@ nonisolated enum InboxDisplayBuilder {
                 working: rollup.working,
                 needsYou: rollup.needsYou,
                 failed: rollup.failed,
+                done: rollup.done,
                 unopenedFailed: rollup.unopenedFailed,
                 cappedChildren: remainder.hiddenChildCount,
                 cappedDescendants: hidden,
@@ -212,7 +217,7 @@ nonisolated enum InboxDisplayBuilder {
             if let open = input.foldChoices[parentId] { return !open }
             guard input.foldsUntouchedGroups else { return false }
             guard let rollup = fullRollups[parentId] else { return true }
-            return rollup.needsYou == 0 && rollup.unopenedFailed == 0
+            return rollup.needsYou == 0
         }
         let collapsedParents = Set(parentsWithChildren.filter(isFolded))
         model.collapsedParents = collapsedParents
@@ -220,9 +225,7 @@ nonisolated enum InboxDisplayBuilder {
         let visibleIDs = Set(visible.map(\.id))
         updateSidebarCore(
             &model, input: input,
-            liveRows: sorted.filter { $0.lifecycle == .active }, familyRows: sorted.filter {
-                $0.lifecycle == .active || [.working, .approval, .input].contains($0.state)
-            }, shownIDs: visibleIDs)
+            truth: truth, liveRows: sorted.filter { $0.lifecycle == .active }, shownIDs: visibleIDs)
         // A fold can remove the model's original after-row without removing the
         // ancestor remainder it anchored. Re-anchor each still-visible parent's
         // affordance to the last row that remains visible in that parent's bounded
@@ -267,7 +270,9 @@ nonisolated enum InboxDisplayBuilder {
         built.append(contentsOf: input.sortMode == .byProject
             ? projectGroupedItems(for: otherRows, model: model)
             : agentItems(for: otherRows, model: model))
-        built = withFamilyCauseLines(built, model: model, input: input)
+        if input.sidebarLayout == .quietInbox {
+            built = withLeadCountLines(built, model: model)
+        }
         // NO HEADER FOR AN EMPTY SHELF: "Snoozed (0)" is a line of chrome about
         // nothing, and it would take a row's worth of a 320pt sidebar to say it.
         if parts.shelfCount > 0 {
@@ -339,20 +344,21 @@ nonisolated enum InboxDisplayBuilder {
     /// Recompute the shared core over the rows the list is drawing.
     private static func updateSidebarCore(
         _ model: inout InboxDisplayModel, input: InboxDisplayInputs,
-        liveRows: [AgentInboxRow], familyRows: [AgentInboxRow], shownIDs: Set<UUID>
+        truth: SidebarTruth, liveRows: [AgentInboxRow], shownIDs: Set<UUID>
     ) {
-        model.sidebarClearIDs = SidebarClear.eligibleIDs(rows: liveRows, standing: input.standingLeadIDs)
+        let clearable = Set(SidebarClear.eligibleIDs(rows: truth.rows, standing: input.standingLeadIDs))
+        model.sidebarClearIDs = liveRows.compactMap { clearable.contains($0.id) ? $0.id : nil }
         model.sidebarIncidents = SidebarIncidentDismissals.visible(
-            SidebarIncidents.build(rows: liveRows), dismissed: input.dismissedIncidents, rows: liveRows)
+            SidebarIncidents.build(truth: truth, visibleLeadIDs: Set(liveRows.filter { $0.depth == 0 }.map(\.id))),
+            dismissed: input.dismissedIncidents, rows: truth.rows)
+        let familyRows = truth.rows
+        let parentIDs = Set(familyRows.compactMap(\.parentId))
         var tallies: [UUID: SidebarLeadTally] = [:]
-        for lead in liveRows where lead.depth == 0 && model.parentsWithChildren.contains(lead.id) {
-            // A helper that is running, or waiting on you, is counted by its own
-            // state whatever its lifecycle says; settled finished ones stay out.
+        for lead in liveRows where lead.depth == 0 && parentIDs.contains(lead.id) {
+            // A scope hides rows, without changing what a visible lead manages.
             tallies[lead.id] = SidebarLeadTally.tally(leadId: lead.id, rows: familyRows, shownIDs: shownIDs)
         }
         model.sidebarTallies = tallies
-        model.sidebarFamilyChips = input.sidebarLayout == .quietInbox
-            ? SidebarQuietInbox.familyChips(rows: liveRows) : []
     }
 
     /// The Ledger's head: "For you" (blocking incidents, one line each) and
@@ -386,33 +392,24 @@ nonisolated enum InboxDisplayBuilder {
         guard clear > 0 || !blocking.isEmpty else { return [] }
         var items: [InboxListItem] = [.sectionLabel(SidebarSectionLabel(
             kind: .inbox, title: "Inbox", count: nil, clearCount: clear))]
-        // A family's cause is said inside its own card, never stacked here.
         if !blocking.isEmpty { items.append(.quietNeedsYou(blocking)) }
         return items
     }
 
-    /// Quiet inbox: each family's one cause line, placed right after its lead's
-    /// own row so it draws inside that card. Any other layout, or a lead not in
-    /// the list, adds nothing.
-    private static func withFamilyCauseLines(
-        _ items: [InboxListItem], model: InboxDisplayModel, input: InboxDisplayInputs
+    /// Quiet Inbox puts the summary inside the open lead card.
+    private static func withLeadCountLines(
+        _ items: [InboxListItem], model: InboxDisplayModel
     ) -> [InboxListItem] {
-        guard input.sidebarLayout == .quietInbox else { return items }
-        var byLead: [UUID: SidebarIncident] = [:]
-        for chip in model.sidebarFamilyChips where AgentInboxView.causeLineText(chip.incident) != nil {
-            byLead[chip.familyId] = chip.incident
-        }
         var result: [InboxListItem] = []
-        result.reserveCapacity(items.count + byLead.count + model.sidebarTallies.count)
+        result.reserveCapacity(items.count + model.sidebarTallies.count)
         for item in items {
             result.append(item)
             // A folded lead is a one-row card: its count stays on line 2.
             guard case .agent(let row) = item, row.depth == 0, !model.collapsedParents.contains(row.id) else { continue }
             // A's line 3: the lead's count, its own line under the lead.
-            if row.lifecycle == .active, let tally = model.sidebarTallies[row.id], tally.total > 0 {
+            if row.lifecycle == .active, let tally = model.sidebarTallies[row.id], !tally.liveLine.isEmpty {
                 result.append(.leadCount(tally))
             }
-            if let incident = byLead[row.id] { result.append(.familyCause(incident, leadId: row.id)) }
         }
         return result
     }

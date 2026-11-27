@@ -197,10 +197,10 @@ enum SidebarSortChecks {
             }
         }
 
-        // With no chip before it, the lead's tail opens on its words, not a dot.
+        // Grouping removes the project chip and preserves the separate question band.
         let asking = try chip(gamma, in: inbox)
-        guard asking.tailTextForQA?.hasPrefix("Needs you") == true else {
-            throw Failure(description: "By project: Gamma's tail reads '\(asking.tailTextForQA ?? "nil")'")
+        guard asking.leadQuestionTextForQA?.hasPrefix("Needs you\n") == true else {
+            throw Failure(description: "By project: Gamma's question reads '\(asking.leadQuestionTextForQA ?? "nil")'")
         }
         // 4. The project filter is the scope's `Projects ›` pick, in either sort.
         guard inbox.pickScopeForQA(.project("Film")) else {

@@ -401,16 +401,15 @@ steers, helper notes and helper results stay queued as before. Before this,
 two messages held at 11:07 each ran as a turn of their own after a retry had
 finished the brief. Witness: `--usage-hold-truth-check` (case 4).
 
-The sidebar reads the same rule. The host stamps rows through
-`AgentSupervisor.stampSidebarUsage`, which marks a helper waiting for its lead
-(`usageWaitsForLead`); the usage incident then reads `its lead resumes it by
-messaging it` (or `Array resumes 2 at the reset; 1 wait for their lead` when
-mixed) and says `Array resumes it at the reset` only where the reset will. The
-queue rail's Resume calls `resumeQueueByPerson`: a usage-paused agent with room
-resumes on its session (continuation with any held messages as a note), even
-with automatic resume off. Witnesses: `--usage-hold-truth-check` (cases 2, 3
-and 5, the rail pressed on a mounted tile) and the AgentUI checks' sidebar
-ledger arm.
+The sidebar reads the same rule through `AgentSupervisor.stampSidebarUsage`.
+An agent that automatically resumes remains working. A hold that requires
+its lead or a manual resume keeps the completed turn's clock. Usage details
+and account actions stay with the agent's transcript, hover details and
+queue rail. Resume in the queue rail calls `resumeQueueByPerson`: a
+usage-paused agent with room resumes on its session (continuation with any
+held messages as a note), even with automatic resume off. Witnesses:
+`--usage-hold-truth-check` (including a Resume press on a mounted tile),
+`--sidebar-dogfood-check` and `--sidebar-truthful-rows-check`.
 
 Progress text and output emitted after a result was delivered (the +16 s case,
 or a report filed after the turn) become durable queue NOTES (`helperNote`), one
@@ -788,7 +787,7 @@ step 6c. The full permission inventory is in
 
 | ID | Trigger | Policy → surface | Suppression / resolution |
 | --- | --- | --- | --- |
-| MAC-01 | Attention count changes during agent-surface push | Always update Dock badge; if notify=true, app inactive and count 0→positive, local needs-attention banner with count and default sound | Active app, notify=false, unchanged-positive/increasing-positive count: no banner; fixed request ID; OS permission and real bundle required |
+| MAC-01 | Human ask count changes during an agent-surface push | The Dock counts one managed lead with an unresolved provider request or current declared ask, regardless of how many helpers in that family ask. Terminal-hosted agents retain the observer's count. If notify=true, app inactive and count 0→positive, a local needs-attention banner carries the count and default sound | Completion, operational failures, watchdog messages, usage holds, and helper declarations are quiet. Ending a turn clears any provider request left open. Active app, notify=false, unchanged-positive/increasing-positive count: no banner. Fixed request ID; OS permission and real bundle required. `--agent-inventory-wiring-check` witnesses the Dock policy through the real host push |
 | MAC-02 | Observed installed CLI version differs from persisted prior observation | AgentCLIUpdateCenter → AgentCLIVersionNotice → local banner titled harness/version | First observation records only; same version quiet; Array-performed update records version to avoid duplicate notice; real bundle+permission required |
 | MAC-03 | Managed turn completed/failed or runtimeError | AgentSignalReducer → persistent completed/failed awareness; optional configured sound | Runtime identities deduped in memory; cancellation/interruption generate no completion signal |
 | MAC-04 | Approval/user-input request opens | Persistent actionRequired awareness + optional configured sound | Resolved request clears action signal; actionRequired outranks success/achievements |
@@ -802,7 +801,7 @@ step 6c. The full permission inventory is in
 | MAC-12 | A turn fails or a runtime error arrives; an approval or user-input request opens | Character sound: the set's `sounds.honk` / `sounds.chirp`, else bundled honk / chirp | Exempt from the 1.5 s gap. Replay ignored |
 | MAC-13 | Every MAC-10…12 event that does not sound | Quiet, recorded with its reason in `AgentCharacterSoundCenter.outcomes` | Toggle off (default) `off`; agent sound master off `masterOff`; characters hidden `charactersHidden`; tile override mutes the matching event `muted`; Array's alert sound played for the same signal `alertPlayed`; gap `tooSoon`; no clip and no bundled file `noSound`. A headless agent (no tile) and a shared agent's guest are never fed. Player failure: logged to stderr, nothing retried; a playing alert of higher priority keeps playing and the character sound is dropped |
 | MAC-14 | Workspace API result tile fully outside the canvas | Local canvas edge indicator, silent; click or Return visits via `revealTileForWork` | Visible tiles stay quiet; indicator clears on visibility or visit. Missing/unmounted tile has no indicator. No push, retry, sound or startup presentation. Behavioral leg: `--workspace-api-agent-camera-check` |
-| MAC-15 | A sidebar row's semantic status changes during a row push, including a lazily loaded usage cause and a usage pause opening or ending | `AgentInboxView.updateStatusSnapshots` → the row's single status owner → `NSAccessibility.announcementRequested`, recipient is local assistive technology. Message is agent title + status. Usage-resume (2026-11-18): a row reads “Paused · usage” in both layouts only while ITS OWN agent holds a usage pause (`AgentSupervisor.usagePauses`, stamped by `SidebarUsageLive.stamp(_:pausedAgents:)` in `AppDelegate`), never from the account in use's live reading or an old failure's words. The pause opens when a turn ends on the CLI's usage stop (Claude's “You've hit your 5-hour/weekly/session limit · resets …”, a rejected `rate_limit_event`, Codex's `usage_limit_exceeded`) and ends at the stated reset, at a later success on the same account, at a reading of that account under 99%, or on Stop; every change calls `AgentSupervisor.onUsagePausesChanged` → `reloadWorkspaceSidebar`. Entry announces “Paused · usage”; the resume announces the working status. A usage pause is NOT blocking: it is never a Needs-you line, and its only sidebar action is “Open” (reveals the agent); the sidebar has no “Switch & resume…” (account switching lives in the agent tile). An unconfirmed row retains “Unconfirmed…last known status” | Initial snapshot/new identity is quiet; elapsed-only and repeated semantic status are quiet; removed identities are pruned. A quota reading changes no row by itself. No phone push, app banner, sound, tap action or retry for a usage pause (the stop is delivered as an interrupted turn, so MAC-03, MAC-11 and MAC-12 stay quiet). Framework delivery has no acknowledgement. `--agent-usage-resume-check` witnesses the pause opening per agent, delivered interrupted with no failed terminal, and ending by success/reset/reading/Stop through the production supervisor; `--sidebar-quiet-inbox-check` witnesses the real supervisor row-update path and captured announcement; `--sidebar-dogfood-check` witnesses entry and recovery on the mounted sidebar; `--sidebar-ux-check` covers status-owner/quiet behavior. Actual VoiceOver audio is not witnessed |
+| MAC-15 | A sidebar row's semantic status changes during a row push | `AgentInboxView.updateStatusSnapshots` reads the shared sidebar truth and posts `NSAccessibility.announcementRequested` to local assistive technology. The message carries the title and Working, Done or the lead's live human ask. A quota pause with automatic resume retains Working. Respond on a Needs-you incident opens the source of the pending provider request, or its lead for a declared ask | Initial snapshot, elapsed-only changes, repeated status and removed identities are quiet. Usage and watchdog details do not announce. No phone push, local banner, sound or retry is sent by this path. Framework delivery has no acknowledgement. `--sidebar-quiet-inbox-check` drives a routed provider question, Respond and resolution. `--sidebar-dogfood-check` drives quota entry and exit on the mounted sidebar. Actual VoiceOver audio is not witnessed |
 
 Character sounds (MAC-10…13) are Settings › Notifications & Sounds › Sounds from agent icons
 (formerly Icon sounds), off by default, under the same master switch and volume, through the same

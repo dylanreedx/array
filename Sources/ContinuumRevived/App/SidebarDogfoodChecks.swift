@@ -12,10 +12,9 @@ import ContinuumRevivedCore
 //     at A's height, never "N folded".
 //  2. After Clear, opening History and scrolling, every History row on screen
 //     is painted at full strength without a hover.
-//  3. A usage item shows only while that CLI's live usage is exhausted, clears
-//     itself when usage returns, offers Switch only with a second signed-in
-//     account, and every Needs-you item can be dismissed until a new incident.
-//  4. A finished helper whose lead record is gone draws as its own root card.
+//  3. Private usage recovery follows the actual pause and its owner. Neither
+//     layout shows a usage incident, including after account and scope changes.
+//  4. A finished orphan stays out of the live list and Search finds its root card.
 @MainActor
 enum SidebarDogfoodChecks {
     nonisolated static let flag = "--sidebar-dogfood-check"
@@ -338,15 +337,8 @@ enum SidebarDogfoodChecks {
         for id in paused { h.finish(id, failed: codexWords) }
         h.refresh()
 
-        func box() -> SidebarQuietNeedsYouView? {
-            Q.views(in: inbox) { $0 is SidebarQuietNeedsYouView && !$0.isHiddenOrHasHiddenAncestor }.first
-                as? SidebarQuietNeedsYouView
-        }
-        func usageLine() -> SidebarQuietNeedsYouView.Line? {
-            box()?.lines.first { $0.incident?.kind == .cause(.usageLimit) }
-        }
         func usageIncidents() -> [SidebarIncident] {
-            inbox.sidebarIncidents.filter { $0.kind == .cause(.usageLimit) }
+            SidebarIncidents.recovery(rows: inbox.allRowsForQuietCheck).filter { $0.kind == .cause(.usageLimit) }
         }
         let active = supervisor.activeAccount(for: .codex)
         func reading(_ accountId: String, org: String, used: Double?) {
@@ -369,19 +361,19 @@ enum SidebarDogfoodChecks {
         for id in paused { supervisor.setUsageAutoResume(false, for: id) }
         h.refresh()
         inbox.layoutForQA()
-        // (a) The stop is a pause on the agent, never a Needs you item.
+        // (a) The stop is a private pause. There is no visible user incident.
         guard let incident = usageIncidents().first else {
-            throw Failure(description: "(a) the agents' own usage pauses draw no usage item — incidents \(inbox.sidebarIncidents.map(\.title))")
+            throw Failure(description: "(a) the agents lost their private usage recovery")
         }
-        try expect(incident.title == "Waiting for Codex usage" && !incident.isBlocking && box() == nil && usageLine() == nil,
-                   "(a) the pause reads '\(incident.title)', blocking \(incident.isBlocking), box \(box() != nil)")
-        try expect(paused.allSatisfy { id in inbox.allRowsForQuietCheck.first { $0.id == id.rawValue }.map { SidebarRecovery.state(for: $0) == .paused } == true },
-                   "(a) each stopped helper reads paused")
+        try expect(incident.title == "Waiting for Codex usage" && !incident.isBlocking && inbox.sidebarIncidents.isEmpty,
+                   "(a) the private pause exists and stays off the sidebar")
+        try expect(paused.allSatisfy { supervisor.usagePause(for: $0) != nil },
+                   "(a) each stopped helper keeps its supervisor pause")
         // (b) A live reading changes nothing by itself: 40%, 100%, and a second
         // signed-in login all leave one item whose action is Open, never Switch.
         for (org, used) in [("org-personal", 0.4), ("org-personal", 1.0)] {
             reading(active.id, org: org, used: used)
-            try expect(usageIncidents().count == 1 && box() == nil, "(b) a \(Int(used * 100))% reading moved the usage item")
+            try expect(usageIncidents().count == 1 && inbox.sidebarIncidents.isEmpty, "(b) a \(Int(used * 100))% reading moved the usage item")
         }
         let work = try supervisor.addAccount(harness: .codex, label: "Work")
         reading(work.id, org: "org-work", used: 0.1)
@@ -400,7 +392,7 @@ enum SidebarDogfoodChecks {
         // No wait: the push that ending a pause schedules may land after the
         // click below. A Clear must win over any push carrying older state.
         inbox.layoutForQA()
-        try expect(usageIncidents().isEmpty && box() == nil,
+        try expect(usageIncidents().isEmpty && inbox.sidebarIncidents.isEmpty,
                    "(d) the pauses ended but the item stays — incidents \(inbox.sidebarIncidents.map(\.title))")
         // Cleared stays cleared when usage later reads 100%: old words without a
         // pause are never one, so the old stop must not bring the family back.
@@ -411,10 +403,7 @@ enum SidebarDogfoodChecks {
             throw Failure(description: "with the pauses over, the family is not offered to Clear — Clear \(inbox.sidebarClearIDs.count)")
         }
         let clearIDsBefore = inbox.sidebarClearIDs.count
-        // Ending the pauses removes the usage item above the Inbox heading, and the
-        // list's scroll anchor holds the agent rows in place by scrolling the heading
-        // (and its Clear button) 30pt off the top. A person scrolls back up to press
-        // it; so does the arm, rather than clicking a button that is not on screen.
+        // Press Clear at the top of the live viewport.
         inbox.scrollToTopForQA()
         inbox.layoutForQA()
         try Q.click(clear)
@@ -431,10 +420,10 @@ enum SidebarDogfoodChecks {
         reading(active.id, org: "org-personal", used: 1.0)
         try expect(!drawnLive() && usageIncidents().isEmpty,
                    "usage reading 100% again brought a cleared family back (live \(drawnLive()), item \(!usageIncidents().isEmpty))")
-        return "Usage pauses: a stop pauses its own agent ('Waiting for Codex usage', never Needs you); 40%/100% readings and a second login change nothing and never offer Switch & resume…; Open reveals the agent; the pauses ending clears the item; Clear clicked with no wait stayed cleared through the pushes that landed after it, and at 100%"
+        return "Private usage recovery kept each agent's own pause and Open target across account readings. No usage incident surfaced. Clear stayed in effect through the pause-ending push and a later 100% reading."
     }
 
-    // MARK: - 4. An orphan whose lead is gone is its own root card
+    // MARK: - 4. Search finds a finished orphan as its own root card
 
     static func checkOrphanRoot() throws -> String {
         let h = try makeHarness("orphan-root")
@@ -450,18 +439,24 @@ enum SidebarDogfoodChecks {
         h.refresh()
         try expect(h.supervisor.records[lead] == nil && h.supervisor.records[orphan] != nil,
                    "fixture: the lead's record must be gone and the helper's kept")
+        try expect(!inbox.itemsForQuietCheck.contains { $0.agentRow?.id == orphan.rawValue },
+                   "a completed orphan must stay out of the live list")
+        inbox.setSearchForQA("cold agent residency")
+        inbox.layoutForQA()
         let drawn = inbox.itemsForQuietCheck.compactMap(\.agentRow).first { $0.id == orphan.rawValue }
         guard let row = drawn else {
-            throw Failure(description: "the orphan failure is not drawn at all — rows \(inbox.itemsForQuietCheck.compactMap(\.agentRow).map(\.displayTitle))")
+            throw Failure(description: "Search did not find the completed orphan")
         }
         try expect(row.parentId == nil && row.depth == 0,
-                   "the orphan failure draws under an absent lead (parent \(row.parentId?.uuidString ?? "nil"), depth \(row.depth)) — a loose strip")
+                   "Search must draw the orphan at root depth, got parent \(row.parentId?.uuidString ?? "nil"), depth \(row.depth)")
         guard let index = inbox.itemsForQuietCheck.firstIndex(where: { $0.agentRow?.id == orphan.rawValue }),
               let cell = inbox.tableForQA.view(atColumn: 0, row: index, makeIfNecessary: true) as? AgentInbox96CellView else {
-            throw Failure(description: "the orphan failure has no card cell")
+            throw Failure(description: "the completed orphan has no card in Search")
         }
-        try expect(!cell.isSubagentRow, "the orphan failure draws as a helper strip, not a lead card")
-        return "Orphan root: '\(row.displayTitle)' with its lead deleted draws as its own root card (depth 0, no parent)"
+        try expect(!cell.isSubagentRow && cell.reportPillForQA == nil
+                   && (cell.clockTextForQA == "now" || cell.clockTextForQA?.hasSuffix(" ago") == true),
+                   "Search must show a normal root card and completion clock")
+        return "The completed orphan stayed quiet in the live list. Search found its root card and completion clock."
     }
 
     // MARK: - 1b. History is newest first by the last REAL turn
@@ -753,11 +748,6 @@ enum SidebarDogfoodChecks {
 
     static let codexUsageWords = "You've hit your usage limit. Upgrade to Pro or try again at 3:05 PM."
 
-    static func usageLine(_ inbox: AgentInboxView) -> SidebarQuietNeedsYouView.Line? {
-        (Q.views(in: inbox) { $0 is SidebarQuietNeedsYouView && !$0.isHiddenOrHasHiddenAncestor }.first
-            as? SidebarQuietNeedsYouView)?.lines.first { $0.incident?.kind == .cause(.usageLimit) }
-    }
-
     /// What is wrong with the view drawing `id`'s row, or nil when it sits in
     /// its own table row at full strength.
     static func rowViewProblem(_ inbox: AgentInboxView, _ id: UUID) -> String? {
@@ -914,9 +904,13 @@ enum SidebarDogfoodChecks {
         // Each stop opened the helper's own pause (Resume automatically off here).
         for id in paused { supervisor.setUsageAutoResume(false, for: id) }
         inbox.layoutForQA()
-        try expect(usageLine(inbox) == nil, "fixture: a usage pause drew a Needs you line")
+        try expect(inbox.sidebarIncidents.isEmpty, "a usage pause must not draw an incident")
+        func expectPrivateAnnouncements(_ messages: [String]) throws {
+            try expect(!messages.contains { message in
+                ["usage", "paused", "failed", "needs you"].contains { message.localizedCaseInsensitiveContains($0) }
+            }, "usage recovery leaked a status announcement: \(messages)")
+        }
 
-        let pausedLabel = SidebarFailureCause.usageLimit.label(harness: "codex")
         func announced(since start: Int) -> [String] { Array(announcements.dropFirst(start)) }
         /// The runner's own `.accountQuota` observation, as a live codex turn hands it over.
         func runner(_ used: Double, resetsIn: TimeInterval = 3_600) {
@@ -927,18 +921,13 @@ enum SidebarDogfoodChecks {
             inbox.layoutForQA()
         }
 
-        func rowState(_ id: AgentID) -> SidebarTallyState? {
-            inbox.allRowsForQuietCheck.first { $0.id == id.rawValue }.map(SidebarRecovery.state(for:))
-        }
-        try expect(paused.allSatisfy { rowState($0) == .paused }, "fixture: the stopped helpers read paused")
-        // Exit: the pauses end (a reset, a later success, a reading under 99%).
+        try expect(paused.allSatisfy { supervisor.usagePause(for: $0) != nil },
+                   "fixture: the stopped helpers keep their private usage pauses")
         var mark = announcements.count
         for id in paused { supervisor.qaSetUsagePause(nil, for: id) }
         inbox.layoutForQA()
-        let recovered = announced(since: mark)
-        try expect(paused.allSatisfy { rowState($0) != .paused }
-                   && recovered.contains { $0.hasPrefix("Quota helper 1: ") && !$0.hasSuffix(pausedLabel) },
-                   "exit: MAC-15 did not announce the helper leaving '\(pausedLabel)' — \(recovered)")
+        try expect(paused.allSatisfy { supervisor.usagePause(for: $0) == nil }, "the private pauses clear")
+        try expectPrivateAnnouncements(announced(since: mark))
         // Quiet: the runner reports the window spent, again and again. A reading
         // never makes a pause on its own, and never rebuilds the rows.
         mark = announcements.count
@@ -946,7 +935,7 @@ enum SidebarDogfoodChecks {
         runner(1.0)
         runner(1.0)
         runner(0.2)
-        try expect(announced(since: mark).isEmpty && paused.allSatisfy { rowState($0) != .paused },
+        try expect(announced(since: mark).isEmpty && paused.allSatisfy { supervisor.usagePause(for: $0) == nil },
                    "quiet: a runner reading moved a row — \(announced(since: mark))")
         try expect(h.delegate.qaInboxRowBuildCount == buildsBefore,
                    "quiet: runner readings rebuilt the sidebar rows \(h.delegate.qaInboxRowBuildCount - buildsBefore) times")
@@ -956,11 +945,10 @@ enum SidebarDogfoodChecks {
         supervisor.setUsageAutoResume(false, for: paused[0])
         h.refresh()
         inbox.layoutForQA()
-        let entered = announced(since: mark)
-        try expect(rowState(paused[0]) == .paused && usageLine(inbox) == nil
-                   && entered.contains { $0.hasPrefix("Quota helper 1: ") && $0.hasSuffix(pausedLabel) },
-                   "entry: MAC-15 did not announce '\(pausedLabel)' for the stopped helper — \(entered)")
-        return "Usage pause announcements: the pauses ending announced recovery; three runner readings (100%, 100%, 20%) moved no row, announced nothing and rebuilt 0 rows; a new stop paused its own helper, announced '\(pausedLabel)', and drew no Needs you line"
+        try expect(supervisor.usagePause(for: paused[0]) != nil && inbox.sidebarIncidents.isEmpty,
+                   "the new usage pause stays private")
+        try expectPrivateAnnouncements(announced(since: mark))
+        return "Usage pause entry and exit exposed no recovery announcements or incident. Three runner readings changed no row and caused zero row builds."
     }
 
     // MARK: - 8. Switch needs evidence of a different login
@@ -987,7 +975,8 @@ enum SidebarDogfoodChecks {
             inbox.layoutForQA()
         }
         func action() -> String {
-            inbox.sidebarIncidents.first { $0.kind == .cause(.usageLimit) }?.actionTitle ?? "no item"
+            SidebarIncidents.recovery(rows: inbox.allRowsForQuietCheck)
+                .first { $0.kind == .cause(.usageLimit) }?.actionTitle ?? "no item"
         }
         supervisor.setUsageAutoResume(false, for: helper)
         let active = supervisor.activeAccount(for: .codex)
@@ -998,10 +987,10 @@ enum SidebarDogfoodChecks {
         // switching accounts lives in the agent's tile only.
         for (email, org) in [("me@example.test", nil), (nil, nil), ("me@example.test", "org-team"), ("work@example.test", nil)] as [(String?, String?)] {
             reading(work.id, email: email, org: org, used: 0.1)
-            try expect(action() == "Open" && usageLine(inbox) == nil,
-                       "a second login (\(email ?? "nil"), \(org ?? "nil")) drew '\(action())' / a Needs you line, wanted Open only")
+            try expect(action() == "Open" && inbox.sidebarIncidents.isEmpty,
+                       "a second login (\(email ?? "nil"), \(org ?? "nil")) changed private Open or exposed an incident")
         }
-        return "Switch: one account, the same login twice, a login naming nothing, an organisation on one side and a different email all leave the sidebar's one usage action as Open — never Switch & resume…, never Needs you"
+        return "Login identity changes preserved the private recovery target and left the sidebar free of usage incidents."
     }
 
     static func checkSwitchSharedOrganization() throws -> String {
@@ -1030,7 +1019,8 @@ enum SidebarDogfoodChecks {
             h.inbox.layoutForQA()
         }
         func action() -> String {
-            h.inbox.sidebarIncidents.first { $0.kind == .cause(.usageLimit) }?.actionTitle ?? "no usage item"
+            SidebarIncidents.recovery(rows: h.inbox.allRowsForQuietCheck)
+                .first { $0.kind == .cause(.usageLimit) }?.actionTitle ?? "no private recovery"
         }
         supervisor.setUsageAutoResume(false, for: helper)
         reading(active, email: "personal@example.test", org: "team", used: 1.0)
@@ -1041,14 +1031,14 @@ enum SidebarDogfoodChecks {
         guard case .refused = supervisor.switchAccount(to: alternate.id) else {
             throw Failure(description: "the supervisor accepted a switch within the same organization")
         }
-        try expect(action() == "Open",
-                   "the only alternate shares the active organization and Settings offers Sign In; the sidebar draws '\(action())', wanted Open")
+        try expect(action() == "Open" && h.inbox.sidebarIncidents.isEmpty,
+                   "a shared-organization alternate must leave the private Open target and keep the sidebar free of recovery")
 
         reading(alternate, email: "personal@example.test", org: "other-team", used: 0.1)
         let eligible = supervisor.settingsAccountRows().first { $0.id == alternate.id }
-        try expect(eligible?.canSignIn == false && action() == "Open",
-                   "a switchable login in another organization still leaves the sidebar on Open (switching is the tile's), got '\(action())'")
-        return "Settings requires Sign In for an alternate in the shared organization and the supervisor refuses that switch; with a switchable login in another organization the mounted sidebar's Claude usage item still offers Open, never Switch & resume…"
+        try expect(eligible?.canSignIn == false && action() == "Open" && h.inbox.sidebarIncidents.isEmpty,
+                   "a switchable alternate must keep the same private Open target and no visible incident")
+        return "Settings and the supervisor distinguish same-organization and switchable logins. Both preserve the private Claude pause without surfacing a sidebar incident."
     }
 
     // MARK: - 9. History dates come from real turns and redraw when they move
@@ -1268,38 +1258,31 @@ enum SidebarDogfoodChecks {
             for id in [first, second] { h.finish(id, failed: "You've hit your usage limit. Upgrade to Pro or try again at 3:05 PM.") }
             h.refresh()
 
-            // Quiet draws a usage pause as its family's cause line (never a
-            // Needs you line); the Ledger, as an incident row.
-            func resumeButton() -> NSButton? {
-                if layout == .quietInbox {
-                    return Q.views(in: inbox.tableForQA) { ($0 as? AgentInboxRemainderView)?.causeIncidentForQA?.kind == .cause(.usageLimit)
-                        && !$0.isHiddenOrHasHiddenAncestor }
-                        .compactMap { ($0 as? AgentInboxRemainderView)?.causeActionForQA }.first
+            for (project, id, other) in [("Pa", first, second), ("Pb", second, first)] {
+                try expect(inbox.pickScopeForQA(.project(project)), "fixture: \(project) scope unavailable")
+                inbox.scrollToTopForQA()
+                inbox.layoutForQA()
+                let shown = Set(inbox.rowIdsForQA)
+                try expect(shown.contains(id.rawValue) && !shown.contains(other.rawValue),
+                           "\(layout.title): scope must draw only \(project)'s agent")
+                try expect(inbox.sidebarIncidents.isEmpty && inbox.familyCauseCells.values.allSatisfy { $0.countTallyForQA != nil },
+                           "\(layout.title): a usage incident leaked during the scope change")
+                let scoped = inbox.allRowsForQuietCheck.filter { shown.contains($0.id) }
+                guard let privateRecovery = SidebarIncidents.recovery(rows: scoped).first(where: { $0.kind == .cause(.usageLimit) }) else {
+                    return "\(layout.title): no private recovery for \(project)"
                 }
-                return Q.views(in: inbox) { $0 is SidebarIncidentCellView && !$0.isHiddenOrHasHiddenAncestor }
-                    .compactMap { $0 as? SidebarIncidentCellView }.first?.actionButton
-            }
-            try expect(inbox.pickScopeForQA(.project("Pa")), "fixture: Pa scope unavailable")
-            inbox.scrollToTopForQA()
-            inbox.layoutForQA()
-            try expect(inbox.sidebarIncidents.first?.agentIDs == [first.rawValue] && resumeButton()?.window === h.window,
-                       "fixture: Pa usage line was not mounted")
-            try expect(inbox.pickScopeForQA(.project("Pb")), "fixture: Pb scope unavailable")
-            inbox.layoutForQA()
-            guard let current = inbox.sidebarIncidents.first(where: { $0.kind == .cause(.usageLimit) }),
-                  let resume = resumeButton(), resume.title == SidebarFailureCause.usageResumeTitle else {
-                throw Failure(description: "fixture: Pb usage line was not mounted")
-            }
-            try expect(current.agentIDs == [second.rawValue], "fixture: usage model did not switch to Pb")
-            try Q.click(resume)
-            if h.delegate.lastSidebarIncidentOutcomeForQA != .revealedAgent(second.rawValue) {
-                return "\(layout.rawValue) Open expected Pb's agent \(second.rawValue), got \(h.delegate.lastSidebarIncidentOutcomeForQA) (Pa's agent \(first.rawValue))"
+                try expect(privateRecovery.agentIDs == [id.rawValue], "fixture: recovery did not follow \(project)")
+                if project == "Pb" {
+                    _ = h.delegate.performSidebarIncident(privateRecovery)
+                    try expect(h.delegate.lastSidebarIncidentOutcomeForQA == .revealedAgent(id.rawValue),
+                               "the scoped recovery opened the wrong agent")
+                }
             }
             return nil
         }
         let failures = try [switchedScope(layout: .quietInbox), switchedScope(layout: .ledger)].compactMap { $0 }
         try expect(failures.isEmpty, failures.joined(separator: "\n"))
-        return "After a same-count Pa → Pb scope change, Quiet's cause line and the Ledger's incident Open revealed Pb's agent. (A usage pause is not a Needs you item, so it has no Dismiss.)"
+        return "Both layouts switched the rendered agent across a same-count scope change without exposing recovery. The private Open target followed the scoped agent."
     }
 
     static func checkFamilyCauseAction() throws -> String {
@@ -1318,24 +1301,25 @@ enum SidebarDogfoodChecks {
         h.finish(first, failed: words)
         h.finish(second)
         h.refresh()
-        func causeLine() -> AgentInboxRemainderView? {
-            Q.views(in: inbox.tableForQA) { ($0 as? AgentInboxRemainderView)?.causeIncidentForQA != nil }
-                .compactMap { $0 as? AgentInboxRemainderView }.first
+        func usageRecovery() -> SidebarIncident? {
+            SidebarIncidents.recovery(rows: inbox.allRowsForQuietCheck)
+                .first { $0.kind == .cause(.usageLimit) && $0.familyIDs == [lead.rawValue] }
         }
-        try expect(causeLine()?.causeIncidentForQA?.ownerIDs == [first.rawValue],
-                   "fixture: the mounted family cause did not target the first helper")
+        try expect(usageRecovery()?.ownerIDs == [first.rawValue] && inbox.sidebarIncidents.isEmpty,
+                   "the first helper must own its private recovery")
         h.finish(first)
         h.finish(second, failed: words)
         h.refresh()
-        guard let action = causeLine()?.causeActionForQA, action.title == SidebarFailureCause.usageResumeTitle else {
-            throw Failure(description: "fixture: the family usage Open did not stay mounted")
+        guard let recovery = usageRecovery(), recovery.agentIDs == [second.rawValue] else {
+            throw Failure(description: "fixture: private recovery did not move to the second helper")
         }
-        try expect(inbox.sidebarFamilyChips.first?.incident.agentIDs == [second.rawValue],
-                   "fixture: the family cause model did not switch to the second helper")
-        try Q.click(action)
+        try expect(inbox.sidebarIncidents.isEmpty && inbox.countLineTextForQA(id: lead.rawValue)?.contains("2 done") == true,
+                   "recovery ownership changes do not change the working and done summary")
+        _ = h.delegate.performSidebarIncident(recovery)
         try expect(h.delegate.lastSidebarIncidentOutcomeForQA == .revealedAgent(second.rawValue),
-                   "family Resume targeted \(h.delegate.lastSidebarIncidentOutcomeForQA), wanted the newly paused helper \(second.rawValue)")
-        return "A family kept one paused helper as ownership changed. Its mounted Resume opened the newly paused helper."
+                   "private recovery did not open the newly paused helper")
+        return "A pause moved between helpers. The private Open target followed its new owner, and the lead kept its finished helper count."
+
     }
 
     static func checkLeadCountFold() throws -> String {
@@ -1343,18 +1327,26 @@ enum SidebarDogfoodChecks {
         defer { h.close() }
         let inbox = h.inbox
         let lead = h.spawn("Lead")
+        h.supervisor.helperCompletionEnabled = { _ in false }
         let subLead = h.spawn("Sub-lead", parent: lead)
-        _ = h.spawn("Nested helper", parent: subLead)
+        let nested = h.spawn("Nested helper", parent: subLead)
+        h.finish(subLead)
+        h.finish(nested)
         h.refresh()
+        inbox.restoreParentFolds([lead.rawValue: true, subLead.rawValue: true])
+        inbox.layoutForQA()
         func countCell() -> AgentInboxRemainderView? {
             guard let index = inbox.itemsForQuietCheck.firstIndex(where: {
                 if case .leadCount(let tally) = $0 { return tally.leadId == lead.rawValue }
                 return false
             }) else { return nil }
-            return inbox.tableForQA.view(atColumn: 0, row: index, makeIfNecessary: false) as? AgentInboxRemainderView
+            inbox.scrollItemToVisibleForQA(index)
+            inbox.layoutForQA()
+            return inbox.cellForQA(atItem: index) as? AgentInboxRemainderView
         }
         guard let openCell = countCell(), let openTally = openCell.countTallyForQA, openTally.shown == 2 else {
-            throw Failure(description: "fixture: the mounted lead count did not have two shown helpers")
+            let tally = inbox.sidebarTallies[lead.rawValue]?.accessibilityLabel ?? "no tally"
+            throw Failure(description: "fixture: wanted two shown helpers, got \(tally), order \(inbox.drawnSequenceForQA)")
         }
         try expect(inbox.clickDisclosureForQA(id: subLead.rawValue), "fixture: could not fold the sub-lead")
         inbox.layoutForQA()
@@ -1481,21 +1473,17 @@ enum SidebarDogfoodChecks {
             inbox.scrollToTopForQA()
             inbox.layoutForQA()
         }
-        func mountedUsageLine() -> SidebarQuietNeedsYouView.Line? {
-            Q.views(in: inbox) { $0 is SidebarQuietNeedsYouView && !$0.isHiddenOrHasHiddenAncestor }
-                .compactMap { $0 as? SidebarQuietNeedsYouView }
-                .first?.lines.first { $0.incident?.kind == .cause(.usageLimit) }
-        }
-        // Each project shows its own agent's pause, and never as a Needs you
-        // line: there is nothing to dismiss, and nothing to act on but Open.
         for (project, id) in [("Pa", first), ("Pb", second)] {
             try selectProject(project)
-            let usage = inbox.sidebarIncidents.filter { $0.kind == .cause(.usageLimit) }
-            try expect(usage.count == 1 && usage[0].agentIDs == [id.rawValue] && !usage[0].isBlocking
-                       && usage[0].actionTitle == "Open" && mountedUsageLine() == nil,
-                       "\(project): wanted one non-blocking usage item for its own agent and no Needs you line — got \(usage.map { "\($0.title):\($0.agentIDs.count):\($0.isBlocking)" })")
+            let shown = Set(inbox.rowIdsForQA)
+            try expect(shown.contains(id.rawValue) && h.supervisor.usagePause(for: id) != nil,
+                       "\(project): the agent and its private pause must remain available")
+            let mountedNeedsYou = Q.views(in: inbox) { $0 is SidebarQuietNeedsYouView && !$0.isHiddenOrHasHiddenAncestor }
+            try expect(inbox.sidebarIncidents.isEmpty && mountedNeedsYou.isEmpty,
+                       "\(project): a usage pause produced a dismissible incident")
         }
-        return "Pa and Pb each showed only their own agent's usage pause, non-blocking with Open, and neither drew a Needs you line to dismiss."
+        return "Each scoped project showed its own agent, and neither private usage pause created an incident to dismiss."
+
     }
 
     static func checkHistoryKeyboardPaint() throws -> String {

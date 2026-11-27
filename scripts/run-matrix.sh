@@ -88,6 +88,7 @@ EFFORT_CATALOG_ONLY=0
 CROSS_HARNESS_DELEGATION_ONLY=0
 SIDEBAR_REFINEMENTS_ONLY=0
 SIDEBAR_FOLD_BAND_ONLY=0
+SIDEBAR_TRUTHFUL_ROWS_ONLY=0
 FAST=0
 CODEX_PERMISSIONS_ONLY=0
 TILE_SELECTION_ONLY=0
@@ -164,6 +165,7 @@ if [[ $# -gt 0 ]]; then
       shift
       ;;
     --sidebar-fold-band) SIDEBAR_FOLD_BAND_ONLY=1; shift ;;
+    --sidebar-truthful-rows) SIDEBAR_TRUTHFUL_ROWS_ONLY=1; shift ;;
     --workspace-selector)
       WORKSPACE_SELECTOR_ONLY=1
       shift
@@ -281,6 +283,7 @@ consolidated chrome, turn presence, page zoom, and resting/live chrome parity. I
 development gate; full release verification remains required.
 --sidebar-refinements rebuilds the app and reports sidebar rendering, alignment,
 filter recovery and row-action checks. Full release verification remains required.
+--sidebar-truthful-rows rebuilds the app and reports the sidebar state truth table and managed attention badge.
 --workspace-selector rebuilds the app and reports dropdown, titlebar, workspace
 management, shared choice geometry and appearance gates. Full release verification
 remains required.
@@ -961,6 +964,14 @@ if [[ "${CONTINUUM_PREPASS_ONLY:-0}" == "1" ]]; then
   run_leg python3 scripts/check-candidate-prepass-bundle.py
   matrix_finish_jobs
   matrix_report "Candidate pre-pass matrix (targeted; already built)"
+  exit $?
+fi
+
+if [[ "$SIDEBAR_TRUTHFUL_ROWS_ONLY" -eq 1 ]]; then
+  run swift build --product Array -j 2
+  run_app_check .build/debug/Array --sidebar-truthful-rows-check
+  run_app_check .build/debug/Array --agent-inventory-wiring-check
+  matrix_report 'Truthful sidebar rows matrix (targeted)'
   exit $?
 fi
 
@@ -2294,6 +2305,7 @@ run_app_check .build/debug/Array --agent-inbox-check
 # Confidence pass S4: closing a tile (idle, busy, parent) and a lost tile, driven
 # through the mounted scene and read off the drawn inbox.
 run_app_check .build/debug/Array --sidebar-truth-check
+run_app_check .build/debug/Array --sidebar-truthful-rows-check
 # Hover reveals the row's actions without re-laying-out or re-truncating its text.
 run_app_check .build/debug/Array --sidebar-hover-text-check
 # Queue 94 P0.2: offscreen sidebar probe — per-label drawable-vs-needed width at

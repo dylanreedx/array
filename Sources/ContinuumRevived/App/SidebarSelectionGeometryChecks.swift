@@ -23,10 +23,9 @@ enum SidebarSelectionGeometryChecks {
             }), let cell = inbox.cellForQA(id: last.id),
                   let slice = inbox.ownershipSliceForQA(id: last.id),
                   let leadCell = inbox.cellForQA(id: lead) else { return }
-            // Quiet: the lead's count and cause lines are rows of the same card.
+            // Quiet places the lead summary inside its card.
             let inCard = inbox.familyCauseCells.values.filter { line in
-                line.window != nil && (line.countTallyForQA?.leadId == lead
-                    || line.causeIncidentForQA?.familyIDs == [lead])
+                line.window != nil && line.countTallyForQA?.leadId == lead
             }
             let actualHeight = leadCell.bounds.height + visible.reduce(0) { $0 + $1.bounds.height }
                 + inCard.reduce(0) { $0 + $1.bounds.height }

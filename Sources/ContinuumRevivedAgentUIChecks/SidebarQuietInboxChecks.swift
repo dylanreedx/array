@@ -1,79 +1,90 @@
 import ContinuumRevivedAgentUI
 import Foundation
 
-// Sidebar round, Quiet inbox (variants/A): the box and the family chips over
-// the same 18-helper release family the core's checks use.
-
+// The Quiet Inbox reports unresolved requests through the lead that owns them.
 func runSidebarQuietInboxChecks() {
     typealias F = SidebarLedgerFixture
+
+    func lines(_ rows: [AgentInboxRow]) -> [SidebarIncident] {
+        SidebarQuietInbox.needsYou(SidebarIncidents.build(rows: InboxSort.sortForInbox(rows: rows)))
+    }
+
+    // Operational holds and failed turns produce no human requests.
     let release = F.releaseFamily
+    let recovery = SidebarIncidents.recovery(rows: release)
+    expect(recovery.contains(where: \.isBlocking)
+           && SidebarQuietInbox.needsYou(recovery).isEmpty && lines(release).isEmpty,
+           "usage holds, a setup failure and interrupted helpers produce no Needs-you lines")
 
-    // 1. One chip per family: the release lead's 12 usage pauses (11 Claude +
-    // 1 Codex) are ONE chip, paused never failed, with ONE action.
-    let chips = SidebarQuietInbox.familyChips(rows: release)
-    expect(chips.count == 1, "Quiet: one chip for one family — got \(chips.map(\.text))")
-    let chip = chips[0]
-    expect(chip.familyId == F.id(1) && chip.cause == .usageLimit && chip.text == "12 paused · usage",
-           "Quiet: the family chip is '12 paused · usage' — got '\(chip.text)'")
-    expect(chip.incident.actionTitle == "Open", "Quiet: usage's one action opens the agent — got \(chip.incident.actionTitle)")
-    expect(chip.incident.agentIDs.count == 12 && chip.incident.familyIDs == [F.id(1)],
-           "Quiet: the chip acts on the family's 12 paused agents only")
-    expect(chip.incident.ownerIDs.count == 12,
-           "Quiet: owners, not records — the mirrored helper resumes through its lead — got \(chip.incident.ownerIDs.count)")
+    // The lead's request wins over its descendants' requests. The family
+    // contributes exactly one line regardless of nesting or which rows fold.
+    let question = "Should we ship the release candidate?"
+    let lead = AgentInboxRow(
+        id: F.id(400), title: "Assess app progress", state: .working, createdAt: F.now,
+        selfReport: InboxSelfReport(needsYou: question))
+    let nestedLead = F.row(401, "Prepare release artifacts", parent: 400, state: .approval)
+    var helper = F.row(402, "Confirm notarization", parent: 401, state: .input)
+    helper.pendingHumanRequest = "Which notarization profile should we use?"
+    let staleReport = AgentInboxRow(
+        id: F.id(403), title: "Check release notes", state: .ready, createdAt: F.now,
+        parentId: F.id(400),
+        selfReport: InboxSelfReport(needsYou: "Watchdog: quiet for 60 minutes", checksFailed: 2, reportedFailure: true))
+    let family = [lead, nestedLead, helper, staleReport]
+    let familyLines = lines(release + family)
+    expect(familyLines.count == 1 && familyLines.first?.familyIDs == [lead.id]
+           && familyLines.first?.title == lead.displayTitle && familyLines.first?.detail == question,
+           "one lead owns the family incident and its actual question: \(familyLines)")
+    expect(familyLines.first?.isBlocking == true && familyLines.first?.ownerIDs == [lead.id]
+           && Set(familyLines.first?.agentIDs ?? []) == [lead.id, nestedLead.id, helper.id],
+           "a genuine human request blocks through its lead while retaining its actual participants")
 
-    // 2. The box is the blocking incidents and nothing else; with nothing
-    // blocking there is no box at all.
-    let incidents = SidebarIncidents.build(rows: release)
-    let box = SidebarQuietInbox.needsYou(incidents)
-    expect(!box.isEmpty && box.allSatisfy(\.isBlocking), "Quiet: the box holds blocking incidents")
-    expect(!box.contains { $0.kind == .cause(.usageLimit) }, "Quiet: a usage pause is never in the Needs-you box")
-    let calm = InboxSort.sortForInbox(rows: [
-        F.row(300, "Done lead", outcome: .succeeded),
-        F.row(301, "Done helper", parent: 300, outcome: .succeeded),
-    ])
-    expect(SidebarQuietInbox.needsYou(SidebarIncidents.build(rows: calm)).isEmpty
-           && SidebarQuietInbox.familyChips(rows: calm).isEmpty,
-           "Quiet: nothing blocking means no box and no chip")
+    // With the lead's own request answered, the pending descendant still
+    // reaches the person through that same lead. A different lead's pending
+    // request gets its own line, independent of the first family's failures.
+    let idleLead = F.row(400, lead.title)
+    let idleNestedLead = F.row(401, nestedLead.title, parent: 400)
+    let otherLead = F.row(500, "Confirm review scope", state: .approval)
+    let two = lines(release + [idleLead, idleNestedLead, helper, staleReport, otherLead])
+    let routed = two.first { $0.familyIDs == [idleLead.id] }
+    expect(two.count == 2 && Set(two.flatMap(\.familyIDs)) == [idleLead.id, otherLead.id]
+           && routed?.title == idleLead.displayTitle && routed?.detail == helper.pendingHumanRequest
+           && routed?.agentIDs == [helper.id] && routed?.ownerIDs == [idleLead.id],
+           "two leads own the two active requests, including the routed helper request: \(two)")
 
-    // 3. Two families, two causes: each its own chip; a cleared helper is not counted.
-    let two = InboxSort.sortForInbox(rows: release + [
-        F.row(400, "Assess app progress", outcome: .succeeded),
-        F.row(401, "Busy helper", parent: 400, outcome: .failed, detail: "serverOverloaded", harness: "codex"),
-        F.row(402, "Busy helper 2", parent: 400, outcome: .failed, detail: "serverOverloaded", harness: "codex"),
-        F.row(403, "Cleared busy", parent: 400, outcome: .failed, detail: "serverOverloaded", harness: "codex",
-              cleared: true),
-    ])
-    let twoChips = SidebarQuietInbox.familyChips(rows: two)
-    expect(twoChips.map(\.text).sorted() == ["12 paused · usage", "2 failed · Codex was busy"],
-           "Quiet: one chip per family, cleared helpers excluded — got \(twoChips.map(\.text))")
-    expect(twoChips.first { $0.familyId == F.id(400) }?.incident.actionTitle == "Retry",
-           "Quiet: busy's one action is Retry")
+    let answered = [
+        idleLead,
+        F.row(401, nestedLead.title, parent: 400, outcome: .succeeded),
+        F.row(402, helper.title, parent: 401, outcome: .succeeded),
+        staleReport,
+    ]
+    expect(lines(release + answered).isEmpty, "answered requests clear the box even when helper evidence remains")
 
-    // 4. One count function: a failed lead with one failed helper. The chip
-    // counts the lead's members as the tally does (the Ledger's count line),
-    // so Quiet cannot say "2 failed" where the Ledger says "1 failed".
-    let failing = InboxSort.sortForInbox(rows: [
-        F.row(500, "improve our slash command UI", outcome: .failed, detail: "Tests failed: 3 of 40"),
-        F.row(501, "Failed helper", parent: 500, outcome: .failed, detail: "Tests failed: 3 of 40"),
-        F.row(502, "Done helper", parent: 500, outcome: .succeeded),
-    ])
-    let failingTally = SidebarLeadTally.tally(leadId: F.id(500), rows: failing, shownIDs: [])
-    let failingChip = SidebarQuietInbox.familyChips(rows: failing).first { $0.familyId == F.id(500) }
-    expect(failingTally.count(.failed) == 1 && failingChip?.count == failingTally.count(.failed)
-           && failingChip?.text.hasPrefix("\(failingTally.count(.failed)) failed") == true,
-           "Quiet and Ledger count one lead the same way: tally \(failingTally.countLine), chip '\(failingChip?.text ?? "none")'")
-
-    // A cause only the lead carries keeps its line (A: "Interrupted when Array
-    // restarted … Resume…") but no number, since the tally counts helpers only.
-    let leadOnly = InboxSort.sortForInbox(rows: [
+    // A failed lead and a failed helper retain their recovery cause while the
+    // summary counts finished descendants as done.
+    let failures = InboxSort.sortForInbox(rows: [
         F.row(600, "Polish sidebar card hover", outcome: .failed, detail: "Tests failed: 3 of 40"),
-        F.row(601, "Done helper", parent: 600, outcome: .succeeded),
+        F.row(601, "Review the hover tests", parent: 600, outcome: .failed, detail: "Build failed"),
+        F.row(602, "Confirm row spacing", parent: 600, outcome: .succeeded),
     ])
-    let leadOnlyChip = SidebarQuietInbox.familyChips(rows: leadOnly).first { $0.familyId == F.id(600) }
-    expect(leadOnlyChip?.count == 0 && leadOnlyChip?.text.hasPrefix("Failed · ") == true
-           && SidebarLeadTally.tally(leadId: F.id(600), rows: leadOnly, shownIDs: []).count(.failed) == 0,
-           "a lead's own cause keeps its words and says no helper count — got '\(leadOnlyChip?.text ?? "none")'")
+    let tally = SidebarLeadTally.tally(leadId: F.id(600), rows: failures, shownIDs: [])
+    expect(lines(failures).isEmpty && tally.countLine == "2 done" && tally.count(.needsYou) == 0,
+           "finished failures stay out of the human-request count: \(tally.countLine)")
+    expect(SidebarIncidents.recovery(rows: failures).first?.agentIDs.count == 2,
+           "the operational recovery still identifies both failed turns")
 
-    print("Sidebar quiet inbox passed: one chip per family (12 paused · usage, Open, 12 owners), the box is blocking-only (no usage) "
-          + "and absent when nothing blocks, cleared helpers excluded")
+    let disconnected = [
+        idleLead,
+        F.row(701, "Review release notes", parent: 400, outcome: .succeeded).withUnconfirmed(),
+        F.row(702, "Check the appcast", parent: 400, state: .failed, outcome: .failed).withUnconfirmed(),
+        F.row(703, "Draft the release post", parent: 400, state: .working, outcome: .succeeded).withUnconfirmed(),
+        F.row(704, "Confirm rollout date", parent: 400, state: .input, outcome: .succeeded).withUnconfirmed(),
+    ]
+    let disconnectedTruth = SidebarTruth(rows: disconnected)
+    let disconnectedTally = SidebarLeadTally.tally(leadId: idleLead.id, rows: disconnected, shownIDs: [])
+    expect(disconnectedTally.memberIDs == [F.id(701), F.id(702)]
+           && disconnectedTally.countLine == "2 done"
+           && disconnectedTruth.workingFamilyIDs.isEmpty && disconnectedTruth.asksByLead.isEmpty,
+           "disconnected rows retain durable completions without claiming cached activity or an open question")
+
+    print("Sidebar quiet inbox passed: asks belong to their lead and disappear when answered. Operational holds and failed turns add no human-request lines.")
 }

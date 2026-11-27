@@ -9,7 +9,8 @@ import Foundation
 /// pointer is driven through `AgentInboxView.mouseMoved`, the production hover
 /// path, in both sidebar layouts. For each row the text frames before and after
 /// hover are compared; a long branch must keep the same truncation and fade
-/// under the actions instead.
+/// under the actions instead. An ended lead's failure detail must remain
+/// available in the hover card while its row shows the completion clock.
 @MainActor
 enum SidebarHoverTextChecks {
     struct Failure: Error, CustomStringConvertible { let description: String }
@@ -101,6 +102,30 @@ enum SidebarHoverTextChecks {
             inbox.layoutForQA(); cell.layoutSubtreeIfNeeded()
             try expect(cell.qaTextFramesForQA == before, "\(tag) \(name): leaving restores the same frames")
         }
+
+        let now = Date()
+        let ended = now.addingTimeInterval(-120)
+        let detail = "Bundle verification returned exit 7."
+        var failed = AgentInboxRow(
+            id: UUID(), title: "Verify the signed bundle", state: .failed,
+            lastActiveAt: ended, createdAt: ended.addingTimeInterval(-300),
+            terminalEvent: AgentTerminalEvent(sequence: 1, turnID: "bundle", outcome: .failed, endedAt: ended))
+        failed.failureDetail = detail
+        inbox.clock = { now }
+        inbox.reload(rows: [failed])
+        inbox.layoutForQA()
+        guard let failedCell = inbox.ownershipCellForQA(id: failed.id) else {
+            throw Failure(description: "\(tag): no completed lead row")
+        }
+        try expect(failedCell.clockTextForQA == "2m ago" && failedCell.reportPillForQA == nil
+                    && !failedCell.visibleTextForQA.contains(where: { $0.contains(detail) }),
+                   "\(tag): a failed lead's row shows only its completion clock")
+
+        inbox.hoverCardEnabled = true
+        inbox.hoverCardScheduler = { _, work in work(); return {} }
+        try expect(inbox.hoverRowForQA(id: failed.id) && inbox.isHoverCardVisibleForQA
+                    && inbox.hoverCardLinesForQA.contains(where: { $0.contains(detail) }),
+                   "\(tag): the failure detail is in the actual hover card")
     }
 
     private static func snapshot(_ view: NSView, _ directory: URL, _ name: String) throws {

@@ -5,7 +5,7 @@ import ContinuumRevivedCore
 // Plan: .plans/106-sidebar-ownership (helper priority)
 //
 // `--sidebar-fold-expand-check [dir]`: a lead with 3 recent subagents and 40
-// finished ones folded into "40 more, all done", on the production
+// finished ones folded into "40 more", on the production
 // `AgentInboxView`, in both appearances. Every click goes through
 // `NSApp.sendEvent`, on the words of the line itself. It asserts the line
 // lights and presses like a subagent row, opens to all 43 in the visible rows'
@@ -90,10 +90,13 @@ extension SidebarOwnershipChecks {
     static func checkNestedFoldAccessibility(dark: Bool, outputDirectory: URL?) throws -> String {
         let lead = uuid(0xD80), sublead = uuid(0xD81)
         func row(_ id: UUID, parent: UUID? = nil, failed: Bool = false) -> AgentInboxRow {
-            AgentInboxRow(
+            let ended = now.addingTimeInterval(-3_600)
+            return AgentInboxRow(
                 id: id, title: parent == nil ? "Nested fold accessibility" : "Helper \(id.uuidString.suffix(3))",
                 state: failed ? .failed : .ready,
-                createdAt: now.addingTimeInterval(-3_600), parentId: parent)
+                createdAt: ended.addingTimeInterval(-300), parentId: parent,
+                terminalEvent: parent.map { _ in AgentTerminalEvent(
+                    sequence: 1, turnID: nil, outcome: failed ? .failed : .succeeded, endedAt: ended) })
         }
         let children = (1...16).map { row(uuid(0xD80 + $0), parent: lead, failed: $0 == 2) }
         let fixture = [row(lead)] + children
@@ -151,9 +154,8 @@ extension SidebarOwnershipChecks {
     /// A helper that needs you is never folded away (sidebar night fixes).
     /// Nine helpers ask, one more than the eight-row cap, beside five long-done
     /// ones. Before, the ninth asker went into the fold and only the For you
-    /// head named it. Now all nine are drawn rows under their lead, the lead's
-    /// count line says they need you, and the fold holds only the five done:
-    /// total = the state partition = drawn + folded.
+    /// head named it. All nine helpers are drawn under their lead, and the lead
+    /// owns a single incident while the fold holds only the five completed turns.
     static func checkNeedsYouNeverFolds(dark: Bool) throws -> String {
         let label = "\(dark ? "dark" : "light") needs you never folds"
         func fail(_ message: String) -> Failure { Failure(description: "\(label): \(message)") }
@@ -205,17 +207,17 @@ extension SidebarOwnershipChecks {
               fold.qaTitle == words, fold.qaAccessibilityLabel?.contains("need") == false else {
             throw fail("the fold draws \"\(fold.qaTitle)\" (AX \(fold.qaAccessibilityLabel ?? "nil")), holding \(remainder.hiddenDescendantCount) with \(remainder.hiddenNeedsYou) asking")
         }
-        // The lead's count line carries "9 need you"; the partition reconciles
-        // with what is drawn and what is folded.
+        // The lead owns the question and one Quiet Inbox incident. Its summary
+        // counts only the completed turns.
         guard let tally = inbox.sidebarTallies[lead], let leadCell = inbox.ownershipCellForQA(id: lead) else {
             throw fail("the lead has no tally or is not drawn")
         }
         leadCell.layoutSubtreeIfNeeded()
-        let needs = SidebarTallyState.needsYou.phrase(askers.count)
         let drawnHelpers = inbox.rowIdsForQA.filter { Set(askers + done).contains($0) }.count
-        guard inbox.countLineTextForQA(id: lead)?.hasPrefix(needs) == true,
-              leadCell.accessibilityHelp()?.contains(needs) == true else {
-            throw fail("the lead's count line reads \(inbox.countLineTextForQA(id: lead) ?? "nil"), AX \(leadCell.accessibilityHelp() ?? "nil")")
+        guard inbox.countLineTextForQA(id: lead)?.contains("5 done") == true,
+              leadCell.leadQuestionTextForQA?.hasPrefix("Needs you\n") == true,
+              inbox.sidebarIncidents.filter({ $0.kind == .needsYou }).count == 1 else {
+            throw fail("the lead should have one incident, one lead question, and a 5 done summary")
         }
         guard tally.reconciles, tally.total == 14, tally.count(.needsYou) == 9,
               tally.shown == drawnHelpers, drawnHelpers == 9,
@@ -223,7 +225,7 @@ extension SidebarOwnershipChecks {
             throw fail("counts do not reconcile: \(tally.accessibilityLabel) drawn \(drawnHelpers), fold \(remainder.hiddenDescendantCount)")
         }
         return "\(label): \(drawnAskers) asking helpers drawn under the lead (cap 8); fold \"\(fold.qaTitle)\" holds the 5 done; "
-            + "lead reads \"\(tally.countLine)\"; \(tally.total) = \(tally.shown) drawn + \(tally.folded) folded"
+            + "lead owns the only incident and reads \"\(tally.countLine)\". \(tally.total) = \(tally.shown) drawn + \(tally.folded) folded"
     }
 
     static let historyLead = 0xC00
@@ -407,10 +409,8 @@ extension SidebarOwnershipChecks {
         // 1. At rest: three recent subagents, then one line for the other forty.
         let resting = foldRecent.map(uuid)
         guard helpers() == resting else { throw fail("at rest the card shows \(helpers().map(name))") }
-        guard lineTitles() == ["40 more, all done"] else { throw fail("the line reads \(lineTitles())") }
-        // The words the line draws, in both layouts: what it holds, "40 more".
-        // The card's count line is the one place a failure is said.
         let restingWords = "40 more"
+        guard lineTitles() == [restingWords] else { throw fail("the line reads \(lineTitles())") }
         // The card is the list's last: its foot, the line, sits at the viewport's bottom.
         inbox.scrollToBottomForQA(materializeAll: false)
         guard try isOnScreen(fold()), try isOnScreen(cell(foldRecent[2])) else {
@@ -510,6 +510,7 @@ extension SidebarOwnershipChecks {
 
         // 5. Live pushes while open. Measured as the user sees the list: straight
         // after the push and once the run loop has settled.
+        try move(to: NSPoint(x: -100, y: -100))
         inbox.scrollToBottomForQA(materializeAll: false)
         func readerY() throws -> CGFloat { windowY(try cell(foldFolded[30])) }
 
@@ -519,13 +520,18 @@ extension SidebarOwnershipChecks {
         let failReloads = inbox.qaFullReloadCount
         let failBuilt = inbox.cellBuildCountForQA
         let readerBeforeFailure = try readerY()
+        let oldest = try cell(foldFolded.last!)
+        let oldestClock = oldest.clockTextForQA
+        guard oldestClock == "1h ago", oldest.providerMarkRectForQA != nil, !oldest.showsSettleNudge else {
+            throw fail("the oldest completed helper needs its clock and provider mark")
+        }
         var rebuilt: [UUID] = []
         inbox.onCellBuildForQA = { rebuilt.append($0) }
         push(foldRows(foldedFailure: true), updated: [foldFolded[20]])
         inbox.onCellBuildForQA = nil
         let failedBuilt = inbox.cellBuildCountForQA - failBuilt
         guard abs(try readerY() - readerBeforeFailure) <= 0.5 else {
-            throw fail("an incident appearing moved the row being read")
+            throw fail("a terminal failure moved the row being read")
         }
         guard helpers() == open, lineTitles() == ["Show less"],
               inbox.qaFullReloadCount == failReloads, failedBuilt <= 1 else {
@@ -533,8 +539,10 @@ extension SidebarOwnershipChecks {
                 + "full reloads, \(failedBuilt) rows built \(rebuilt.map(name)), line \(lineTitles()))")
         }
 
-        guard try !cell(foldFolded.last!).showsSettleNudge else {
-            throw fail("a blocking failure left the old settlement nudge enabled")
+        let oldestAfter = try cell(foldFolded.last!)
+        guard oldestAfter.clockTextForQA == oldestClock, oldestAfter.providerMarkRectForQA != nil,
+              !oldestAfter.showsSettleNudge else {
+            throw fail("a helper's failure changed another helper's resting completion chrome")
         }
 
         // 5b. A new live subagent at the top of the card: still open, the row
@@ -597,15 +605,13 @@ extension SidebarOwnershipChecks {
         guard abs(windowY(try fold()) - lineY) < 0.5, try isOnScreen(cell(foldLead)) else {
             throw fail("folding back moved the line from y \(lineY) to \(windowY(try fold())) or hid its lead")
         }
-        // A folded helper failed (step 5a): a failed helper needs you, so the card
-        // says "N needs you" once, on the lead's count line, and never on its fold.
-        let failures = try NSRegularExpression(pattern: "\\d+ needs? you")
+        // A folded helper's failed turn still counts as a completion.
         let countLine = inbox.countLineTextForQA(id: uuid(foldLead)) ?? ""
         let card = (try cell(foldLead).visibleTextForQA + [try fold().qaTitle]
             + (inbox.sidebarLayout == .quietInbox ? [countLine] : [])).joined(separator: " | ")
-        let saidFailed = failures.numberOfMatches(in: card, range: NSRange(card.startIndex..., in: card))
-        guard saidFailed == 1, countLine.contains("1 needs you") else {
-            throw fail("the card says needs you \(saidFailed) times, wanted once on the count line: \(card)")
+        guard countLine.contains("44 done"), !card.lowercased().contains("need"),
+              inbox.sidebarIncidents.isEmpty else {
+            throw fail("the family must show 44 done and no incident: \(card)")
         }
         try still("folded")
         return "\(label): \"\(restingWords)\" lights and presses like a subagent row; clicking its words opens "

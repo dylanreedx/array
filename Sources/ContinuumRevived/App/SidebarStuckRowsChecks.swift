@@ -34,10 +34,13 @@ enum SidebarStuckRowsChecks {
     }
 
     static func helper(_ id: UUID, of parent: UUID, _ title: String, state: InboxState, age: Double) -> AgentInboxRow {
-        AgentInboxRow(id: id, title: title, state: state,
-                      lastActiveAt: epoch.addingTimeInterval(-age), depth: 1,
-                      createdAt: epoch.addingTimeInterval(-age), parentId: parent,
-                      harness: "Codex", terminalIsUnread: state == .failed)
+        let ended = epoch.addingTimeInterval(-age)
+        return AgentInboxRow(id: id, title: title, state: state,
+                             lastActiveAt: ended, depth: 1, createdAt: ended, parentId: parent,
+                             harness: "Codex",
+                             terminalEvent: AgentTerminalEvent(sequence: 1, turnID: nil,
+                                                               outcome: state == .failed ? .failed : .succeeded, endedAt: ended),
+                             terminalIsUnread: state == .failed)
     }
 
     static func fillers(snoozed: Bool) -> [AgentInboxRow] {
@@ -118,6 +121,9 @@ enum SidebarStuckRowsChecks {
         // is now the only spare helper card in the cache.
         push(leadRows + otherRows + fillers(snoozed: true))
         try expect(inbox.onScreenCardForQA(id: donor) != nil, "setup: 'review files' was not drawn")
+        try expect(inbox.onScreenCardForQA(id: donor)?.clockTextForQA == "1m ago"
+                   && inbox.onScreenCardForQA(id: donor)?.reportPillForQA == nil,
+                   "setup: the finished donor must draw only the completion clock")
         try clickFold(otherLead, "fold the other lead")
         try expect(inbox.onScreenCardForQA(id: donor) == nil, "fold: 'review files' is still drawn")
         // 5. Unfold the lead. Its helper is newly visible and borrows the spare.
@@ -202,8 +208,8 @@ enum SidebarStuckRowsChecks {
 
     /// `--sidebar-family-cap-check [stills dir]`. Leads retry helpers, so an open
     /// family filled with a failed helper and its replacement side by side. A
-    /// helper a retry replaced folds into the family's "N folded", every live
-    /// helper stays drawn, and the card draws at most `maxVisibleChildren`.
+    /// helper a retry replaced leaves the live family, every working helper
+    /// stays drawn, and the card draws at most `maxVisibleChildren`.
     @MainActor
     static func runFamilyCap(stills: URL?) throws -> String {
         let familyLead = UUID(uuidString: "5E000000-0000-0000-0003-000000000000")!
@@ -227,18 +233,19 @@ enum SidebarStuckRowsChecks {
                                                                    outcome: failed ? .failed : .succeeded, endedAt: ended),
                                  terminalIsUnread: failed)
         }
-        // Three replaced helpers, the newest to finish: on 0.7.56 they took the
-        // card's spare places beside their own replacements.
+        // Explicit retries replace two finished helpers. A third shares a
+        // title with a working helper but has no link and still counts as done.
         let replaced = [finished(1, "review files", failed: true, endedAgo: 120),
-                        finished(2, "review terminal", failed: true, endedAgo: 130),
-                        finished(3, "transcript review", failed: true, endedAgo: 140)]
+                        finished(2, "review terminal", failed: true, endedAgo: 130)]
+        let sameTitle = finished(3, "transcript review", failed: true, endedAgo: 140)
         let replacements = [working(11, "review files", retryOf: id(1)),
                             working(12, "review terminal", retryOf: id(2)),
                             // Same title under the same lead, no retry link.
                             working(13, "transcript review")]
         let otherLive = [working(21, "fold motion probe"), working(22, "cache audit"), working(23, "scroll anchor")]
         let done = (0..<21).map { n in finished(100 + n, "Finished helper \(n)", failed: false, endedAgo: Double(300 + n * 60)) }
-        let helpers = replaced + replacements + otherLive + done
+        let helpers = replaced + [sameTitle] + replacements + otherLive + done
+        let replacedIDs = Set(replaced.map(\.id))
         let leadRow = AgentInboxRow(id: familyLead, title: "Array release lead", state: .working,
                                     elapsedStartedAt: epoch.addingTimeInterval(-60),
                                     lastActiveAt: epoch.addingTimeInterval(-5),
@@ -271,12 +278,17 @@ enum SidebarStuckRowsChecks {
             try expect(duplicates.isEmpty, "\(name): a helper its retry replaced still has a row: \(duplicates)")
             let missingLive = live.subtracting(drawn)
             try expect(missingLive.isEmpty, "\(name): \(missingLive.count) live helpers are not drawn")
+            try expect(drawn.contains(sameTitle.id), "\(name): a shared title hid an unrelated finished helper")
+            let total = helpers.count - replaced.count
             try expect(inbox.itemsForQA.contains { item in
                 if case .fanoutRemainder(let remainder) = item {
-                    return remainder.parentId == familyLead && remainder.hiddenChildIDs.count == helpers.count - drawn.count
+                    return remainder.parentId == familyLead && remainder.hiddenChildIDs.count == total - drawn.count
+                        && replacedIDs.isDisjoint(with: remainder.hiddenDescendantIDs)
                 }
                 return false
-            }, "\(name): the rest are not in the family's folded line")
+            }, "\(name): the fold must keep ordinary done helpers and exclude replaced ones")
+            try expect(inbox.countLineTextForQA(id: familyLead)?.contains("6 working · 22 done") == true,
+                       "\(name): the lead summary must exclude the two replaced helpers")
             if let stills {
                 try FileManager.default.createDirectory(at: stills, withIntermediateDirectories: true)
                 let height = min(inbox.bounds.height, 700)
@@ -288,7 +300,13 @@ enum SidebarStuckRowsChecks {
                 }
                 try png.write(to: stills.appendingPathComponent("family-cap-\(name).png"))
             }
-            lines.append("\(name): \(drawn.count) of 30 drawn, all \(live.count) live, no retry duplicates")
+            try expect(inbox.scrollToFanoutRemainderForQA(parentId: familyLead)
+                       && inbox.clickFanoutRemainderForQA(parentId: familyLead), "\(name): could not open the fold")
+            inbox.layoutForQA()
+            let expanded = inbox.rowIdsForQA.filter { $0 != familyLead }
+            try expect(expanded.count == total && replacedIDs.isDisjoint(with: expanded),
+                       "\(name): a replaced helper returned when the fold opened")
+            lines.append("\(name): \(drawn.count) of \(total) drawn, all \(live.count) working, replaced helpers absent")
         }
         return "sidebar-family-cap: " + lines.joined(separator: "; ")
     }

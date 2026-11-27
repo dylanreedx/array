@@ -99,7 +99,7 @@ func runSidebarLedgerCoreChecks() {
                "classify(\(text ?? "nil")) = \(String(describing: SidebarRecovery.classify(text))), expected \(String(describing: expected))")
     }
     expect(SidebarFailureCause.usageLimit.label(harness: "claude") == "Paused · usage",
-           "a usage stop reads as a pause, never Failed")
+           "recovery retains the usage-pause reason")
     expect(SidebarFailureCause.providerBusy.label(harness: "codex") == "Codex was busy", "busy label names the CLI")
     let actions = SidebarFailureCause.allCases.map(\.actionTitle)
     expect(actions == ["Open", "Retry", "Sign in…", "Repair setup…", "Resume", "Open"],
@@ -120,25 +120,27 @@ func runSidebarLedgerCoreChecks() {
                         detail: "Array restarted while this helper was working, so its turn did not finish.")
     expect(SidebarRecovery.cause(for: restart) == .interruptedByRestart && SidebarRecovery.state(for: restart) == .stopped,
            "restart interruption is its own cause, counted as stopped")
-    // A succeeded helper whose report has checks that did not pass did NOT fail:
-    // it counts as done, and no count line or fold count says "failed" for it.
+    // A report's check failures stay available as facts while the sidebar counts
+    // the completed turn as done.
     let researchLead = F.row(950, "Research lead")
     let research = AgentInboxRow(
         id: F.id(951), title: "Weekend news roundup", projectName: "Array", state: .ready,
         createdAt: F.now.addingTimeInterval(-600), parentId: F.id(950),
         terminalEvent: AgentTerminalEvent(sequence: 1, turnID: nil, outcome: .succeeded,
                                           endedAt: F.now.addingTimeInterval(-60)),
-        selfReport: InboxSelfReport(checksPassed: 0, checksFailed: 3))
+        selfReport: InboxSelfReport(checksPassed: 0, checksFailed: 3, reportedFailure: true))
     if case let .checks(failed, total)? = research.selfReportLine {
         expect(failed == 3 && total == 3, "setup: the report carries 3 of 3 checks that did not pass")
     } else { expect(false, "setup: a finished helper's report must surface its checks") }
-    expect(SidebarRecovery.state(for: research) == .done, "report checks that did not pass do not make a succeeded helper failed")
     for shownIDs in [Set<UUID>(), Set([research.id])] {
         let researchTally = SidebarLeadTally.tally(leadId: researchLead.id, rows: [researchLead, research], shownIDs: shownIDs)
-        expect(researchTally.count(.failed) == 0 && (researchTally.foldedCounts[.failed] ?? 0) == 0
-               && !researchTally.countLine.contains("failed"),
-               "report checks must never count as failed agents: \(researchTally.countLine)")
+        expect(researchTally.count(.done) == 1 && researchTally.count(.needsYou) == 0
+               && (researchTally.foldedCounts[.done] ?? 0) == (shownIDs.isEmpty ? 1 : 0)
+               && researchTally.countLine == "1 done",
+               "a completed helper with failing checks counts as done: \(researchTally.countLine)")
     }
+    expect(SidebarClear.refusal(for: research, standing: []) == nil,
+           "a failed report check does not block clearing a completed turn")
 
     // 2. One reconciled count, through the real bounded fold.
     let rows = F.releaseFamily
@@ -146,28 +148,35 @@ func runSidebarLedgerCoreChecks() {
     let shownIDs = Set(bounded.rows.map(\.id))
     let tally = SidebarLeadTally.tally(leadId: F.id(1), rows: rows, shownIDs: shownIDs)
     expect(tally.total == 18, "lead counts 18 unique descendants, got \(tally.total)")
-    expect(tally.count(.paused) == 12 && tally.count(.failed) == 1 && tally.count(.stopped) == 3
-           && tally.count(.done) == 2 && tally.count(.working) == 0 && tally.count(.needsYou) == 0,
-           "partition 12 paused + 1 failed + 3 stopped + 2 done, got \(tally.counts)")
-    expect(tally.shown == 2 && tally.folded == 16, "2 recent helpers shown, 16 folded: \(tally.shown)/\(tally.folded)")
+    expect(tally.count(.working) == 12 && tally.count(.done) == 6 && tally.count(.needsYou) == 0,
+           "12 resumable usage holds count as working and six ended turns count as done: \(tally.counts)")
+    expect(tally.shown == tally.memberIDs.filter(shownIDs.contains).count
+           && tally.folded == tally.memberIDs.filter { !shownIDs.contains($0) }.count,
+           "the tally agrees with the drawn and folded helper IDs")
     expect(tally.reconciles, "states sum to total and shown + folded = total: \(tally)")
-    expect(tally.countLine == "18 helpers · 12 paused · 1 failed · 3 interrupted", "count chip: \(tally.countLine)")
+    expect(tally.countLine == "12 working · 6 done" && tally.liveLine == tally.countLine && tally.fullLine == tally.countLine,
+           "every presentation of the family summary reads 12 working · 6 done: \(tally.countLine)")
     expect(tally.foldLine == "\(tally.folded) more", "the fold says only what it folds: \(tally.foldLine)")
     expect(!tally.foldLine.contains("failed"), "the fold never repeats failed: \(tally.foldLine)")
     expect(tally.shown + Set(bounded.remainders.flatMap(\.hiddenDescendantIDs)).count == 18,
            "shown + every remainder's hidden = 18 (tally shown \(tally.shown))")
 
     // A cleared helper folds, and the total does not move.
-    let clearedRows = rows.map { $0.id == F.id(19) ? { var r = $0; r.isCleared = true; return r }($0) : $0 }
+    let recent = [rows.first { $0.id == F.id(1) }!, rows.first { $0.id == F.id(19) }!]
+    let recentBounded = InboxSort.boundedForInbox(rows: recent, now: F.now)
+    expect(recentBounded.rows.contains { $0.id == F.id(19) }, "a recent done helper is visible before Clear")
+    var clearedRows = recent
+    clearedRows[1].isCleared = true
     let clearedBounded = InboxSort.boundedForInbox(rows: clearedRows, now: F.now)
     let clearedTally = SidebarLeadTally.tally(
         leadId: F.id(1), rows: clearedRows, shownIDs: Set(clearedBounded.rows.map(\.id)))
-    expect(!Set(clearedBounded.rows.map(\.id)).contains(F.id(19)), "a cleared helper leaves the shown rows")
-    expect(clearedTally.shown == 1 && clearedTally.folded == 17, "Clear moves one helper from shown to folded")
-    expect(clearedTally.total == 18 && clearedTally.reconciles, "clearing never changes the total")
+    expect(!clearedBounded.rows.contains { $0.id == F.id(19) }, "a cleared helper leaves the shown rows")
+    expect(clearedTally.shown == 0 && clearedTally.folded == 1, "Clear moves the helper from shown to folded")
+    expect(clearedTally.countLine == "1 done" && clearedTally.reconciles, "clearing preserves the done count")
 
-    // 3. Incidents: owners, not records.
-    let incidents = SidebarIncidents.build(rows: rows)
+    // 3. Recovery still resolves each agent's real owner.
+    expect(SidebarIncidents.build(rows: rows).isEmpty, "this family has no unresolved human request")
+    let incidents = SidebarIncidents.recovery(rows: rows)
     let claudeUsage = incidents.first { $0.kind == .cause(.usageLimit) && $0.harness == "claude" }
     expect(claudeUsage?.agentIDs.count == 11, "11 Claude agents paused, got \(claudeUsage?.agentIDs.count ?? -1)")
     // The mirrored helper 6 resumes through sub-lead 2, which is not itself paused.
@@ -186,15 +195,15 @@ func runSidebarLedgerCoreChecks() {
     expect(incidents.prefix { $0.isBlocking }.count == incidents.filter(\.isBlocking).count,
            "blocking incidents come first")
 
-    // 4. Clear: settled or acknowledged-failed rows only; blockers stay.
+    // 4. Clear can acknowledge completed work. Running and human-blocked work stays.
     let eligible = Set(SidebarClear.eligibleIDs(rows: rows, standing: []))
     for paused in [3, 4, 5, 8, 14, 16] {
         expect(!eligible.contains(F.id(paused)), "Clear refuses a usage-paused helper \(paused)")
     }
-    expect(!eligible.contains(F.id(17)), "Clear refuses an unresolved setup failure")
+    expect(eligible.contains(F.id(17)), "Clear can acknowledge a finished setup failure")
     expect(!eligible.contains(F.id(1)), "a lead whose family holds blockers is not cleared itself")
-    expect(eligible == Set([12, 13, 18, 19].map(F.id)),
-           "Clear takes the 3 stopped and 1 done helpers, got \(eligible.count)")
+    expect(eligible == Set([12, 13, 17, 18, 19].map(F.id)),
+           "Clear takes the five completed helpers outside the nested working groups: \(eligible)")
     expect(SidebarClear.refusal(for: rows.first { $0.id == F.id(1) }!, standing: [F.id(1)]) == .standing,
            "a standing lead never clears")
     let asking = AgentInboxRow(id: F.id(95), title: "asks", state: .approval, createdAt: F.now)
@@ -239,26 +248,26 @@ func runSidebarLedgerCoreChecks() {
                "new helper activity brings the cleared family back from History")
     }
 
-    // A lazy transcript detail can reveal a blocker on the SAME terminal
-    // event after Clear. It must reappear without waiting for another turn.
+    // A lazy transcript detail can fill in recovery information for the same
+    // completed turn. It leaves a cleared outcome in History.
     let unknown = F.row(300, "Initially unknown", outcome: .failed, detail: "No details")
     let unknownMarks = [unknown.id: SidebarClearMarks.mark(for: unknown, now: F.now)]
     for detail in ["OAuth session expired", "Codex could not start: could not launch codex: No such file or directory (2)"] {
         var revealed = unknown
         revealed.failureDetail = detail
         let applied = SidebarClearMarks.apply(unknownMarks, to: [revealed])
-        expect(applied.released.contains(unknown.id) && !applied.rows[0].isCleared,
-               "a late blocking cause releases an existing Clear mark")
+        expect(SidebarRecovery.cause(for: revealed)?.isBlocking == true
+               && !applied.released.contains(unknown.id) && applied.rows[0].isCleared,
+               "a recovery detail alone leaves the existing Clear mark intact")
     }
-    // Usage-resume: a usage stop never blocks, so it never
-    // releases a mark on its own — with or without live usage.
+    // A live auto-resume hold brings the row back as work. Old quota words do not.
     for live in [false, true] {
         var revealed = unknown
         revealed.failureDetail = F.usage
         revealed.usageExhaustedNow = live
         let applied = SidebarClearMarks.apply(unknownMarks, to: [revealed])
-        expect(!applied.released.contains(unknown.id) && applied.rows[0].isCleared,
-               "a usage stop alone (live \(live)) does not bring a cleared row back")
+        expect(applied.released.contains(unknown.id) == live && applied.rows[0].isCleared != live,
+               "only a resumable usage hold releases the Clear mark (live \(live))")
     }
     // Dogfood: titles read clean on every surface (one resolver).
     for (raw, want) in [
@@ -276,53 +285,61 @@ func runSidebarLedgerCoreChecks() {
         let stopped = F.row(400, "Old usage stop", outcome: .failed, detail: F.usage)
         expect(SidebarRecovery.cause(for: stopped) == .taskError && SidebarRecovery.state(for: stopped) == .failed,
                "an old usage stop with no live exhaustion is a plain failure — got \(String(describing: SidebarRecovery.cause(for: stopped)))")
+        expect(SidebarTruth.state(stopped) == .done, "an old usage stop displays as done")
         expect(SidebarClear.refusal(for: stopped, standing: []) != .pausedOnUsage,
                "Clear never refuses an old usage stop as paused")
         var live = stopped
         live.usageExhaustedNow = true
         expect(SidebarRecovery.cause(for: live) == .usageLimit && SidebarRecovery.state(for: live) == .paused,
                "a usage stop while usage is out live is a pause")
-        let one = SidebarIncidents.build(rows: [live]).first { $0.kind == .cause(.usageLimit) }
+        expect(SidebarTruth.state(live) == .working, "a usage hold Array will resume displays as working")
+        let one = SidebarIncidents.recovery(rows: [live]).first { $0.kind == .cause(.usageLimit) }
         expect(one?.actionTitle == SidebarFailureCause.usageResumeTitle && one?.actionTitle == "Open"
                && one?.title == "Waiting for Claude usage" && one?.detail == "1 agent in 1 family · Array resumes it at the reset",
                "one account: the usage action is Open — got \(one?.actionTitle ?? "nil") / \(one?.detail ?? "nil")")
         var waiting = live
         waiting.usageWaitsForLead = true
-        let held = SidebarIncidents.build(rows: [waiting]).first { $0.kind == .cause(.usageLimit) }
+        let held = SidebarIncidents.recovery(rows: [waiting]).first { $0.kind == .cause(.usageLimit) }
         expect(held?.detail == "1 agent in 1 family · its lead resumes it by messaging it",
                "a helper waiting for its lead is never promised a resume at the reset — got \(held?.detail ?? "nil")")
+        expect(SidebarTruth.state(waiting) == .done, "a finished turn awaiting a later lead action displays as done")
         live.usageCanSwitchAccount = true
-        let two = SidebarIncidents.build(rows: [live]).first { $0.kind == .cause(.usageLimit) }
+        let two = SidebarIncidents.recovery(rows: [live]).first { $0.kind == .cause(.usageLimit) }
         expect(two?.actionTitle == "Open", "a second signed-in account: still Open, never Switch in the sidebar")
         expect(SidebarQuietInbox.needsYou(SidebarIncidents.build(rows: [live])).isEmpty,
                "a usage pause is never a Needs-you item")
-        // Dismissal, on a blocking cause (a usage pause is never in Needs you).
-        let signedOut = F.row(402, "Signed-out stop", outcome: .failed, detail: "OAuth session expired")
-        let blocker = SidebarIncidents.build(rows: [signedOut]).first { $0.kind == .cause(.signInExpired) }!
-        let dismissed = [blocker.id: SidebarIncidentDismissals.fingerprint(blocker, rows: [signedOut])]
-        expect(SidebarIncidentDismissals.visible([blocker], dismissed: dismissed, rows: [signedOut]).isEmpty,
+        var asking = F.row(402, "Request approval", state: .approval)
+        asking.pendingHumanRequest = "Approve the release candidate?"
+        let blocker = SidebarIncidents.build(rows: [asking]).first { $0.kind == .needsYou }!
+        let dismissed = [blocker.id: SidebarIncidentDismissals.fingerprint(blocker, rows: [asking])]
+        expect(SidebarIncidentDismissals.visible([blocker], dismissed: dismissed, rows: [asking]).isEmpty,
                "a dismissed incident is hidden")
-        let newer = F.row(401, "New sign-in stop", outcome: .failed, detail: "OAuth session expired")
-        let grown = SidebarIncidents.build(rows: [signedOut, newer]).first { $0.kind == .cause(.signInExpired) }!
-        expect(SidebarIncidentDismissals.visible([grown], dismissed: dismissed, rows: [signedOut, newer]).count == 1,
-               "a new agent in the incident brings a dismissed item back")
+        var newer = asking
+        newer.pendingHumanRequest = "Approve the updated release candidate?"
+        let changed = SidebarIncidents.build(rows: [newer]).first { $0.kind == .needsYou }!
+        expect(SidebarIncidentDismissals.visible([changed], dismissed: dismissed, rows: [newer]).count == 1,
+               "a changed human request brings a dismissed incident back")
     }
     let queued = AgentInboxRow(id: unknown.id, title: unknown.title, state: .ready,
         createdAt: unknown.createdAt, settlementBlocked: true, terminalEvent: unknown.terminalEvent)
     expect(SidebarClearMarks.apply(unknownMarks, to: [queued]).released.contains(unknown.id),
            "new blocked work releases an existing Clear mark")
 
-    // A subsuming root mark must release when old descendant facts become known.
+    // A child in the same completed turn can acquire late details without
+    // waking a cleared family. A real pending request wakes it immediately.
     let oldChild = F.row(201, "Unknown child", parent: 200, outcome: .failed)
     let rootMark = [F.id(200): marks[F.id(200)]!]
-    // (Dogfood: a usage stop is not a same-event blocker; it is live state.)
     for detail in ["OAuth session expired", "Codex could not start: could not launch codex: No such file or directory (2)"] {
         var child = oldChild
         child.failureDetail = detail
         let restored = SidebarClearMarks.apply(rootMark, to: [finished[0], child])
-        expect(restored.released.contains(F.id(200)) && restored.rows.allSatisfy { $0.lifecycle == .active },
-               "same-event descendant blocker releases a subsuming root Clear mark")
+        expect(!restored.released.contains(F.id(200)) && restored.rows.allSatisfy { $0.lifecycle != .active },
+               "same-event descendant recovery details leave the family in History")
     }
+    let activeRequest = F.row(201, "Ask about the changes", parent: 200, state: .input)
+    let pending = SidebarClearMarks.apply(rootMark, to: [finished[0], activeRequest])
+    expect(pending.released.contains(F.id(200)) && pending.rows.allSatisfy { $0.lifecycle == .active },
+           "a pending descendant question releases the root Clear mark")
     expect(markedRoot.lifecycle.endedAt == finished[0].terminalEvent?.endedAt,
            "Clear preserves the work's actual History date")
     expect(markedChild.lifecycle.endedAt == finished.first { $0.id == F.id(201) }?.terminalEvent?.endedAt,
@@ -359,6 +376,6 @@ func runSidebarLedgerCoreChecks() {
     expect(SidebarStandingLeads.load(from: defaults) == [F.id(1)], "standing leads persist per agent")
     defaults.removePersistentDomain(forName: suite)
 
-    print("Sidebar ledger core passed: 18 = 12 paused + 1 failed + 3 stopped + 2 done, shown \(tally.shown) + folded \(tally.folded); "
-          + "11 Claude owners for 11 paused (mirrored helper through its lead); Clear takes 4, refuses paused/setup/standing/needs-you")
+    print("Sidebar ledger core passed: 18 = 12 working + 6 done, shown \(tally.shown) + folded \(tally.folded). "
+          + "Recovery resolves 11 Claude holds through their owners. Clear follows the work and request states.")
 }

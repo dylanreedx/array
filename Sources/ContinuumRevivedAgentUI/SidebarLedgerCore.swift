@@ -97,7 +97,8 @@ public enum SidebarFailureCause: String, CaseIterable, Equatable, Sendable {
     }
 }
 
-/// Exactly one of these per helper: the states partition every count.
+/// Activity labels and recovery categories. The sidebar tally uses working,
+/// needsYou and done. Recovery retains the other categories for actions.
 public enum SidebarTallyState: String, CaseIterable, Equatable, Sendable {
     case working
     case needsYou
@@ -198,7 +199,7 @@ public enum SidebarRecovery {
         return nil
     }
 
-    /// The one state this row is counted in.
+    /// The recovery category for cases that inspect a turn's underlying outcome.
     public static func state(for row: AgentInboxRow) -> SidebarTallyState {
         switch row.state {
         case .working: return .working
@@ -211,11 +212,6 @@ public enum SidebarRecovery {
             case .interruptedByRestart: return .stopped
             case .providerBusy, .signInExpired, .couldNotStart, .taskError: return .failed
             }
-        }
-        // A helper whose report failed a check, or that asked for you, needs you
-        // however its turn ended: the lead's helper drawer says the same.
-        if row.parentId != nil, row.selfReport?.reportedFailure == true || row.selfReport?.needsYou != nil {
-            return .needsYou
         }
         switch row.terminalEvent?.outcome {
         case .interrupted?, .cancelled?: return .stopped
@@ -244,8 +240,8 @@ public enum SidebarRecovery {
 
 /// One reconciled count per lead.
 ///
-/// Total = unique descendants under the lead, sub-leads' helpers included, the
-/// lead excluded. The six states partition it exactly; shown + folded = total.
+/// Total = unique descendants with a turn state. Drafts and the lead itself
+/// are excluded. Sidebar state partitions it exactly; shown + folded = total.
 public struct SidebarLeadTally: Equatable, Sendable {
     public let leadId: UUID
     public let memberIDs: [UUID]
@@ -259,50 +255,20 @@ public struct SidebarLeadTally: Equatable, Sendable {
 
     public func count(_ state: SidebarTallyState) -> Int { counts[state] ?? 0 }
 
-    /// The chip: "18 helpers · 12 paused · 1 failed". The states that want you
-    /// or are moving; zero subsets omitted. Failure is said here and only here.
-    public var countLine: String {
-        var parts = [total == 1 ? "1 helper" : "\(total) helpers"]
-        for state in [SidebarTallyState.working, .needsYou, .paused, .failed, .stopped] where count(state) > 0 {
-            parts.append(state.phrase(count(state)))
-        }
-        return parts.joined(separator: " · ")
-    }
+    public var countLine: String { liveLine }
 
-    /// The quiet inbox's summary line under a lead: what is live or wants you
-    /// first ("3 working · 1 needs you · 14 failed · 4 interrupted"), never the
-    /// lifetime total, which grows with every helper a long lead ever ran and
-    /// says nothing about now. Only when nothing is live or unresolved does it
-    /// name the total, as the one fact left ("All 182 helpers done").
+    /// A pending question is spoken on the lead's row.
     public var liveLine: String {
-        // A failed helper needs you: it is said as the lead's helper drawer says
-        // it, in the same words and count, never as done.
-        var parts: [String] = []
-        if count(.working) > 0 { parts.append(SidebarTallyState.working.phrase(count(.working))) }
-        let needs = count(.needsYou) + count(.failed)
-        if needs > 0 { parts.append(SidebarTallyState.needsYou.phrase(needs)) }
-        for state in [SidebarTallyState.paused, .stopped] where count(state) > 0 {
-            parts.append(state.phrase(count(state)))
-        }
-        guard parts.isEmpty else { return parts.joined(separator: " · ") }
-        return total == 1 ? "1 helper, done" : "All \(total) helpers done"
+        SidebarTruth.summary(working: count(.working), done: count(.done))
     }
 
-    /// Every state, for the tooltip and VoiceOver: the full partition.
-    public var fullLine: String {
-        var parts = [total == 1 ? "1 helper" : "\(total) helpers"]
-        for state in SidebarTallyState.allCases where count(state) > 0 {
-            parts.append(state.phrase(count(state)))
-        }
-        return parts.joined(separator: " · ")
-    }
+    public var fullLine: String { liveLine }
 
-    /// The fold: "5 folded · includes 3 stopped". It names only what the chip
-    /// does not, so a failure is never said twice on one card.
     public var foldLine: String { "\(folded) more" }
 
     public var accessibilityLabel: String {
-        "\(fullLine). \(shown) shown, \(folded) hidden."
+        let visibility = "\(shown) shown, \(folded) hidden."
+        return fullLine.isEmpty ? visibility : "\(fullLine). \(visibility)"
     }
 
     /// Partition proof, for witnesses: states sum to total, shown + folded too.
@@ -315,27 +281,26 @@ public struct SidebarLeadTally: Equatable, Sendable {
         leadId: UUID, rows: [AgentInboxRow], shownIDs: Set<UUID>
     ) -> SidebarLeadTally {
         var childrenOf: [UUID: [AgentInboxRow]] = [:]
-        for row in rows {
+        for row in SidebarTruth.replacingRetries(in: rows) {
             if let parent = row.parentId, parent != row.id { childrenOf[parent, default: []].append(row) }
         }
         var seen: Set<UUID> = [leadId]
-        var members: [AgentInboxRow] = []
+        var members: [(id: UUID, state: SidebarTallyState)] = []
         var stack = (childrenOf[leadId] ?? []).reversed().map { $0 }
         while let row = stack.popLast() {
             guard seen.insert(row.id).inserted else { continue }
-            members.append(row)
+            if let state = SidebarTruth.state(row) { members.append((row.id, state)) }
             stack.append(contentsOf: (childrenOf[row.id] ?? []).reversed())
         }
         var counts: [SidebarTallyState: Int] = [:]
         var foldedCounts: [SidebarTallyState: Int] = [:]
         var shown = 0
-        for row in members {
-            let state = SidebarRecovery.state(for: row)
+        for (id, state) in members {
             counts[state, default: 0] += 1
-            if shownIDs.contains(row.id) { shown += 1 } else { foldedCounts[state, default: 0] += 1 }
+            if shownIDs.contains(id) { shown += 1 } else { foldedCounts[state, default: 0] += 1 }
         }
         return SidebarLeadTally(
-            leadId: leadId, memberIDs: members.map(\.id), counts: counts,
+            leadId: leadId, memberIDs: members.map { $0.id }, counts: counts,
             shown: shown, folded: members.count - shown, foldedCounts: foldedCounts)
     }
 }
@@ -355,8 +320,7 @@ public struct SidebarIncident: Equatable, Sendable, Identifiable {
     public let actionTitle: String
     /// Every agent the incident is about.
     public let agentIDs: [UUID]
-    /// The agents that can actually resume: owners, not records. A mirrored
-    /// helper counts through its lead, once.
+    /// The lead who speaks for the request, or the owner of a recovery action.
     public let ownerIDs: [UUID]
     /// Distinct top-level families touched.
     public let familyIDs: [UUID]
@@ -373,12 +337,42 @@ public struct SidebarIncident: Equatable, Sendable, Identifiable {
 }
 
 public enum SidebarIncidents {
-    /// Asking agents listed one per line before the rest share a line.
+    /// Asking leads listed one per line before the rest share a line.
     public static let maxAsksShown = 3
 
-    /// The incidents in the live rows, blocking first. `rows` are the rows the
-    /// list draws from (already scoped), including folded helpers.
     public static func build(rows: [AgentInboxRow]) -> [SidebarIncident] {
+        let truth = SidebarTruth(rows: rows)
+        return build(truth: truth, visibleLeadIDs: Set(truth.asksByLead.keys))
+    }
+
+    /// Folded helpers still contribute their live requests to their lead.
+    public static func build(truth: SidebarTruth, visibleLeadIDs: Set<UUID>) -> [SidebarIncident] {
+        let asking = truth.rows.compactMap { row -> (AgentInboxRow, SidebarHumanAsk)? in
+            guard visibleLeadIDs.contains(row.id), let ask = truth.asksByLead[row.id] else { return nil }
+            return (row, ask)
+        }
+        let overflow = asking.count > maxAsksShown
+        let shown = overflow ? maxAsksShown - 1 : maxAsksShown
+        var result = asking.prefix(shown).map { lead, ask in
+            SidebarIncident(
+                id: "needs:\(lead.id.uuidString)", kind: .needsYou, symbol: "questionmark.circle",
+                title: lead.displayTitle, detail: ask.text, actionTitle: "Respond",
+                agentIDs: ask.sourceIDs, ownerIDs: [lead.id], familyIDs: [lead.id], harness: lead.harness)
+        }
+        if overflow {
+            let rest = asking.dropFirst(shown)
+            let leads = rest.map { $0.0.id }
+            result.append(SidebarIncident(
+                id: "needs:more", kind: .needsYou, symbol: "questionmark.circle",
+                title: "\(rest.count) more need you", detail: rest.prefix(3).map { $0.0.displayTitle }.joined(separator: " · "),
+                actionTitle: "Respond", agentIDs: rest.flatMap { $0.1.sourceIDs },
+                ownerIDs: leads, familyIDs: leads, harness: nil))
+        }
+        return result
+    }
+
+    /// Recovery detail stays available to operational actions.
+    public static func recovery(rows: [AgentInboxRow]) -> [SidebarIncident] {
         let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         func family(of row: AgentInboxRow) -> AgentInboxRow {
             var current = row
@@ -404,27 +398,6 @@ public enum SidebarIncidents {
         }
         let live = rows.filter { $0.lifecycle == .active && !$0.isCleared }
         var result: [SidebarIncident] = []
-
-        // Needs you: one per asking agent, attributed to its family; past
-        // `maxAsksShown`, the rest share one line so the list stays short.
-        let asking = live.filter { $0.state == .approval || $0.state == .input }
-        for row in asking.prefix(asking.count > maxAsksShown ? maxAsksShown - 1 : maxAsksShown) {
-            let lead = family(of: row)
-            result.append(SidebarIncident(
-                id: "needs:\(row.id.uuidString)", kind: .needsYou, symbol: "questionmark.circle",
-                title: row.displayTitle,
-                detail: lead.id == row.id ? "Needs you" : "\(lead.displayTitle) · needs you",
-                actionTitle: "Respond", agentIDs: [row.id], ownerIDs: [row.id],
-                familyIDs: [lead.id], harness: row.harness))
-        }
-        if asking.count > maxAsksShown {
-            let rest = Array(asking.dropFirst(maxAsksShown - 1))
-            result.append(SidebarIncident(
-                id: "needs:more", kind: .needsYou, symbol: "questionmark.circle",
-                title: "\(rest.count) more need you", detail: rest.prefix(3).map(\.displayTitle).joined(separator: " · "),
-                actionTitle: "Respond", agentIDs: rest.map(\.id), ownerIDs: rest.map(\.id),
-                familyIDs: unique(rest.map { family(of: $0).id }), harness: nil))
-        }
 
         // Causes: one incident per cause and provider.
         var grouped: [String: (cause: SidebarFailureCause, harness: String?, rows: [AgentInboxRow])] = [:]
@@ -520,13 +493,10 @@ public enum SidebarClear {
     ) -> Refusal? {
         if standing.contains(row.id) { return .standing }
         if row.lifecycle != .active || row.isCleared { return .alreadyParked }
-        switch SidebarRecovery.state(for: row) {
-        case .working: return .working
-        case .needsYou: return .needsYou
-        case .paused: return .pausedOnUsage
-        case .failed, .stopped, .done: break
+        if SidebarTruth.ownQuestion(row) != nil { return .needsYou }
+        if SidebarTruth.isWorking(row) {
+            return row.state == .working ? .working : .pausedOnUsage
         }
-        if let cause = SidebarRecovery.cause(for: row), cause.isBlocking { return .blockingFailure }
         if row.settlementBlocked { return .blocked }
         return nil
     }
@@ -646,15 +616,9 @@ public enum SidebarClearMarks {
 
     /// Whether the mark still hides this row.
     public static func holds(_ mark: SidebarClearMark, for row: AgentInboxRow) -> Bool {
-        switch row.state {
-        case .working, .approval, .input: return false
-        case .failed, .ready: break
+        if SidebarTruth.isWorking(row) || SidebarTruth.ownQuestion(row) != nil || row.settlementBlocked {
+            return false
         }
-        // Details can arrive lazily for this same terminal event. A newly
-        // discovered blocker is never hidden behind an old acknowledgement.
-        // A usage stop is not one: it blocks only while usage is out live.
-        let cause = SidebarRecovery.cause(for: row)
-        if row.settlementBlocked || (cause?.isBlocking == true && cause != .usageLimit) { return false }
         if (row.terminalEvent?.sequence ?? 0) > mark.sequence { return false }
         let activity = row.lastActiveAt ?? row.terminalEvent?.endedAt ?? row.createdAt
         return activity <= mark.activityAt.addingTimeInterval(activitySlack)
@@ -690,20 +654,10 @@ public enum SidebarClearMarks {
             var seen: Set<UUID> = [row.id]
             while let id = ancestor, seen.insert(id).inserted {
                 if let mark = marks[id] {
-                    let busy: Bool
-                    switch row.state {
-                    case .working, .approval, .input: busy = true
-                    case .failed, .ready: busy = false
-                    }
+                    let busy = SidebarTruth.isWorking(row) || SidebarTruth.ownQuestion(row) != nil
                     let activity = max(row.lastActiveAt ?? row.createdAt,
                                        row.terminalEvent?.endedAt ?? row.createdAt)
-                    // A blocker revealed by its own words (a lazily read
-                    // transcript) releases the mark. A usage stop does not: it
-                    // blocks only while usage is out LIVE, so it would bring
-                    // back every cleared family each time usage ran out.
-                    let cause = SidebarRecovery.cause(for: row)
-                    if busy || row.settlementBlocked || (cause?.isBlocking == true && cause != .usageLimit)
-                        || activity >= mark.clearedAt { released.insert(id) }
+                    if busy || row.settlementBlocked || activity >= mark.clearedAt { released.insert(id) }
                 }
                 ancestor = parentOf[id]
             }
@@ -809,7 +763,15 @@ public enum SidebarIncidentDismissals {
         return incident.agentIDs.map(\.uuidString).sorted().map { key -> String in
             guard let id = UUID(uuidString: key), let row = byId[id] else { return key }
             var part = "\(key):\(row.state.rawValue):\(row.terminalEvent?.sequence ?? 0)"
-            if asks { part += ":\(row.lastActiveAt?.timeIntervalSince1970 ?? 0)" }
+            if asks {
+                // Remember when the question changes without storing its words
+                // in the sidebar's preferences.
+                var digest: UInt64 = 0xcbf29ce484222325
+                for byte in (SidebarTruth.ownQuestion(row) ?? "").utf8 {
+                    digest = (digest ^ UInt64(byte)) &* 0x100000001b3
+                }
+                part += ":\(row.lastActiveAt?.timeIntervalSince1970 ?? 0):\(String(digest, radix: 16))"
+            }
             return part
         }.joined(separator: "|")
     }

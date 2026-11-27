@@ -10,14 +10,10 @@ import ContinuumRevivedCore
 // delivery path. Then, through `NSApp.sendEvent` on the drawn controls:
 //
 //  1. the setting re-renders the list live, Ledger <-> Quiet;
-//  2. the head is "Inbox · Clear N", the "Needs you" box (blocking only) and
-//     one cause chip with one action per family;
-//  3. the counts add up from what is drawn: chip count = the lead's paused
-//     tally, and the family's rendered rows + folded = its total;
-//  4. each action reaches the host with that family's agents only;
-//  5. Clear takes the clearable rows (never the paused ones) and ⌘Z puts them
-//     back;
-//  6. once nothing blocks, there is no box at all, never an empty-state row.
+//  2. the head shows Clear N and only live requests from a lead;
+//  3. working and done counts reconcile with shown and folded rows;
+//  4. responding to a helper request reaches the host from the lead's incident;
+//  5. Clear takes finished families and ⌘Z brings them back.
 @MainActor
 enum SidebarQuietInboxChecks {
     nonisolated static let flag = "--sidebar-quiet-inbox-check"
@@ -155,8 +151,10 @@ enum SidebarQuietInboxChecks {
                                                 outcome: words == nil ? .completed : .failed,
                                                 errorMessage: words), to: id)
         }
-        // Usage pauses here are sidebar fixtures: nothing resumes mid-check.
+        // Hold recovery and automatic lead delivery still while reading each
+        // completed turn through the mounted sidebar.
         supervisor.usageAutoResumeDefault = false
+        supervisor.helperCompletionEnabled = { _ in false }
         let lead = spawn("Release lead")
         // The paused helpers run on Codex, whose usage is out LIVE with a second
         // login to switch to (old failure words alone are no longer a pause).
@@ -181,6 +179,7 @@ enum SidebarQuietInboxChecks {
         // is only about the agents above.
         _ = supervisor.settle(agentID: fixture.agentId)
         delegate.qaRefreshAgentSurfaces()
+        inbox.restoreParentFolds([lead.rawValue: true, family.rawValue: true])
         inbox.layoutForQA()
 
         func settings(_ layout: SidebarLayout) {
@@ -205,23 +204,15 @@ enum SidebarQuietInboxChecks {
                 ($0 as? SidebarIncidentCellView)?.incident?.id.hasPrefix("family:") == true && !$0.isHiddenOrHasHiddenAncestor
             }.compactMap { $0 as? SidebarIncidentCellView }
         }
-        func causeLines() -> [AgentInboxRemainderView] {
-            Q.views(in: inbox) {
-                ($0 as? AgentInboxRemainderView)?.causeIncidentForQA != nil && !$0.isHiddenOrHasHiddenAncestor
-            }.compactMap { $0 as? AgentInboxRemainderView }
-        }
         /// What Dylan asked of the Quiet sidebar (sidebar night fixes), read from
-        /// the drawn tree: the head and every family action are plain words
-        /// (no fill or capsule at rest or under the pointer); Clear's glyph is
-        /// the checkmark; no hand symbol and no emoji anywhere; and a card says
-        /// "N failed" at most once across its lead, its cause line and its fold.
+        /// the drawn tree: head actions are plain words, Clear has a checkmark,
+        /// and family cards show only the summary of working and done helpers.
         func expectMinimalChrome(_ step: String) throws {
             inbox.layoutForQA()
             var actions: [InboxSettleNudgeButton] = []
             if let clear = sectionCell("Inbox")?.clearButton, !clear.isHidden { actions.append(clear) }
             actions += needsYouBox()?.lines.map(\.actionButton) ?? []
-            actions += causeLines().compactMap(\.causeActionForQA)
-            try expect(!actions.isEmpty, "\(step): there are head and family actions to read")
+            try expect(!actions.isEmpty, "\(step): there are head actions to read")
             for action in actions {
                 for hovered in [false, true] {
                     action.isPointerInside = hovered
@@ -234,7 +225,7 @@ enum SidebarQuietInboxChecks {
             }
             try expect(SidebarSectionLabelView.clearSymbol == "checkmark" && sectionCell("Inbox")?.clearButton.image != nil,
                        "\(step): Clear's glyph is the plain checkmark")
-            var symbols = inbox.sidebarIncidents.map(\.symbol) + causeLines().compactMap { $0.causeIncidentForQA?.symbol }
+            var symbols = inbox.sidebarIncidents.map(\.symbol)
             symbols += needsYouBox()?.lines.compactMap { $0.incident?.symbol } ?? []
             symbols += inbox.qaMaterializedRowCells.compactMap { ($0 as? AgentInbox96CellView)?.qaGlyph }
             symbols += SidebarTallyState.allCases.map(\.symbol) + AgentInbox96CellView.statusSymbolsInUse
@@ -244,20 +235,11 @@ enum SidebarQuietInboxChecks {
                 + actions.map(\.title)
             let emoji = words.filter { $0.unicodeScalars.contains { $0.properties.isEmojiPresentation } }
             try expect(emoji.isEmpty, "\(step): emoji drawn in \(emoji)")
-            let failedCount = try NSRegularExpression(pattern: "\\d+ failed")
-            func failures(_ text: String) -> Int {
-                failedCount.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
-            }
             for leadRow in inbox.allRowsForQuietCheck where leadRow.depth == 0 && leadRow.parentId == nil {
-                guard let cell = inbox.cellForQA(id: leadRow.id) as? AgentInbox96CellView else { continue }
-                var card = (cell.visibleTextForQA + [inbox.countLineTextForQA(id: leadRow.id) ?? ""]).joined(separator: " | ")
-                card += causeLines().filter { $0.causeIncidentForQA?.familyIDs == [leadRow.id] }.map { " | " + $0.titleForQA }.joined()
-                card += inbox.ownershipRemaindersForQA.filter { $0.qaParentID == leadRow.id }.map { " | " + $0.qaTitle }.joined()
-                try expect(failures(card) <= 1, "\(step): '\(leadRow.displayTitle)' says failed \(failures(card)) times: \(card)")
-                // One word per state: an interrupted helper is never "stopped", and
-                // the fold names no state, so each number is said once.
-                try expect(!card.localizedCaseInsensitiveContains("stopped"),
-                           "\(step): '\(leadRow.displayTitle)' names a state with a second word: \(card)")
+                guard let cell = inbox.cellForQA(id: leadRow.id) else { continue }
+                let card = (cell.visibleTextForQA + [inbox.countLineTextForQA(id: leadRow.id) ?? ""]).joined(separator: " | ")
+                try expect(!["failed", "paused", "interrupted", "stopped"].contains { card.localizedCaseInsensitiveContains($0) },
+                           "\(step): '\(leadRow.displayTitle)' exposes a recovery state: \(card)")
                 for fold in inbox.ownershipRemaindersForQA where fold.qaParentID == leadRow.id {
                     let title = fold.qaTitle
                     try expect(title == "Show less" || title.range(of: "^\\d+ folded$", options: .regularExpression) != nil,
@@ -278,157 +260,72 @@ enum SidebarQuietInboxChecks {
         settings(.ledger)
         try expect(inbox.sidebarLayout == .ledger && boxItems() == 0 && needsYouBox() == nil,
                    "Ledger draws no Quiet box")
-        try expect(inbox.familyCauseCells.isEmpty, "Ledger must release the Quiet count and cause cache")
+        try expect(inbox.familyCauseCells.isEmpty, "Ledger must release the Quiet count-row cache")
         let rendersBefore = inbox.sidebarLayoutRenderCountForQA
         settings(.quietInbox)
         try expect(inbox.sidebarLayout == .quietInbox && inbox.sidebarLayoutRenderCountForQA == rendersBefore + 1,
                    "the Layout setting re-renders the list live")
 
-        // 2. The head. A usage pause needs nobody (Array resumes it), so it is
-        // never a Needs you line, and nothing else blocks here: no box at all.
-        try expect(needsYouBox() == nil && boxItems() == 0,
-                   "a usage pause is never a Needs you line — incidents \(inbox.sidebarIncidents.map(\.title))")
-        try expect(!inbox.sidebarIncidents.contains { $0.kind == .cause(.usageLimit) && $0.isBlocking },
-                   "a usage pause is not blocking")
+        // A manual usage hold and a failure stay in the supervisor. Both
+        // completed turns appear as done in the sidebar.
+        try expect(needsYouBox() == nil && boxItems() == 0 && inbox.sidebarIncidents.isEmpty,
+                   "a manual usage hold or failed turn drew an incident: \(inbox.sidebarIncidents.map(\.title))")
         guard let inboxLabel = sectionCell("Inbox") else { throw Failure(description: "no Inbox heading") }
         let clearIDs = inbox.sidebarClearIDs
         try expect(!inboxLabel.clearButton.isHidden && inboxLabel.clearButton.title == "Clear \(clearIDs.count)",
                    "Inbox carries Clear N — got '\(inboxLabel.clearButton.title)'")
-        let expectedClear: Set<UUID> = [family.rawValue, solo.rawValue, failedHelper.rawValue, doneHelper.rawValue]
+        let expectedClear: Set<UUID> = [lead.rawValue, family.rawValue, solo.rawValue]
         try expect(Set(clearIDs) == expectedClear,
-                   "Clear takes the finished family, the finished agent and the lead's settled helpers, never the paused — got \(clearIDs.map { id in inbox.allRowsForQuietCheck.first { $0.id == id }?.displayTitle ?? "?" }); rows \(inbox.allRowsForQuietCheck.map { "\($0.displayTitle):\($0.state):\($0.lifecycle):\($0.terminalEvent.map { "\($0.outcome)" } ?? "-"):blocked=\($0.settlementBlocked)" })")
+                   "Clear offers one row per finished family and the finished solo agent, got \(clearIDs)")
+        try expect(chipCells().isEmpty, "no recovery cards appear in the head")
+        for id in [paused1, paused2] {
+            try expect(supervisor.usagePause(for: id) != nil, "the fixture must keep its private usage hold")
+        }
 
-        // Family causes sit inside their own cards, never stacked under the box.
-        try expect(chipCells().isEmpty, "no family rows stack under the Needs you box — got \(chipCells().map(\.detailForQA))")
-        let causes = causeLines()
-        let leadCause = causes.first { $0.causeIncidentForQA?.familyIDs == [lead.rawValue] }
-        let familyCause = causes.first { $0.causeIncidentForQA?.familyIDs == [family.rawValue] }
-        try expect(causes.count == 2, "one cause line per family with a cause — got \(causes.map(\.titleForQA))")
-        try expect(leadCause?.titleForQA.hasSuffix("2 paused · usage") == true
-                   && leadCause?.causeActionForQA?.title == "Open",
-                   "the release family's ONE cause line is its usage pause — got \(leadCause?.titleForQA ?? "nil")")
-        try expect(familyCause?.titleForQA.hasSuffix(taskWords) == true && familyCause?.causeActionForQA?.title == "Open",
-                   "the failed family's cause line names its reason and one action — got \(familyCause?.titleForQA ?? "nil")")
-        // Each card, as variants/A: the lead (project and branch on line 2),
-        // its count line, its cause line, each drawn right under the one before.
-        for (line, leadID) in [(leadCause, lead.rawValue), (familyCause, family.rawValue)] {
+        // Both family count lines are real rows inside their own cards.
+        for (leadID, summary) in [(lead.rawValue, "4 done"), (family.rawValue, "1 done")] {
             let items = inbox.itemsForQuietCheck
-            guard let line, let at = items.firstIndex(where: { $0.agentRow?.id == leadID }), at + 2 < items.count,
-                  case .leadCount(let tally) = items[at + 1], tally.leadId == leadID,
-                  case .familyCause = items[at + 2],
-                  let countRow = inbox.familyCauseCells["count:\(leadID.uuidString)"],
-                  let leadCell = inbox.cellForQA(id: leadID) as? NSView else {
-                throw Failure(description: "a card is not lead, count line, cause line in order")
+            guard let at = items.firstIndex(where: { $0.agentRow?.id == leadID }), at + 1 < items.count,
+                  case .leadCount(let tally) = items[at + 1], tally.leadId == leadID else {
+                let actual = inbox.sidebarTallies[leadID]?.accessibilityLabel ?? "no tally"
+                throw Failure(description: "family with expected '\(summary)' has no count line in the list (\(actual), order \(inbox.drawnSequenceForQA))")
+            }
+            inbox.scrollItemToVisibleForQA(at + 1)
+            inbox.layoutForQA()
+            guard let countRow = inbox.cellForQA(atItem: at + 1) as? AgentInboxRemainderView,
+                  let leadCell = inbox.cellForQA(id: leadID) else {
+                throw Failure(description: "could not materialize the '\(summary)' count line and its lead")
             }
             let leadFrame = leadCell.convert(leadCell.bounds, to: nil)
-            let countFrame = countRow.convert(countRow.bounds, to: nil), lineFrame = line.convert(line.bounds, to: nil)
-            let spacing = CGFloat(AgentInboxView.rowSpacing)
+            let countFrame = countRow.convert(countRow.bounds, to: nil)
             countRow.layoutSubtreeIfNeeded()
-            try expect(countRow.labelFitsForQA, "the count line is cut off: '\(countRow.titleForQA)'")
-            try expect(abs(leadFrame.minY - countFrame.maxY - spacing) < 0.5 && abs(countFrame.minY - lineFrame.maxY - spacing) < 0.5,
-                       "the count and cause lines are drawn under their lead, in its card — lead \(leadFrame), count \(countFrame), cause \(lineFrame)")
+            try expect(countRow.titleForQA == summary && countRow.labelFitsForQA, "count line draws '\(countRow.titleForQA)'")
+            try expect(abs(leadFrame.minY - countFrame.maxY - CGFloat(AgentInboxView.rowSpacing)) < 0.5,
+                       "count line sits immediately below the lead")
         }
         try expectMinimalChrome("head")
-        var spoken: [String] = []
-        inbox.accessibilityAnnouncementSink = { _, message in spoken.append(message) }
-        finish(paused1)
-        delegate.qaRefreshAgentSurfaces()
-        inbox.layoutForQA()
-        finish(paused1, failed: usageWords)
-        supervisor.setUsageAutoResume(false, for: paused1)
-        delegate.qaRefreshAgentSurfaces()
-        inbox.layoutForQA()
-        try expect(spoken.contains { $0.hasPrefix("Overnight helper:") && $0.hasSuffix("Paused · usage") },
-                   "known usage announcement must say Paused · usage, got \(spoken)")
-        inbox.accessibilityAnnouncementSink = nil
-        for id in [paused1, paused2] {
-            guard let cell = inbox.cellForQA(id: id.rawValue) else {
-                throw Failure(description: "usage helper is not a normal rendered row")
-            }
-            // A helper's trailing column holds one short word; the family's
-            // cause line ("N paused · usage") says why.
-            try expect(cell.qaStateLabel == "Paused",
-                       "known usage helper row must say Paused, got '\(cell.qaStateLabel)'")
-            try expect(cell.accessibilityLabel()?.contains("Paused") == true,
-                       "known usage row's AX must also say Paused")
+        guard let failed = inbox.cellForQA(id: failedHelper.rawValue) else {
+            throw Failure(description: "a recent failed helper did not render as a finished row")
         }
-        try expect(inbox.countLineTextForQA(id: lead.rawValue)?.hasPrefix("1 needs you · 2 paused") == true,
-                   "Quiet's rendered lead must reconcile paused and failed in one count line")
+        try expect(failed.reportPillForQA == nil && (failed.clockTextForQA == "now" || failed.clockTextForQA?.hasSuffix(" ago") == true),
+                   "a failed turn must draw only its completion age")
         Q.photograph(sidebar, "quiet-1-head")
 
-        // 3. Counts add up, read from what is drawn.
         guard let tally = inbox.sidebarTallies[lead.rawValue] else { throw Failure(description: "no tally for the lead") }
-        try expect(tally.total == 4 && tally.reconciles, "the lead counts 4 helpers and reconciles — got \(tally.fullLine)")
-        let causeWords = leadCause?.titleForQA.drop { !$0.isNumber } ?? ""
-        let chipPaused = Int(causeWords.prefix { $0.isNumber }) ?? -1
-        try expect(chipPaused == tally.count(.paused), "the cause line's paused count is the lead's tally — \(chipPaused) vs \(tally.count(.paused))")
-        let members: Set<UUID> = [paused1, paused2, failedHelper, doneHelper].map(\.rawValue).reduce(into: []) { $0.insert($1) }
+        try expect(tally.total == 4 && tally.count(.done) == 4 && tally.reconciles, "the lead reconciles four done helpers")
+        let members = Set([paused1, paused2, failedHelper, doneHelper].map(\.rawValue))
         let drawnMembers = drawnAgentIDs().intersection(members).count
         try expect(drawnMembers + tally.folded == tally.total && drawnMembers == tally.shown,
                    "drawn helper rows + folded = total — \(drawnMembers) + \(tally.folded) vs \(tally.total)")
-        // One count function: every lead draws the same partition in both
-        // layouts, read from the drawn line, and a cause line's number is that
-        // lead's tally for its state.
-        func drawnCountLines() throws -> [UUID: String] {
-            inbox.layoutForQA()
-            var lines: [UUID: String] = [:]
-            for (id, tally) in inbox.sidebarTallies {
-                guard let text = inbox.countLineTextForQA(id: id) else { continue }
-                // Quiet draws the live-first summary; the Ledger its count chip.
-                let expected = inbox.sidebarLayout == .quietInbox ? tally.liveLine : tally.countLine
-                try expect(text.contains(expected),
-                           "\(inbox.sidebarLayout.title): a lead's drawn line carries its tally — '\(text)' vs '\(expected)'")
-                // The Ledger's line 2 leads with its separator; the words are the same.
-                lines[id] = text.trimmingCharacters(in: CharacterSet(charactersIn: " ·"))
-            }
-            return lines
+
+        for layout in SidebarLayout.allCases {
+            settings(layout)
+            try expect(inbox.countLineTextForQA(id: lead.rawValue)?.contains("4 done") == true,
+                       "\(layout.title) must show the same family summary")
         }
-        let quietCounts = try drawnCountLines()
-        settings(.ledger)
-        let ledgerCounts = try drawnCountLines()
         settings(.quietInbox)
-        // Each line was checked against the one shared tally above (Quiet its
-        // live-first summary, Ledger its chip); both draw one for every lead.
-        try expect(!quietCounts.isEmpty && Set(quietCounts.keys) == Set(ledgerCounts.keys),
-                   "Quiet and Ledger draw the same partition per lead — Quiet \(quietCounts.values.sorted()), Ledger \(ledgerCounts.values.sorted())")
-        for line in causeLines() {
-            guard let incident = line.causeIncidentForQA, let leadID = incident.familyIDs.first,
-                  let leadTally = inbox.sidebarTallies[leadID], case .cause(let cause) = incident.kind else { continue }
-            let state: SidebarTallyState = cause == .usageLimit ? .paused : cause == .interruptedByRestart ? .stopped : .failed
-            // One icon, then the words; a failure's line carries its reason, no count.
-            try expect(line.titleForQA.filter { $0 == "\u{FFFC}" }.count == 1,
-                       "a cause line draws exactly one icon — '\(line.titleForQA)'")
-            guard state != .failed else { continue }
-            let words = line.titleForQA.drop { !$0.isNumber }
-            if let number = Int(words.prefix { $0.isNumber }) {
-                try expect(number <= leadTally.count(state) && (cause == .interruptedByRestart || number == leadTally.count(state)),
-                           "a cause line's count is its lead's tally — '\(line.titleForQA)' vs \(leadTally.fullLine)")
-            }
-        }
-        try expect(Set(leadCause?.causeIncidentForQA?.agentIDs ?? []) == [paused1.rawValue, paused2.rawValue],
-                   "the usage cause line carries the same 2 paused agents")
 
-        // 4. Actions reach the host with that family's agents only.
-        var pressed: [SidebarIncident] = []
-        inbox.onIncidentAction = { pressed.append($0) }
-        inbox.reload(rows: inbox.allRowsForQuietCheck)
-        inbox.layoutForQA()
-        guard needsYouBox() == nil,
-              let liveFamilyAction = causeLines().first(where: { $0.causeIncidentForQA?.familyIDs == [family.rawValue] })?.causeActionForQA,
-              let liveLeadAction = causeLines().first(where: { $0.causeIncidentForQA?.familyIDs == [lead.rawValue] })?.causeActionForQA,
-              liveLeadAction.isEnabled else {
-            throw Failure(description: "with a host, the usage actions are enabled")
-        }
-        try Q.click(liveFamilyAction)
-        try expect(pressed.isEmpty && !liveFamilyAction.isEnabled,
-                   "only usage acts; a failure's Open stays disabled — got \(pressed.count) calls")
-        // The in-card usage action ("Open", never Switch), pressed through the window.
-        try Q.click(liveLeadAction)
-        try expect(pressed.count == 1 && pressed[0].kind == .cause(.usageLimit) && pressed[0].actionTitle == "Open"
-                   && Set(pressed[0].agentIDs) == [paused1.rawValue, paused2.rawValue],
-                   "the card's Open carries that family's paused agents — got \(pressed.count) calls")
-
-        // 5. Clear through the drawn control, refusing the paused; ⌘Z returns them.
+        // Clear parks the finished families. Undo restores them.
         guard let clearButton = sectionCell("Inbox")?.clearButton else { throw Failure(description: "no Clear") }
         try Q.click(clearButton)
         inbox.layoutForQA()
@@ -437,10 +334,11 @@ enum SidebarQuietInboxChecks {
         try expect(Set(inbox.sidebarClearIDs).isDisjoint(with: expectedClear),
                    "the cleared rows are no longer offered to Clear")
         let afterClear = drawnAgentIDs()
-        try expect(!afterClear.contains(family.rawValue) && !afterClear.contains(solo.rawValue)
-                   && afterClear.contains(paused1.rawValue) && afterClear.contains(paused2.rawValue),
-                   "cleared rows leave the live list; paused rows stay")
-        try expect(inbox.undoToastTextForQA.hasPrefix("Cleared 4"), "one Undo for the batch — got '\(inbox.undoToastTextForQA)'")
+        try expect(afterClear.isDisjoint(with: expectedClear), "cleared families leave the live list")
+        try expect([paused1, paused2].allSatisfy { supervisor.usagePause(for: $0) != nil },
+                   "sidebar Clear preserves the supervisor's usage holds")
+        try expect(inbox.undoToastTextForQA.hasPrefix("Cleared \(expectedClear.count)"),
+                   "one Undo for the batch — got '\(inbox.undoToastTextForQA)'")
         try expect(sectionCell(AgentInboxView.quietHistoryNote) != nil, "the History footnote sits under the shelf")
         Q.photograph(sidebar, "quiet-2-cleared")
         // The toast's drawn Undo, pressed through the window's real event path.
@@ -462,19 +360,17 @@ enum SidebarQuietInboxChecks {
         try expect(Set(inbox.sidebarClearIDs) == expectedClear, "⌘Z brings every cleared row back to Clear's reach")
         try expect(drawnAgentIDs().isSuperset(of: [family.rawValue, solo.rawValue]), "the rows return to the list")
 
-        // Folding removes the lead's two in-card lines incrementally; the
-        // other family's actual views survive, and reopening owns four again.
+        // Folding removes the lead's count row incrementally and preserves
+        // the other family's mounted count row.
         func expectCachedFamilies(_ ids: Set<UUID>, _ step: String) throws {
             let lines = Array(inbox.familyCauseCells.values)
             let counts = lines.compactMap { $0.countTallyForQA?.leadId }
-            let causes = lines.compactMap { $0.causeIncidentForQA?.familyIDs.first }
-            try expect(lines.count == ids.count * 2 && counts.count == ids.count && causes.count == ids.count
-                       && Set(counts) == ids && Set(causes) == ids,
-                       "\(step): the cache must own exactly one count and cause view per live family, got \(lines.count)")
+            try expect(lines.count == ids.count && Set(counts) == ids,
+                       "\(step): the cache must own exactly one count view per open family, got \(lines.count)")
         }
         try expectCachedFamilies([lead.rawValue, family.rawValue], "before folding")
         let otherLines = inbox.familyCauseCells.values.filter {
-            $0.countTallyForQA?.leadId == family.rawValue || $0.causeIncidentForQA?.familyIDs == [family.rawValue]
+            $0.countTallyForQA?.leadId == family.rawValue
         }
         let reloadsBeforeFold = inbox.qaFullReloadCount
         try expect(inbox.clickDisclosureForQA(id: lead.rawValue), "the lead's real fold control must press")
@@ -482,7 +378,7 @@ enum SidebarQuietInboxChecks {
         try expect(inbox.qaFullReloadCount == reloadsBeforeFold && inbox.collapsedParentsForQA.contains(lead.rawValue),
                    "the family cache witness must exercise an incremental collapse")
         try expectCachedFamilies([family.rawValue], "after folding")
-        try expect(otherLines.count == 2 && otherLines.allSatisfy { previous in
+        try expect(otherLines.count == 1 && otherLines.allSatisfy { previous in
             inbox.familyCauseCells.values.contains { $0 === previous }
         }, "folding one lead must preserve the other family's actual line views")
         try expect(inbox.clickDisclosureForQA(id: lead.rawValue), "the lead's real fold control must reopen")
@@ -491,26 +387,44 @@ enum SidebarQuietInboxChecks {
                    "the family cache witness must exercise an incremental reopen")
         try expectCachedFamilies([lead.rawValue, family.rawValue], "after reopening")
 
-        // 6. Nothing blocks: no box, not an empty one. New activity on the
-        // paused helpers finishes them.
-        finish(paused1)
-        finish(paused2)
+        // A real request is attributed to the lead and its action keeps the
+        // original helper as the response target.
+        let thread = AgentSupervisor.threadId(for: familyHelper)
+        supervisor.qaDeliver(.turnStarted(threadId: thread, turnId: "approval-turn"), to: familyHelper)
+        supervisor.qaDeliver(.requestOpened(threadId: thread, requestId: "approve-build", kind: .commandExecutionApproval),
+                             to: familyHelper)
         delegate.qaRefreshAgentSurfaces()
         inbox.layoutForQA()
-        try expect(boxItems() == 0 && needsYouBox() == nil, "with nothing blocking there is no Needs you box at all")
+        var pressed: [SidebarIncident] = []
+        inbox.onIncidentAction = { pressed.append($0) }
+        inbox.reload(rows: inbox.allRowsForQuietCheck)
+        inbox.scrollToTopForQA()
+        inbox.layoutForQA()
+        guard let line = needsYouBox()?.lines.first, let ask = line.incident else {
+            throw Failure(description: "the real request did not mount a Needs you line")
+        }
+        try expect(boxItems() == 1 && inbox.sidebarIncidents.count == 1 && ask.kind == .needsYou
+                   && ask.familyIDs == [family.rawValue] && ask.agentIDs == [familyHelper.rawValue],
+                   "Needs you belongs to the lead and keeps the helper's request target: \(ask)")
+        try expect(inbox.cellForQA(id: family.rawValue)?.visibleTextForQA.contains { $0.hasPrefix("Needs you") } == true,
+                   "the real request is visible on its lead")
+        try expectMinimalChrome("with a request")
+        try Q.click(line.actionButton)
+        try expect(pressed == [ask], "Respond must send the mounted incident to the host")
+        supervisor.qaDeliver(.requestResolved(threadId: thread, requestId: "approve-build", decision: "approve"), to: familyHelper)
+        finish(familyHelper)
+        delegate.qaRefreshAgentSurfaces()
+        inbox.layoutForQA()
+        try expect(boxItems() == 0 && needsYouBox() == nil, "resolving the request removes the Needs you box")
         try expect(!Q.views(in: inbox, where: { ($0.accessibilityLabel() ?? "").hasPrefix("Needs you") }).contains { !$0.isHiddenOrHasHiddenAncestor },
-                   "and no 'Needs you' row of any kind")
+                   "the resolved request leaves no Needs you row")
 
         // And back to Ledger, live.
         settings(.ledger)
         try expect(chipCells().isEmpty && sectionCell(AgentInboxView.quietHistoryNote) == nil,
                    "switching to Ledger takes the Quiet head away live")
-        try expect(inbox.familyCauseCells.isEmpty, "switching to Ledger releases every Quiet count and cause view")
+        try expect(inbox.familyCauseCells.isEmpty, "switching to Ledger releases every Quiet count view")
 
-        return "Quiet inbox: the Layout setting re-renders live both ways; the head is Inbox · Clear \(clearIDs.count), "
-            + "no Needs you box for a usage pause, and one cause line inside each family's card (2 paused · usage with Open / its reason); "
-            + "head and family actions are plain words, Clear's glyph is the checkmark, no hand or emoji, a card says failed once; "
-            + "the cause line's count is the lead's tally and drawn helpers + folded = \(tally.total); actions carry their family; "
-            + "Clear takes 4 off the list and refuses the paused, ⌘Z restores; with nothing blocking there is no box"
+        return "Quiet inbox: live layout switching, shared working and done summaries, one mounted lead request with Respond, reconciled fold counts and incremental count-row cache, Clear and Undo preserved private usage holds"
     }
 }

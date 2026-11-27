@@ -5,12 +5,12 @@ import ContinuumRevivedCore
 // Plan: .plans/110-agent-characters/README.md, slice 4.
 //
 // `--sidebar-character-check`, on the real `AgentInboxView` in Aqua and Dark Aqua:
-// the character's slot beside the provider mark, clear of every label; it fades
-// with the mark under hover; helper marks share the lead's trailing edge and tint;
-// recycled cells never keep another agent's character;
-// a scroll with characters on lays out exactly as often as one with them off;
-// occlusion holds them still; and off leaves no sprite. Captures both appearances
-// to qa-runs/agent-characters for review.
+// The lead's Halo plate and the helper's left-column sprite clear every label.
+// The right-side provider mark fades under hover while the Halo stays visible.
+// Helper marks share the lead's trailing edge and tint.
+// Recycled cells keep the right character. Scrolling lays out the same number
+// of rows with characters on and off. Occlusion holds the sprites still and
+// turning characters off removes them. Captures go to qa-runs/agent-characters.
 @MainActor
 enum SidebarCharacterChecks {
     struct Failure: Error, CustomStringConvertible { let description: String }
@@ -60,7 +60,21 @@ enum SidebarCharacterChecks {
                              hasTile: false)
     }
 
+    static func haloFrame(in cell: AgentInbox96CellView, label: String) throws -> NSRect {
+        let plate = cell.leadPlateForQA
+        try expect(cell.leadPlateShownForQA && plate.spriteForQA.contents != nil,
+                   "\(label): the leading Halo shows its character")
+        let frame = plate.convert(plate.bounds, to: cell)
+        try expect(frame.size == NSSize(width: 26, height: 26) && cell.bounds.contains(frame),
+                   "\(label): the 26 pt Halo fits its row (\(frame))")
+        for neighbour in cell.characterNeighboursForQA where neighbour.frame.intersects(frame) {
+            throw Failure(description: "\(label): the Halo covers the \(neighbour.name)")
+        }
+        return frame
+    }
+
     static func run() throws -> String {
+        try expect(InboxLeadIconVariant.current == .halo, "run with the default Halo lead icon")
         let suite = "ArraySidebarCharacterChecks-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -80,6 +94,7 @@ enum SidebarCharacterChecks {
         func makeInbox(_ rows: [AgentInboxRow], height: CGFloat, appearance: NSAppearance.Name) -> AgentInboxView {
             let inbox = AgentInboxView(frame: NSRect(x: 0, y: 0, width: 300, height: height))
             inbox.clock = { now }
+            inbox.prefersReducedMotion = { false }
             inbox.onRowAction = { _, _ in }
             inbox.wiredRowActions = [.settle, .snooze]
             let window = NSWindow(contentRect: inbox.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -101,18 +116,13 @@ enum SidebarCharacterChecks {
             for row in rows {
                 guard let cell = inbox.cellForQA(id: row.id) else { throw Failure(description: "no card for \(row.title)") }
                 cell.layoutSubtreeIfNeeded()
-                guard let sprite = cell.characterRectForQA, let mark = cell.providerMarkRectForQA else {
-                    throw Failure(description: "\(appearance.rawValue) '\(row.title)': no character or no mark")
+                guard let mark = cell.providerMarkRectForQA else {
+                    throw Failure(description: "\(appearance.rawValue) '\(row.title)': no provider mark")
                 }
-                try expect(abs(sprite.maxX - (mark.minX - 4)) <= 0.5,
-                           "'\(row.title)': the character ends 4 pt left of the mark (\(sprite.maxX) vs \(mark.minX))")
-                try expect(abs(sprite.midY - mark.midY) <= 1.5,
-                           "'\(row.title)': the character is centred on the mark's line (\(sprite.midY) vs \(mark.midY))")
-                try expect(sprite.size == NSSize(width: 20, height: 12), "1 pt per art pixel: \(sprite.size)")
-                for neighbour in cell.characterNeighboursForQA where neighbour.frame.intersects(sprite) {
-                    throw Failure(description: "'\(row.title)': the character covers the \(neighbour.name) \(neighbour.frame)")
-                }
-                let layer = cell.characterLayerForQA
+                let halo = try haloFrame(in: cell, label: row.title)
+                try expect(halo.maxX < mark.minX && cell.bounds.contains(mark),
+                           "'\(row.title)': the provider mark has its own right slot (\(mark))")
+                let layer = cell.leadPlateForQA.spriteForQA
                 let expected = controller.atlas(for: row.id, appearance: tone)
                 try expect((layer.contents as AnyObject?) === expected?.image,
                            "'\(row.title)': shows its own agent's character in the \(tone) atlas")
@@ -121,23 +131,32 @@ enum SidebarCharacterChecks {
                 placed += 1
             }
             // The quiet one dozes.
-            if let quiet = inbox.cellForQA(id: id(7))?.characterLayerForQA.plan {
-                try expect(quiet.segments == [.repeating(.asleep)], "a working agent quiet 400 s is asleep: \(quiet.segments)")
-            }
-            // Hover: the character fades with the mark, and comes back.
+            let quiet = inbox.cellForQA(id: id(7))?.leadPlateForQA.spriteForQA.plan
+            try expect(quiet?.segments == [.repeating(.asleep)], "a working agent quiet 400 s is asleep")
+            // Hover actions take the mark's right slot. The left Halo remains.
             guard inbox.hoverRowForQA(id: id(6)), let hovered = inbox.cellForQA(id: id(6)) else {
                 throw Failure(description: "could not hover")
             }
             inbox.layoutForQA()
-            try expect(hovered.hoverActionsShownForQA && hovered.characterLayerForQA.opacity == 0,
-                       "under hover the character fades with the mark")
+            try expect(hovered.hoverActionsShownForQA && hovered.providerMarkOpacityForQA == 0,
+                       "under hover the provider mark fades")
+            _ = try haloFrame(in: hovered, label: "hovered row")
             _ = inbox.hoverRowForQA(id: nil)
             inbox.layoutForQA()
-            try expect(hovered.characterLayerForQA.opacity == 1, "and returns when the pointer leaves")
+            try expect(hovered.providerMarkOpacityForQA == 1, "the mark returns when the pointer leaves")
             guard let leadCell = inbox.cellForQA(id: rows[0].id), let leadMark = leadCell.providerMarkRectForQA,
-                  let helperCell = inbox.cellForQA(id: helper.id), let helperMark = helperCell.providerMarkRectForQA else {
-                throw Failure(description: "\(appearance.rawValue): no lead or helper provider mark")
+                  let helperCell = inbox.cellForQA(id: helper.id), let helperMark = helperCell.providerMarkRectForQA,
+                  let helperSprite = helperCell.characterRectForQA else {
+                throw Failure(description: "\(appearance.rawValue): missing helper character or provider mark")
             }
+            try expect(helperSprite.size == NSSize(width: 23, height: 14)
+                       && helperCell.bounds.contains(helperSprite) && helperSprite.maxX < helperMark.minX,
+                       "\(appearance.rawValue): the helper sprite fits its left column (\(helperSprite))")
+            try expect(helperCell.characterNeighboursForQA.allSatisfy { !$0.frame.intersects(helperSprite) },
+                       "\(appearance.rawValue): the helper sprite clears the labels")
+            try expect((helperCell.characterLayerForQA.contents as AnyObject?)
+                       === controller.atlas(for: helper.id, appearance: tone)?.image,
+                       "\(appearance.rawValue): the helper shows its own character")
             try expect(abs(helperCell.convert(helperMark, to: inbox).maxX - leadCell.convert(leadMark, to: inbox).maxX) <= 0.5,
                        "\(appearance.rawValue): the helper provider mark aligns with the lead's right edge")
             try expect(helperCell.qaProviderMarkColourForQA == leadCell.qaProviderMarkColourForQA,
@@ -169,10 +188,11 @@ enum SidebarCharacterChecks {
                     if verify {
                         for cell in inbox.visibleCharacterCellsForQA {
                             guard let row = cell.rowForQA, let want = byID[row.id] else { continue }
-                            try expect((cell.characterLayerForQA.contents as AnyObject?)
+                            let sprite = cell.leadPlateForQA.spriteForQA
+                            try expect(cell.leadPlateShownForQA && (sprite.contents as AnyObject?)
                                        === controller.atlas(for: want.id, appearance: .dark)?.image,
                                        "a recycled card shows its own agent's character (\(want.title))")
-                            try expect(cell.characterLayerForQA.isAnimating == (want.state == .working || want.state == .approval),
+                            try expect(sprite.isAnimating == (want.state == .working || want.state == .approval),
                                        "a recycled card animates only for a moving agent (\(want.title), pass \(pass))")
                         }
                     }
@@ -196,30 +216,35 @@ enum SidebarCharacterChecks {
             onInbox.scrollItemToVisibleForQA(firstAgent)
         }
         onInbox.layoutForQA()
-        try expect(onInbox.visibleCharacterCellsForQA.contains { $0.characterLayerForQA.isAnimating },
+        try expect(onInbox.visibleCharacterCellsForQA.contains { $0.leadPlateForQA.spriteForQA.isAnimating },
                    "the top of the list has moving characters before the window is covered")
         windowsVisible = false
         NotificationCenter.default.post(name: AgentCharacterController.visibilityDidChangeNotification, object: nil)
-        try expect(onInbox.visibleCharacterCellsForQA.allSatisfy { !$0.characterLayerForQA.isAnimating },
+        try expect(onInbox.visibleCharacterCellsForQA.allSatisfy { !$0.leadPlateForQA.spriteForQA.isAnimating },
                    "an occluded window's characters hold still")
         windowsVisible = true
         NotificationCenter.default.post(name: AgentCharacterController.visibilityDidChangeNotification, object: nil)
-        try expect(onInbox.visibleCharacterCellsForQA.contains { $0.characterLayerForQA.isAnimating },
+        try expect(onInbox.visibleCharacterCellsForQA.contains { $0.leadPlateForQA.spriteForQA.isAnimating },
                    "visible again, the working ones move")
 
         // 4. Off: no sprite anywhere, and the same scroll lays out exactly as often.
         defaults.set(false, forKey: AgentCharacterConfig.enabledKey)
         controller.reload()
-        try expect(onInbox.visibleCharacterCellsForQA.allSatisfy {
-            $0.characterRectForQA == nil && $0.characterLayerForQA.contents == nil && !$0.characterLayerForQA.isAnimating
-        }, "off in Settings leaves no sprite on screen")
+        func noSprite(_ cell: AgentInbox96CellView) -> Bool {
+            !cell.leadPlateShownForQA && cell.leadPlateForQA.spriteForQA.contents == nil
+                && !cell.leadPlateForQA.spriteForQA.isAnimating
+                && cell.characterRectForQA == nil && cell.characterLayerForQA.contents == nil
+                && !cell.characterLayerForQA.isAnimating
+        }
+        try expect(onInbox.visibleCharacterCellsForQA.allSatisfy { noSprite($0) },
+                   "off in Settings leaves no sprite on screen")
         let offInbox = makeInbox(many, height: 360, appearance: .darkAqua)
         let layoutsOff = try sweep(offInbox, verify: false)
-        try expect(offInbox.visibleCharacterCellsForQA.allSatisfy { $0.characterLayerForQA.contents == nil },
+        try expect(offInbox.visibleCharacterCellsForQA.allSatisfy { noSprite($0) },
                    "a list built while off makes no sprite")
         try expect(layoutsOn == layoutsOff,
                    "scrolling 60 rows: \(layoutsOn) card layouts with characters vs \(layoutsOff) without")
-        return "Sidebar character checks passed: \(placed) placed cards in Aqua + Dark Aqua (4 pt left of the mark, centred, clear of every label), aligned helper mark with matching colour, hover fade, 60 rows recycled twice (\(installsOn) installs, one per re-keyed card), \(layoutsOn) = \(layoutsOff) scroll layouts on vs off, occlusion pause, off leaves none"
+        return "Sidebar character checks passed: \(placed) Halo cards in Aqua + Dark Aqua, left-column helper with aligned provider mark, mark hover fade, 60 rows recycled twice (\(installsOn) installs), \(layoutsOn) = \(layoutsOff) scroll layouts on vs off, occlusion pause, off leaves none"
     }
 
     static func capture(_ window: NSWindow, to url: URL) throws {

@@ -643,59 +643,17 @@ public struct ChildRollup: Equatable, Sendable {
     /// Every descendant, counted once. Never zero for a rollup that exists —
     /// `InboxSort.rollups(in:)` emits an entry only for a row that has one.
     public let children: Int
-    /// Descendants in `InboxState.working`.
+    /// Descendants with a running, queued, or automatically resuming turn.
     public let working: Int
-    /// Descendants in one of the two ACT-NOW states, `approval` and `input` —
-    /// the pair `InboxState.accent` colours as "act now" (P3.2). Read off the
-    /// state axis only: `InboxAttention.unread` is about whether YOU have looked,
-    /// which is not the same question as whether the agent is waiting.
+    /// Descendants with a live question or approval.
     public let needsYou: Int
-    /// Descendants in `InboxState.failed`.
+    /// Finished descendants. Drafts and outstanding questions do not count.
+    public let done: Int
+    /// Private recovery facts retained for consumers that inspect failures.
     public let failed: Int
-    /// Failed descendants you have not opened (`InboxSort.isUnopenedFailure`).
-    /// A lead keeps saying "1 failed" until this reaches zero, however long ago
-    /// the subagent folded.
     public let unopenedFailed: Int
 
-    /// True when something down there is yours to deal with. `failed` counts:
-    /// broken work under a folded parent is the loudest thing the fold can hide.
-    public var needsAnyone: Bool { needsYou > 0 || failed > 0 }
-
-    /// True when a descendant is BLOCKED OR RUNNING, which is what makes this row
-    /// un-settleable — the packet's rule, in the rollup's own vocabulary.
-    ///
-    /// `needsYou` is the rollup's spelling of the row predicate "is waiting on you"
-    /// and `working` of "has the next move"; the two together are exactly the
-    /// conditions that already withhold Settle from a row on its own account, now
-    /// asked of everything the row is responsible for.
-    ///
-    /// `failed` is deliberately ABSENT, and the asymmetry with `needsAnyone` is the
-    /// point: a failed agent CAN be settled — nothing is waiting on the answer and no
-    /// turn is in flight — so a failed child must not hold its parent open either, or
-    /// the rule would be stricter about somebody else's row than about your own. It
-    /// still shows in the rollup line, because "1 failed" is worth reading before you
-    /// settle the group.
-    ///
-    /// WHAT THIS DELIBERATELY CANNOT SEE, from cross-review (codex, gpt-5.5, round 2):
-    /// `LifecycleBlockers` has four members and two of them — `.sessionRunning` and
-    /// `.queuedTurn` — are not expressible in the five-state vocabulary this tally
-    /// counts. P6.1 carries each row's own blocker fact and consumes this existing
-    /// rollup's hold-open result before the parent's lifecycle is derived; the
-    /// rollup still does not synthesize descendant lifecycle facts or call
-    /// `InboxLifecycle.resolve` itself. Core maps its two hold-open tallies into the
-    /// shared blocker set, while the view passes the rollup to the same action guard.
-    ///
-    /// AND WHERE IT IS DELIBERATELY STRICTER THAN THE ROW'S OWN STATE RULE, by exactly
-    /// one state: a state-only `working` row can be settled on its own account, but a
-    /// `working` DESCENDANT holds its parent open. A production row with an explicit
-    /// live-runner blocker is still refused by its own canonical predicate. The
-    /// descendant rule is the packet's wording — "not settleable while any child is
-    /// blocked **or running**" — and the asymmetry is the difference between the two
-    /// acts: settling your own row is a decision about one agent, while settling a
-    /// parent collapses a group whose output you cannot see. The state sweep below
-    /// pins the existing rollup vocabulary: `approval`, `input` and `working` hold a
-    /// parent open; `ready` and `failed` do not. A future blocker producer must extend
-    /// this tally explicitly rather than inherit a guess from `InboxState`.
+    public var needsAnyone: Bool { needsYou > 0 }
     public var holdsParentOpen: Bool { needsYou > 0 || working > 0 }
 
     /// A capped direct-child count, kept beside the full descendant tally rather
@@ -716,6 +674,7 @@ public struct ChildRollup: Equatable, Sendable {
         working: Int,
         needsYou: Int,
         failed: Int,
+        done: Int? = nil,
         unopenedFailed: Int = 0,
         cappedChildren: Int = 0,
         cappedDescendants: Int = 0,
@@ -727,6 +686,7 @@ public struct ChildRollup: Equatable, Sendable {
         self.working = working
         self.needsYou = needsYou
         self.failed = failed
+        self.done = done ?? max(0, children - working - needsYou)
         self.unopenedFailed = unopenedFailed
         self.cappedChildren = cappedChildren
         self.cappedDescendants = cappedDescendants
@@ -739,33 +699,11 @@ public struct ChildRollup: Equatable, Sendable {
     /// state, not a lifecycle fact, and therefore cannot affect `holdsParentOpen`.
     public var isCapped: Bool { cappedChildren > 0 }
 
-    /// The attention raised by the omitted portion only. A parent with an
-    /// expanded group may still need to say this because the hidden child is not
-    /// on screen; the parent's own `attention` watermark remains untouched.
-    public var cappedAttentionSummary: String? {
-        var parts: [String] = []
-        if cappedNeedsYou > 0 { parts.append("\(cappedNeedsYou) needs you") }
-        if cappedFailed > 0 { parts.append("\(cappedFailed) failed") }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
+    /// A human request is attributed to the lead even when the helper folds.
+    public var cappedAttentionSummary: String? { nil }
 
-    /// The compact secondary line — `"3 children · 1 needs you"`.
-    ///
-    /// The count of descendants is always first, because it is what tells you the
-    /// fold is hiding anything at all. After it, only the NON-ZERO tallies, in
-    /// descending order of what they demand of you: `needs you`, then `failed`,
-    /// then `working`. A resting group therefore reads `"3 children"` and nothing
-    /// more — the same restraint `InboxState.ready` shows by carrying no label.
-    ///
-    /// The separator is ` · `, the same one the inbox lower band uses, so the
-    /// rollup line does not gain a second punctuation vocabulary.
-    public var summary: String {
-        var parts = ["\(children) \(children == 1 ? "child" : "children")"]
-        if needsYou > 0 { parts.append("\(needsYou) needs you") }
-        if failed > 0 { parts.append("\(failed) failed") }
-        if working > 0 { parts.append("\(working) working") }
-        return parts.joined(separator: " · ")
-    }
+    public var summary: String { SidebarTruth.summary(working: working, done: done) }
+
 }
 
 /// The compact, non-colour provider mark used by an inbox row.
@@ -1101,12 +1039,17 @@ public struct AgentInboxRow: Equatable, Sendable, Identifiable {
     /// The user cleared this agent's outcome (sidebar Clear, which is Settle).
     /// A cleared helper folds inside its lead; new activity un-clears it.
     public var isCleared: Bool = false
-    /// The helper this one was spawned to retry. The one it replaced folds
-    /// away under the family's "N folded" instead of drawing its own row.
+    /// The helper this one was spawned to retry.
     public var retryOf: UUID?
+    /// A persisted replacement makes this helper history, even if its
+    /// replacement is outside the current sidebar scope.
+    public var supersededBy: UUID?
+    /// The outstanding provider approval or input prompt, from the host's
+    /// pending request rather than an agent report.
+    public var pendingHumanRequest: String?
     /// Dogfood fix: the row's CLI has LIVE usage exhausted right now (its
     /// account's reading, not the words of an old failure). Only then is a
-    /// usage stop a pause that needs you; stamped by the host per push.
+    /// usage stop a live pause; stamped by the host per push.
     public var usageExhaustedNow: Bool = false
     /// Another signed-in account of the row's CLI exists to switch to. Never
     /// assumed: most people have one subscription per provider.
@@ -1114,6 +1057,9 @@ public struct AgentInboxRow: Equatable, Sendable, Identifiable {
     /// Its usage pause will not end at the reset by itself: a helper whose lead
     /// resumes it by messaging it. Stamped from the supervisor's rule.
     public var usageWaitsForLead: Bool = false
+    /// A live hold Array will resume under its scheduling policy. Older row
+    /// producers can leave this nil and use the existing usage facts.
+    public var usageWillResume: Bool?
     /// The last REAL turn: the latest prompt or turn start. Unlike
     /// `lastActiveAt` and the terminal stamp, a relaunch, an interrupt, Clear,
     /// archive or a read mark never moves it. History orders and dates by it.
@@ -1339,10 +1285,13 @@ public struct AgentInboxRow: Equatable, Sendable, Identifiable {
         row.resumesThroughLead = source.resumesThroughLead
         row.isCleared = source.isCleared
         row.retryOf = source.retryOf
+        row.supersededBy = source.supersededBy
+        row.pendingHumanRequest = source.pendingHumanRequest
         row.isStanding = source.isStanding
         row.usageExhaustedNow = source.usageExhaustedNow
         row.usageCanSwitchAccount = source.usageCanSwitchAccount
         row.usageWaitsForLead = source.usageWaitsForLead
+        row.usageWillResume = source.usageWillResume
         row.lastTurnAt = source.lastTurnAt
         return row
     }

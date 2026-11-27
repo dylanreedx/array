@@ -8177,7 +8177,6 @@ final class AgentSupervisor {
         if records[id]?.helperWatchdogNeedsYou != nil {
             setWatchdogNeedsYou(nil, for: id)
             notifyLeadPlanChanged(id)
-            onSelfReportChanged?(id)
         }
     }
 
@@ -8232,7 +8231,6 @@ final class AgentSupervisor {
                 if records[id]?.helperWatchdogNeedsYou != nil {
                     setWatchdogNeedsYou(nil, for: id)
                     notifyLeadPlanChanged(id)
-                    onSelfReportChanged?(id)
                 }
                 continue
             }
@@ -8306,7 +8304,6 @@ final class AgentSupervisor {
                 setWatchdogNeedsYou("still waiting on \(process ? "a process" : "a tool call") for \(quietMinutes) min", for: id)
             }
             notifyLeadPlanChanged(id)
-            onSelfReportChanged?(id)
             // With the switch on, the alert goes past every ancestor already in
             // a turn waiting on this chain, so the chain alerts once, at the
             // first ancestor free to read it (in practice the top lead).
@@ -8318,7 +8315,7 @@ final class AgentSupervisor {
                     target = up
                 }
             }
-            // A gone parent gets no message. The child's sidebar still speaks.
+            // Keep the private liveness reason when there is no lead to notify.
             guard records[target] != nil else { continue }
             let name = String(record.humanDisplayName.split(whereSeparator: \.isWhitespace).prefix(3).joined(separator: " ").prefix(40))
             var label = "Helper \(name)"
@@ -8693,6 +8690,8 @@ final class AgentSupervisor {
     private var stopRequestedAgents: Set<AgentID> = []
 
     private var turnCapabilityObservers: [UUID: (AgentID) -> Void] = [:]
+    var onSidebarQueuedTurnChanged: ((AgentID) -> Void)?
+    private var sidebarQueuedTurnStarts: [AgentID: Date] = [:]
 
     @discardableResult
     func addTurnCapabilitiesObserver(_ observe: @escaping (AgentID) -> Void) -> UUID {
@@ -8708,6 +8707,11 @@ final class AgentSupervisor {
     private func notifyTurnCapabilitiesChanged(_ id: AgentID) {
         updateCompanionTasks { ledger in
             try ledger.reconcileQueued(agentID: id.rawValue, itemIDs: (queuedWorkItemsCache[id] ?? []).map(\.id))
+        }
+        let queuedAt = sidebarQueuedTurnStart(for: id)
+        if sidebarQueuedTurnStarts[id] != queuedAt {
+            sidebarQueuedTurnStarts[id] = queuedAt
+            onSidebarQueuedTurnChanged?(id)
         }
         for observe in turnCapabilityObservers.values { observe(id) }
         notifyReferenceStatusIfChanged(id)
@@ -10348,13 +10352,25 @@ final class AgentSupervisor {
             && !usagePauseLeftBehind(id, pause, now: now) && !usageResumeAsked(id)
     }
 
-    /// The sidebar's usage facts for its rows, from the same pauses and the
-    /// same rule as the resume tick: "Paused · usage" only for an agent's own
-    /// pause, and "Array resumes it at the reset" only where that is true.
+    private func usagePauseWillResume(_ id: AgentID, _ pause: AgentUsagePause, now: Date) -> Bool {
+        pause.resumesAutomatically && !usagePauseWaitsForLead(id, pause, now: now)
+    }
+
+    /// Usage is working only when this agent's pause will resume without a
+    /// human or its lead having to decide. Use the same policy as the resume tick.
     func stampSidebarUsage(_ rows: [AgentInboxRow]) -> [AgentInboxRow] {
-        let now = usagePauseNow()
-        let waiting = Set(usagePauses.filter { usagePauseWaitsForLead($0.key, $0.value, now: now) }.keys.map(\.rawValue))
-        return SidebarUsageLive.stamp(rows, pausedAgents: Set(usagePauses.keys.map(\.rawValue)), waitingForLead: waiting)
+        let usageNow = usagePauseNow()
+        return rows.map { row in
+            let id = AgentID(rawValue: row.id)
+            let pause = usagePauses[id]
+            let waitsForLead = pause.map { usagePauseWaitsForLead(id, $0, now: usageNow) } ?? false
+            var stamped = row
+            stamped.usageExhaustedNow = pause != nil
+            stamped.usageWaitsForLead = waitsForLead
+            stamped.usageCanSwitchAccount = false
+            stamped.usageWillResume = pause.map { usagePauseWillResume(id, $0, now: usageNow) } ?? false
+            return stamped
+        }
     }
 
     /// Someone asked this agent for work: a message (not a note) waits in its queue.
@@ -12281,6 +12297,37 @@ final class AgentSupervisor {
             isMirrored: mirrored,
             presence: facts.presence
         )
+    }
+
+    /// The sidebar counts executable queued work with the in-flight turn. A
+    /// held queue and helper notes cannot start a turn.
+    private func sidebarQueuedTurnStart(for id: AgentID) -> Date? {
+        guard !pausedQueues.contains(id), records[id]?.capabilities.locallyManaged == true else { return nil }
+        return queuedWorkItemsCache[id]?.lazy.compactMap { item -> Date? in
+            switch item {
+            case .prompt(let message):
+                return message.helperNote || message.steerUncertain ? nil : message.queuedAt
+            case .compaction(let work):
+                return work.queuedAt
+            }
+        }.first
+    }
+
+    func sidebarTurnSnapshot(for id: AgentID) -> AgentTileTurnSnapshot? {
+        guard var snapshot = turnSnapshot(for: id) else { return nil }
+        switch snapshot.state {
+        case .ready, .restored, .failed:
+            let resumingPause = usagePauses[id].flatMap { pause in
+                usagePauseWillResume(id, pause, now: usagePauseNow()) ? pause.stoppedAt : nil
+            }
+            if let queuedAt = resumingPause ?? sidebarQueuedTurnStart(for: id) {
+                snapshot.state = .queued
+                snapshot.submittedAt = queuedAt
+            }
+        case .starting, .working, .compacting, .queued, .needsAction:
+            break
+        }
+        return snapshot
     }
 
     /// The one turn-presence owner for `id` (`AgentTurnPresence`): what every
@@ -16931,6 +16978,14 @@ final class AgentSupervisor {
         // The presence owner reduces EVERY event first; the record stamps below
         // are side effects of the same transitions, never a second state.
         facts.presence.reduce(event, at: now)
+        switch event {
+        case .turnCompleted, .runtimeError, .sessionStateChanged(.stopped), .sessionStateChanged(.error):
+            // The provider can terminate without resolving every open request.
+            // A later turn cannot respond to an abandoned request from this one.
+            facts.pendingRequests.removeAll()
+            facts.requestOrder.removeAll()
+        default: break
+        }
         switch event {
         case let .turnStarted(_, turnID):
             if qaRunLedgerRecording {

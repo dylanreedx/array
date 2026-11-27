@@ -111,18 +111,18 @@ enum SidebarIndicatorSettingsChecks {
             guard let card = descendants(inbox, AgentInboxCardView.self).first(where: { $0.isRouteActive }) else {
                 throw Failure(description: "sidebar did not render its real active card")
             }
-            // The fold line itself, not a Quiet count or cause line drawn by the same view.
+            // The fold line itself can be drawn by the same view as the summary.
             guard let tail = descendants(inbox, AgentInboxRemainderView.self).first(where: {
-                $0.countTallyForQA == nil && $0.causeIncidentForQA == nil
+                $0.countTallyForQA == nil
             }) else {
                 throw Failure(description: "sidebar did not render the real N-more-helpers tail")
             }
             try expect(!tail.isSweepingForQA, "default Duplex left a Classic border slice on the helper tail")
             let familyLines = inbox.familyCauseCells.values.filter { $0.window === window }
-            try expect(familyLines.count == 2
-                       && familyLines.filter { $0.countTallyForQA?.leadId == id }.count == 1
-                       && familyLines.filter { $0.causeIncidentForQA?.familyIDs == [id] }.count == 1,
-                       "the active Quiet card must draw both its count and cause lines")
+            try expect(familyLines.count == 1 && familyLines.first?.countTallyForQA?.leadId == id
+                       && inbox.countLineTextForQA(id: id) == "23 working · 1 done"
+                       && inbox.sidebarIncidents.isEmpty,
+                       "the active Quiet card must draw only its working/done summary")
             var renders: [Data] = []
             // Deliberately visit Gradient before Sheen: stale colour-stop counts
             // from a three-stop wash must not survive in a two-colour surface.
@@ -169,10 +169,10 @@ enum SidebarIndicatorSettingsChecks {
                 for line in familyLines {
                     try expect(line.window === window && !line.isHiddenOrHasHiddenAncestor
                                && inbox.familyCauseCells.values.contains { $0 === line },
-                               "changing the look replaced a live count or cause line")
+                               "changing the look replaced a live summary")
                     try expect(line.activeIndicatorStyle == style.rawValue
                                && line.isSweepingForQA == (style == .classic && !reduced),
-                               "the count or cause line did not follow the live style's border policy")
+                               "the summary did not follow the live style's border policy")
                 }
                 guard let shared = descendants(card.superview ?? card, InboxExpandedGroupLight.self).first else {
                     throw Failure(description: "expanded card has no shared light renderer")

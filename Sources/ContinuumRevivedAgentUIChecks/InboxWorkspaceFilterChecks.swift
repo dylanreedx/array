@@ -21,11 +21,11 @@ func runInboxWorkspaceFilterChecks() {
     let later = UUID(uuidString: "A0000000-0000-4000-8000-000000000004")!
     let names = [array: "Array", film: "Film", site: "Website", later: "Later"]
     let epoch = Date(timeIntervalSince1970: 1_900_000_000)
-    func row(_ n: Int, _ workspace: UUID?, state: InboxState = .ready) -> AgentInboxRow {
+    func row(_ n: Int, _ workspace: UUID?, state: InboxState = .ready, parent: UUID? = nil) -> AgentInboxRow {
         AgentInboxRow(
             id: UUID(uuidString: String(format: "A1000000-0000-4000-8000-%012X", n))!,
             title: "agent \(n)", workspaceName: workspace.flatMap { names[$0] }, workspaceId: workspace,
-            state: state, createdAt: epoch.addingTimeInterval(Double(n)))
+            state: state, createdAt: epoch.addingTimeInterval(Double(n)), parentId: parent)
     }
     let rows = [row(1, array), row(2, film, state: .approval), row(3, site), row(4, nil), row(5, later)]
     func shown(_ scope: InboxScope, current: UUID? = array) -> [String] {
@@ -55,9 +55,11 @@ func runInboxWorkspaceFilterChecks() {
     // 2. Following.
     expect(shown(arrayFilm, current: site) == ["agent 2", "agent 3"],
            "This workspace follows a switch: on Website, Array + Film becomes Website + Film — got \(shown(arrayFilm, current: site))")
+    let filmLead = rows[1].id
+    let menuRows = rows + [row(6, film, state: .input, parent: filmLead), row(7, film, state: .failed, parent: filmLead)]
     let menu = InboxScopeMenu.entries(
         scope: arrayFilm, workspaces: [.init(id: film, name: "Film"), .init(id: array, name: "Array")],
-        rows: rows, current: array)
+        rows: menuRows, current: array)
     let byKind = Dictionary(uniqueKeysWithValues: menu.map { ($0.kind, $0) })
     expect(byKind[.workspace(array)]?.check == .following, "Array is in the set by following, and says so")
     expect(byKind[.workspace(film)]?.check == .on && byKind[.current]?.check == .on && byKind[.all]?.check == .off,
@@ -67,7 +69,7 @@ func runInboxWorkspaceFilterChecks() {
     expect(menu.compactMap { if case .workspace(let id) = $0.kind { return id } else { return nil } }.first == array,
            "the workspace on screen leads the workspace block")
     expect(byKind[.workspace(film)]?.detail == "1 agent · 1 needs you" && byKind[.workspace(film)]?.needsYou == true,
-           "a workspace row counts its agents and who needs you — got \(byKind[.workspace(film)]?.detail ?? "nil")")
+           "a workspace badge counts Film's asking lead once across its whole family — got \(byKind[.workspace(film)]?.detail ?? "nil")")
     expect(byKind[.unplaced]?.trailing == "1 headless", "Unplaced is offered when an agent has no workspace")
     let dropped = pick(.workspace(array), arrayFilm)
     expect(dropped.map { shown($0, current: site) } == ["agent 2"],

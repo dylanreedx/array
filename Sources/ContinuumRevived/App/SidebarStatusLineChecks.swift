@@ -15,15 +15,10 @@ import Foundation
 /// the check refreshes the sidebar after them: the row must change because the
 /// supervisor told the host to push it.
 ///
-/// Asserts: a working agent's declared `now` in the secondary ink; its
-/// `needsYou` as "Needs you: …" painted in the asking amber, in light and dark;
-/// once the turn ends the declared status is gone; a SUCCEEDED agent's report
-/// with a check that did not pass reads "1 of 4 checks unconfirmed" in the
-/// secondary ink with no failure red anywhere (a report check is not the agent
-/// failing), an all-pass
-/// one "all 3 checks passed" (plan 106 dropped the "Done ·"); a new turn hides the last turn's report and
-/// status; an over-long ask stays one truncated line; and the card height never
-/// moves, equal to a row that never said anything.
+/// Asserts that a live declared question draws on the lead in approval ink
+/// and stays until it is resolved. Status chatter and report checks reach the same
+/// pushed row for details while its visible clock keeps the turn's meaning.
+/// Long questions stay inside their own band.
 ///
 /// `--render-dir <dir>` also writes the four states, light and dark, as
 /// `sidebar-line-built-light.png` / `-dark.png`.
@@ -57,17 +52,12 @@ enum SidebarStatusLineChecks {
         }
         func line(_ id: AgentID) -> String? {
             inbox.layoutForQA()
-            return inbox.onScreenCardForQA(id: id.rawValue)?.selfReportTextForQA?.string
+            return inbox.onScreenCardForQA(id: id.rawValue)?.leadQuestionTextForQA
         }
         /// Waits for the supervisor's own push to redraw the row — no refresh here.
         func waitForLine(_ expected: String?, _ what: String) async throws {
             let drawn = await waitUntil(timeout: 5, pollInterval: 0.02) { line(agent) == expected }
             try expect(drawn, "\(what): the row must read \(expected.map { "\"\($0)\"" } ?? "nothing extra") by itself — it reads \(line(agent).map { "\"\($0)\"" } ?? "nothing extra")")
-        }
-        func colour(of text: NSAttributedString, at substring: String) -> NSColor? {
-            let range = (text.string as NSString).range(of: substring)
-            guard range.location != NSNotFound else { return nil }
-            return text.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? NSColor
         }
         func same(_ a: NSColor?, _ b: NSColor) -> Bool {
             guard let a = a?.usingColorSpace(.sRGB), let b = b.usingColorSpace(.sRGB) else { return false }
@@ -76,7 +66,7 @@ enum SidebarStatusLineChecks {
         }
         /// Pixels of the row's line band, as the window draws them, in `ink`'s hue.
         func paints(_ ink: NSColor, in cell: AgentInbox96CellView) -> Bool {
-            guard let frame = cell.selfReportFrameForQA, let ink = ink.usingColorSpace(.sRGB),
+            guard let frame = cell.leadQuestionFrameForQA, let ink = ink.usingColorSpace(.sRGB),
                   let rep = cell.bitmapImageRepForCachingDisplay(in: frame) else { return false }
             cell.cacheDisplay(in: frame, to: rep)
             // Glyph edges blend, so match the ink's HUE on saturated pixels: the
@@ -109,13 +99,11 @@ enum SidebarStatusLineChecks {
             shots.append((state, pair[0], pair[1]))
         }
 
-        // The control: a row that never said anything has no line, and its height
-        // is the height every card in this list has.
         let quiet = try card(quietAgent)
         let restingHeight = quiet.frame.height
-        try expect(quiet.selfReportTextForQA == nil, "an agent that declared nothing must draw no status line")
-        try expect(line(agent) == nil, "setup: the agent has said nothing yet")
-        try shoot("Nothing said")
+        try expect(quiet.leadQuestionTextForQA == nil && line(agent) == nil,
+                   "a row without a question must draw no Needs-you band")
+        try shoot("Nothing asked")
 
         // A working agent declares what it is doing.
         try expect(supervisor.send("build the sign-in screens", to: agent), "setup: the agent must accept a prompt")
@@ -141,46 +129,51 @@ enum SidebarStatusLineChecks {
             try expect(supervisor.fileReport(report, for: agent), "fileReport must record \(payload)")
         }
 
+        func waitForDetails(_ what: String, matching condition: (InboxSelfReport) -> Bool) async throws {
+            let pushed = await waitUntil(timeout: 5, pollInterval: 0.02) {
+                guard let details = inbox.drawnRowForQA(id: agent.rawValue)?.selfReport else { return false }
+                return condition(details)
+            }
+            try expect(pushed, "\(what): detail did not reach the row")
+        }
+
         try declare(["now": "Running the iOS build", "next": "Compare screenshots"])
-        try await waitForLine("Running the iOS build", "a working agent's declared now")
+        try await waitForDetails("declared work") { $0.now == "Running the iOS build" }
         var cell = try card(agent)
-        try expect(same(colour(of: cell.selfReportTextForQA!, at: "Running"), TextToken.textSecondary.color.nsColor(in: cell)),
-                   "the declared now must be in the row's secondary ink")
-        try expect(cell.frame.height == restingHeight, "the status line must not change the card's height: \(cell.frame.height) vs \(restingHeight)")
-        try expect(cell.accessibilityLabel()?.contains("Running the iOS build") == true,
-                   "the line must be read out with the row: \(cell.accessibilityLabel() ?? "")")
-        try shoot("Working: now")
+        try expect(line(agent) == nil && !cell.visibleTextForQA.contains { $0.contains("Running the iOS build") },
+                   "work chatter must stay in details and out of the row")
+        try expect(cell.frame.height == restingHeight, "work chatter must not change card height")
+        try shoot("Working")
 
         try declare(["now": "Running the iOS build", "needsYou": "Approve the simulator build"])
-        try await waitForLine("Needs you: Approve the simulator build", "a declared needsYou")
+        try await waitForLine("Needs you\nApprove the simulator build", "a live lead question")
         for name in [NSAppearance.Name.aqua, .darkAqua] {
             world.window.appearance = NSAppearance(named: name)
             cell = try card(agent)
             let amber = AccentToken.accentApproval.color.nsColor(in: cell)
-            try expect(same(colour(of: cell.selfReportTextForQA!, at: "Approve"), amber),
-                       "\(name.rawValue): the ask must be in the asking amber")
-            try expect(paints(amber, in: cell), "\(name.rawValue): the ask's amber must reach the drawn pixels")
+            try expect(same(cell.leadQuestionColourForQA, amber),
+                       "\(name.rawValue): the lead's question must use approval ink")
+            try expect(paints(amber, in: cell), "\(name.rawValue): approval ink must reach the drawn pixels")
         }
         world.window.appearance = NSAppearance(named: .aqua)
-        try expect(cell.frame.height == restingHeight, "a needs-you line must not change the card's height")
-        try shoot("Working: needs you")
+        let questionHeight = cell.frame.height
+        try expect(questionHeight > restingHeight, "the question must have its own band")
+        try expect(cell.accessibilityLabel()?.contains("Approve the simulator build") == true,
+                   "the lead's question must be accessible with the row")
+        try shoot("Needs you")
 
-        // One line, truncated, never wrapped.
-        try declare(["now": "x", "needsYou": String(repeating: "Approve the very long simulator build ", count: 3)
-            .trimmingCharacters(in: .whitespaces)])
-        let longDrawn = await waitUntil(timeout: 5, pollInterval: 0.02) { line(agent)?.hasPrefix("Needs you: Approve the very long") == true }
-        try expect(longDrawn, "the long ask must reach the row")
+        let longQuestion = String(repeating: "Approve the very long simulator build ", count: 3)
+            .trimmingCharacters(in: .whitespaces)
+        try declare(["now": "x", "needsYou": longQuestion])
+        try await waitForLine("Needs you\n" + longQuestion, "the long lead question")
         cell = try card(agent)
-        guard let lineFrame = cell.selfReportFrameForQA, let cardFrame = cell.qaGeometry.elementFrames["card"],
-              let text = cell.selfReportTextForQA else { throw Failure(description: "the long ask is not drawn") }
-        try expect(cardFrame.contains(lineFrame), "the long ask must stay inside the card: \(lineFrame) in \(cardFrame)")
-        try expect(text.size().width > lineFrame.width, "fixture: the ask must be longer than the lane")
-        try expect(lineFrame.height <= text.size().height * 1.5, "the long ask must be one line, never wrapped: \(lineFrame.height)")
-        let paragraph = text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
-        try expect(paragraph?.lineBreakMode == .byTruncatingTail, "the long ask must truncate with an ellipsis at its end")
-        try expect(cell.frame.height == restingHeight, "a long ask must not change the card's height")
+        guard let lineFrame = cell.leadQuestionFrameForQA, let cardFrame = cell.qaGeometry.elementFrames["card"] else {
+            throw Failure(description: "the long question is not drawn")
+        }
+        try expect(cardFrame.contains(lineFrame), "the long question must stay inside the card")
+        try expect(cell.frame.height > questionHeight, "a longer question must grow its band to fit")
 
-        // The turn ends with no report: the declared status is gone.
+        // A terminal event cannot resolve a question the lead left for a person.
         guard let runner = world.runners.byAgent[agent] else { throw Failure(description: "setup: no runner") }
         _ = runner.emit(.turnCompleted(threadId: "truth", turnId: "t1", outcome: .completed, errorMessage: nil))
         runner.releaseRunAfterStop()
@@ -188,56 +181,54 @@ enum SidebarStatusLineChecks {
             !supervisor.isRunning(agent) && inbox.drawnRowForQA(id: agent.rawValue)?.state == .ready
         }
         try expect(ended, "setup: the turn must end and the row read ready")
-        try expect(supervisor.records[agent]?.declaredStatus != nil, "setup: the record still holds the declared status")
-        try await waitForLine(nil, "a finished agent's declared status")
+        try expect(supervisor.records[agent]?.declaredStatus != nil, "setup: the record still holds the declaration")
+        try await waitForLine("Needs you\n" + longQuestion, "the finished lead's unresolved question")
+        try declare(["now": "Review complete"])
+        try await waitForLine(nil, "the withdrawn question")
 
-        // A succeeded agent whose report has a check that did not pass.
         try file(["summary": "Built and compared", "checks": [
             ["what": "swift build", "result": "pass"], ["what": "matrix leg", "result": "fail"],
             ["what": "screenshots", "result": "pass"], ["what": "lint", "result": "pass"],
             ["what": "read the ledger", "result": "info"],
         ]])
-        try await waitForLine("1 of 4 checks unconfirmed", "a succeeded agent's report with a check that did not pass")
+        try await waitForDetails("failed report check") { $0.checksFailed == 1 && $0.checksPassed == 3 }
         try expect(supervisor.records[agent]?.latestTerminalEvent?.outcome == .succeeded,
                    "setup: the agent's own turn must have succeeded")
         cell = try card(agent)
-        let red = AccentToken.accentFailed.color.nsColor(in: cell)
-        try expect(same(colour(of: cell.selfReportTextForQA!, at: "1 of 4"), TextToken.textSecondary.color.nsColor(in: cell)),
-                   "an unconfirmed check count must be in the secondary ink, not the failure red")
-        // Plan 106 dropped the "Done ·": the line opens with the result itself.
-        try expect(cell.selfReportTextForQA?.string.hasPrefix("1 of 4") == true,
-                   "the report result must lead the line, with no \"Done ·\"")
-        try expect(!paints(red, in: cell), "a succeeded agent's unconfirmed checks must paint no failure red")
-        try expect(cell.frame.height == restingHeight, "a report line must not change the card's height")
-        try shoot("Done: a check unconfirmed")
+        try expect(cell.clockTextForQA == "now" && cell.reportPillForQA == nil && line(agent) == nil,
+                   "a finished turn with a failed check must draw its completion clock alone")
+        try expect(cell.frame.height == restingHeight, "the completion must restore the resting height")
+        try shoot("Done")
 
         try file(["summary": "All green", "checks": [
             ["what": "swift build", "result": "pass"], ["what": "matrix leg", "result": "pass"],
             ["what": "screenshots", "result": "pass"],
         ]])
-        try await waitForLine("all 3 checks passed", "a finished agent's all-pass report")
+        try await waitForDetails("all-pass report") { $0.checksFailed == 0 && $0.checksPassed == 3 }
         cell = try card(agent)
-        try expect(!paints(red, in: cell), "an all-pass line must paint no failure red")
-        try shoot("Done: all passed")
+        try expect(cell.clockTextForQA == "now" && cell.reportPillForQA == nil && line(agent) == nil,
+                   "an all-pass report must leave the same completion clock")
 
         try file(["summary": "Nothing to check"])
-        try await waitForLine(nil, "a report with no checks")
-
-        // A new turn: last turn's report and status are history, not news.
+        try await waitForDetails("report with no checks") { $0.checksFailed == 0 && $0.checksPassed == 0 }
         try file(["summary": "All green", "checks": [["what": "swift build", "result": "pass"]]])
-        try await waitForLine("1 check passed", "a one-check report")
+        try await waitForDetails("one-check report") { $0.checksPassed == 1 }
+
         try expect(supervisor.send("now the dark mode", to: agent), "the agent must accept a second prompt")
         let secondTurn = await waitUntil(timeout: 10, pollInterval: 0.02) {
             supervisor.isRunning(agent) && inbox.drawnRowForQA(id: agent.rawValue)?.state == .working
         }
         try expect(secondTurn, "setup: the second turn must start and the row read working")
-        try expect(line(agent) == nil, "a new turn must not show the last turn's report or status — it reads \(line(agent) ?? "")")
+        try expect(line(agent) == nil, "a new turn must not show the previous turn's question")
         try declare(["now": "Checking dark mode"])
-        try await waitForLine("Checking dark mode", "the new turn's own status")
+        try await waitForDetails("the new turn's own declaration") { $0.now == "Checking dark mode" && $0.checksPassed == 0 }
+        cell = try card(agent)
+        try expect(line(agent) == nil && !cell.visibleTextForQA.contains { $0.contains("Checking dark mode") },
+                   "the new declaration must remain in details")
 
         let quietAfter = try card(quietAgent)
-        try expect(quietAfter.selfReportTextForQA == nil && quietAfter.frame.height == restingHeight,
-                   "the quiet agent's row must be untouched throughout")
+        try expect(quietAfter.leadQuestionTextForQA == nil && quietAfter.frame.height == restingHeight,
+                   "an idle peer stays at its resting height throughout")
 
         if let renderDirectory {
             try FileManager.default.createDirectory(at: renderDirectory, withIntermediateDirectories: true)

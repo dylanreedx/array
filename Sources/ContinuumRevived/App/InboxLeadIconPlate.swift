@@ -43,6 +43,7 @@ final class InboxLeadIconPlate: NSView {
     private static let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
     var animationKeysForQA: [String] { (host.animationKeys() ?? []) + (halo.animationKeys() ?? []) }
     var haloStrokeEndForQA: CGFloat { halo.strokeEnd }
+    var spriteForQA: CharacterSpriteLayer { sprite }
     var badgeText: String { badge.isHidden ? "" : badge.stringValue }
 
     /// One record per parent: a fold rebuilds cells, so the motion's clock is the

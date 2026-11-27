@@ -50,12 +50,16 @@ func runSidebarHistoryScopeChecks() throws {
                      row(orphan, parent: absentParent, liveRunner: true),
                      row(orphan, parent: absentParent, blocked: true),
                      row(orphan, parent: absentParent, pinned: true),
-                     row(orphan, parent: absentParent, lifecycle: .snoozed(until: now.addingTimeInterval(60))),
-                     row(orphan, parent: absentParent, state: .failed, outcome: .failed, unread: true)] {
+                     row(orphan, parent: absentParent, lifecycle: .snoozed(until: now.addingTimeInterval(60)))] {
         expect(filtered([survivor]) == [survivor], "unknown or actionable orphan work must remain visible")
     }
-    expect(filtered([row(orphan, parent: absentParent, state: .failed, outcome: .failed)]).isEmpty,
-           "an acknowledged orphan failure is finished history")
+    for unread in [false, true] {
+        let finishedFailure = row(orphan, parent: absentParent, state: .failed, outcome: .failed, unread: unread)
+        expect(filtered([finishedFailure]).isEmpty,
+               "a completed orphan is quiet whether or not its failure was read")
+        expect(InboxSort.excludingQuietOrphanedHelpers(rows: [finishedFailure], searching: true) == [finishedFailure],
+               "search still finds the completed orphan")
+    }
     expect(filtered([row(orphan, parent: absentParent)]).isEmpty,
            "a successful orphan must not return as a live recent after restart")
     expect(filtered([row(orphan, parent: absentParent, attention: .unread, outcome: .succeeded, unread: true)]).isEmpty,
@@ -116,9 +120,8 @@ func runSidebarHistoryScopeChecks() throws {
     let wokeFamily = try fromRecords([quietParent, wokeRecord])
     expect(filtered(wokeFamily) == wokeFamily,
            "a successful woke helper must preserve its orphan family as context")
-    // Woke keeps an orphan family as context. An unread mark alone does not:
-    // a finished family whose lead is gone has no card to sit in (sidebar
-    // night fixes); its unopened failures still stay, checked above.
+    // A successful wake keeps the orphan family as context. Ordinary unread
+    // completion, including a failure, is quiet when the lead is gone.
     do {
         let family = AgentInboxRowBuilder.placingChildrenWithParents([
             orphanFamily[0], row(orphanChild, parent: orphan, attention: .woke)])
@@ -164,7 +167,7 @@ func runSidebarHistoryScopeChecks() throws {
     expect(filtered(unknownRows) == unknownRows,
            "archival is placement, not evidence of a resolved orphan outcome")
     print("SidebarHistoryLifecycle: production-placed snoozed/unknown helpers and frozen copies preserve their families; unknown archived outcomes retained")
-    print("SidebarHistoryScope: quiet orphan families omitted; standing leads retain helpers/sub-leads; open, running, blocked, unread-failed and unknown work preserved; cycles safe; workspace scope preserved")
+    print("SidebarHistoryScope: quiet orphan families omitted, including unread failures. Standing leads retain helpers. Open, running, blocked and unknown work stays visible. Cycles and workspace scoping passed.")
 }
 
 /// Optional audit of an explicit COPY. Avoid AgentStore: recovery can write.

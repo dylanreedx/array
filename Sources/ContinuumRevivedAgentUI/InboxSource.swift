@@ -53,15 +53,16 @@ public enum InboxTally {
     }
 
     public static func needsYou(_ row: AgentInboxRow) -> Bool {
-        row.state == .approval || row.state == .input
+        SidebarTruth.ownQuestion(row) != nil
     }
 
-    /// `needsYou` counts every live row that waits on you, a subagent included:
-    /// a child asking for approval is something here that needs you.
+    /// Count a lead once when it has a human request, including requests
+    /// raised on behalf of its helpers.
     public static func count(_ rows: [AgentInboxRow]) -> Count {
-        let live = rows.filter { $0.lifecycle == .active }
+        let truth = SidebarTruth(rows: rows)
+        let live = truth.rows.filter { $0.lifecycle == .active }
         return Count(agents: live.filter { $0.parentId == nil }.count,
-                     needsYou: live.filter(needsYou).count)
+                     needsYou: truth.asksByLead.count)
     }
 
     /// "4 agents · 1 needs you".

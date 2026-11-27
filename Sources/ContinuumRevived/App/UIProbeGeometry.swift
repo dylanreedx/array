@@ -1685,8 +1685,7 @@ enum UIProbeGeometry {
         let hiddenChildIDs: [UUID]
         let hiddenDescendantIDs: [UUID]
 
-        // Plan 106: every hidden child in this corpus is finished.
-        var title: String { "\(hiddenChildIDs.count) more, all done" }
+        var title: String { "\(hiddenChildIDs.count) more" }
     }
 
     private struct IndependentFanoutExpectation {
@@ -1839,18 +1838,13 @@ enum UIProbeGeometry {
             }
         }
 
-        // The layout's head for this fixture, fixed rather than read back from
-        // the list: the Quiet inbox draws 3 chrome rows (Inbox, the Needs you
-        // box, the History note; its family rows no longer stack in the head),
-        // the Ledger 5.
-        let headRows = SidebarLayout.legacyLegLayoutForQA == .ledger ? 5 : 3
-        // Quiet draws each active lead's count as its own line in the card:
-        // one row per top-level active agent with an active helper.
-        let activeIDs = Set(rows.filter { $0.lifecycle == .active }.map(\.id))
-        let countRows = SidebarLayout.legacyLegLayoutForQA == .ledger ? 0 : rows.filter { lead in
-            lead.parentId == nil && lead.lifecycle == .active
-                && rows.contains { $0.parentId == lead.id && activeIDs.contains($0.id) }
-        }.count
+        // The two live requests belong to distinct leads. Quiet draws one
+        // inbox heading, one Needs-you box, and the History note. The ledger
+        // draws a heading and the two requests. Neither head has a failure row.
+        let headRows = 3
+        // The corpus's helpers are drafts or have an unresolved request.
+        // Neither is a working or completed helper, so there is no count line.
+        let countRows = 0
         let expectedTableRows = expectedAgentCells + actualRemainders.count + expectedNonAgentRows + headRows + countRows
         guard probe.inbox.tableRowCountForQA == expectedTableRows,
               probe.inbox.nonAgentTableRowCountForQA == actualRemainders.count + expectedNonAgentRows + headRows + countRows else {
@@ -1893,8 +1887,8 @@ enum UIProbeGeometry {
         }
         let rows = [root] + direct + grandchildren
         let sorted = InboxSort.sortForInbox(rows: rows)
-        // Plan 106: every child finished within the last 30 minutes, so only
-        // the eight-row cap folds anything.
+        // Every child here is a draft, so only the width-independent
+        // eight-row cap folds anything.
         let now = epoch.addingTimeInterval(2_000)
         let bounded = InboxSort.boundedForInbox(rows: sorted, now: now)
         guard bounded.remainders.count == 2,
@@ -1920,9 +1914,9 @@ enum UIProbeGeometry {
         probe.host.layoutSubtreeIfNeeded()
         probe.inbox.layoutForQA()
 
-        // Fixed for this fixture: the Quiet inbox draws 2 head rows and the
-        // root lead's count line (its own row in the card), the Ledger 1.
-        let nestedHeadRows = SidebarLayout.legacyLegLayoutForQA == .ledger ? 1 : 3
+        // Quiet draws its heading and Clear note, and the Ledger draws one
+        // heading. The draft-only family has no working or done summary.
+        let nestedHeadRows = SidebarLayout.legacyLegLayoutForQA == .ledger ? 1 : 2
         guard probe.inbox.rowIdsForQA == bounded.rows.map(\.id),
               probe.inbox.qaMaterializedRowCellCount == bounded.rows.count,
               probe.inbox.tableRowCountForQA == bounded.rows.count + 2 + nestedHeadRows,
@@ -1933,7 +1927,7 @@ enum UIProbeGeometry {
         guard initialRemainders.map(\.parentId) == [directIDs[7], rootID],
               initialRemainders[0].hiddenChildIDs == [grandchildIDs[8]],
               initialRemainders[1].hiddenChildIDs == [directIDs[8]],
-              probe.inbox.fanoutRemainderTitlesForQA == ["1 more, all done", "1 more, all done"] else {
+              probe.inbox.fanoutRemainderTitlesForQA == ["1 more", "1 more"] else {
             throw fail("sidebar-ux-check.nested-fanout@\(Int(width))pt.\(appearanceName.rawValue): live remainder rows had the wrong parent, count or title")
         }
 
@@ -2082,14 +2076,18 @@ enum UIProbeGeometry {
         let drawnBlocked = Set(probe.inbox.qaRowGeometriesForQA.compactMap(\.agentID)).intersection(blockedIDs)
         let blockedRemainder = probe.inbox.fanoutRemaindersByParentForQA[fanoutParent]
         let blockedTally = probe.inbox.sidebarTallies[fanoutParent]
+        let familyRequests = probe.inbox.sidebarIncidents.filter { $0.familyIDs == [fanoutParent] }
         guard drawnBlocked == blockedIDs,
               let blockedRemainder, blockedRemainder.hiddenNeedsYou == 0,
               Set(blockedRemainder.hiddenDescendantIDs).isDisjoint(with: blockedIDs),
+              Set(blockedRemainder.hiddenDescendantIDs).union(drawnBlocked) == Set(directChildren.map(\.id)),
               !probe.inbox.fanoutRemainderAccessibilityLabelsForQA.contains(where: { $0.contains("need") }),
               let blockedTally, blockedTally.reconciles,
-              blockedTally.countLine.contains(SidebarTallyState.needsYou.phrase(blockedIDs.count)),
-              blockedTally.folded == blockedRemainder.hiddenDescendantCount,
-              blockedTally.shown + blockedTally.folded == blockedTally.total else {
+              blockedTally.count(.needsYou) == blockedIDs.count,
+              blockedTally.countLine.isEmpty,
+              familyRequests.count == 1, familyRequests.first?.kind == .needsYou,
+              Set(familyRequests.first?.agentIDs ?? []) == blockedIDs,
+              blockedTally.shown == blockedIDs.count, blockedTally.folded == 0 else {
             throw fail("\(label): a child that needs you was folded away or the counts stopped reconciling "
                 + "(drawn \(drawnBlocked.count) of \(blockedIDs.count), fold \(probe.inbox.fanoutRemainderAccessibilityLabelsForQA), "
                 + "tally \(blockedTally?.accessibilityLabel ?? "nil"))")
@@ -3216,25 +3214,10 @@ enum UIProbeGeometry {
             _ = transitionProbe.inbox.pressKeyInRenameForQA(#selector(NSResponder.cancelOperation(_:)))
             asserted += 8
 
-            // P6.5 height-cache witness: keep ONE live host and a genuinely
-            // capped parent (>8 direct children). Eight approvals fill the cap and
-            // the hidden ninth child is an unopened failure (an approval is never
-            // folded away since the sidebar night fixes), so the real remainder
-            // rollup stays visible while the
-            // same host crosses 320→220→280. At 280 the test presses the REAL
-            // remainder affordance, then returns to 320 with the expanded parent.
-            // Every number below comes from the live table rect, not a model-only
-            // height accessor; the expected line roles are independently fixed by
-            // the visible project/meta labels and the explicit hidden rollup.
-            // Negative witness observed against the final check: mutating
-            // `AgentInboxView.height`'s `let drawsRollup = Self.drawsRollup(...)`
-            // to `let drawsRollup = false` (mutated-file SHA-256
-            // `e64ae3b6d2e51851c73f1e2c30fbc62eaa55c4ae8e49388de0ae1988bea43d7d`),
-            // rebuilding, and running `--sidebar-ux-check` exited 1 at the exact
-            // message `sidebar-ux-check.content-height.NSAppearanceNameAqua: cached parent height at 320pt capped was 61.0, wanted 79.0 from the live project+name+rollup bands`.
-            // The source was restored byte-for-byte (restored-file SHA-256
-            // `4760b3b02dd89e2dc6f9e1875643f53566a76315e1e5e2abc280c9af58112d7c`)
-            // before the rebuilt geometry check exited 0.
+            // Eight approvals fill the cap. The ninth child finished and belongs
+            // in the count whether the remainder is open or closed. Test the
+            // same table across three widths so a stale extra band or remainder
+            // height cannot survive a resize.
             let rollupParentID = UUID(uuidString: "5A000000-0000-4000-8000-000000000006")!
             let rollupChildIDs = (0..<9).map { index in
                 UUID(uuidString: String(format: "5A000000-0000-4000-8000-%012d", index + 8))!
@@ -3272,31 +3255,21 @@ enum UIProbeGeometry {
                       let meta = geometry.labels.first(where: { $0.element == "meta" }) else {
                     throw fail("sidebar-ux-check.content-height.\(appearanceName.rawValue): capped height witness did not materialize its parent at \(phase)")
                 }
-                if remainderExpected {
-                    guard !meta.isHidden, meta.text.contains("1 failed") else {
-                        throw fail("sidebar-ux-check.content-height.\(appearanceName.rawValue): capped parent rollup disappeared at \(phase)")
-                    }
-                } else {
-                    guard meta.isHidden || meta.text.isEmpty else {
-                        throw fail("sidebar-ux-check.content-height.\(appearanceName.rawValue): expanded parent retained a stale capped rollup at \(phase)")
-                    }
+                guard (meta.isHidden || meta.text.isEmpty),
+                      transitionProbe.inbox.sidebarTallies[rollupParentID]?.liveLine == "1 done" else {
+                    throw fail("sidebar-ux-check.content-height.\(appearanceName.rawValue): the completed child added a detail band or left the count at \(phase)")
                 }
                 let projectVisible = !project.isHidden
-                let roles: [TextRole]
-                if remainderExpected {
-                    roles = projectVisible ? [.label, .title, .label] : [.title, .label]
-                } else {
-                    roles = projectVisible ? [.label, .title] : [.title]
-                }
+                let roles: [TextRole] = projectVisible ? [.label, .title] : [.title]
                 let expectedParentHeight = Metrics.rowHeight(
                     for: roles, insets: Inset.card, spacing: Space.s)
                 guard let actualParentHeight = transitionProbe.inbox.rowHeightForQA(id: rollupParentID),
                       abs(actualParentHeight - expectedParentHeight) <= 0.5 else {
-                    throw fail("sidebar-ux-check.content-height.\(appearanceName.rawValue): cached parent height at \(phase) was \(transitionProbe.inbox.rowHeightForQA(id: rollupParentID) ?? -1), wanted \(expectedParentHeight) from the live \(projectVisible ? "project+name+rollup" : "name+rollup") bands")
+                    throw fail("sidebar-ux-check.content-height.\(appearanceName.rawValue): cached parent height at \(phase) was \(transitionProbe.inbox.rowHeightForQA(id: rollupParentID) ?? -1), wanted \(expectedParentHeight) from the live \(projectVisible ? "project+name" : "name") bands")
                 }
                 let chromeRows = transitionProbe.inbox.itemsForQA.filter { item in
                     switch item {
-                    case .sectionLabel, .incident, .quietNeedsYou, .leadCount, .familyCause: return true
+                    case .sectionLabel, .incident, .quietNeedsYou, .leadCount: return true
                     default: return false
                     }
                 }.count
@@ -5409,13 +5382,21 @@ enum UIProbeGeometry {
                     }
                     let owner = cell.accessibilityStatusOwner
                     let ownerWords = "\(accessibilityLabel(of: owner) ?? "") \(accessibilityValueString(of: owner))"
-                    // A bare view now draws History inline (decisions pass), so a
-                    // CLOSED row reaches this walk: it says Closed, never
-                    // Unconfirmed (.plans/05-close-to-history.md).
-                    let isClosedRow: Bool = { if case .archived = row.lifecycle { return true }; return false }()
-                    let expectedStatus = isClosedRow
-                        ? AgentStatusVocabulary.closed
-                        : (row.isUnconfirmed ? "Unconfirmed" : (row.label ?? "Ready"))
+                    // The row's section identifies its placement. Its status
+                    // owner speaks the task state, including an old failed row
+                    // without a terminal stamp, and retains cached provenance.
+                    let expectedStatus: String
+                    if row.isUnconfirmed {
+                        expectedStatus = "Unconfirmed"
+                    } else {
+                        switch row.state {
+                        case .working: expectedStatus = "Working"
+                        case .approval where row.parentId == nil: expectedStatus = "Needs you: Approve a request."
+                        case .input where row.parentId == nil: expectedStatus = "Needs you: Answer a question."
+                        case .failed: expectedStatus = "Done"
+                        case .ready, .approval, .input: expectedStatus = "Ready"
+                        }
+                    }
                     guard statusOwners.count == 1,
                           statusOwners.first.map({ ObjectIdentifier($0 as AnyObject) })
                               == ObjectIdentifier(owner),
@@ -5423,7 +5404,7 @@ enum UIProbeGeometry {
                               || accessibilityRole(of: owner) == .image),
                           ownerWords.contains("Status"),
                           ownerWords.contains(expectedStatus),
-                          isClosedRow || !row.isUnconfirmed || ownerWords.contains("no live agent snapshot") else {
+                          !row.isUnconfirmed || ownerWords.contains("no live agent snapshot") else {
                         throw fail("\(label): row \(row.displayTitle) did not have exactly one reachable semantic status owner with its current explanation — \(statusOwners.count) owners, said '\(ownerWords)', want '\(expectedStatus)'")
                     }
                     assertions += 6
@@ -5608,7 +5589,7 @@ enum UIProbeGeometry {
                     changed: AgentsBoardChangeSet(added: [], updated: [transitioned.id], removed: []))
                 statusProbe.inbox.layoutViewportForQA()
                 guard messages.count == 1,
-                      messages[0].contains("Needs attention"),
+                      messages[0] == "\(transitioned.displayTitle): Needs you: Approve a request.",
                       !messages[0].contains("91"),
                       owners.count == 1 else {
                     throw fail("\(label): offscreen status transition was not announced exactly once at the row-model boundary")
@@ -5660,7 +5641,7 @@ enum UIProbeGeometry {
                 }),
                 let recycledOwner = recycled.accessibilityStatusOwner as? NSView,
                 ("\(recycledOwner.accessibilityLabel() ?? "") \(accessibilityValueString(of: recycledOwner))")
-                    .contains("Needs attention") else {
+                    .contains("Needs you: Approve a request.") else {
                     throw fail("\(label): recycled row retained stale status-owner wording")
                 }
 
@@ -5682,8 +5663,9 @@ enum UIProbeGeometry {
                     rows: recordedRows,
                     changed: AgentsBoardChangeSet(added: [], updated: [recordedTransition.id], removed: []))
                 statusProbe.inbox.layoutViewportForQA()
-                guard statusProbe.inbox.accessibilityStatusAnnouncementMessagesForQA.count == 1 else {
-                    throw fail("\(label): opted-in QA recording missed a status transition")
+                guard statusProbe.inbox.accessibilityStatusAnnouncementMessagesForQA
+                    == ["\(recordedTransition.displayTitle): Done"] else {
+                    throw fail("\(label): opted-in QA recording missed the neutral completion announcement")
                 }
                 statusProbe.inbox.qaRecordsStatusAnnouncements = false
                 statusProbe.inbox.resetAccessibilityAnnouncementsForQA()

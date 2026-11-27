@@ -401,6 +401,7 @@ check --sidebar-sort-check
 check --sidebar-stream-cost-check
 check --sidebar-stuck-rows-check
 check --sidebar-truth-check
+check --sidebar-truthful-rows-check
 check --sidebar-ux-check
 check --sidebar-workspace-treatment-check
 check --single-zone-compat-check
@@ -969,6 +970,7 @@ leg run_app_check .build/debug/Array --sidebar-sort-check
 leg run_app_check .build/debug/Array --sidebar-stream-cost-check
 leg run_app_check .build/debug/Array --sidebar-stuck-rows-check
 leg run_app_check .build/debug/Array --sidebar-truth-check
+leg run_app_check .build/debug/Array --sidebar-truthful-rows-check
 leg run_app_check .build/debug/Array --sidebar-ux-check
 leg run_app_check .build/debug/Array --sidebar-workspace-treatment-check
 leg run_app_check .build/debug/Array --single-zone-compat-check

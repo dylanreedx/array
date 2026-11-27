@@ -423,11 +423,13 @@ struct InboxOwnershipSlice: Equatable {
     var continuesBelow = false
     var leadLane: InboxStemLane = .none
     var helperLane: InboxStemLane = .none
-    /// The card's light, while anything in it works and nothing in it asks.
+    /// The card's light while anything in it works.
     var sweepPhase: Double?
     var sweepColour: String?
-    /// The lead only: what someone in its card is asking the user.
+    /// The human question raised by this card's lead.
     var raisedAsk: String?
+    var leadQuestionHeight: CGFloat = 0
+    var leadIsWorking = false
     var activeGroup = false
     var leadHeight: CGFloat = 0
     var runningY: CGFloat?

@@ -41,20 +41,14 @@ enum HelperWatchdogChecks {
         }
         window.orderFrontOffscreenForChecks()
         defer { window.orderOut(nil) }
-        // The watchdog's state is the MODEL — the record and the row the sidebar
-        // was pushed — and it must hold the moment the sweep returns, whatever the
-        // display is doing. Drawing it is the sidebar's job: plan 106 raises a
-        // helper's ask to its lead's second line, and the helper reads "waiting".
-        let ask = "no progress for 10 min"
-        func modelSays() -> String? {
-            guard let stored = supervisor.records[child]?.helperWatchdogNeedsYou,
-                  sidebar.inboxForQA.pushedRowForQA(id: child.rawValue)?.selfReportLine == .needsYou(stored)
-            else { return nil }
-            return stored
+        let inbox = sidebar.inboxForQA
+        let watchdogReason = "no progress for 10 min"
+        func leadQuestion() -> String? {
+            inbox.layoutForQA()
+            return inbox.onScreenCardForQA(id: parent.rawValue)?.leadQuestionTextForQA
         }
-        func line() -> String? {
-            sidebar.inboxForQA.layoutForQA()
-            return sidebar.inboxForQA.onScreenCardForQA(id: parent.rawValue)?.selfReportTextForQA?.string
+        func needsYouCount() -> Int {
+            inbox.sidebarIncidents.filter { $0.kind == .needsYou }.count
         }
         func alerts() -> [AgentComposerQueuedMessage] {
             supervisor.queuedMessages(for: parent).filter { $0.text.contains("has shown no progress") }
@@ -62,37 +56,31 @@ enum HelperWatchdogChecks {
         await supervisor.sweepHelperWatchdog()
         now.addTimeInterval(599)
         await supervisor.sweepHelperWatchdog()
-        // Under the Ledger the lead's line always carries its count chip; before
-        // the watchdog fires it must not raise the helper's ask.
-        try HelperGuardChecks.expect(alerts().isEmpty && modelSays() == nil && line()?.contains("Needs you") != true,
-                                     "watchdog fired early: lead line \(line() ?? "nil")")
+        try HelperGuardChecks.expect(alerts().isEmpty && supervisor.records[child]?.helperWatchdogNeedsYou == nil
+                                     && leadQuestion() == nil && needsYouCount() == 0, "watchdog fired early")
         now.addTimeInterval(2)
         await supervisor.sweepHelperWatchdog()
-        // The state is set by the sweep itself, before anything is drawn.
-        try HelperGuardChecks.expect(supervisor.records[child]?.helperWatchdogNeedsYou == ask,
-                                     "the sweep returned without setting the watchdog's needs-you")
-        let pushed = await waitUntil(timeout: 30, pollInterval: 0.02) { modelSays() == ask }
-        try HelperGuardChecks.expect(pushed, "the watchdog's needs-you did not reach the model: stored \(String(describing: supervisor.records[child]?.helperWatchdogNeedsYou)), pushed row \(String(describing: sidebar.inboxForQA.pushedRowForQA(id: child.rawValue)?.selfReportLine))")
-        // The ask leads the line; the Ledger's count chip may follow it.
-        try HelperGuardChecks.expect(line()?.hasPrefix("Needs you: \(ask)") == true
-                                     && sidebar.inboxForQA.onScreenCardForQA(id: child.rawValue)?.clockTextForQA == "waiting",
-                                     "the lead does not raise its helper's needs-you: lead \(String(describing: line())), helper \(String(describing: sidebar.inboxForQA.onScreenCardForQA(id: child.rawValue)?.clockTextForQA))")
+        try HelperGuardChecks.expect(supervisor.records[child]?.helperWatchdogNeedsYou == watchdogReason,
+                                     "the sweep returned without recording the private watchdog state")
         try HelperGuardChecks.expect(alerts().count == 1, "expected exactly one queued parent message, got \(alerts().count)")
         let text = AgentMessageEnvelope.unwrappedText(alerts()[0].text)
         try HelperGuardChecks.expect(text.split(whereSeparator: \.isWhitespace).count <= 40
             && text.contains(AgentSupervisor.helperAlertAdvice), "alert wording is wrong: \(text)")
-        // Reuse the shipped needs-you style in both appearances.
+        // A refresh reads the stalled record through the real row builder. The lead
+        // receives the message and the sidebar keeps the child's ordinary clock.
+        bench.f.delegate.qaRefreshAgentSurfaces()
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             window.appearance = NSAppearance(named: appearance)
-            sidebar.inboxForQA.layoutForQA()
-            guard let cell = sidebar.inboxForQA.onScreenCardForQA(id: parent.rawValue),
-                  let actual = cell.selfReportTextForQA, actual.length > 0 else {
-                throw WorkspaceAgentReportChecks.Failure(description: "no painted watchdog line")
+            inbox.layoutForQA()
+            guard let childCell = inbox.onScreenCardForQA(id: child.rawValue),
+                  let clock = childCell.clockTextForQA else {
+                throw WorkspaceAgentReportChecks.Failure(description: "no working helper clock in \(appearance.rawValue)")
             }
-            let amber = AccentToken.accentApproval.color.nsColor(in: cell).usingColorSpace(.sRGB)
-            let painted = (actual.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)?.usingColorSpace(.sRGB)
-            try HelperGuardChecks.expect(painted != nil && amber != nil && painted!.isEqual(amber!),
-                                         "watchdog did not reuse the amber needs-you ink in \(appearance.rawValue)")
+            try HelperGuardChecks.expect(inbox.pushedRowForQA(id: child.rawValue)?.selfReport?.needsYou == nil
+                                         && leadQuestion() == nil && needsYouCount() == 0
+                                         && clock.first?.isNumber == true && !clock.hasSuffix("ago")
+                                         && inbox.countLineTextForQA(id: parent.rawValue)?.contains("1 working") == true,
+                                         "the watchdog changed the drawn state in \(appearance.rawValue): helper \(clock)")
         }
         now.addTimeInterval(1200)
         await supervisor.sweepHelperWatchdog()
@@ -100,8 +88,8 @@ enum HelperWatchdogChecks {
         try await HelperGuardChecks.hook(bench, child, tool: "Read")
         try HelperGuardChecks.expect(supervisor.records[child]?.helperWatchdogNeedsYou == nil,
                                      "hook progress did not clear the watchdog's state")
-        let cleared = await waitUntil(timeout: 30, pollInterval: 0.02) { modelSays() == nil && line()?.contains("Needs you") != true }
-        try HelperGuardChecks.expect(cleared, "hook progress did not clear sidebar")
+        try HelperGuardChecks.expect(leadQuestion() == nil && needsYouCount() == 0,
+                                     "hook progress added a sidebar request")
         now.addTimeInterval(601)
         await supervisor.sweepHelperWatchdog()
         try HelperGuardChecks.expect(alerts().count == 2, "second episode did not escalate")
@@ -109,6 +97,9 @@ enum HelperWatchdogChecks {
         try HelperGuardChecks.expect(supervisor.records[child]?.helperWatchdogNeedsYou == nil, "transcript growth did not reset")
         now.addTimeInterval(500)
         _ = supervisor.declareStatus(.init(now: "Waiting", needsYou: "Approve access", declaredAt: Date()), for: child)
+        bench.f.delegate.qaRefreshAgentSurfaces()
+        try HelperGuardChecks.expect(leadQuestion() == nil && needsYouCount() == 0,
+                                     "a helper declaration reached the sidebar before a live request")
         now.addTimeInterval(599)
         await supervisor.sweepHelperWatchdog()
         try HelperGuardChecks.expect(alerts().count == 2, "status change failed to reset")
@@ -116,11 +107,19 @@ enum HelperWatchdogChecks {
         await supervisor.sweepHelperWatchdog()
         try HelperGuardChecks.expect(alerts().count == 3, "a needs-you wait did not escalate")
         supervisor.qaDeliver(.requestOpened(threadId: "watchdog", requestId: "permission", kind: .commandExecutionApproval), to: child)
+        let showsApproval = await waitUntil(timeout: 5, pollInterval: 0.02) {
+            leadQuestion()?.hasPrefix("Needs you\n") == true && needsYouCount() == 1
+        }
+        try HelperGuardChecks.expect(showsApproval, "the live helper approval did not reach the lead row")
         await supervisor.sweepHelperWatchdog()
         now.addTimeInterval(601)
         await supervisor.sweepHelperWatchdog()
         try HelperGuardChecks.expect(alerts().count == 4, "a permission wait did not escalate")
         supervisor.qaDeliver(.requestResolved(threadId: "watchdog", requestId: "permission", decision: "accept"), to: child)
+        let resolved = await waitUntil(timeout: 5, pollInterval: 0.02) {
+            leadQuestion() == nil && needsYouCount() == 0
+        }
+        try HelperGuardChecks.expect(resolved, "the resolved helper approval stayed on the lead row")
         try HelperGuardChecks.expect(supervisor.records[idle]?.helperWatchdogNeedsYou == nil
             && supervisor.records[parent]?.helperWatchdogNeedsYou == nil, "idle child or root agent escalated")
         try HelperGuardChecks.expect(supervisor.isRunning(child) && supervisor.isRunning(parent), "watchdog stopped a runner")
@@ -188,6 +187,6 @@ enum HelperWatchdogChecks {
         now.addTimeInterval(601)
         await orphan.sweepHelperWatchdog()
         try HelperGuardChecks.expect(orphan.records[child]?.helperWatchdogNeedsYou == "no progress for 10 min"
-            && orphan.isRunning(child), "orphan should get only the sidebar status and keep running")
+            && orphan.isRunning(child), "orphan must retain its private watchdog state and keep running")
     }
 }

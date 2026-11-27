@@ -70,19 +70,17 @@ enum SidebarIconAlignmentChecks {
     static func run() throws -> String {
         var windows: [NSWindow] = []
         defer { windows.forEach { $0.orderOut(nil) } }
-        // Plan 106 retired the hand and the check: colour and a glyph are for
-        // failure only; an ask is amber words on its lead's second line.
+        let statusIcons: Set<String> = [
+            "status hand.raised.fill", "status exclamationmark.triangle.fill", "status checkmark.circle.fill",
+        ]
         var expected: Set<String> = [
-            "status hand.raised.fill", "status exclamationmark.triangle.fill",
-            "status checkmark.circle.fill", "gyro (orbit centre)", "folder", "where",
+            "gyro (orbit centre)", "folder", "where",
             "hover snooze", "hover settle", "settle nudge icon", "identity dot", "branch",
             "provider mark", "copy icon", "move icon", "hover hide", "hover show",
             "slim identity dot", "slim status",
             "slim disclosure", "hover slim restore",
         ]
-        if SidebarDensityProposal.production.isTwoLine {
-            expected.subtract(["status hand.raised.fill", "status checkmark.circle.fill"])
-        }
+        if !SidebarDensityProposal.production.isTwoLine { expected.formUnion(statusIcons) }
         var seen: Set<String> = []
         var worst: [String: CGFloat] = [:]
         var failures: [String] = []
@@ -180,6 +178,12 @@ enum SidebarIconAlignmentChecks {
                 }
             }
         } } }
+        if SidebarDensityProposal.production.isTwoLine {
+            let drawnStatusIcons = statusIcons.intersection(seen)
+            guard drawnStatusIcons.isEmpty else {
+                throw Failure(description: "sidebar-icon-alignment: status icons returned on production rows: \(drawnStatusIcons.sorted())")
+            }
+        }
         let missing = expected.subtracting(seen)
         guard missing.isEmpty else {
             throw Failure(description: "sidebar-icon-alignment: the fixture never drew \(missing.sorted()) — the witness must see every icon kind")

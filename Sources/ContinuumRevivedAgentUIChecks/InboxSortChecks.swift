@@ -78,8 +78,7 @@ func runInboxSortChecks() {
     print("InboxSort checks: frozen under activity (200 trials, status-sorted witness fails), parent/child nesting, lifecycle relocation, history by end time, tie determinism, cycle termination, depth assignment (orphan promoted, chain capped at \(AgentInboxRow.maxDepth)), subtree collapse, transitive child rollup, the three-section partition (exhaustive, disjoint, woken rejoins active), settled tail paging (\(InboxSort.settledPageSize) then \(InboxSort.settledPageStep) more, open agent always in the page), and P6.5 bounded fan-out (need priority, complete remainder accounting, and live expansion model) passed")
 }
 
-// A lead counts descendants, including helpers of sub-leads. Its fold must use
-// that same unit: failures describe some of the hidden agents, not extra agents.
+// A lead and its fold count descendants, including helpers of sub-leads.
 private func runInboxFoldCountReconciliationCheck() {
     func id(_ value: Int) -> UUID {
         UUID(uuidString: String(format: "3B420000-0000-4000-8000-%012X", value))!
@@ -91,11 +90,15 @@ private func runInboxFoldCountReconciliationCheck() {
     let children = (1...16).map { index in
         AgentInboxRow(id: id(index), title: "Child \(index)",
                       state: index == 2 ? .failed : .ready,
-                      createdAt: sortEpoch, parentId: leadID)
+                      createdAt: sortEpoch, parentId: leadID,
+                      terminalEvent: AgentTerminalEvent(sequence: 1, turnID: nil,
+                          outcome: index == 2 ? .failed : .succeeded, endedAt: sortEpoch))
     }
     func grandchild(_ index: Int) -> AgentInboxRow {
         AgentInboxRow(id: id(index), title: "Nested helper \(index)", state: .ready,
-                      createdAt: sortEpoch, parentId: subleadID)
+                      createdAt: sortEpoch, parentId: subleadID,
+                      terminalEvent: AgentTerminalEvent(sequence: 1, turnID: nil, outcome: .succeeded,
+                          endedAt: sortEpoch))
     }
     let sorted = InboxSort.sortForInbox(rows: [lead] + children + [grandchild(17), grandchild(18)])
     let bounded = InboxSort.boundedForInbox(rows: sorted, now: now)
@@ -107,9 +110,10 @@ private func runInboxFoldCountReconciliationCheck() {
     expect(rollup.children == 18 && bounded.rows.map(\.id) == [leadID]
         && fold.hiddenChildCount == 16 && fold.hiddenDescendantCount == 18 && fold.hiddenFailed == 1,
            "fold count fixture must reproduce 18 total, 16 direct children, two nested helpers, one included failure, and no visible helpers")
-    expect(fold.title == "18 more · 1 failed",
-           "fold count reconciliation: lead has \(rollup.children) descendants, visible helpers 0, fold says '\(fold.title)'; expected '18 more · 1 failed' (failure is included)")
-    expect(fold.accessibilityTitle == "18 more agents · 1 failed",
+    expect(fold.title == "18 more" && !fold.hasAttention,
+           "the fold includes the failed helper in its ordinary count: '\(fold.title)'")
+    expect(rollup.summary == "18 done", "a fully completed family reads as 18 done")
+    expect(fold.accessibilityTitle == "18 more agents",
            "VoiceOver must count the same hidden descendants as the fold: '\(fold.accessibilityTitle)'")
     expect(bounded.accountedIDs(for: sorted) == Set(sorted.map(\.id)),
            "every descendant remains accounted by the fold")
@@ -124,16 +128,16 @@ private func runInboxFoldCountReconciliationCheck() {
         && largerFold.hiddenFailed == fold.hiddenFailed && largerFold.hiddenWorking == fold.hiddenWorking
         && largerFold.hiddenNeedsYou == fold.hiddenNeedsYou,
            "quiet nested arrival changes only the hidden descendant count")
-    expect(largerFold.title == "19 more · 1 failed" && largerFold.identity != fold.identity,
+    expect(largerFold.title == "19 more" && largerFold.identity != fold.identity,
            "quiet nested arrival must refresh the fold's count and render identity")
 
     let flat = InboxSort.boundedForInbox(rows: InboxSort.sortForInbox(rows: [lead] + children), now: now)
-    expect(flat.remainderByParent[leadID]?.title == "16 more · 1 failed"
-        && flat.remainderByParent[leadID]?.accessibilityTitle == "16 more agents · 1 failed",
-           "flat groups keep their existing count and failure subset")
+    expect(flat.remainderByParent[leadID]?.title == "16 more"
+        && flat.remainderByParent[leadID]?.accessibilityTitle == "16 more agents",
+           "flat groups keep the count in their visible and spoken affordances")
     let successful = InboxSort.boundedForInbox(
         rows: InboxSort.sortForInbox(rows: [lead, children[0], grandchild(17), grandchild(18)]), now: now)
-    expect(successful.remainderByParent[leadID]?.title == "3 more, all done",
+    expect(successful.remainderByParent[leadID]?.title == "3 more",
            "an all-done fold counts nested helpers too")
     let single = InboxSort.boundedForInbox(
         rows: InboxSort.sortForInbox(rows: [lead, children[0]]), now: now)
@@ -142,11 +146,13 @@ private func runInboxFoldCountReconciliationCheck() {
 
     // One recent child stays visible; only the remaining 18 belong in N more.
     let recent = AgentInboxRow(id: id(20), title: "Visible helper", state: .ready,
-                               createdAt: now.addingTimeInterval(-10), parentId: leadID)
+                               createdAt: now.addingTimeInterval(-20), parentId: leadID,
+                               terminalEvent: AgentTerminalEvent(sequence: 1, turnID: nil, outcome: .succeeded,
+                                   endedAt: now.addingTimeInterval(-10)))
     let mixedSorted = InboxSort.sortForInbox(rows: sorted + [recent])
     let mixed = InboxSort.boundedForInbox(rows: mixedSorted, now: now)
     expect(mixed.rows.map(\.id) == [leadID, recent.id]
-        && mixed.remainderByParent[leadID]?.title == "18 more · 1 failed"
+        && mixed.remainderByParent[leadID]?.title == "18 more"
         && InboxSort.rollups(in: mixedSorted)[leadID]?.children == 1 + fold.hiddenDescendantCount,
            "19 total reconciles as 1 visible + 18 hidden; the included failure adds nothing")
 
@@ -187,7 +193,8 @@ private func sortRow(
     elapsed: TimeInterval? = nil,
     lastActiveAt: Date? = nil,
     depth: Int = 0,
-    parentId: UUID? = nil
+    parentId: UUID? = nil,
+    terminalEvent: AgentTerminalEvent? = nil
 ) -> AgentInboxRow {
     AgentInboxRow(
         id: id,
@@ -200,7 +207,8 @@ private func sortRow(
         depth: depth,
         variant: RowVariant.forLifecycle(lifecycle),
         createdAt: sortEpoch.addingTimeInterval(spawnedAfter),
-        parentId: parentId
+        parentId: parentId,
+        terminalEvent: terminalEvent
     )
 }
 
@@ -737,52 +745,57 @@ private func runInboxRollupCheck() {
            "a root counts its grandchild too, once — got \(String(describing: rollups[rowOne]))")
     expect(rollups[rowTwo] == ChildRollup(children: 1, working: 0, needsYou: 1, failed: 0),
            "the middle of the chain counts only what is below IT — got \(String(describing: rollups[rowTwo]))")
-    expect(rollups[rowFour] == ChildRollup(children: 1, working: 0, needsYou: 0, failed: 1),
+    expect(rollups[rowFour]?.children == 1 && rollups[rowFour]?.working == 0
+           && rollups[rowFour]?.needsYou == 0 && rollups[rowFour]?.failed == 1,
            "the other group is counted on its own — got \(String(describing: rollups[rowFour]))")
     // The two folds that hide the grandchild are two different folds, so it is in
     // both tallies — that is the shape of the thing, not a double count.
     expect(rollups[rowOne]!.children == rollups[rowTwo]!.children + 1,
            "the root's tally is its child plus everything the child's tally holds")
 
-    // `needsAnyone` is the one bit a collapsed row is really being asked for, and
-    // `failed` counts toward it: broken work under a fold is the loudest thing a
-    // fold can hide.
-    expect(rollups[rowOne]!.needsAnyone && rollups[rowFour]!.needsAnyone,
-           "a group holding an approval, or a failure, is asking for someone")
+    // A request still needs the person when the helper folds. A finished
+    // failure has no outstanding request.
+    expect(rollups[rowOne]!.needsAnyone && !rollups[rowFour]!.needsAnyone,
+           "only the genuine approval is asking for someone")
+    let finished = AgentTerminalEvent(sequence: 1, turnID: nil, outcome: .succeeded, endedAt: sortEpoch)
     let quiet = InboxSort.rollups(in: InboxSort.sortForInbox(rows: [
         sortRow(rowOne, spawnedAfter: 500),
         sortRow(rowTwo, spawnedAfter: 400, state: .working, parentId: rowOne),
-        sortRow(rowThree, spawnedAfter: 300, state: .ready, parentId: rowOne),
+        sortRow(rowThree, spawnedAfter: 300, state: .ready, parentId: rowOne, terminalEvent: finished),
     ]))
-    expect(quiet[rowOne] == ChildRollup(children: 2, working: 1, needsYou: 0, failed: 0),
-           "a `ready` descendant is a child and nothing else — got \(String(describing: quiet[rowOne]))")
+    expect(quiet[rowOne]?.children == 2 && quiet[rowOne]?.working == 1 && quiet[rowOne]?.needsYou == 0,
+           "a completed descendant contributes to the family without demanding action — got \(String(describing: quiet[rowOne]))")
     expect(!quiet[rowOne]!.needsAnyone,
            "a group of working and finished agents is not asking for anyone")
 
-    // THE LINE, including the plural and the order. Counts first (it is what says
-    // the fold is hiding anything), then only the non-zero tallies, loudest first.
-    expect(rollups[rowOne]!.summary == "2 children · 1 needs you · 1 working",
-           "the rollup line leads with the count and then the loudest tally — got '\(rollups[rowOne]!.summary)'")
-    expect(rollups[rowTwo]!.summary == "1 child · 1 needs you",
-           "one child is a child — got '\(rollups[rowTwo]!.summary)'")
-    expect(rollups[rowFour]!.summary == "1 child · 1 failed",
-           "a broken descendant is named — got '\(rollups[rowFour]!.summary)'")
-    expect(quiet[rowOne]!.summary == "2 children · 1 working",
-           "a group with nothing to answer says only what it has — got '\(quiet[rowOne]!.summary)'")
-    expect(ChildRollup(children: 3, working: 0, needsYou: 0, failed: 0).summary == "3 children",
-           "a resting group says its size and stops")
+    // The line counts only work and completion. The lead's ask is separate.
+    expect(rollups[rowOne]!.summary == "1 working",
+           "the genuine request stays out of the working and done summary: '\(rollups[rowOne]!.summary)'")
+    expect(rollups[rowTwo]!.summary.isEmpty,
+           "a family with only an unresolved request has no working or done count")
+    expect(rollups[rowFour]!.summary == "1 done",
+           "a finished failure counts as done: '\(rollups[rowFour]!.summary)'")
+    expect(quiet[rowOne]!.summary == "1 working · 1 done",
+           "the summary shows working first and then done: '\(quiet[rowOne]!.summary)'")
+    let draft = InboxSort.rollups(in: InboxSort.sortForInbox(rows: [
+        sortRow(rowOne, spawnedAfter: 500),
+        sortRow(rowTwo, spawnedAfter: 400, parentId: rowOne),
+    ]))
+    expect(draft[rowOne]?.children == 1 && draft[rowOne]?.summary.isEmpty == true,
+           "a never-run draft remains a child without counting as done")
 
     // DERIVED, NEVER STORED. Move one grandchild's state and the ROOT's tally moves
     // with it, from the same rows — nothing on the row remembers a stale count.
     let answered = InboxSort.rollups(in: InboxSort.sortForInbox(rows: [
         sortRow(rowOne, spawnedAfter: 500),
         sortRow(rowTwo, spawnedAfter: 400, state: .working, parentId: rowOne),
-        sortRow(rowThree, spawnedAfter: 300, state: .ready, parentId: rowTwo),
+        sortRow(rowThree, spawnedAfter: 300, state: .ready, parentId: rowTwo, terminalEvent: finished),
         sortRow(rowFour, spawnedAfter: 200),
         sortRow(rowFive, spawnedAfter: 100, state: .failed, parentId: rowFour),
     ]))
-    expect(answered[rowOne] == ChildRollup(children: 2, working: 1, needsYou: 0, failed: 0),
-           "answering the grandchild empties the root's `needs you` — got \(String(describing: answered[rowOne]))")
+    expect(answered[rowOne]?.children == 2 && answered[rowOne]?.needsYou == 0
+           && answered[rowOne]?.summary == "1 working · 1 done",
+           "answering the grandchild clears the root's ask and counts the finished turn — got \(String(describing: answered[rowOne]))")
 
     // A CHILD PROMOTED OUT OF ITS GROUP IS NOBODY'S ROLLUP, the same call
     // `visibleRows` and `parentIds` make: its parent settled into history, so the
@@ -1081,15 +1094,21 @@ private func runInboxFanoutCheck() {
         state: InboxState = .ready,
         lastActiveOffset: TimeInterval
     ) -> AgentInboxRow {
-        AgentInboxRow(
+        let activity = sortEpoch.addingTimeInterval(lastActiveOffset)
+        let outcome: AgentTerminalOutcome? = switch state {
+        case .ready: .succeeded
+        case .failed: .failed
+        case .working, .approval, .input: nil
+        }
+        return AgentInboxRow(
             id: childIDs[index], title: "Child \(index)", state: state,
-            lastActiveAt: sortEpoch.addingTimeInterval(lastActiveOffset),
-            createdAt: childDate.addingTimeInterval(Double(index)), parentId: parentID)
+            lastActiveAt: activity,
+            createdAt: childDate.addingTimeInterval(Double(index)), parentId: parentID,
+            terminalEvent: outcome.map { AgentTerminalEvent(sequence: 1, turnID: nil, outcome: $0, endedAt: activity) })
     }
 
-    // Ten direct children make the cap bite. The first eight are not inferred
-    // from collection order: explicit expected ids below exercise blocked,
-    // failed, then last-active ordering independently of `boundedForInbox`.
+    // Ten direct children make the cap bite. The first eight exercise
+    // pending requests, working descendants and recent completion.
     let inputRows = [
         child(0, state: .input, lastActiveOffset: 10),
         child(1, state: .approval, lastActiveOffset: 20),
@@ -1119,8 +1138,7 @@ private func runInboxFanoutCheck() {
     // (`InboxSort.needsYouOrder`, 5c26208f6): child 0 before child 1.
     // Plan 106: needs you, then working (a finished child whose own child works
     // counts as working), then finished within 30 minutes newest first, at most
-    // eight; an opened failure folds whatever its age. Every ready child here
-    // ended under two minutes before `now`.
+    // eight; every completed child here ended under two minutes before `now`.
     let now = sortEpoch.addingTimeInterval(100)
     let bounded = InboxSort.boundedForInbox(rows: sorted, now: now)
     let expectedVisible = [
@@ -1136,16 +1154,16 @@ private func runInboxFanoutCheck() {
         Foundation.exit(1)
     }
     expect(remainder.hiddenChildIDs == [childIDs[5], childIDs[2]],
-           "the remainder names the cap's overflow, then the opened failure — got \(remainder.hiddenChildIDs)")
+           "the remainder orders older completed turns by time — got \(remainder.hiddenChildIDs)")
     expect(remainder.hiddenDescendantIDs == [childIDs[5], childIDs[2]],
            "the remainder accounts for the hidden children's subtrees — got \(remainder.hiddenDescendantIDs)")
-    expect(remainder.title == "2 more · 1 failed" && remainder.hiddenChildCount == 2,
-           "the fold row counts direct hidden children and names a failure — got \(remainder.title)")
+    expect(remainder.title == "2 more" && remainder.hiddenChildCount == 2,
+           "the fold row counts both completed helpers without failure text: \(remainder.title)")
     expect(remainder.hiddenWorking == 0 && remainder.hiddenNeedsYou == 0 && remainder.hiddenFailed == 1,
            "hidden subtree state tallies are separate from the parent's own state — got working \(remainder.hiddenWorking), needs \(remainder.hiddenNeedsYou), failed \(remainder.hiddenFailed)")
     let aged = InboxSort.boundedForInbox(rows: sorted, now: now.addingTimeInterval(31 * 60))
     expect(aged.rows.map(\.id) == [parentID, childIDs[0], childIDs[1], childIDs[4], grandchildID, childIDs[3]]
-           && aged.remainders.first?.title == "6 more · 1 failed",
+           && aged.remainders.first?.title == "6 more",
            "31 minutes on, the finished children fold — got \(aged.rows.map(\.id)), \(aged.remainders.first?.title ?? "nil")")
     expect(bounded.accountedIDs(for: sorted) == Set(sorted.map(\.id)),
            "capping preserves complete agent accounting, including hidden descendants")
@@ -1163,13 +1181,13 @@ private func runInboxFanoutCheck() {
     expect(expanded.accountedIDs(for: sorted) == Set(sorted.map(\.id)),
            "expanded fan-out remains a complete accounting permutation")
 
-    // Under the cap the same order holds, and an opened failure still folds.
+    // Under the cap both read and unread failures obey the recent-completion window.
     let uncappedInput = [inputRows.last!] + Array(inputRows.prefix(4))
     let uncappedSorted = InboxSort.sortForInbox(rows: uncappedInput)
     let uncapped = InboxSort.boundedForInbox(rows: uncappedSorted, now: now)
-    expect(uncapped.rows.map(\.id) == [parentID, childIDs[0], childIDs[1], childIDs[3]]
-           && uncapped.remainders.first?.hiddenChildIDs == [childIDs[2]],
-           "an uncapped group shows needs you then working, and folds the opened failure — got \(uncapped.rows.map(\.id))")
+    expect(uncapped.rows.map(\.id) == [parentID, childIDs[0], childIDs[1], childIDs[3], childIDs[2]]
+           && uncapped.remainders.isEmpty,
+           "an uncapped group shows a recent completed failure after its live helpers: \(uncapped.rows.map(\.id))")
     let unopenedFailure = AgentInboxRow(
         id: childIDs[2], title: "Child 2", state: .failed,
         lastActiveAt: sortEpoch.addingTimeInterval(30),
@@ -1177,9 +1195,12 @@ private func runInboxFanoutCheck() {
         terminalIsUnread: true)
     let unopenedSorted = InboxSort.sortForInbox(rows: uncappedInput.map { $0.id == childIDs[2] ? unopenedFailure : $0 })
     expect(InboxSort.boundedForInbox(rows: unopenedSorted, now: now).rows.map(\.id)
-           == [parentID, childIDs[0], childIDs[1], childIDs[3], childIDs[2]]
+           == uncapped.rows.map(\.id)
            && InboxSort.rollups(in: unopenedSorted)[parentID]?.unopenedFailed == 1,
-           "a failure you have not opened shows once, after the live children, and its parent counts it")
+           "reading a failure changes the unread fact without moving the recent completed helper")
+    let expiredFailure = InboxSort.boundedForInbox(rows: unopenedSorted, now: now.addingTimeInterval(31 * 60))
+    expect(expiredFailure.remainders.first?.hiddenChildIDs == [childIDs[2]],
+           "the same failure folds when it ages out even if unread")
 
     // Equal need and equal activity have one deterministic survivor boundary.
     // Assert the direction explicitly so reversing or removing the stable id

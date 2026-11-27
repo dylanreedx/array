@@ -18,9 +18,10 @@ import ContinuumRevivedCore
 //   with the mark, the title, the pill, ⋯ and ×;
 // - the provider mark is round(14 × factor), the title 12 × (1 + (factor − 1)/2);
 // - a tile with no character (a note) keeps today's bar;
-// - the sidebar lead row's second line grows by 16 × (factor − 1), its
-//   character is crisp and centred with its mark, and its title keeps its size;
-// - the helper mark scales up to 16 pt and stays within its one-line row;
+// - the sidebar lead row's second line grows by 16 × (factor − 1), the leading
+//   Halo stays 26 pt with its art snapped to device pixels, the right provider
+//   mark grows, and the title keeps its size.
+// - the helper keeps its compact sprite while its mark scales up to 16 pt.
 // - Small is pixel-identical to the state before any size was ever written.
 // Captures every size in both appearances to qa-runs/agent-characters/size-*.
 @MainActor
@@ -47,6 +48,7 @@ enum CharacterSizeChecks {
     static func whole(_ value: CGFloat) -> Bool { abs(value - value.rounded()) < 0.01 }
 
     static func run() throws -> String {
+        try expect(InboxLeadIconVariant.current == .halo, "run with the default Halo lead icon")
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("array-character-size-\(UUID().uuidString)", isDirectory: true)
         let work = root.appendingPathComponent("work", isDirectory: true)
@@ -113,6 +115,7 @@ enum CharacterSizeChecks {
         let rowID = sidebarRow.id
         let helperRow = SidebarCharacterChecks.helperRow(parentID: rowID)
         inbox.clock = { SidebarCharacterChecks.now }
+        inbox.restoreParentFolds([rowID: true])
         inbox.reload(rows: [sidebarRow, helperRow])
         inbox.layoutForQA()
 
@@ -163,6 +166,11 @@ enum CharacterSizeChecks {
         settle()
         let todayHeader = header(), todayRow = row()
         let todayRowHeight = inbox.rowHeightForQA(id: rowID)
+        guard let todayCell = inbox.cellForQA(id: rowID) else {
+            throw Failure(description: "no lead before the character size is set")
+        }
+        _ = try SidebarCharacterChecks.haloFrame(in: todayCell, label: "default size")
+        let todayHaloArtSize = todayCell.leadPlateForQA.spriteForQA.frame.size
         func titleHeight() -> CGFloat? {
             inbox.cellForQA(id: rowID)?.characterNeighboursForQA.first { $0.name == "title" }?.frame.height
         }
@@ -171,8 +179,6 @@ enum CharacterSizeChecks {
         var report: [String] = []
         for (name, factor) in sizes {
             choose(name)
-            // The sidebar is never zoomed: the nearest whole device pixels per art pixel.
-            let perArt = (factor * backing).rounded(.toNearestOrAwayFromZero) / backing
             let tolerance = 0.5 / backing + 0.01
             for zoom in [1.0, 0.5] {
                 canvas.setViewport(CanvasViewport(x: 0, y: 0, zoom: zoom))
@@ -246,25 +252,33 @@ enum CharacterSizeChecks {
             canvas.setViewport(CanvasViewport(x: 0, y: 0, zoom: 1))
             settle()
 
-            // Sidebar: the row, the slot, the mark.
-            guard let cell = inbox.cellForQA(id: rowID), let rowSprite = cell.characterRectForQA,
+            // Sidebar: the 26 pt Halo and the separate, scalable provider mark.
+            guard let cell = inbox.cellForQA(id: rowID),
                   let rowMark = cell.providerMarkRectForQA, let rowHeight = inbox.rowHeightForQA(id: rowID),
                   let todayRowHeight else {
-                let cell = inbox.cellForQA(id: rowID)
-                throw Failure(description: "\(name): no sidebar row (\(cell != nil)), character (\(cell?.characterRectForQA as Any)) or mark (\(cell?.providerMarkRectForQA as Any)), height \(inbox.rowHeightForQA(id: rowID) as Any), today \(todayRowHeight as Any)")
+                throw Failure(description: "\(name): no sidebar lead, provider mark, or row height")
             }
             try expect(abs(rowHeight - (todayRowHeight + Double(16 * (factor - 1)))) < 0.01,
                        "\(name): the sidebar row is \(todayRowHeight + Double(16 * (factor - 1))) pt, got \(rowHeight)")
-            try expect(abs(rowSprite.width - 20 * perArt) < 0.01 && abs(rowSprite.height - 12 * perArt) < 0.01,
-                       "\(name): the row's character is crisp at \(perArt * backing) device px per art px, got \(rowSprite.size)")
-            let rowInWindow = cell.convert(rowSprite, to: nil)
-            try expect(whole(rowInWindow.minX * inboxWindow.backingScaleFactor) && whole(rowInWindow.minY * inboxWindow.backingScaleFactor),
-                       "\(name): the row's character starts on a device pixel (\(rowInWindow.origin))")
-            try expect(abs(rowMark.width - (12 * factor).rounded()) < 0.01, "\(name): the row's mark is \((12 * factor).rounded()) pt")
-            try expect(abs(rowSprite.midY - rowMark.midY) <= 1, "\(name): the row's character is centred with its mark")
-            guard let helperCell = inbox.cellForQA(id: helperRow.id), let helperMark = helperCell.providerMarkRectForQA else {
-                throw Failure(description: "\(name): the helper has no provider mark")
+            let haloFrame = try SidebarCharacterChecks.haloFrame(in: cell, label: name)
+            let plate = cell.leadPlateForQA
+            let art = plate.spriteForQA.frame
+            try expect(art.size == todayHaloArtSize && !art.isEmpty,
+                       "\(name): the Halo art keeps its fit (\(art.size))")
+            let artInWindow = plate.convert(art, to: nil)
+            let rowBacking = inboxWindow.backingScaleFactor
+            try expect(whole(artInWindow.minX * rowBacking) && whole(artInWindow.maxY * rowBacking),
+                       "\(name): the Halo's art starts on a device pixel (\(artInWindow))")
+            let leadMarkSide = (12 * factor).rounded()
+            try expect(rowMark.size == NSSize(width: leadMarkSide, height: leadMarkSide)
+                       && cell.bounds.contains(rowMark) && haloFrame.maxX < rowMark.minX,
+                       "\(name): the lead mark is \(leadMarkSide) pt and fits its right slot (\(rowMark))")
+            guard let helperCell = inbox.cellForQA(id: helperRow.id), let helperMark = helperCell.providerMarkRectForQA,
+                  let helperSprite = helperCell.characterRectForQA else {
+                throw Failure(description: "\(name): the helper has no provider mark or character")
             }
+            try expect(helperSprite.size == NSSize(width: 23, height: 14) && helperSprite.maxX < helperMark.minX,
+                       "\(name): the helper keeps its compact left-column sprite (\(helperSprite))")
             let helperMarkSide = min((11 * factor).rounded(), 16)
             try expect(helperMark.size == NSSize(width: helperMarkSide, height: helperMarkSide)
                        && helperCell.bounds.contains(helperMark),
@@ -272,10 +286,7 @@ enum CharacterSizeChecks {
             try expect(abs(helperCell.convert(helperMark, to: inbox).maxX - cell.convert(rowMark, to: inbox).maxX) <= 0.5,
                        "\(name): changing the size keeps the helper provider mark aligned with the lead")
             try expect(titleHeight() == todayTitleHeight, "\(name): the row's title keeps its type size")
-            for neighbour in cell.characterNeighboursForQA where neighbour.frame.intersects(rowSprite) {
-                throw Failure(description: "\(name): the row's character covers the \(neighbour.name)")
-            }
-            report.append("row \(rowHeight) pt, row sprite \(Int(perArt * backing)) px/art px")
+            report.append("row \(rowHeight) pt, Halo \(Int(haloFrame.width)) pt, provider mark \(Int(leadMarkSide)) pt")
 
             for appearance in [NSAppearance.Name.aqua, .darkAqua] {
                 window.appearance = NSAppearance(named: appearance)

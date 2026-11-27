@@ -206,6 +206,7 @@ public enum AgentInboxRowBuilder {
             : nil
         let state = turnSnapshot.map(InboxState.state(forSnapshot:))
             ?? AgentInboxRow.state(for: boardRow.status, pending: pending)
+        let report = record.flatMap { selfReport(for: $0, now: now) }
         // Lifecycle is a read-time projection of raw record fields. Compose the
         // one blocker list here from live observations; it is then consumed by
         // `AgentRecord.lifecycle` and `AgentRecord.canSettle`, never persisted.
@@ -215,7 +216,7 @@ public enum AgentInboxRowBuilder {
         // row can never be settled. A supervisor snapshot's needsAction state is
         // the authoritative equivalent and is handled below.
         observedFacts.attentionIsYours = observedFacts.attentionIsYours
-            || pending != nil
+            || pending != nil || report?.needsYou != nil
         if let turnSnapshot {
             switch turnSnapshot.state {
             // `.starting` means a runner is already bound — it is a live runner by
@@ -310,7 +311,7 @@ public enum AgentInboxRowBuilder {
             closingSince: closingSince,
             hasLiveRunner: observedFacts.hasLiveRunner,
             identityColor: record?.identityColor,
-            selfReport: record.flatMap { selfReport(for: $0) },
+            selfReport: report,
             // A row with no record is a terminal session, which is its tile.
             hasTile: record.map { $0.tileId != nil } ?? true,
             isPinned: record?.pinned ?? false,
@@ -329,11 +330,17 @@ public enum AgentInboxRowBuilder {
         } else {
             built.failureDetail = failureDetail
         }
+        if let turnSnapshot, case let .needsAction(request) = turnSnapshot.state {
+            let prompt = AgentReport.oneLine(SecretRedactor.redactLocalDiagnostics(request.prompt))
+            built.pendingHumanRequest = String(prompt.prefix(AgentDeclaredStatus.lineMaxCharacters))
+        }
         if let record {
             built.lastTurnAt = [record.latestPromptAt, record.latestTurnAt].compactMap { $0 }.max()
             built.resumesThroughLead = record.parentAgentID != nil && !record.capabilities.locallyManaged
             built.isCleared = record.parentAgentID != nil && record.settledOverride == .settled
+                && !built.settlementBlocked
             built.retryOf = record.delegationContext?.retryOf?.rawValue
+            built.supersededBy = record.supersededBy?.rawValue
         }
         return built
     }
@@ -379,16 +386,20 @@ public enum AgentInboxRowBuilder {
         let turnStart = record.latestTurnAt ?? .distantPast
         let status = record.declaredStatus.flatMap { $0.declaredAt >= turnStart ? $0 : nil }
         let report = record.lastReport.flatMap { $0.filedAt >= turnStart ? $0.report : nil }
-        let watchdog = record.parentAgentID == nil ? nil : record.helperWatchdogNeedsYou
-        // The same facts the lead's helper drawer calls "failed", read from the
-        // last filed report whatever turn filed it.
+        // Keep report evidence for detail surfaces. The supervisor delivers
+        // helper declarations and watchdog notices privately to the lead.
         let reportedFailure = record.lastReport?.report.checks.contains(where: { $0.result == .fail }) == true
             || record.lastReport?.report.commandEvidence?.contains(where: { $0.outcome == .observedFailed }) == true
-        guard status != nil || report != nil || watchdog != nil || reportedFailure else { return nil }
+        guard status != nil || report != nil || reportedFailure else { return nil }
+        let needsYou: String? = status.flatMap { declaration in
+            guard record.parentAgentID == nil,
+                  declaration.declaredAt >= (record.latestPromptAt ?? .distantPast) else { return nil }
+            return declaration.needsYou
+        }
         let checks = report?.checks ?? []
         return InboxSelfReport(
             now: status.map { declaredNowLine($0, endedAt: record.latestTerminalEvent?.endedAt, at: now) },
-            needsYou: watchdog ?? status?.needsYou,
+            needsYou: needsYou,
             checksPassed: checks.filter { $0.result == .pass }.count,
             checksFailed: checks.filter { $0.result == .fail }.count,
             reportedFailure: reportedFailure)

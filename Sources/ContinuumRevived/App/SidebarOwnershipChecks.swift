@@ -48,7 +48,7 @@ enum SidebarOwnershipChecks {
                  branch: String? = "array/integration", report: InboxSelfReport? = nil,
                  hasTile: Bool? = nil, pinned: Bool = false) {
             let finished = state == .ready
-            out.append(AgentInboxRow(
+            var row = AgentInboxRow(
                 id: uuid(n), title: title, projectName: project, projectId: uuid(0x800 + project.count),
                 workspaceName: "personal", workspaceId: workspaceId, state: state, lifecycle: .active,
                 model: codex ? "gpt-6.1-sol" : "claude-opus-5-5", branch: branch,
@@ -58,7 +58,9 @@ enum SidebarOwnershipChecks {
                 terminalEvent: finished
                     ? AgentTerminalEvent(sequence: 1, turnID: nil, outcome: .succeeded, endedAt: ago(minutes)) : nil,
                 terminalIsUnread: finished && !read, identityColor: colour, selfReport: report,
-                hasTile: hasTile ?? (parent == nil), isPinned: pinned))
+                hasTile: hasTile ?? (parent == nil), isPinned: pinned)
+            if state == .approval || state == .input { row.pendingHumanRequest = report?.needsYou }
+            out.append(row)
         }
         let helpers = [
             "Map the zone placement seam", "Read the spawn follows camera bench", "Audit tile frame persistence",
@@ -195,21 +197,22 @@ enum SidebarOwnershipChecks {
                 }
             }
 
-            // 3. Needs you is raised on the lead; the asking subagent waits quietly.
-            guard lead.tailTextForQA?.contains("Needs you: allow git push") == true else {
-                throw Failure(description: "\(label): the lead does not raise its subagent's ask: \(lead.tailTextForQA ?? "nil")")
+            // 3. The lead raises the request while its other helpers keep working.
+            guard lead.leadQuestionTextForQA == "Needs you\nallow git push" else {
+                throw Failure(description: "\(label): the lead does not raise its helper's ask: \(lead.leadQuestionTextForQA ?? "nil")")
             }
             let askingRow = try cell(asker)
-            guard askingRow.clockTextForQA == "waiting", askingRow.tailTextForQA?.contains("Needs you") != true else {
-                throw Failure(description: "\(label): the asking subagent reads \(askingRow.clockTextForQA ?? "nil") / \(askingRow.tailTextForQA ?? "nil")")
+            guard askingRow.clockTextForQA == nil, askingRow.leadQuestionTextForQA == nil,
+                  !askingRow.visibleTextForQA.contains(where: { $0.contains("allow git push") }) else {
+                throw Failure(description: "\(label): the helper repeats the lead's ask or shows a waiting clock")
             }
-            guard !lead.isSweepingForQA else {
-                throw Failure(description: "\(label): a card that asks must not run its light")
+            guard lead.isSweepingForQA else {
+                throw Failure(description: "\(label): a question turned off the light over running helpers")
             }
 
-            // 4. Line 2 per state: folded facts, an open lead's branch, a report pill.
+            // 4. Folded counts, the open lead's branch, and ordinary completion clocks.
             let folded = try cell(collab)
-            guard inbox.countLineTextForQA(id: uuid(collab))?.contains("3 working") == true else {
+            guard inbox.countLineTextForQA(id: uuid(collab))?.contains("3 working · 21 done") == true else {
                 throw Failure(description: "\(label): the folded lead does not speak for its subagents: \(inbox.countLineTextForQA(id: uuid(collab)) ?? "nil") / \(folded.visibleTextForQA)")
             }
             // The open lead draws its branch in the drawn text, not only in AX.
@@ -219,53 +222,38 @@ enum SidebarOwnershipChecks {
             if inbox.sidebarLayout == .quietInbox {
                 guard open.branchLaneTextForQA.contains("array/integration"), open.visibleTextForQA.contains("Array"),
                       // The summary leads with what is live, never the lifetime total.
-                      inbox.countLineTextForQA(id: uuid(verify))?.hasPrefix("2 working") == true,
+                      inbox.countLineTextForQA(id: uuid(verify))?.hasPrefix("2 working · 3 done") == true,
                       open.accessibilityLabel()?.contains("branch array/integration") == true else {
                     throw Failure(description: "\(label): Quiet's open lead must draw project and branch on line 2 and its count below: \(open.visibleTextForQA) / \(inbox.countLineTextForQA(id: uuid(verify)) ?? "nil")")
                 }
             } else {
-            guard open.tailTextForQA?.contains("5 helpers · 2 working · array/integration") == true,
+            guard let tail = open.tailTextForQA,
+                  tail.contains("2 working · 3 done"), tail.hasSuffix("array/integration"),
                   open.accessibilityLabel()?.contains("branch array/integration") == true,
                   let branchFit = open.tailFitForQA(through: "array/integration"), branchFit.needed <= branchFit.room else {
                 throw Failure(description: "\(label): the open lead must draw its shared count then its branch: \(open.visibleTextForQA), fit \(String(describing: open.tailFitForQA(through: "array/integration")))")
             }
             // Narrow, the branch gives way first: the chip still fits whole.
             let wide = window.frame.size
-            window.setContentSize(NSSize(width: 330, height: wide.height))
+            window.setContentSize(NSSize(width: 280, height: wide.height))
             inbox.layoutForQA()
             let narrow = try cell(verify)
-            guard let chipFit = narrow.tailFitForQA(through: "2 working"), chipFit.needed <= chipFit.room,
+            guard let chipFit = narrow.tailFitForQA(through: "3 done"), chipFit.needed <= chipFit.room,
                   let narrowBranch = narrow.tailFitForQA(through: "array/integration"), narrowBranch.needed > narrowBranch.room else {
-                throw Failure(description: "\(label): at 330pt the branch must truncate before the chip: chip \(String(describing: narrow.tailFitForQA(through: "2 working"))), branch \(String(describing: narrow.tailFitForQA(through: "array/integration")))")
+                throw Failure(description: "\(label): at 280pt the branch must truncate before the chip: chip \(String(describing: narrow.tailFitForQA(through: "3 done"))), branch \(String(describing: narrow.tailFitForQA(through: "array/integration")))")
             }
             window.setContentSize(wide)
             inbox.layoutForQA()
             }
-            // A finished helper's report check that did not pass is a NEUTRAL
-            // pill: the agent did not fail, so no failure red is drawn.
             let reportCell = try cell(reporter)
-            guard reportCell.reportPillForQA == "1 unconfirmed" else {
-                throw Failure(description: "\(label): the report result is not the small pill: \(reportCell.reportPillForQA ?? "nil")")
-            }
-            guard let pill = reportCell.reportPillFrameForQA, pill.width > 0,
-                  let rep = reportCell.bitmapImageRepForCachingDisplay(in: pill),
-                  let red = AccentToken.accentFailed.color.nsColor(in: reportCell).usingColorSpace(.sRGB) else {
-                throw Failure(description: "\(label): the report pill is not drawn")
-            }
-            reportCell.cacheDisplay(in: pill, to: rep)
-            var inked = 0, reddish = 0
-            for x in 0..<rep.pixelsWide { for y in 0..<rep.pixelsHigh {
-                guard let px = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), px.alphaComponent > 0.4 else { continue }
-                inked += 1
-                let d = abs(px.hueComponent - red.hueComponent)
-                if px.saturationComponent > 0.3, min(d, 1 - d) < 0.035 { reddish += 1 }
-            } }
-            guard inked > 0, reddish < 8 else {
-                throw Failure(description: "\(label): a succeeded helper's unconfirmed-checks pill paints the failure red (\(reddish) red px of \(inked))")
+            guard reportCell.clockTextForQA == "13m ago", reportCell.reportPillForQA == nil,
+                  reportCell.reportPillFrameForQA == nil else {
+                throw Failure(description: "\(label): an unsuccessful check changed the completed helper's clock or drew a pill")
             }
             let probe = try cell(verify + 1)
-            guard probe.visibleTextForQA.contains(where: { $0.contains("Calling /usage") }) else {
-                throw Failure(description: "\(label): a status that fits is not drawn after the title: \(probe.visibleTextForQA)")
+            guard probe.clockTextForQA == "40s",
+                  !probe.visibleTextForQA.contains(where: { $0.contains("Calling /usage") }) else {
+                throw Failure(description: "\(label): a working helper must show its clock and keep status chatter in details")
             }
 
             // 5. Motion: under All working agents, a running card's light runs through
@@ -513,9 +501,8 @@ enum SidebarOwnershipChecks {
 
     /// Inside a lead's card: needs you, then working, then finished in the last
     /// 30 minutes newest first; the rest folds into one quiet row that opens and
-    /// closes in place. A failed subagent shows once, then folds when it ages
-    /// out (on the list's own timer) or when you open it, and its lead keeps
-    /// saying "1 failed" until you open it.
+    /// closes in place. Failed and successful turns share the same completion
+    /// clock, age-out timer and lead count regardless of whether they were read.
     static func checkHelperPriority(dark: Bool, outputDirectory: URL?) throws -> String {
         let label = "\(dark ? "dark" : "light") helper priority"
         var current = now
@@ -588,8 +575,8 @@ enum SidebarOwnershipChecks {
         try expectFold(busyLead, "3 more", "at rest")
         try expectFold(quietLead, "2 more, all done", "at rest")
         let restTail = try leadTail("at rest")
-        guard restTail.contains("3 need you") else {
-            throw Failure(description: "\(label): the lead does not count both failed subagents: \(restTail)")
+        guard restTail.contains("1 working · 6 done") else {
+            throw Failure(description: "\(label): the lead does not count all completed helpers: \(restTail)")
         }
         if let outputDirectory {
             try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
@@ -619,8 +606,8 @@ enum SidebarOwnershipChecks {
         try expectRows([busyLead, needsYou, working, recentDone, quietLead, quietLead + 1], "after 21 minutes")
         try expectFold(busyLead, "5 more", "after 21 minutes")
         let agedTail = try leadTail("aged")
-        guard agedTail.contains("3 need you") else {
-            throw Failure(description: "\(label): the failed subagent aged out and its lead stopped saying so: \(agedTail)")
+        guard agedTail.contains("1 working · 6 done") else {
+            throw Failure(description: "\(label): ageing out a completed turn changed its lead count: \(agedTail)")
         }
         guard let next = scheduled.last, abs(next - 4 * 60) <= 1 else {
             throw Failure(description: "\(label): after firing, the timer was not reset for the next subagent (scheduled \(scheduled))")
@@ -629,19 +616,18 @@ enum SidebarOwnershipChecks {
         // 4. Reading a failed helper preserves the reconciled outcome count.
         push(priorityRows(recentFailedRead: true), updated: [recentFailed])
         let openedTail = try leadTail("opened")
-        guard openedTail.contains("3 need you") else {
+        guard openedTail.contains("1 working · 6 done") else {
             throw Failure(description: "\(label): reading one failure changed the family outcome count: \(openedTail)")
         }
 
-        // 5. Opened while still recent, it folds at once.
+        // 5. Reading a recent completion leaves it in the recent group.
         current = now
         push(priorityRows(recentFailedRead: true))
-        try expectRows([busyLead, needsYou, working, recentDone, laterDone, quietLead, quietLead + 1],
-                       "opened while recent")
-        try expectFold(busyLead, "4 more", "opened while recent")
-        return "\(label): needs you, working, recent newest first; fold row \"3 more\" / "
-            + "\"2 more, all done\" opens and closes in place; one timer ages out the failed subagent "
-            + "while its lead keeps both failed outcomes, including after reading one"
+        try expectRows(visible, "opened while recent")
+        try expectFold(busyLead, "3 more", "opened while recent")
+        return "\(label): asks, working, recent newest first. Fold rows open and close in place. "
+            + "One timer ages out completions while the lead keeps its count after reading one."
+
     }
 
     /// The view as composited, sublayers and masks included.

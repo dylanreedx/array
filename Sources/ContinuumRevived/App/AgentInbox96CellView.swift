@@ -712,8 +712,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     /// says it is doing, or its folded subagents' live facts — and, on a
     /// subagent row, the status after its title.
     private let tailLabel = NSTextField(labelWithString: "")
-    /// A subagent's report result, painted as a small pill in its clock's place.
-    private var reportPillText: String?
+    private var leadQuestionLabel: NSTextField?
     private let hoverPopOut = InboxRowHoverActionButton(symbol: "arrow.up.forward.app", label: "Pop out")
     private let hoverStop = InboxRowHoverActionButton(symbol: "stop.fill", label: "Stop")
     private var onHoverPopOut: (() -> Void)?
@@ -964,33 +963,6 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     var ledgerStatusSymbolForQA: String? { statusGlyph.isHidden ? nil : statusGlyph.symbol }
     var stateTextForQA: String { stateLabel.isHidden ? "" : stateLabel.stringValue }
 
-    /// The Ledger helper's status icon: one per tally state, quiet but for a
-    /// failure or a raised hand. Working shows its dots instead.
-    static func ledgerSymbol(_ row: AgentInboxRow) -> String? {
-        switch SidebarRecovery.state(for: row) {
-        case .working: return nil
-        case .needsYou: return "questionmark.circle.fill"
-        case .paused: return "pause.circle"
-        case .failed: return "exclamationmark.triangle.fill"
-        case .stopped: return "stop.circle"
-        case .done: return "checkmark.circle"
-        }
-    }
-
-    /// The Ledger helper's trailing column: the clock while it works, otherwise
-    /// the age of its last outcome. The icon beside it says what happened.
-    static func ledgerClock(_ row: AgentInboxRow, now: Date) -> String? {
-        if ask(row) != nil { return "waiting" }
-        if row.state == .working { return AgentInboxCellView.elapsedText(stateAge(row, now: now)) }
-        let at = row.terminalEvent?.endedAt ?? row.lastActiveAt
-        guard let at else { return nil }
-        let age = max(0, now.timeIntervalSince(at))
-        if age < 60 { return "now" }
-        let minutes = Int(age / 60)
-        if minutes < 60 { return "\(minutes)m ago" }
-        let hours = minutes / 60
-        return hours < 24 ? "\(hours)h ago" : "\(hours / 24)d ago"
-    }
     /// The agent's own throbber — the tile's gyro — added only while the row is
     /// working. Its phase is the AGENT's timeline (wall-clock `beginTime` plus
     /// `phaseOffset(for:)`), never the view's age, so a reload, a hover, a
@@ -1259,8 +1231,13 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     /// Tell the row where it sits in its lead's card. See `InboxOwnershipSlice`.
     func setOwnership(_ slice: InboxOwnershipSlice) {
         guard slice != ownership else { return }
+        let statusChanged = slice.raisedAsk != ownership.raisedAsk || slice.leadIsWorking != ownership.leadIsWorking
         ownership = slice
-        if proposal.isTwoLine, let shown { applyOwnershipContent(shown.row, now: shown.now) }
+        if proposal.isTwoLine, statusChanged, let shown {
+            applyOwnershipContent(shown.row, now: shown.now)
+            applyCharacter(now: shown.now)
+            applyAccessibility()
+        }
         needsLayout = true
     }
 
@@ -1398,9 +1375,19 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
             }
             return
         }
+        let working = Self.showsWorkingGlyph(row, rollup: shown?.rollup) || ownership.leadIsWorking && !isSubagentRow
+        let asks = !isSubagentRow && (ownership.raisedAsk != nil || SidebarTruth.ownQuestion(row) != nil)
+        var activity = row.characterActivity ?? .init()
+        if proposal.isTwoLine {
+            activity.stepFailedAt = nil
+            if let ended = SidebarTruth.completionDate(row) {
+                activity.endedAt = ended
+                activity.outcome = .succeeded
+            }
+        }
         let snapshot = AgentCharacterSnapshot(
-            state: Self.showsWorkingGlyph(row, rollup: shown?.rollup) ? .working : row.state,
-            attention: row.attention, activity: row.characterActivity ?? .init(),
+            state: working ? .working : proposal.isTwoLine ? (asks ? .input : .ready) : row.state,
+            attention: row.attention, activity: activity,
             title: row.title, allowsMotion: !prefersReducedMotion())
         let plan = controller.plan(for: snapshot, now: now)
         let plateOn = Self.leadPlateOn && !isSubagentRow
@@ -1455,16 +1442,16 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     /// Fixed leading column for a helper's icon, so every helper title starts at one x.
     private static let haloHelperColumn: CGFloat = 24
 
-    /// Working = a soft bob and breath on the icon itself (no dots); failed = muted.
+    /// Working adds a soft bob and breath to the icon (the row has no dots).
     /// Static under Reduce Motion, and still while the cell is paused or hidden.
     private func applyHaloHelperMotion() {
         let layer = decorations.characterLayer
         let key = "haloWorking"
-        let state = shown?.row.state
+        let working = shown.map { SidebarTruth.isWorking($0.row) } ?? false
         let on = haloHelperIcon && characterSize != nil
-        layer.opacity = on && state == .failed ? 0.5 : 1
+        layer.opacity = 1
         let visible = window.map { AgentCharacterController.shared.windowIsVisible($0) } ?? false
-        let moving = on && state == .working && !prefersReducedMotion() && visible && !isHiddenOrHasHiddenAncestor
+        let moving = on && working && !prefersReducedMotion() && visible && !isHiddenOrHasHiddenAncestor
         guard moving else { layer.removeAnimation(forKey: key); return }
         guard layer.animation(forKey: key) == nil else { return }
         let bob = CABasicAnimation(keyPath: "transform.translation.y")
@@ -1514,6 +1501,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
             ? nil : decorations.convert(decorations.characterLayer.frame, to: self)
     }
     var providerMarkRectForQA: NSRect? { decorations.markSlot.map { decorations.convert($0, to: self) } }
+    var providerMarkOpacityForQA: Float { decorations.markOpacityForQA }
     /// What the character must never cover, in this cell's coordinates.
     var characterNeighboursForQA: [(name: String, frame: NSRect)] {
         var out: [(String, NSRect)] = []
@@ -1615,7 +1603,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     /// The number beside a live word is current execution duration, never age since
     /// completion.
     static func stateAge(_ row: AgentInboxRow, now: Date) -> TimeInterval? {
-        guard row.state == .working else { return nil }
+        guard SidebarTruth.isWorking(row) else { return nil }
         if let since = row.elapsedStartedAt {
             return max(0, now.timeIntervalSince(since))
         }
@@ -1651,18 +1639,10 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         let hidden: Bool
         if proposal.isTwoLine {
             let sub = row.depth > 0 || row.parentId != nil
-            if let cause = SidebarRecovery.cause(for: row),
-               !sub || (ledger == nil && cause == .usageLimit) {
-                // Both layouts call known usage a pause. Ledger helpers keep
-                // their compact icon/age column; Quiet keeps its status word.
-                text = cause == .taskError && (renderedTally?.count(.failed) ?? 0) > 0
-                    ? (Self.ledgerClock(row, now: now) ?? "")
-                    : (sub && cause != .usageLimit ? cause.label(harness: row.harness) : cause.shortLabel)
-            } else {
-                text = (ledger != nil && sub ? Self.ledgerClock(row, now: now)
-                        : Self.ownershipClock(row, isSubagent: sub, now: now)) ?? ""
-            }
-            hidden = text.isEmpty || reportPillText != nil
+            let showsClock = sub || SidebarTruth.isWorking(row)
+                || (!ownership.leadIsWorking && ownership.raisedAsk == nil)
+            text = showsClock ? Self.ownershipClock(row, isSubagent: sub, now: now) ?? "" : ""
+            hidden = text.isEmpty
         } else {
             let word = Self.stateWord(row, now: now)
             let elapsed = AgentInboxCellView.elapsedText(Self.stateAge(row, now: now))
@@ -1682,15 +1662,14 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     /// canvas layout. Only a running or seen-completed row participates.
     func updateElapsedClock(now: Date) {
         guard let row = shown?.row,
-              row.state == .working || Self.seenCompletionDate(row) != nil
-                || (proposal.isTwoLine && row.terminalEvent != nil) else { return }
+              SidebarTruth.isWorking(row) || SidebarTruth.completionDate(row) != nil else { return }
         if updateStateLabel(for: row, now: now) {
             needsLayout = true
             applyAccessibility()
         }
         // Slowing at 40 s and dozing at 180 s are time alone; this tick is already
         // running for a working row, so no timer of the character's own.
-        if row.state == .working { applyCharacter(now: now) }
+        if SidebarTruth.isWorking(row) { applyCharacter(now: now) }
     }
 
     /// Three glyphs, and most rows get none.
@@ -1736,7 +1715,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     /// (`AgentInboxView.ownershipSlices`), so the outline and the glyph come and
     /// go together.
     static func showsWorkingGlyph(_ row: AgentInboxRow, rollup: ChildRollup?) -> Bool {
-        row.state == .working || (row.depth == 0 && (rollup?.working ?? 0) > 0)
+        SidebarTruth.isWorking(row) || (row.depth == 0 && (rollup?.working ?? 0) > 0)
     }
 
     /// Install, re-key or remove the row's throbber. Re-keying a recycled cell
@@ -1779,25 +1758,12 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         branchLabel.textColor = TextToken.textSecondary.color.nsColor(in: self)
         applySelfReportText()
         modelLabel.textColor = TextToken.textSecondary.color.nsColor(in: self)
-        let accent = Self.accentColour(row, now: shown.now, in: self)
+        let accent = proposal.isTwoLine ? TextToken.textSecondary.color.nsColor(in: self)
+            : Self.accentColour(row, now: shown.now, in: self)
         stateLabel.textColor = accent
         if proposal.isTwoLine { applyOwnershipColours(row) }
         decorations.accent = accent
         statusGlyph.colour = accent
-        if ledger != nil, row.depth == 0, row.parentId == nil, let cause = SidebarRecovery.cause(for: row),
-           !cause.isBlocking || cause == .usageLimit, cause != .taskError, cause != .providerBusy {
-            // A pause or an interruption is not a failure: quiet ink.
-            stateLabel.textColor = TextToken.textSecondary.color.nsColor(in: self)
-        }
-        if SidebarRecovery.cause(for: row) == .usageLimit {
-            stateLabel.textColor = TextToken.textSecondary.color.nsColor(in: self)
-            statusGlyph.colour = TextToken.textSecondary.color.nsColor(in: self)
-        }
-        if ledger != nil, row.depth > 0 || row.parentId != nil {
-            statusGlyph.colour = StatusChipPresenter.helperGlyphColour(for: SidebarRecovery.state(for: row))
-                .nsColor(in: self)
-            stateLabel.textColor = TextToken.textSecondary.color.nsColor(in: self)
-        }
         decorations.muted = TextToken.textSecondary.color.nsColor(in: self)
         pinGlyph.colour = TextToken.textSecondary.color.nsColor(in: self)
         // Provider marks are silhouettes, not metadata text. Full-strength
@@ -1969,7 +1935,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
             stateLabel.isHidden ? nil : stateLabel.stringValue,
             placementLabel.stringValue.isEmpty ? placementSpokenOnly : placementLabel.stringValue,
             selfReportLabel.isHidden ? nil : selfReportLabel.stringValue,
-            proposal.isTwoLine ? selfReportTextForQA?.string : nil,
+            leadQuestionTextForQA,
             branchLabel.stringValue.isEmpty ? nil : "branch \(branchLabel.stringValue)",
             shown.row.model.map { "model \($0)" },
         ].compactMap { $0 }.filter { !$0.isEmpty }
@@ -1978,46 +1944,56 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
 
     // MARK: Ownership content (plan 106)
 
-    /// What a row in the ownership layout is asking the user, in a few words, or
-    /// nil. The asking row's own words when it declared them; otherwise its kind.
-    nonisolated static func ask(_ row: AgentInboxRow) -> String? {
-        if case .needsYou(let ask)? = row.selfReportLine { return ask }
-        switch row.state {
-        case .approval: return "approve a request"
-        case .input: return "answer a question"
-        case .working, .ready, .failed: return nil
-        }
-    }
-
-    /// The right of line 1 on a lead, or the clock slot on a subagent row. A
-    /// running agent shows how long it has run (its glyph says it is running);
-    /// a finished subagent how long ago it finished; a subagent that asked reads
-    /// "waiting", because the ask itself is raised on its lead.
-    static func ownershipClock(_ row: AgentInboxRow, isSubagent: Bool, now: Date) -> String? {
-        // A subagent that asks waits, even with its turn still open (a helper the
-        // watchdog flagged); its lead carries the words.
-        if isSubagent, ask(row) != nil { return "waiting" }
-        if row.state == .working {
+    /// The quiet clock displays execution duration or the age of a completion.
+    static func ownershipClock(_ row: AgentInboxRow, isSubagent _: Bool, now: Date) -> String? {
+        if SidebarTruth.isWorking(row) {
             return AgentInboxCellView.elapsedText(stateAge(row, now: now))
         }
-        if ask(row) != nil { return nil }
-        if let terminal = row.terminalEvent {
-            switch terminal.outcome {
-            case .failed, .runtimeError: return "Failed"
-            case .interrupted: return "Interrupted"
-            case .cancelled: return "Cancelled"
-            case .succeeded:
-                if !isSubagent, row.terminalIsUnread { return "Done" }
-                let age = max(0, now.timeIntervalSince(terminal.endedAt))
-                if age < 60 { return "now" }
-                let minutes = Int(age / 60)
-                if minutes < 60 { return "\(minutes)m ago" }
-                let hours = minutes / 60
-                return hours < 24 ? "\(hours)h ago" : "\(hours / 24)d ago"
-            }
+        guard let ended = SidebarTruth.completionDate(row) else { return nil }
+        let age = max(0, now.timeIntervalSince(ended))
+        if age < 60 { return "now" }
+        let minutes = Int(age / 60)
+        if minutes < 60 { return "\(minutes)m ago" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours)h ago" }
+        return "\(hours / 24)d ago"
+    }
+
+    /// Measure only when the table asks for the height of a lead with a live question.
+    static func questionBandHeight(_ question: String, width: CGFloat, childCount: Int) -> CGFloat {
+        let proposal = SidebarDensityProposal.production
+        let foldWidth = max(Self.leadFoldColumn, InboxSwarmFoldControl.width(childCount: childCount))
+        let leading = InboxOwnershipChrome.foldX + foldWidth + 8
+            + AgentInboxView.identityDotSide + CGFloat(Space.m)
+        // Allow for both card gutters, its right inset, and NSTextField's text inset.
+        let measuredWidth = max(width, CGFloat(WorkspaceSidebarConfig.minWidth))
+        let contentWidth = max(1, measuredWidth - leading - CGFloat(Self.outerGutter * 2)
+            - InboxOwnershipChrome.pad - CGFloat(Metrics.cellTextInset * 2))
+        let rect = (question as NSString).boundingRect(
+            with: NSSize(width: contentWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: NSFont.token(.label)])
+        return proposal.bandDetail + max(proposal.bandDetail, ceil(rect.height) + 3)
+    }
+
+    private func applyLeadQuestion(_ question: String?) {
+        guard let question else {
+            leadQuestionLabel?.removeFromSuperview()
+            leadQuestionLabel = nil
+            return
         }
-        if row.state == .failed { return "Failed" }
-        return relativeCompletionText(row, now: now)
+        let label = leadQuestionLabel ?? {
+            let label = NSTextField(wrappingLabelWithString: "")
+            label.font = .token(.label)
+            label.maximumNumberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
+            card.addSubview(label)
+            leadQuestionLabel = label
+            return label
+        }()
+        label.stringValue = "Needs you\n\(question)"
+        label.toolTip = question
+        label.textColor = AccentToken.accentApproval.color.nsColor(in: self)
     }
 
     /// Everything the ownership layout derives from the row and its slice:
@@ -2044,29 +2020,15 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         let sub = row.depth > 0 || row.parentId != nil
         titleLabel.font = sub ? Self.subagentTitleFont : .token(.title)
         placementLabel.font = .token(.label)
-        // A report with checks that did not pass is a small neutral pill in the
-        // clock's place. Only the agent's own outcome is ever red.
-        // A helper that failed says so, in the pill's place and in red, whatever
-        // its unconfirmed checks: the lead's "N need you" is made of these rows.
-        if sub, row.state == .failed || row.selfReport?.reportedFailure == true {
-            reportPillText = "Failed"
-        } else if sub, case let .checks(failed, _)? = row.selfReportLine, failed > 0 {
-            reportPillText = "\(failed) unconfirmed"
-        } else {
-            reportPillText = nil
-        }
         updateStateLabel(for: row, now: now)
-        // Colour is for attention only: no check, no hand. Failure keeps its mark.
-        let symbol = Self.attentionSymbol(row, now: now)
-        statusGlyph.symbol = symbol == "exclamationmark.triangle.fill" && !sub ? symbol : nil
-        if ledger != nil, sub { statusGlyph.symbol = Self.ledgerSymbol(row) }
-        if !sub, SidebarRecovery.cause(for: row) == .usageLimit { statusGlyph.symbol = "pause.circle" }
-        // A lead's Halo plate is its one status signal (see `applyCharacter`).
-        if !sub, Self.leadPlateOn { statusGlyph.symbol = nil }
+        statusGlyph.symbol = nil
+        statusGlyph.isHidden = true
+        applyLeadQuestion(sub ? nil : ownership.raisedAsk)
         // VoiceOver hears the same reconciled numbers the chip draws.
         setAccessibilityHelp((sidebarTally ?? ledger?.tally).map(\.accessibilityLabel))
         // A subagent works under three dots, never the gyro.
-        if sub { applyThrobber(isWorking: false) }
+        applyThrobber(isWorking: !sub &&
+            (ownership.leadIsWorking || Self.showsWorkingGlyph(row, rollup: shown?.rollup)))
         // The self-report line and the rollup words are folded into the tail.
         selfReportLine = nil
         selfReportLabel.isHidden = true
@@ -2083,120 +2045,42 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         applyOwnershipMotion()
     }
 
-    /// The words after the project on a lead's line 2, or after a subagent's
-    /// title. nil leaves a lead its branch.
+    /// An open Quiet Inbox family draws its summary under the lead, while a
+    /// folded family or a Ledger card puts the same words on its metadata line.
     private func ownershipTail(_ row: AgentInboxRow) -> NSAttributedString? {
+        guard row.depth == 0, row.parentId == nil, let tally = renderedTally, !tally.liveLine.isEmpty,
+              ledger != nil || shown?.disclosure == .collapsed else { return nil }
         let secondary = TextToken.textSecondary.color.nsColor(in: self)
-        let font: NSFont = (row.depth > 0 || row.parentId != nil) ? Self.subagentTitleFont : .token(.label)
+        let font = NSFont.token(.label)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
-        func run(_ text: String, _ colour: NSColor, _ font: NSFont = font) -> NSAttributedString {
-            NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: colour, .paragraphStyle: paragraph])
+        func run(_ text: String, _ colour: NSColor) -> NSAttributedString {
+            NSAttributedString(string: text, attributes: [
+                .font: font, .foregroundColor: colour, .paragraphStyle: paragraph])
         }
-        let text = NSMutableAttributedString(attributedString: run("  ·  ", secondary.withAlphaComponent(0.6)))
-        if row.depth > 0 {
-            guard case .now(let says)? = row.selfReportLine else { return nil }
-            text.append(run(says, secondary))
-            return text
-        }
+        let text = NSMutableAttributedString()
         let separator = run("  ·  ", secondary.withAlphaComponent(0.6))
-        let failedInk = AccentToken.accentFailed.color.nsColor(in: self)
-        var facts: [NSAttributedString] = []
-        // Ledger: ONE count chip carries every family number, and says "failed"
-        // once. The ask stays first: it is the lead's own question.
-        // Quiet inbox: the count is its own line under the lead, so line 2 keeps
-        // the project and the branch, and carries only the lead's own ask.
-        if ledger == nil, let tally = sidebarTally, tally.total > 0, row.depth == 0,
-           shown?.disclosure != .collapsed {
-            guard let ask = ownership.raisedAsk ?? Self.ask(row) else { return nil }
-            text.append(run("Needs you: \(ask)", AccentToken.accentApproval.color.nsColor(in: self)))
-            if placementLabel.stringValue.isEmpty, whereLabel.isHidden {
-                text.setAttributedString(run("Needs you: \(ask)", AccentToken.accentApproval.color.nsColor(in: self)))
-            }
-            return text
-        }
-        if let tally = renderedTally, tally.total > 0 {
-            if let ask = ownership.raisedAsk ?? Self.ask(row) {
-                facts.append(run("Needs you: \(ask)", AccentToken.accentApproval.color.nsColor(in: self)))
-            }
-            let chip = NSMutableAttributedString()
-            // Quiet inbox: the same live-first summary as the open lead's line.
-            let line = ledger == nil ? tally.liveLine : tally.countLine
-            for (index, part) in line.components(separatedBy: " · ").enumerated() {
-                if index > 0 { chip.append(run(" · ", secondary.withAlphaComponent(0.6))) }
-                chip.append(run(part, part.hasSuffix(" failed") ? failedInk : secondary))
-            }
-            chip.addAttribute(.toolTip, value: tally.fullLine, range: NSRange(location: 0, length: chip.length))
-            // An open lead keeps its branch in view, after the chip and last on
-            // the line, so the tail truncation takes the branch before the chip.
-            if row.depth == 0, shown?.disclosure != .collapsed,
-               let branch = row.branch?.trimmingCharacters(in: .whitespacesAndNewlines), !branch.isEmpty {
-                chip.append(run(" · ", secondary.withAlphaComponent(0.6)))
-                chip.append(run(branch, secondary))
-            }
-            facts.append(chip)
-            if placementLabel.stringValue.isEmpty, whereLabel.isHidden { text.setAttributedString(NSAttributedString()) }
-            for (index, fact) in facts.enumerated() {
-                if index > 0 { text.append(separator) }
-                text.append(fact)
-            }
-            return text
-        }
-        if let ask = ownership.raisedAsk ?? Self.ask(row) {
-            facts.append(run("Needs you: \(ask)", AccentToken.accentApproval.color.nsColor(in: self)))
-        } else {
-            switch row.selfReportLine {
-            case .now(let says)?:
-                facts.append(run(says, secondary))
-            case let .checks(failed, total)? where failed > 0:
-                facts.append(run("\(failed) of \(total) \(total == 1 ? "check" : "checks") unconfirmed", secondary))
-            case let .checks(_, total)?:
-                facts.append(run(total == 1 ? "1 check passed" : "all \(total) checks passed", secondary))
-            default:
-                break
-            }
-            // Live hidden work must remain visible even when the idle lead has
-            // an older report of its own (for example, passed checks).
-            if shown?.disclosure == .collapsed, let working = shown?.rollup?.working, working > 0 {
-                facts.append(run("\(working) working", secondary))
-            }
-        }
-        // Open or folded, a lead says "1 failed" until you have opened the
-        // failed subagent, however long ago it folded.
-        if let failed = shown?.rollup?.unopenedFailed, failed > 0 {
-            facts.append(run("\(failed) failed", failedInk))
-        }
-        guard !facts.isEmpty else { return nil }
-        // .plans/113: the leading dot separates the tail from the chip or where
-        // marker before it; with neither (a heading names the project) it goes.
-        if placementLabel.stringValue.isEmpty, whereLabel.isHidden { text.setAttributedString(NSAttributedString()) }
-        for (index, fact) in facts.enumerated() {
-            if index > 0 { text.append(separator) }
-            text.append(fact)
+        if !placementLabel.stringValue.isEmpty || !whereLabel.isHidden { text.append(separator) }
+        text.append(run(tally.liveLine, secondary))
+        text.addAttribute(.toolTip, value: tally.liveLine, range: NSRange(location: 0, length: text.length))
+        if ledger != nil, shown?.disclosure != .collapsed,
+           let branch = row.branch?.trimmingCharacters(in: .whitespacesAndNewlines), !branch.isEmpty {
+            text.append(separator)
+            text.append(run(branch, secondary))
         }
         return text
     }
 
-    /// Colour is for attention only: the clock is quiet unless it failed, a
-    /// finished subagent recedes, and working text is muted under its shimmer.
     private func applyOwnershipColours(_ row: AgentInboxRow) {
-        let theme = effectiveTokenTheme
         let primary = TextToken.textPrimary.color.nsColor(in: self)
         let secondary = TextToken.textSecondary.color.nsColor(in: self)
-        let failed = AccentToken.accentFailed.color.nsColor(in: self)
-        let clock = stateLabel.stringValue
-        stateLabel.textColor = clock == "Failed" ? failed : clock == "Done" ? primary : secondary
-        decorations.dark = theme == .dark
-        decorations.reportPillColour = reportPillText == "Failed" ? failed : nil
-        let resting = isSubagentRow && row.state != .working && Self.ask(row) == nil
-        if titleShimmerPhase != nil {
-            // The muted base the band passes over.
-            titleLabel.textColor = secondary
-        } else {
-            titleLabel.textColor = resting ? secondary : primary
-        }
+        stateLabel.textColor = secondary
+        decorations.dark = effectiveTokenTheme == .dark
+        leadQuestionLabel?.textColor = AccentToken.accentApproval.color.nsColor(in: self)
+        let resting = isSubagentRow && !SidebarTruth.isWorking(row)
+        titleLabel.textColor = titleShimmerPhase != nil || resting ? secondary : primary
         tailLabel.textColor = secondary
-        tailLabel.attributedStringValue = shown.flatMap { ownershipTail($0.row) } ?? NSAttributedString()
+        tailLabel.attributedStringValue = ownershipTail(row) ?? NSAttributedString()
         if isSubagentRow { tailLabel.isHidden = tailLabel.stringValue.isEmpty || tailLabel.frame.width == 0 }
         hoverPopOut.applyTokens()
         hoverStop.applyTokens()
@@ -2205,8 +2089,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     /// Start, re-key or stop the title shimmer and the dots.
     private func applyOwnershipMotion() {
         guard proposal.isTwoLine, let row = shown?.row else { return }
-        // Waiting is not progress: a row that asks stops pulsing and shimmering.
-        let working = row.state == .working && Self.ask(row) == nil
+        let working = SidebarTruth.isWorking(row)
         let reduced = prefersReducedMotion() || activeIndicatorStyle != "current"
         let phase = InboxOwnershipClock.phase(for: row.id)
         let foldsHelpers = (shown?.disclosure ?? .none) != .none
@@ -2285,7 +2168,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         return (tailLabel.bounds.width - inset, ceil(prefix.size().width))
     }
     var clockTextForQA: String? { stateLabel.isHidden ? nil : stateLabel.stringValue }
-    var reportPillForQA: String? { reportPillText }
+    var reportPillForQA: String? { decorations.reportPill?.text }
     /// The drawn pill, in this cell's coordinates. nil when none is drawn.
     var reportPillFrameForQA: NSRect? { decorations.reportPill.map { decorations.convert($0.rect, to: self) } }
     var isTitleShimmeringForQA: Bool { titleShimmer.isShimmeringForQA }
@@ -2295,11 +2178,16 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     var placementTextForQA: String { placementLabel.stringValue }
     var projectIconShownForQA: Bool { projectIcon.image != nil && projectIcon.frame.width > 0 }
     var titleTextForQA: String { titleLabel.stringValue }
+    var leadQuestionTextForQA: String? { leadQuestionLabel?.stringValue }
+    var leadQuestionFrameForQA: NSRect? { leadQuestionLabel.map { $0.convert($0.bounds, to: self) } }
+    var leadQuestionColourForQA: NSColor? { leadQuestionLabel?.textColor }
+
     var visibleTextForQA: [String] {
-        [titleLabel, stateLabel, placementLabel, tailLabel, branchLabel, modelLabel]
+        ([titleLabel, stateLabel, placementLabel, tailLabel, branchLabel, modelLabel]
+            + (leadQuestionLabel.map { [$0] } ?? []))
             .filter { !$0.isHidden && !$0.stringValue.isEmpty && $0.frame.width > 0 }
             .map(\.stringValue) + (disclosureButton.isHidden ? [] : [disclosureButton.countTextForQA])
-            + (reportPillText.map { [$0] } ?? [])
+            + (decorations.reportPill.map { [$0.text] } ?? [])
     }
 
     // MARK: Ownership layout (plan 106)
@@ -2325,7 +2213,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
                                 height: InboxOwnershipChrome.subagentHeight + spacing)
         } else {
             card.frame = NSRect(x: gutter, y: gap / 2, width: max(0, bounds.width - gutter * 2),
-                                height: Self.leadCardHeight(for: proposal))
+                                height: Self.leadCardHeight(for: proposal) + ownership.leadQuestionHeight)
             card.hoverMarkRect = nil
         }
         decorations.frame = card.bounds
@@ -2398,7 +2286,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
                 // The icon is the control: centred on the connector lane, mid-card.
                 let side = InboxLeadIconPlate.side
                 leadPlate.frame = inCard(NSRect(x: InboxOwnershipChrome.laneX - side / 2,
-                                                y: snapped((card.bounds.height - side) / 2),
+                                                y: snapped((Self.leadCardHeight(for: proposal) - side) / 2),
                                                 width: side, height: side))
                 x += 2
             }
@@ -2407,7 +2295,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
             let trailing = InboxSwarmFoldControl.glyphCentreX + InboxLeadIconPlate.side / 2
             let side = InboxLeadIconPlate.side
             leadPlate.frame = inCard(NSRect(x: InboxOwnershipChrome.laneX - side / 2,
-                                            y: snapped((card.bounds.height - side) / 2),
+                                            y: snapped((Self.leadCardHeight(for: proposal) - side) / 2),
                                             width: side, height: side))
             x = InboxOwnershipChrome.foldX + trailing + 6 + 2
         } else {
@@ -2424,6 +2312,11 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
             x += AgentInboxView.identityDotSide + CGFloat(Space.m)
         }
         let textX = x
+        if let label = leadQuestionLabel {
+            label.frame = inCard(NSRect(
+                x: textX, y: Self.leadCardHeight(for: proposal) - proposal.insetV,
+                width: max(0, right - textX), height: ownership.leadQuestionHeight))
+        }
         var r = right
         let clockWidth = stateLabel.isHidden ? 0 : Self.width(of: stateLabel)
         if !stateLabel.isHidden {
@@ -2677,29 +2570,11 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         // The clock/pill column has a fixed width and ends before the provider slot.
         let trailingRight = right - markSide - 7
         let trailing = Self.helperTrailingWidth
-        if let pill = reportPillText {
-            let width = min(trailing, ceil((pill as NSString).size(withAttributes: [.font: Self.pillFont]).width) + 12)
-            decorations.reportPill = showsResting
-                ? (NSRect(x: trailingRight - width, y: snapped(mid - 7.5), width: width, height: 15), pill) : nil
-            stateLabel.frame = .zero
-        } else if !stateLabel.isHidden {
+        if !stateLabel.isHidden {
             let width = min(trailing, Self.width(of: stateLabel))
             place(stateLabel, x: trailingRight - width, centre: mid, width: width)
         }
         stateLabel.alphaValue = showsResting ? CGFloat(shown?.emphasis.accentOpacity ?? 1) : 0
-        var used = trailing
-        // Ledger, icons off: a fixed status icon left of the trailing column.
-        // With a character the character is the status.
-        if ledger != nil, !leftIcon, reportPillText == nil, statusGlyph.symbol != nil {
-            let side: CGFloat = 12
-            if showsResting {
-                statusGlyph.isHidden = false
-                if statusGlyph.superview == nil { card.addSubview(statusGlyph) }
-                statusGlyph.frame = inCard(NSRect(x: trailingRight - trailing - 6 - side, y: snapped(mid - side / 2),
-                                                  width: side, height: side))
-            }
-            used += 6 + side
-        }
         characterColumn = nil
         if leftIcon, let size = characterSize {
             characterColumn = NSRect(x: columnX, y: 0, width: columnWidth, height: card.bounds.height)
@@ -2714,7 +2589,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         // The label's own inset sits before its glyphs: start the frame that much
         // early so the INK begins one step from the column.
         let titleX = columnX + Self.helperStep(iconsOn: iconsOn) - inset
-        let titleMax = max(0, trailingRight - used - Self.helperTitleGap - titleX)
+        let titleMax = max(0, trailingRight - trailing - Self.helperTitleGap - titleX)
         let titleNatural = Self.width(of: titleLabel)
         place(titleLabel, x: titleX, centre: mid, width: min(titleNatural, titleMax))
         titleLabel.toolTip = row.model

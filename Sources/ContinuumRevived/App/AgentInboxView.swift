@@ -859,6 +859,10 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// What someone in each lead's card is asking the user, from the FULL sorted
     /// list, so a folded lead still raises its subagent's ask.
     private var ownershipAskByLead: [UUID: String] = [:]
+    private var workingFamilyIDs: Set<UUID> = []
+
+    func hasHumanAsk(forAgentID id: UUID) -> Bool { ownershipAskByLead[id] != nil }
+    func isWorkingFamily(forAgentID id: UUID) -> Bool { workingFamilyIDs.contains(id) }
     private var ownsSubagents: Bool { cardStyleOverride?.ownsSubagents == true }
     /// Whether the shelf is open. VIEW-LOCAL and COLLAPSED BY DEFAULT, exactly like
     /// `collapsedParents` and for the same reason the packet gives ("local UI state,
@@ -1445,7 +1449,6 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// Each lead's reconciled tally, keyed by lead id.
     private(set) var sidebarTallies: [UUID: SidebarLeadTally] = [:]
     /// Quiet inbox: one cause chip per family.
-    private(set) var sidebarFamilyChips: [SidebarQuietInbox.FamilyChip] = []
     private var quietNeedsYouCell: SidebarQuietNeedsYouView?
     var familyCauseCells: [String: AgentInboxRemainderView] = [:]
     /// Pressed incident actions reach the host here (account sheet, sign-in,
@@ -2136,14 +2139,16 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// The status owner is the only announcement source. A changed elapsed value
     /// deliberately does not enter this snapshot, so re-rendering a ticking row
     /// can update its aggregate label without posting a second live-region event.
-    nonisolated static func statusAccessibilitySummary(for row: AgentInboxRow) -> String {
-        let pause = SidebarRecovery.cause(for: row) == .usageLimit
-            ? SidebarFailureCause.usageLimit.label(harness: row.harness) : nil
-        if row.isUnconfirmed {
-            let lastKnown = pause ?? row.label ?? "Ready"
-            return "Unconfirmed: no live agent snapshot; last known status \(lastKnown)"
+    nonisolated static func statusAccessibilitySummary(
+        for row: AgentInboxRow, humanAsk: String? = nil, familyWorking: Bool = false
+    ) -> String {
+        if let question = humanAsk ?? (row.parentId == nil && row.depth == 0
+            ? SidebarTruth.ownQuestion(row) : nil) {
+            return "Needs you: \(question)"
         }
-        return pause ?? row.presentationLabel ?? "Ready"
+        if familyWorking || SidebarTruth.isWorking(row) { return "Working" }
+        if SidebarTruth.completionDate(row) != nil { return "Done" }
+        return row.isUnconfirmed ? "Unconfirmed" : "Ready"
     }
 
     /// Compare status at the row-model boundary, before cell materialization. The
@@ -2151,6 +2156,8 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// reintroduction starts a fresh observation rather than announcing stale disk
     /// state. Elapsed is deliberately absent from this key.
     private func updateStatusSnapshots(for newRows: [AgentInboxRow], summaries: [UUID: String]? = nil) {
+        let localTruth = summaries == nil
+            ? SidebarTruth(rows: SidebarClearMarks.apply(clearMarks, to: newRows).rows) : nil
         // `summaries` (from an off-main build of these same rows) is keyed by row id.
         if let summaries {
             if accessibilityStatusByAgent.keys.contains(where: { summaries[$0] == nil }) {
@@ -2162,18 +2169,21 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 }
             }
         } else {
-            let ids = Set(newRows.map(\.id))
+            let ids = Set((localTruth?.rows ?? newRows).map(\.id))
             accessibilityStatusByAgent = accessibilityStatusByAgent.filter { ids.contains($0.key) }
             accessibilityStatusAnnouncementOwners = accessibilityStatusAnnouncementOwners.filter {
                 ids.contains($0.key)
             }
         }
 
-        for row in newRows {
+        for row in localTruth?.rows ?? newRows {
+            if let summaries, summaries[row.id] == nil { continue }
             // Compare the spoken semantic status, not elapsed or other row facts.
             // This also catches a ready→woke attention transition without making
             // the status owner depend on the ticking duration.
-            let current = summaries?[row.id] ?? Self.statusAccessibilitySummary(for: row)
+            let current = summaries?[row.id] ?? Self.statusAccessibilitySummary(
+                for: row, humanAsk: localTruth?.asksByLead[row.id]?.text,
+                familyWorking: localTruth?.workingFamilyIDs.contains(row.id) == true)
             guard let previous = accessibilityStatusByAgent[row.id] else {
                 accessibilityStatusByAgent[row.id] = current
                 continue
@@ -2186,11 +2196,11 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             } else {
                 let announcementOwner = accessibilityStatusAnnouncementOwners[row.id]
                     ?? AgentInboxStatusAnnouncementOwner(frame: .zero)
-                announcementOwner.apply(summary: Self.statusAccessibilitySummary(for: row))
+                announcementOwner.apply(summary: current)
                 accessibilityStatusAnnouncementOwners[row.id] = announcementOwner
                 owner = announcementOwner
             }
-            let summary = Self.statusAccessibilitySummary(for: row)
+            let summary = current
             owner.setAccessibilityRole(owner.accessibilityRole() ?? .staticText)
             owner.setAccessibilityLabel("Status: \(summary)")
             owner.setAccessibilityValue(summary)
@@ -2280,6 +2290,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         isInvalidatingHeightsForWidth = true
         let indexes = IndexSet(0..<tableView.numberOfRows)
         let selectedIDs = selectedRows.map(\.id)
+        if ownsSubagents { ownershipByTableRow = ownershipSlices() }
         tableView.noteHeightOfRows(withIndexesChanged: indexes)
         // Rebuild the live cells as well as their cached heights. The cell owns
         // the measured-fit tier, and a document view can otherwise retain a
@@ -2706,6 +2717,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         let previousParents = parentsWithChildren
         let previousRollups = rollupsByParent
         let previousTallies = sidebarTallies
+        let previousAsks = ownershipAskByLead
         let previousByID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         // The nudge is list-wide (any blocked row withdraws it), so a push that
         // changes one row can move it on another: both rows are repainted below.
@@ -2732,6 +2744,11 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             ? Set<UUID>() : Set(historyEntryHelpers.keys.filter {
             previousHistoryHelpers[$0] != historyEntryHelpers[$0] || previousHistoryDates[$0] != historyEntryDates[$0]
         })
+        let askChanged = Set(previousAsks.keys).union(ownershipAskByLead.keys).filter {
+            previousAsks[$0] != ownershipAskByLead[$0]
+        }
+        if !askChanged.isEmpty && foldMotion.isAnimating { foldMotion.cancel() }
+        let presentationChanged = historyPresentationChanged.union(askChanged)
         // P4.7: the identity sequence is compared over the DRAWN items, not over the
         // agent rows — the shelf header is a row in this table, and a snooze that
         // changed the count in it (or brought the header into existence at all) has
@@ -2745,7 +2762,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     previousByID[row.id].map { !row.matchesIgnoringLiveElapsed($0) } ?? true
                 }.map(\.id))
                 if applyScopeIncrementally(next, previousRollups: previousRollups,
-                    changedAgentIDs: changed.touched.union(changedValues).union(historyPresentationChanged),
+                    changedAgentIDs: changed.touched.union(changedValues).union(presentationChanged),
                     previousTallies: previousTallies,
                     preservingAgentRows: true) {
                     return
@@ -2761,7 +2778,8 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 }.map(\.id))
                 let keptSelection = selectedRows.map(\.id)
                 if applyScopeIncrementally(next, previousRollups: previousRollups,
-                    changedAgentIDs: changed.touched.union(changedValues), previousTallies: previousTallies,
+                    changedAgentIDs: changed.touched.union(changedValues).union(presentationChanged),
+                    previousTallies: previousTallies,
                     preservingAgentRows: true, allowingMoves: true) {
                     if !keptSelection.isEmpty { restoreSelection(ids: keptSelection) }
                     return
@@ -2784,7 +2802,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 }.map(\.id))
                 let keptSelection = selectedRows.map(\.id)
                 if applyScopeIncrementally(next, previousRollups: previousRollups,
-                    changedAgentIDs: changed.touched.union(changedValues).union(historyPresentationChanged),
+                    changedAgentIDs: changed.touched.union(changedValues).union(presentationChanged),
                     previousTallies: previousTallies,
                     preservingAgentRows: true, allowingMoves: true, anchorsScroll: false) {
                     // Rows that moved come back from the table without a view until
@@ -2854,7 +2872,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 || disclosureMoved.contains(rows[$0].id)
                 || previousRollups[rows[$0].id] != rollupsByParent[rows[$0].id]
                 || previousTallies[rows[$0].id] != sidebarTallies[rows[$0].id]
-                || historyPresentationChanged.contains(rows[$0].id)
+                || presentationChanged.contains(rows[$0].id)
         }.compactMap(tableRow(forRowIndex:)))
         guard !indexes.isEmpty else { return }
         // P3.7: a lifecycle move changes the row's VARIANT, and a variant is a
@@ -2924,6 +2942,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         marksWorkspaces = model.marksWorkspaces
         parentsWithChildren = model.parentsWithChildren
         ownershipAskByLead = model.ownershipAskByLead
+        workingFamilyIDs = model.workingFamilyIDs
         fanoutRemaindersByParent = model.fanoutRemaindersByParent
         fanoutRemaindersByAfterRow = model.fanoutRemaindersByAfterRow
         rollupsByParent = model.rollupsByParent
@@ -2931,7 +2950,6 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         sidebarClearIDs = model.sidebarClearIDs
         sidebarIncidents = model.sidebarIncidents
         sidebarTallies = model.sidebarTallies
-        sidebarFamilyChips = model.sidebarFamilyChips
         historyEntryHelpers = model.historyEntryHelpers
         historyEntryDates = model.historyEntryDates
         if let cache = model.quietHistoryCache { quietHistoryCache = cache }
@@ -3066,8 +3084,6 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             case .fanoutRemainder(let remainder):
                 depths.append(min((depthByAgent[remainder.parentId] ?? 0) + 1,
                                   AgentInboxRow.maxDepth))
-            case .familyCause(_, let leadId):
-                depths.append(min((depthByAgent[leadId] ?? 0) + 1, AgentInboxRow.maxDepth))
             case .leadCount(let tally):
                 depths.append(min((depthByAgent[tally.leadId] ?? 0) + 1, AgentInboxRow.maxDepth))
             case .shelfHeader, .historyHeader, .shelfSpacer, .settledMore, .projectHeading,
@@ -3091,21 +3107,6 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// The row at this table index's place in its lead's card.
     func ownership(atTableRow row: Int) -> InboxOwnershipSlice {
         ownershipByTableRow.indices.contains(row) ? ownershipByTableRow[row] : InboxOwnershipSlice()
-    }
-
-    /// Each lead's ask: its own, or the first one asked anywhere under it. The
-    /// asking subagent's row reads "waiting"; the lead is the one that asks you.
-    nonisolated static func asksByLead(in rows: [AgentInboxRow]) -> [UUID: String] {
-        let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var asks: [UUID: String] = [:]
-        for row in rows {
-            guard let ask = AgentInbox96CellView.ask(row) else { continue }
-            var lead = row
-            var seen: Set<UUID> = [row.id]
-            while let parent = lead.parentId.flatMap({ byId[$0] }), seen.insert(parent.id).inserted { lead = parent }
-            if asks[lead.id] == nil { asks[lead.id] = ask }
-        }
-        return asks
     }
 
     /// Every row's slice of its lead's card, in one pass over the list: where the
@@ -3132,12 +3133,9 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             while end + 1 < items.count, nesting(atTableRow: end + 1).depth > 0 { end += 1 }
             let heights = (start...end).map { tableView(tableView, heightOfRow: $0) }
             let groupHeight = heights.reduce(0, +) + spacing * CGFloat(end - start)
-            let rollup = rollupsByParent[lead.id]
             let ask = ownershipAskByLead[lead.id]
-            let working = lead.state == .working || (rollup?.working ?? 0) > 0
+            let working = SidebarTruth.isWorking(lead) || workingFamilyIDs.contains(lead.id)
             let sweepPhase = working ? InboxOwnershipClock.phase(for: lead.id) : nil
-            // A group that asks raises Needs you on its lead and stops its sweep, as
-            // in 0.7.47; the scope rule below decides only whether it may light.
             // The lanes, read backwards: a lane runs through a row while a later
             // row at its level is still to come, and ends in a foot at the last.
             var laterAt = [Bool](repeating: false, count: AgentInboxRow.maxDepth + 2)
@@ -3162,7 +3160,9 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             var scan: CGFloat = heights[0] + spacing
             if end > start {
                 for i in (start + 1)...end {
-                    if case .agent(let helper) = items[i], helper.state == .working, runningOffset == nil { runningOffset = scan + heights[i - start] / 2 }
+                    if case .agent(let helper) = items[i], SidebarTruth.isWorking(helper), runningOffset == nil {
+                        runningOffset = scan + heights[i - start] / 2
+                    }
                     scan += heights[i - start] + spacing
                 }
             }
@@ -3170,7 +3170,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             // while the group works, on that group or, scoped to all working
             // agents, on every working group; selection never takes it away.
             let lit = working && (lightsEveryWorkingGroup || openLead?.id == lead.id)
-            let activeGroup = end > start && lit
+            let activeGroup = lit && (end > start || (rollupsByParent[lead.id]?.children ?? 0) > 0)
             let focusHeight = max(1, groupHeight - SidebarDensityProposal.production.gapBetweenRows)
             let focusTarget = runningOffset.map { $0 / focusHeight } ?? min(0.9, heights[0] / focusHeight * 0.8)
             if let old = groupFocusMemory[lead.id] {
@@ -3187,8 +3187,10 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                     offset: offset, groupHeight: groupHeight,
                     continuesAbove: index > start, continuesBelow: index < end,
                     leadLane: lanes[index - start].0, helperLane: lanes[index - start].1,
-                    sweepPhase: lit && ask == nil ? sweepPhase : nil, sweepColour: lead.identityColor,
+                    sweepPhase: lit ? sweepPhase : nil, sweepColour: lead.identityColor,
                     raisedAsk: index == start ? ask : nil,
+                    leadQuestionHeight: index == start ? questionBandHeight(for: lead) : 0,
+                    leadIsWorking: index == start && working,
                     activeGroup: activeGroup,
                     leadHeight: heights[0], runningY: runningOffset,
                     rowIndex: index - start, focusFrom: focusMemory?.from,
@@ -3231,7 +3233,6 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 // while AppKit retains the line for the unchanged visible count.
                 familyCauseCells[key]?.refreshCountAccessibility(tally)
                 return key
-            case .familyCause(let incident, _): return incident.id
             default: return nil
             }
         })
@@ -4382,6 +4383,12 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
 
+    private func questionBandHeight(for row: AgentInboxRow) -> CGFloat {
+        guard ownsSubagents, row.depth == 0, let question = ownershipAskByLead[row.id] else { return 0 }
+        let count = rollupsByParent[row.id]?.children ?? 0
+        return AgentInbox96CellView.questionBandHeight(question, width: column.width, childCount: count)
+    }
+
     /// P3.7: parked rows still use their one-line variant. Card rows, however,
     /// ask the content-derived height path for the bands this row actually draws;
     /// the list never branches on state, attention, or lifecycle importance.
@@ -4397,7 +4404,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         if let id = item.agentRow?.id, historyEntryHelpers[id] != nil { return SidebarQuietHistoryEntryView.height }
         guard let model = item.agentRow else {
             switch item {
-            case .fanoutRemainder, .familyCause, .leadCount:
+            case .fanoutRemainder, .leadCount:
                 return (ownsSubagents ? InboxOwnershipChrome.subagentHeight : AgentInboxView.slimRowHeight) + groupEndGap
             case .shelfHeader, .historyHeader, .settledMore, .projectHeading:
                 return AgentInboxView.shelfHeaderHeight
@@ -4417,7 +4424,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         // content-derived ladder below. Cards only: a slim row is queue-94's and
         // stays queue-94's.
         if let override = cardStyleOverride, model.variant == .card {
-            return CGFloat(override.cardHeight(model)) + groupEndGap
+            return CGFloat(override.cardHeight(model)) + groupEndGap + questionBandHeight(for: model)
         }
         let indent = Double(max(0, model.depth)) * AgentInboxView.indentPerLevel
         let available = max(
@@ -4502,9 +4509,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             case .incident(let incident):
                 let cell = incidentCells[incident.id] ?? SidebarIncidentCellView()
                 cell.onAction = { [weak self] in self?.pressIncident(incident) }
-                // This release: only a usage pause's "Open" acts (it reveals the
-                // paused agent); the other actions draw disabled.
-                cell.apply(incident, actionEnabled: onIncidentAction != nil && incident.kind == .cause(.usageLimit))
+                cell.apply(incident, actionEnabled: onIncidentAction != nil && incident.kind == .needsYou)
                 incidentCells[incident.id] = cell
                 return cell
             case .leadCount(let tally):
@@ -4516,18 +4521,6 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
                 if ownsSubagents { cell.setOwnership(ownership(atTableRow: row)) }
                 cell.applyCount(tally)
                 familyCauseCells[key] = cell
-                return cell
-            case .familyCause(let incident, _):
-                let cell = familyCauseCells[incident.id] ?? AgentInboxRemainderView()
-                cell.activeIndicatorStyle = activeIndicatorStyle.rawValue
-                cell.identifier = NSUserInterfaceItemIdentifier("sidebar-family-cause-\(incident.id)")
-                cell.setNesting(nesting(atTableRow: row))
-                if ownsSubagents { cell.setOwnership(ownership(atTableRow: row)) }
-                // This release only a usage pause's "Open" acts.
-                cell.applyCause(incident, actionEnabled: onIncidentAction != nil && incident.kind == .cause(.usageLimit)) {
-                    [weak self] in self?.pressIncident(incident)
-                }
-                familyCauseCells[incident.id] = cell
                 return cell
             case .quietNeedsYou(let incidents):
                 let cell = quietNeedsYouCell ?? SidebarQuietNeedsYouView()
@@ -5003,18 +4996,18 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     /// At most one nudge is ever offered, and only while no row is blocked on the
-    /// person (approval, input, failed). A freshly finished, unread row does NOT
+    /// person. A freshly finished, unread row does NOT
     /// hide it: with several agents running one almost always is, and the nudge
     /// then never showed. The oldest eligible completion wins, so a clock edge
     /// cannot make six cards bloom together; close it and the next one asks.
     private func settleNudgeTargetID(now: Date) -> UUID? {
-        let hasBlockedWork = rows.contains { row in
-            row.state == .approval || row.state == .input || row.state == .failed
-        }
+        let hasBlockedWork = rows.contains { hasHumanAsk(forAgentID: $0.id) }
         guard !hasBlockedWork, isWired(.settle) else { return nil }
+        // Helpers fold under their lead. Keep their resting clock and provider
+        // mark in place, and offer settlement through the existing row action.
         // Never the agent you are on: one you just opened to read is not one you left.
         return rows.filter { row in
-            row.id != openAgentId
+            row.depth == 0 && row.parentId == nil && row.id != openAgentId
                 && AgentInbox96CellView.isSettleCandidate(row, now: now)
                 && row.canSettle(rollup: rollupsByParent[row.id])
                 && InboxRowAction.settle.disabledReason(
@@ -6469,8 +6462,8 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         // the open agent while that agent is a helper folded under it.
         let everyWorking = SidebarActiveIndicatorScope.resolve(in: indicatorDefaults) == .working
         let isLead = nesting(atTableRow: row).depth == 0
-        let works = items[row].agentRow?.state == .working
-            || (isLead && (rollupsByParent[id]?.working ?? 0) > 0)
+        let works = items[row].agentRow.map(SidebarTruth.isWorking) == true
+            || (isLead && workingFamilyIDs.contains(id))
         let holdsOpen = id == openAgentId || (isLead && openAgentIsFolded(under: id))
         let showsStyle = works && (everyWorking || holdsOpen)
         return RowInteraction(
@@ -6985,8 +6978,8 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         return (range.location..<(range.location + range.length)).compactMap { tableRow in
             guard items.indices.contains(tableRow),
                   let row = items[tableRow].agentRow else { return nil }
-            let hasLiveClock = row.state == .working && row.elapsedStartedAt != nil
-            let hasCompletionClock = AgentInbox96CellView.seenCompletionDate(row) != nil
+            let hasLiveClock = SidebarTruth.isWorking(row) && row.elapsedStartedAt != nil
+            let hasCompletionClock = SidebarTruth.completionDate(row) != nil
             guard hasLiveClock || hasCompletionClock else { return nil }
             return tableRow
         }
@@ -6995,7 +6988,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     private func visibleClockNeedsSecondCadence() -> Bool {
         visibleTimedTableRows().contains { tableRow in
             guard let row = items[tableRow].agentRow else { return false }
-            return row.state == .working && row.elapsedStartedAt != nil
+            return SidebarTruth.isWorking(row) && row.elapsedStartedAt != nil
         }
     }
 
@@ -7244,6 +7237,15 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         if let status = Self.hoverCardStatus(row, now: clock()) {
             lines.append(.init(symbol: "circle.dashed", text: status))
         }
+        if let ask = ownershipAskByLead[row.id] {
+            lines.append(.init(symbol: "questionmark.circle", text: ask))
+        }
+        if let detail = row.failureDetail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+            lines.append(.init(symbol: "exclamationmark.triangle", text: detail, isWarning: true))
+        }
+        if let count = row.selfReport?.checksFailed, count > 0 {
+            lines.append(.init(symbol: "checklist", text: count == 1 ? "1 check did not pass" : "\(count) checks did not pass"))
+        }
         if let said = latestAssistantLineProvider?(row.id), !said.isEmpty {
             lines.append(.init(symbol: "text.bubble", text: said))
         }
@@ -7281,10 +7283,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         return lines
     }
 
-    /// The card's status line, in the row's own vocabulary (`stateWord`, and the
-    /// live elapsed beside `Working`), so the card and the row cannot disagree. A
-    /// finished turn you already saw drops its word on the ROW; the card still says
-    /// `Done`, with when. An unconfirmed row claims no state, and neither does this.
+    /// The hover card keeps the underlying turn outcome and diagnostic detail.
     static func hoverCardStatus(_ row: AgentInboxRow, now: Date) -> String? {
         guard !row.isUnconfirmed else { return nil }
         let seenDone = AgentInbox96CellView.relativeCompletionText(row, now: now)
@@ -8932,7 +8931,6 @@ enum InboxListItem {
     case quietNeedsYou([SidebarIncident])
     /// Quiet inbox: a family's one cause line, inside its lead's card, right
     /// under the lead ("⚠ Codex was busy … Retry…").
-    case familyCause(SidebarIncident, leadId: UUID)
     /// Quiet inbox: the lead's count line, its own line in the card under the
     /// lead ("105 helpers · 5 failed · 5 interrupted"), as in variants/A.
     case leadCount(SidebarLeadTally)
@@ -8942,7 +8940,7 @@ enum InboxListItem {
         switch self {
         case .shelfHeader, .historyHeader: return true
         case .agent, .fanoutRemainder, .settledMore, .shelfSpacer, .projectHeading, .sectionLabel, .incident,
-             .quietNeedsYou, .familyCause, .leadCount: return false
+             .quietNeedsYou, .leadCount: return false
         }
     }
 
@@ -8978,8 +8976,6 @@ enum InboxListItem {
             return "incident:" + Self.incidentIdentity(incident)
         case .quietNeedsYou(let incidents):
             return "needs-you:" + incidents.map(Self.incidentIdentity).joined(separator: "|")
-        case .familyCause(let incident, let leadId):
-            return "cause:\(leadId.uuidString):" + Self.incidentIdentity(incident)
         case .leadCount(let tally):
             return "count:\(tally.leadId.uuidString):\(tally.countLine)"
         }
@@ -11748,7 +11744,7 @@ final class AgentInboxCellView: NSTableCellView, AgentInboxRowCell {
         if row.isUnconfirmed {
             return "Unconfirmed: no live agent snapshot; last known status \(row.label ?? "Ready")"
         }
-        return row.presentationLabel ?? "Ready"
+        return AgentInboxView.statusAccessibilitySummary(for: row)
     }
 
     /// The row/cell owns the name, every hidden fact, and the exact changing
@@ -12705,7 +12701,7 @@ final class AgentInboxSlimCellView: NSTableCellView, AgentInboxRowCell {
         if row.isUnconfirmed {
             return "Unconfirmed: no live agent snapshot; last known status \(row.label ?? "Ready")"
         }
-        return row.presentationLabel ?? "Ready"
+        return AgentInboxView.statusAccessibilitySummary(for: row)
     }
 
     /// The slim row keeps the same aggregate ancestor contract as the card. The
@@ -12780,8 +12776,9 @@ final class AgentInboxSlimCellView: NSTableCellView, AgentInboxRowCell {
         leadingInset?.constant = indent
         disclosureButton.show(disclosure, childCount: rollup?.children ?? 0)
 
-        glyphLabel.stringValue = AgentInboxSlimCellView.glyph(for: row.isUnconfirmed ? .ready : row.state)
-        glyphLabel.setAccessibilityLabel(row.isUnconfirmed ? "Unconfirmed" : (row.state.label ?? "Ready"))
+        let projectedState: InboxState = !row.isUnconfirmed && SidebarTruth.isWorking(row) ? .working : .ready
+        glyphLabel.stringValue = AgentInboxSlimCellView.glyph(for: projectedState)
+        glyphLabel.setAccessibilityLabel(AgentInboxView.statusAccessibilitySummary(for: row))
         glyphLabel.setAccessibilityRole(.image)
         identityDot.colour = row.identityColor.map(AgentInboxView.identityDotColour(named:))
         identityDot.isHidden = row.identityColor == nil
@@ -12800,7 +12797,7 @@ final class AgentInboxSlimCellView: NSTableCellView, AgentInboxRowCell {
         titleLabel.textColor = TextToken.textPrimary.color.nsColor(in: self)
         branchLabel.textColor = TextToken.textSecondary.color.nsColor(in: self)
         timeLabel.textColor = TextToken.textSecondary.color.nsColor(in: self)
-        glyphLabel.textColor = (row.state.accent?.color ?? TextToken.textSecondary.color).nsColor(in: self)
+        glyphLabel.textColor = TextToken.textSecondary.color.nsColor(in: self)
 
         for label in [titleLabel, branchLabel, timeLabel] {
             label.alphaValue = emphasis.textOpacity

@@ -5,22 +5,10 @@ import ContinuumRevivedCore
 
 // Sidebar round (array/sidebar-next): `--sidebar-ledger-check [dir]`.
 //
-// The production `AgentInboxView` in the Ledger layout, both appearances, with
-// an 18-helper release lead (nested sub-leads) and one top-level agent per
-// failure class. Every press goes through `NSApp.sendEvent` on the control
-// itself. Asserts, from what the list DRAWS (cells, their text and AX):
-//   1. the lead's chip says "18 helpers · 12 paused · 1 failed", its AX help
-//      carries the full partition, and shown helper rows + the drawn fold
-//      numbers = 18; "failed" is drawn once on the card;
-//   2. each failure class draws its label and one action; a usage pause's
-//      "Open" reaches the host when pressed (never "Switch & resume…": account
-//      switching lives in the tile), the others draw disabled this release;
-//   3. Clear N acts on exactly the clearable rows without telling the host: the
-//      rows leave, blocked rows stay, Undo brings them back;
-//   4. switching Settings > Sidebar > Layout re-renders the list live;
-//   5. a tile-less helper draws as a normal row beside a tiled sibling.
-// Clear is sidebar-only: it reaches no host action, its marks survive a second
-// list on the same defaults (a store reload), and new activity releases them.
+// The production Ledger in both appearances. Reads a release family's
+// working and done summary, opens a real lead request through its drawn
+// Respond button, and follows Clear, store reload, Undo and layout changes.
+// The same fixture checks a recent finished helper with and without a tile.
 @MainActor
 enum SidebarLedgerChecks {
     struct Failure: Error, CustomStringConvertible { let description: String }
@@ -101,14 +89,18 @@ enum SidebarLedgerChecks {
         out.append(row(35, "Redesign tile agent bubble", state: .approval, outcome: nil))
         out.append(row(36, "Explain integral fields", outcome: .failed,
                        detail: "Claude Code reported an error without details.", lifecycle: life(36)))
-        // Usage is out LIVE for both CLIs, each with a second login to switch to.
-        return SidebarUsageLive.stamp(out, states: [
-            "Claude": .init(exhausted: true, canSwitch: true), "Codex": .init(exhausted: true, canSwitch: true)])
+        let held = Set(([3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16]).map(uuid))
+        return out.map { row in
+            guard held.contains(row.id) else { return row }
+            var copy = row
+            copy.usageExhaustedNow = true
+            copy.usageWillResume = true
+            return copy
+        }
     }
 
-    /// Helpers 18, 19, 20 under the lead; 12 under sub-lead 7; leads 30,
-    /// 33, 34, 36 at the top. Paused, setup, sign-in and needs-you refuse.
-    static let expectedClear: Set<Int> = [12, 18, 19, 20, 30, 33, 34, 36]
+    /// Finished siblings and families clear. Scheduled work and live questions stay.
+    static let expectedClear: Set<Int> = [12, 17, 18, 19, 20, 30, 32, 33, 34, 36]
 
     static func defaults(_ layout: SidebarLayout) -> UserDefaults {
         let suite = "array.sidebar-ledger-check.\(UUID().uuidString)"
@@ -211,9 +203,6 @@ enum SidebarLedgerChecks {
         inbox.scrollToTopForQA()
         inbox.layoutForQA()
 
-        func drawn() -> [(index: Int, item: InboxListItem, view: NSView?)] {
-            inbox.itemsForQA.enumerated().map { ($0.offset, $0.element, inbox.cellForQA(atItem: $0.offset)) }
-        }
         func settle() {
             inbox.layoutForQA()
             window.contentView?.layoutSubtreeIfNeeded()
@@ -228,16 +217,10 @@ enum SidebarLedgerChecks {
               let leadCell = inbox.cellForQA(atItem: leadIndex) as? AgentInbox96CellView else {
             throw fail("the lead's card is not drawn")
         }
-        let chip = leadCell.branchLaneTextForQA
-        guard chip.contains("18 helpers · 12 paused · 1 failed") else {
-            throw fail("lead line 2 reads '\(chip)'")
-        }
-        guard chip.components(separatedBy: "failed").count == 2 else {
-            throw fail("the card says failed more than once: '\(chip)'")
-        }
-        guard let help = leadCell.accessibilityHelp(),
-              help.contains("18 helpers · 12 paused · 1 failed · 2 interrupted · 3 done") else {
-            throw fail("lead AX help reads '\(leadCell.accessibilityHelp() ?? "nil")'")
+        let summary = inbox.countLineTextForQA(id: uuid(lead)) ?? ""
+        guard summary.contains("12 working · 6 done"),
+              let help = leadCell.accessibilityHelp(), help.contains("12 working · 6 done") else {
+            throw fail("the lead's working and done count reads '\(summary)', AX '\(leadCell.accessibilityHelp() ?? "nil")'")
         }
         // Shown helpers under the lead + every drawn fold number = 18.
         var familyRows = 0
@@ -260,6 +243,8 @@ enum SidebarLedgerChecks {
                 }
                 if title.contains("failed") { throw fail("fold line repeats failed: '\(title)'") }
                 foldNumbers.append(n)
+            } else if case .leadCount = items[index] {
+                // The summary belongs to the lead; it is not a helper.
             } else {
                 break
             }
@@ -270,67 +255,50 @@ enum SidebarLedgerChecks {
             throw fail("drawn helpers \(familyRows) + folds \(foldNumbers) = \(sum), not 18 (\(foldTitles))")
         }
 
-        // 5. A tile-less helper is a normal row beside its tiled sibling.
-        guard let noTile = items.firstIndex(where: { $0.agentRow?.id == uuid(19) }),
-              let tiled = items.firstIndex(where: { $0.agentRow?.id == uuid(20) }),
-              let noTileCell = inbox.cellForQA(atItem: noTile) as? AgentInbox96CellView,
-              let tiledCell = inbox.cellForQA(atItem: tiled) as? AgentInbox96CellView else {
-            throw fail("the two recent helpers are not drawn as cards")
-        }
-        guard noTileCell.frame.height == tiledCell.frame.height,
-              noTileCell.ledgerStatusSymbolForQA == tiledCell.ledgerStatusSymbolForQA,
-              noTileCell.ledgerStatusSymbolForQA == "checkmark.circle" else {
-            throw fail("tile-less helper differs: \(noTileCell.frame.height)/\(noTileCell.ledgerStatusSymbolForQA ?? "nil") vs \(tiledCell.frame.height)/\(tiledCell.ledgerStatusSymbolForQA ?? "nil")")
-        }
-
-        // 2. Each failure class: its label and its one action, pressed.
-        let expected: [(String, String, SidebarIncident.Kind)] = [
-            ("Redesign tile agent bubble", "Respond", .needsYou),
-            ("Waiting for Claude usage", "Open", .cause(.usageLimit)),
-            ("Waiting for Codex usage", "Open", .cause(.usageLimit)),
-            ("Claude sign-in expired", "Sign in…", .cause(.signInExpired)),
-            ("Codex couldn't start", "Repair setup…", .cause(.couldNotStart)),
-            ("Codex was busy", "Retry", .cause(.providerBusy)),
-            ("Interrupted by restart", "Resume", .cause(.interruptedByRestart)),
-            // Two plain Claude failures (helper 31, agent 36) group into one.
-            ("2 failed", "Open", .cause(.taskError)),
-        ]
-        for (title, action, kind) in expected {
+        // Expand the lead if its working helpers have priority in the bounded
+        // list. Tiled and tile-less completed helpers share the normal row grammar.
+        let siblingIDs = [uuid(19), uuid(20)]
+        if !siblingIDs.allSatisfy({ id in inbox.itemsForQA.contains { $0.agentRow?.id == id } }) {
             guard let at = inbox.itemsForQA.firstIndex(where: {
-                if case .incident(let incident) = $0 { return incident.title == title } else { return false }
-            }) else {
-                throw fail("no incident '\(title)'; incidents: \(inbox.itemsForQA.compactMap { item -> String? in if case .incident(let i) = item { return i.title } else { return nil } })")
+                if case .fanoutRemainder(let r) = $0 { return r.parentId == uuid(lead) }
+                return false
+            }), let line = inbox.cellForQA(atItem: at) as? AgentInboxRemainderView else {
+                throw fail("the lead could not expand its completed helpers")
             }
             inbox.scrollItemToVisibleForQA(at)
             settle()
-            guard let cell = inbox.cellForQA(atItem: at) as? SidebarIncidentCellView else {
-                throw fail("incident '\(title)' has no incident cell")
-            }
-            guard cell.titleForQA == title, cell.actionButton.title == action,
-                  cell.incident?.kind == kind else {
-                throw fail("incident '\(title)' draws '\(cell.titleForQA)' / '\(cell.actionButton.title)'")
-            }
-            let before = pressed.count
-            let acts = kind == .cause(.usageLimit)
-            guard cell.actionButton.isEnabled == acts else {
-                throw fail("'\(action)' on '\(title)' is \(cell.actionButton.isEnabled ? "enabled" : "disabled")")
-            }
-            if acts {
-                try press(cell.actionButton, in: window, "\(title) → \(action)")
-                guard pressed.count == before + 1, pressed.last?.kind == kind, pressed.last?.title == title else {
-                    throw fail("pressing \(action) on '\(title)' reached the host as \(pressed.last.map { "\($0.title)" } ?? "nothing")")
-                }
-            }
+            try press(line.buttonForQA, in: window, "Show more")
+            settle()
         }
-        // The usage incident counts its agents and says Array resumes them;
-        // it is never blocking, so never a Needs you item.
-        if let claude = inbox.sidebarIncidents.first(where: { $0.title == "Waiting for Claude usage" }),
-           claude.detail != "11 agents in 1 family · Array resumes them at the reset" || claude.isBlocking {
-            throw fail("usage detail reads '\(claude.detail)', blocking \(claude.isBlocking)")
+        guard let noTile = inbox.cellForQA(id: uuid(19)), let tiled = inbox.cellForQA(id: uuid(20)),
+              noTile.frame.height == tiled.frame.height,
+              noTile.ledgerStatusSymbolForQA == tiled.ledgerStatusSymbolForQA,
+              noTile.reportPillForQA == nil, tiled.reportPillForQA == nil,
+              noTile.clockTextForQA == "3m ago", tiled.clockTextForQA == "4m ago" else {
+            throw fail("recent helpers with and without a tile must both draw a completion clock")
         }
-        guard !inbox.sidebarIncidents.contains(where: { $0.actionTitle == "Switch & resume…" }) else {
-            throw fail("the sidebar must never offer Switch & resume…")
+
+        // Failures, interruptions and holds produce no user incidents.
+        let incidents = inbox.itemsForQA.compactMap { item -> SidebarIncident? in
+            if case .incident(let incident) = item { return incident }
+            return nil
         }
+        guard incidents.count == 1, let request = incidents.first, request.kind == .needsYou,
+              request.agentIDs == [uuid(35)], request.familyIDs == [uuid(35)], request.title == "Redesign tile agent bubble",
+              let at = inbox.itemsForQA.firstIndex(where: {
+                  if case .incident(let incident) = $0 { return incident.id == request.id }
+                  return false
+              }) else {
+            throw fail("expected only the lead's live approval, got \(incidents)")
+        }
+        inbox.scrollItemToVisibleForQA(at)
+        settle()
+        guard let requestCell = inbox.cellForQA(atItem: at) as? SidebarIncidentCellView,
+              requestCell.actionButton.title == "Respond", requestCell.actionButton.isEnabled else {
+            throw fail("the live approval has no usable Respond action")
+        }
+        try press(requestCell.actionButton, in: window, "Respond")
+        guard pressed == [request] else { throw fail("Respond forwarded \(pressed.map(\.id))") }
 
         // 3. Clear N, through its button.
         inbox.scrollToTopForQA()
@@ -355,14 +323,14 @@ enum SidebarLedgerChecks {
         }
         settle()
         let liveIDs = Set(inbox.itemsForQA.compactMap(\.agentRow).filter { $0.lifecycle == .active }.map { number($0.id) })
-        for gone in [18, 19, 20, 30, 33, 34, 36] where liveIDs.contains(gone) {
+        for gone in [17, 18, 19, 20, 30, 32, 33, 34, 36] where liveIDs.contains(gone) {
             throw fail("cleared row \(gone) is still drawn in the live list")
         }
-        for stays in [32, 35, lead] where !liveIDs.contains(stays) {
+        for stays in [35, lead] where !liveIDs.contains(stays) {
             throw fail("blocked row \(stays) left the list on Clear")
         }
-        for paused in [14, 15, 16, 17] where inbox.clearMarks[uuid(paused)] != nil {
-            throw fail("paused or setup helper \(paused) was cleared")
+        for held in [14, 15, 16] where inbox.clearMarks[uuid(held)] != nil {
+            throw fail("scheduled helper \(held) was cleared")
         }
         // A store reload: a second list on the same defaults draws the same.
         let reloaded = AgentInboxView(frame: inbox.frame, indicatorDefaults: defaults)
@@ -394,8 +362,12 @@ enum SidebarLedgerChecks {
         try press(inbox.undoButtonForQA, in: window, "Undo")
         settle()
         let restored = Set(inbox.itemsForQA.compactMap(\.agentRow).filter { $0.lifecycle == .active }.map { number($0.id) })
-        for back in [18, 19, 20, 30, 33, 34, 36] where !restored.contains(back) {
-            throw fail("Undo did not bring back \(back)")
+        for back in [30, 32, 33, 34, 36] where !restored.contains(back) {
+            throw fail("Undo did not bring back lead \(back)")
+        }
+        guard Set(inbox.clearMarks.keys.map(number)).isDisjoint(with: expectedClear),
+              inbox.sidebarTallies[uuid(lead)]?.total == 18 else {
+            throw fail("Undo did not restore the full family, including completed helpers behind the fold")
         }
 
         // 4. The setting re-renders live.
@@ -411,7 +383,7 @@ enum SidebarLedgerChecks {
             throw fail("switching to Quiet inbox did not re-render (layout \(inbox.sidebarLayout))")
         }
         if inbox.itemsForQA.contains(where: { $0.agentRow?.id == uuid(lead) }),
-           inbox.countLineTextForQA(id: uuid(lead))?.hasPrefix("1 needs you · 12 paused") != true {
+           inbox.countLineTextForQA(id: uuid(lead))?.contains("12 working · 6 done") != true {
             throw fail("the Quiet inbox lost the shared count line")
         }
         defaults.set(SidebarLayout.ledger.rawValue, forKey: SidebarLayout.defaultsKey)
@@ -421,21 +393,34 @@ enum SidebarLedgerChecks {
               inbox.itemsForQA.contains(where: { if case .incident = $0 { return true } else { return false } }) else {
             throw fail("switching back to Ledger did not re-render")
         }
-        // A lead whose own turn also failed still says the failure word
-        // once on its card. Its icon/age retain the lead's own outcome.
+        // A completed lead with working helpers remains a working group. Its
+        // clock shows the lead's completion age once the whole family is idle.
         let failedLead = rows().map { r -> AgentInboxRow in
             guard r.id == uuid(lead) else { return r }
             return row(lead, "Array release lead", outcome: .failed, detail: "Task exited with an error")
         }
         inbox.reload(rows: failedLead)
         settle()
-        guard let failedCard = inbox.cellForQA(id: uuid(lead)) else { throw fail("failed lead has no card") }
-        let said = failedCard.visibleTextForQA.joined(separator: " ").lowercased()
-        guard said.components(separatedBy: "failed").count == 2 else {
-            throw fail("failed is repeated on the lead card: '\(said)'")
+        guard let activeCard = inbox.cellForQA(id: uuid(lead)),
+              activeCard.clockTextForQA == nil,
+              inbox.countLineTextForQA(id: uuid(lead))?.contains("12 working · 6 done") == true,
+              !activeCard.visibleTextForQA.contains(where: { $0.localizedCaseInsensitiveContains("failed") }) else {
+            throw fail("a completed lead with working helpers must retain its working summary")
         }
-        return "  \(label): chip '18 helpers · 12 paused · 1 failed', \(familyRows) drawn + folds \(foldNumbers) = 18 (\(foldTitles.joined(separator: " / "))); "
-            + "\(expected.count) incidents drawn with their actions, usage Open pressed to the host and the rest disabled, no Switch & resume; Clear \(expectedClear.count) left blockers, Undo restored; layout switch re-rendered twice; tile-less helper drawn like its sibling"
+        let finishedFamily = failedLead.map { row in
+            var completed = row
+            completed.usageWillResume = false
+            return completed
+        }
+        inbox.reload(rows: finishedFamily)
+        settle()
+        guard let doneCard = inbox.cellForQA(id: uuid(lead)),
+              doneCard.clockTextForQA == "1d ago",
+              inbox.countLineTextForQA(id: uuid(lead))?.contains("18 done") == true,
+              !doneCard.visibleTextForQA.contains(where: { $0.localizedCaseInsensitiveContains("failed") }) else {
+            throw fail("an idle lead whose turn ended in failure must draw its neutral completion age and finished summary")
+        }
+        return "  \(label): 12 working · 6 done; \(familyRows) drawn + folds \(foldNumbers) = 18; only the live approval drew Respond; Clear \(expectedClear.count) and Undo preserved scheduled work; layout switch and completed helper rows verified"
     }
 
     static func still(window: NSWindow, inbox: AgentInboxView, to url: URL) throws {
@@ -545,8 +530,8 @@ extension SidebarLedgerChecks {
         guard live().contains(leadID.rawValue), f.canvas.tileView(for: tileID) != nil else {
             throw Failure(description: "Undo did not bring the lead back")
         }
-        // A usage stop on the helper opens its own pause; its incident's
-        // "Open" pressed through the window reveals that agent (never Settings).
+        // A real usage stop opens a private supervisor pause and neither
+        // layout offers a user incident for it.
         f.delegate.qaAttachWindowForOfflineCheck(window)
         let supervisor = f.delegate.qaAgentSupervisor
         guard let helperID = supervisor.records.values.first(where: { $0.parentAgentID == leadID })?.id else {
@@ -562,33 +547,17 @@ extension SidebarLedgerChecks {
         supervisor.setUsageAutoResume(false, for: helperID)
         f.delegate.qaRefreshAgentSurfaces()
         inbox.layoutForQA()
-        // The Ledger draws the usage stop as an incident row; the Quiet inbox,
-        // as the cause line in its family's card (never a Needs you line).
-        var usageAction: InboxSettleNudgeButton?
-        if let usageAt = inbox.itemsForQA.firstIndex(where: {
-            if case .incident(let i) = $0 { return i.kind == .cause(.usageLimit) } else { return false }
-        }), let usageCell = inbox.cellForQA(atItem: usageAt) as? SidebarIncidentCellView {
-            usageAction = usageCell.actionButton
-        } else if let line = inbox.familyCauseCells.values.first(where: { $0.causeIncidentForQA?.kind == .cause(.usageLimit) }) {
-            usageAction = line.causeActionForQA
+        guard supervisor.usagePause(for: helperID) != nil,
+              !inbox.sidebarIncidents.contains(where: { $0.agentIDs.contains(helperID.rawValue) }),
+              !inbox.itemsForQA.contains(where: { item in
+                  if case .incident(let incident) = item { return incident.agentIDs.contains(helperID.rawValue) }
+                  return false
+              }),
+              QuickHideChecks.views(in: inbox, where: { $0 is SidebarQuietNeedsYouView && !$0.isHiddenOrHasHiddenAncestor }).isEmpty else {
+            throw Failure(description: "the helper's usage pause was lost or surfaced as a user incident")
         }
-        guard QuickHideChecks.views(in: inbox, where: { $0 is SidebarQuietNeedsYouView && !$0.isHiddenOrHasHiddenAncestor }).isEmpty else {
-            throw Failure(description: "a usage pause must never draw a Needs you box")
-        }
-        guard let usageAction else {
-            let helperRow = inbox.allRowsForQA.first { $0.id == helperID.rawValue }
-            throw Failure(description: "no usage incident drawn (helper state \(String(describing: helperRow?.state)), detail \(helperRow?.failureDetail ?? "nil"))")
-        }
-        window.contentView?.layoutSubtreeIfNeeded()
-        guard usageAction.title == "Open", usageAction.isEnabled else {
-            throw Failure(description: "usage action reads '\(usageAction.title)', enabled \(usageAction.isEnabled)")
-        }
-        try press(usageAction, in: window, "Open")
-        guard f.delegate.lastSidebarIncidentOutcomeForQA == .revealedAgent(helperID.rawValue),
-              f.delegate.qaSettingsModal?.isVisible != true else {
-            throw Failure(description: "usage Open must reveal the paused helper, not Settings — got \(f.delegate.lastSidebarIncidentOutcomeForQA)")
-        }
-        return "SidebarClearTilesChecks passed (\(layout.title)): the usage pause's Open pressed through the window revealed the paused helper (no Settings, no Needs you box); Clear through the real button left all \(tilesBefore.count) tiles on the canvas, settled no record, moved the lead out of the live list, and Undo brought it back"
+        return "SidebarClearTilesChecks passed (\(layout.title)): Clear left all \(tilesBefore.count) tiles and records, moved the lead out of the live list, and Undo restored it. A real usage pause stayed private."
+
     }
 }
 
@@ -843,7 +812,7 @@ extension SidebarLedgerChecks {
                     throw Failure(description: "\(layout.title): no rendered lead")
                 }
                 let ax = card.accessibilityHelp() ?? ""
-                try expect(ax.contains("18 helpers · 12 paused · 1 failed · 2 interrupted · 3 done"), "rendered AX partition: '\(ax)'")
+                try expect(ax.contains("12 working · 6 done"), "rendered AX partition: '\(ax)'")
                 try expect(card.visibleTextForQA.contains("18"), "rendered disclosure does not count 18: \(card.visibleTextForQA)")
                 var shown = 0, folded = 0
                 for index in (start + 1)..<inbox.itemsForQA.count {
@@ -861,8 +830,8 @@ extension SidebarLedgerChecks {
                         try expect(!(line.buttonForQA.accessibilityValue() as? String ?? "").contains("failed"),
                                    "fold AX value contradicts the reconciled family tally")
                         folded += number
-                    case .familyCause, .leadCount:
-                        continue // Quiet: the lead's count and cause lines, inside the card
+                    case .leadCount:
+                        continue
                     default: return (shown, folded)
                     }
                 }
@@ -928,7 +897,8 @@ extension SidebarLedgerChecks {
             inbox.layoutForQA()
             try expect(hostActions == 0, "Clear called a host lifecycle action")
             try expect(!liveIDs().contains(uuid(30)) && !liveIDs().contains(uuid(19)), "Clear left clearable rows drawn")
-            try expect(liveIDs().contains(uuid(32)) && liveIDs().contains(uuid(35)), "Clear hid a blocker")
+            try expect(!liveIDs().contains(uuid(32)) && liveIDs().contains(uuid(35)),
+                       "Clear must park a finished sign-in failure and leave a live approval")
             let loaded = AgentInboxView(frame: inbox.frame, indicatorDefaults: defaults)
             loaded.clock = { now }
             loaded.setScope(.all)
@@ -945,8 +915,8 @@ extension SidebarLedgerChecks {
             try expect(liveIDs().isSuperset(of: before), "Undo did not restore the live rows")
             inbox.reload(rows: rows())
             inbox.layoutForQA()
-            // A lazy detail reveals that the acknowledged failure was a
-            // blocker all along, without changing its event sequence or time.
+            // Lazy error details retain their private value without turning a
+            // completed turn into an incident or undoing Clear.
             inbox.scrollToTopForQA()
             inbox.layoutForQA()
             guard let again = inbox.itemsForQA.firstIndex(where: {
@@ -967,16 +937,16 @@ extension SidebarLedgerChecks {
             }
             inbox.reload(rows: revealed)
             inbox.layoutForQA()
-            try expect(inbox.clearMarks[uuid(36)] == nil && liveIDs().contains(uuid(36)),
-                       "same-event sign-in detail left a blocker hidden by Clear")
-            try expect(inbox.clearMarks[uuid(30)] == nil && liveIDs().contains(uuid(30)),
-                       "same-event descendant blocker left its root hidden by Clear")
-            try expect(inbox.sidebarIncidents.contains { $0.kind == .cause(.signInExpired) && $0.agentIDs.contains(uuid(31)) },
-                       "late descendant blocker did not reach the rendered incident list")
+            try expect(inbox.clearMarks[uuid(36)] != nil && !liveIDs().contains(uuid(36)),
+                       "same-event failure details brought a cleared agent back")
+            try expect(inbox.clearMarks[uuid(30)] != nil && !liveIDs().contains(uuid(30)),
+                       "same-event descendant failure details brought its cleared root back")
+            try expect(!inbox.sidebarIncidents.contains { $0.agentIDs.contains(uuid(31)) || $0.agentIDs.contains(uuid(36)) },
+                       "late failure details surfaced a user incident")
             try press(inbox.undoButtonForQA, in: window, "Undo repeated Clear")
             inbox.layoutForQA()
             try checkHistoryAndStanding(layout)
-            reports.append("\(layout.title): 18 = 12 paused + 1 failed + 2 interrupted + 3 done = \(count.shown) shown + \(count.folded) folded from rendered rows/AX; fold, Settings Layout, Clear and Undo used NSApp.sendEvent; blockers stayed, marks reloaded, helper activity restored its family")
+            reports.append("\(layout.title): 18 = 12 working + 6 done = \(count.shown) shown + \(count.folded) folded from rendered rows/AX; fold, Settings Layout, Clear and Undo used NSApp.sendEvent; blockers stayed, marks reloaded, helper activity restored its family")
         }
         return "SidebarLayoutsChecks passed:\n" + reports.joined(separator: "\n")
     }

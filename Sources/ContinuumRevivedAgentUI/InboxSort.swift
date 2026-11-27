@@ -55,41 +55,19 @@ public struct FanoutRemainder: Equatable, Sendable {
 
     public var hiddenChildCount: Int { hiddenChildIDs.count }
     public var hiddenDescendantCount: Int { hiddenDescendantIDs.count }
-    /// Count hidden descendants, matching the lead's transitive rollup and the
-    /// status tallies below. A failure is included in `N more`, never added to it.
-    /// "Show less" while open.
-    public var title: String {
-        if isExpanded { return "Show less" }
-        var parts = ["\(hiddenDescendantCount) more"]
-        if hiddenNeedsYou > 0 { parts.append("\(hiddenNeedsYou) needs you") }
-        if hiddenFailed > 0 { parts.append("\(hiddenFailed) failed") }
-        if hiddenWorking > 0 { parts.append("\(hiddenWorking) working") }
-        return parts.count == 1 ? "\(hiddenDescendantCount) more, all done" : parts.joined(separator: " · ")
-    }
-    public var hasAttention: Bool { hiddenNeedsYou > 0 || hiddenFailed > 0 }
+    public var title: String { isExpanded ? "Show less" : "\(hiddenDescendantCount) more" }
+    public var hasAttention: Bool { hiddenNeedsYou > 0 }
 
-    /// The accessibility string keeps the visible affordance short while
-    /// exposing the hidden attention axis to VoiceOver as well.
     public var accessibilityTitle: String {
-        var parts = ["\(hiddenDescendantCount) more \(hiddenDescendantCount == 1 ? "agent" : "agents")"]
-        if hiddenNeedsYou > 0 { parts.append("\(hiddenNeedsYou) needs you") }
-        if hiddenFailed > 0 { parts.append("\(hiddenFailed) failed") }
-        return parts.joined(separator: " · ")
+        "\(hiddenDescendantCount) more \(hiddenDescendantCount == 1 ? "agent" : "agents")"
     }
 
-    /// A stable identity for the list's incremental-render decision. Attention
-    /// counts and the descendant count are included because a non-agent remainder
-    /// cell has no row diff of its own to trigger a repaint. A quiet nested arrival
-    /// changes the words without changing any direct-child id or status tally.
-    /// The anchor is included too: expanding a
-    /// nested visible child can move its parent's remainder to a later agent row
-    /// without changing the parent's hidden-child count. Open, the row reads
-    /// "Show less" whatever its rows are doing, so the counts are left out: a
-    /// helper's state change must not rebuild a 40-row open group.
+    /// The anchor and hidden identities keep the affordance attached to the
+    /// correct group when the visible prefix changes.
     public var identity: String {
         let ids = hiddenChildIDs.map(\.uuidString).joined(separator: ",")
         if isExpanded { return "\(parentId.uuidString):\(afterRowID.uuidString):\(ids):open" }
-        return "\(parentId.uuidString):\(afterRowID.uuidString):\(ids):\(hiddenDescendantCount):\(hiddenWorking):\(hiddenNeedsYou):\(hiddenFailed):\(isExpanded)"
+        return "\(parentId.uuidString):\(afterRowID.uuidString):\(ids):\(hiddenDescendantCount):\(hiddenNeedsYou)"
     }
 }
 
@@ -155,21 +133,15 @@ public enum InboxSort {
             // Keep the whole family as context when any member still matters.
             // A restored ready state alone does not establish a finished turn.
             let isQuiet = family.allSatisfy { row in
-                // An unread mark alone does not keep a finished helper whose
-                // lead is gone: with no card to sit in it drew as a loose strip.
-                // An unopened failure still stays (below); Search finds the rest.
+                // Search finds finished helpers whose lead is gone.
                 guard row.id != openAgentId, !row.hasLiveRunner,
                       !row.settlementBlocked, !row.isPinned,
                       row.attention != .woke,
-                      !isUnopenedFailure(row) else { return false }
-                switch row.state {
-                case .working, .approval, .input: return false
-                case .ready, .failed: break
-                }
+                      !SidebarTruth.isWorking(row), SidebarTruth.ownQuestion(row) == nil else { return false }
                 switch row.ownLifecycle {
                 case .snoozed: return false
                 case .active, .settled, .archived:
-                    return row.terminalEvent != nil
+                    return SidebarTruth.completionDate(row) != nil
                 }
             }
             if isQuiet { omitted.formUnion(visited) }
@@ -347,11 +319,7 @@ public enum InboxSort {
         let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var keys: [UUID: ActivityKey] = [:]
         for row in rows {
-            let isLive: Bool
-            switch row.state {
-            case .working, .approval, .input: isLive = true
-            case .ready, .failed: isLive = false
-            }
+            let isLive = SidebarTruth.isWorking(row) || SidebarTruth.ownQuestion(row) != nil
             let own = ActivityKey(
                 live: isLive,
                 at: isLive
@@ -405,30 +373,19 @@ public enum InboxSort {
     /// lead or a subagent that is still live. The list sets one timer for the
     /// earliest of these, so ageing out does not wait for the next push.
     public static func subagentFoldsAt(_ row: AgentInboxRow) -> Date? {
-        guard row.parentId != nil else { return nil }
-        switch row.state {
-        case .approval, .input, .working: return nil
-        case .ready, .failed: return finishedAt(row).addingTimeInterval(recentSubagentWindow)
-        }
+        guard row.parentId != nil, let completion = SidebarTruth.completionDate(row) else { return nil }
+        return completion.addingTimeInterval(recentSubagentWindow)
     }
 
-    /// Where one row stands in its parent's card: 0 needs you, 1 working,
-    /// 2 finished within the window (`at` orders these newest first), 3 folded.
-    /// A failed row stands once: opened, it folds whatever its age.
+    /// Where one row stands in its parent's card: 0 asking, 1 working,
+    /// 2 recent, 3 folded.
     private static func ownStanding(_ row: AgentInboxRow, now: Date) -> (rank: Int, at: Date) {
-        let at = finishedAt(row)
-        switch row.state {
-        case .approval, .input: return (0, at)
-        case .working: return (1, at)
-        case .ready, .failed:
-            // A helper whose report failed is one the lead says needs you, the
-            // same as the tile's NEEDS YOU group: it is always drawn, first.
-            if row.parentId != nil, row.selfReport?.reportedFailure == true, !row.isCleared { return (0, at) }
-            // A cleared outcome folds: Clear acknowledges it, the count keeps it.
-            if row.isCleared { return (3, at) }
-            if endedInFailure(row), !isUnopenedFailure(row) { return (3, at) }
-            return (now.timeIntervalSince(at) < recentSubagentWindow ? 2 : 3, at)
-        }
+        let at = SidebarTruth.completionDate(row) ?? finishedAt(row)
+        if SidebarTruth.ownQuestion(row) != nil { return (0, at) }
+        if SidebarTruth.isWorking(row) { return (1, at) }
+        if row.isCleared { return (3, at) }
+        guard let completion = SidebarTruth.completionDate(row) else { return (2, at) }
+        return (now.timeIntervalSince(completion) < recentSubagentWindow ? 2 : 3, at)
     }
 
     /// The order of a lead's need-you helpers, oldest first, ties by id. The lead
@@ -458,6 +415,7 @@ public enum InboxSort {
     public static func boundedForInbox(
         rows: [AgentInboxRow], expandedParents: Set<UUID> = [], now: Date
     ) -> BoundedInbox {
+        let rows = SidebarTruth.replacingRetries(in: rows)
         guard !rows.isEmpty else { return BoundedInbox(rows: [], remainders: []) }
 
         let present = Set(rows.map(\.id))
@@ -508,11 +466,9 @@ public enum InboxSort {
         func counts(for ids: [UUID]) -> (working: Int, needsYou: Int, failed: Int) {
             ids.reduce(into: (working: 0, needsYou: 0, failed: 0)) { result, id in
                 guard let row = byID[id] else { return }
-                switch row.state {
-                case .working: result.working += 1
-                case .approval, .input: result.needsYou += 1
-                case .failed, .ready: if endedInFailure(row) { result.failed += 1 }
-                }
+                if SidebarTruth.isWorking(row) { result.working += 1 }
+                if SidebarTruth.ownQuestion(row) != nil { result.needsYou += 1 }
+                if SidebarTruth.completionDate(row) != nil, endedInFailure(row) { result.failed += 1 }
             }
         }
 
@@ -523,13 +479,8 @@ public enum InboxSort {
             guard !children.isEmpty else { return }
 
             // The frozen index breaks every tie, so equal standings keep spawn order.
-            // A helper a retry replaced folds, unless work still runs under it.
-            let superseded = supersededIDs(among: children)
             let ranked = children.enumerated().map { (row: $1, index: $0, standing: standing($1)) }
-            func folds(_ entry: (row: AgentInboxRow, index: Int, standing: (rank: Int, at: Date))) -> Bool {
-                entry.standing.rank == 3 || (entry.standing.rank > 1 && superseded.contains(entry.row.id))
-            }
-            let shown = ranked.filter { !folds($0) }.sorted {
+            let shown = ranked.filter { $0.standing.rank < 3 }.sorted {
                 if $0.standing.rank != $1.standing.rank { return $0.standing.rank < $1.standing.rank }
                 // The need-you group reads in the lead tile's order, from the one comparator.
                 if $0.standing.rank == 0 {
@@ -540,7 +491,7 @@ public enum InboxSort {
                 }
                 return $0.index < $1.index
             }
-            let folded = ranked.filter(folds).sorted {
+            let folded = ranked.filter { $0.standing.rank == 3 }.sorted {
                 $0.standing.at != $1.standing.at ? $0.standing.at > $1.standing.at : $0.index < $1.index
             }
             // A child that needs you (rank 0, its own ask or one below it) is
@@ -583,31 +534,6 @@ public enum InboxSort {
             for row in rows where !visited.contains(row.id) { emit(row) }
         }
         return BoundedInbox(rows: emitted, remainders: remainders)
-    }
-
-    /// The siblings a newer helper replaced: one a sibling names as `retryOf`,
-    /// and one that stopped (failed, interrupted or paused on usage) while a
-    /// newer sibling with the same title is live. Neither gets a row of its own.
-    static func supersededIDs(among siblings: [AgentInboxRow]) -> Set<UUID> {
-        guard siblings.count > 1 else { return [] }
-        let ids = Set(siblings.map(\.id))
-        var superseded = Set(siblings.compactMap(\.retryOf).filter(ids.contains))
-        func isLive(_ row: AgentInboxRow) -> Bool {
-            switch row.state {
-            case .working, .approval, .input: return true
-            case .ready, .failed: return false
-            }
-        }
-        let live = siblings.filter(isLive)
-        guard !live.isEmpty else { return superseded }
-        for row in siblings where !isLive(row) {
-            let stopped = endedInFailure(row) || row.terminalEvent?.outcome == .interrupted || row.usageExhaustedNow
-            guard stopped else { continue }
-            if live.contains(where: { $0.createdAt > row.createdAt && $0.displayTitle == row.displayTitle }) {
-                superseded.insert(row.id)
-            }
-        }
-        return superseded
     }
 
     /// Newest-spawned first. **`createdAt` is the only timestamp read here** — the
@@ -791,6 +717,7 @@ public enum InboxSort {
     /// Pure and in this module, so the phone can reuse it and so "what is under this
     /// row" has one answer.
     public static func rollups(in rows: [AgentInboxRow]) -> [UUID: ChildRollup] {
+        let rows = SidebarTruth.replacingRetries(in: rows)
         var childrenOf: [UUID: [AgentInboxRow]] = [:]
         for row in rows where row.depth > 0 {
             guard let parentId = row.parentId else { continue }
@@ -800,23 +727,21 @@ public enum InboxSort {
 
         var rollups: [UUID: ChildRollup] = [:]
         for row in rows where childrenOf[row.id] != nil {
-            var children = 0, working = 0, needsYou = 0, failed = 0, unopenedFailed = 0
+            var children = 0, working = 0, needsYou = 0, done = 0, failed = 0, unopenedFailed = 0
             var visited: Set<UUID> = [row.id]
             var queue = childrenOf[row.id] ?? []
             while let descendant = queue.popLast() {
                 guard visited.insert(descendant.id).inserted else { continue }
                 children += 1
-                switch descendant.state {
-                case .working: working += 1
-                case .approval, .input: needsYou += 1
-                case .failed: failed += 1
-                case .ready: break
-                }
+                if SidebarTruth.isWorking(descendant) { working += 1 }
+                if SidebarTruth.ownQuestion(descendant) != nil { needsYou += 1 }
+                if SidebarTruth.completionDate(descendant) != nil { done += 1 }
+                if descendant.state == .failed { failed += 1 }
                 if isUnopenedFailure(descendant) { unopenedFailed += 1 }
                 queue.append(contentsOf: childrenOf[descendant.id] ?? [])
             }
             rollups[row.id] = ChildRollup(
-                children: children, working: working, needsYou: needsYou, failed: failed,
+                children: children, working: working, needsYou: needsYou, failed: failed, done: done,
                 unopenedFailed: unopenedFailed)
         }
         return rollups
