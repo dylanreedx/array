@@ -396,7 +396,7 @@ public struct CodexEventTranslator {
                   !path.isEmpty,
                   !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
             else { return nil }
-            return URL(fileURLWithPath: path).lastPathComponent
+            return (path as NSString).lastPathComponent
         }
     }
 

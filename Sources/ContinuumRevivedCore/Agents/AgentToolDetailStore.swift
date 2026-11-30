@@ -1636,7 +1636,7 @@ public enum AgentToolDetailPresenter {
 
     private static func safeBasenameArgument(_ detail: AgentToolDetailRecord, keys: Set<String>) -> String? {
         guard let value = safeArgument(detail, keys: keys) else { return nil }
-        let basename = URL(fileURLWithPath: value).lastPathComponent
+        let basename = (value as NSString).lastPathComponent
         return basename.isEmpty ? nil : basename
     }
 

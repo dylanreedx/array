@@ -312,7 +312,7 @@ public struct CodexAppServerEventTranslator {
                   let childThreadID = item["agentThreadId"] as? String,
                   !childThreadID.isEmpty else { return [] }
             let label = (item["agentPath"] as? String)
-                .map { URL(fileURLWithPath: $0).lastPathComponent }
+                .map { ($0 as NSString).lastPathComponent }
                 .flatMap { $0.isEmpty ? nil : $0.replacingOccurrences(of: "_", with: " ") }
             startedThreads.insert(childThreadID)
             onSubagentAnnouncement?(threadId, childThreadID, itemId, label)
@@ -810,7 +810,7 @@ public struct CodexAppServerEventTranslator {
                   !path.isEmpty,
                   !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
             else { return nil }
-            return URL(fileURLWithPath: path).lastPathComponent
+            return (path as NSString).lastPathComponent
         }
     }
 

@@ -745,7 +745,7 @@ public struct PiEventTranslator {
         // `relativePath`: Array's own `array_open_document` (CX-01) — the
         // basename only, like every other path key.
         if let path = string("path") ?? string("file") ?? string("file_path") ?? string("relativePath") {
-            fields.append((key: "file", value: URL(fileURLWithPath: path).lastPathComponent))
+            fields.append((key: "file", value: (path as NSString).lastPathComponent))
         }
         if let description = string("description") {
             fields.append((key: "description", value: description))

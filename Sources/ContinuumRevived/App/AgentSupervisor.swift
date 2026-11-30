@@ -8130,7 +8130,7 @@ final class AgentSupervisor {
     /// One word for a process: its command's first word, never its arguments.
     private static func firstWord(_ text: String?) -> String? {
         guard let word = text?.split(whereSeparator: \.isWhitespace).first else { return nil }
-        let name = URL(fileURLWithPath: String(word)).lastPathComponent
+        let name = (String(word) as NSString).lastPathComponent
         return name.isEmpty ? nil : String(name.prefix(40))
     }
 
