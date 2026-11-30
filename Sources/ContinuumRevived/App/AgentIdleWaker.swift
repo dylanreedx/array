@@ -54,10 +54,9 @@ final class AgentIdleWaker {
             let secs = Int(now.timeIntervalSince(job.startedAt))
             return "`\(String(job.label.prefix(80)))` finished (exit status not observed) after \(Self.duration(secs))."
         }
-        let text = (jobs.count == 1
+        let text = jobs.count == 1
             ? "Your background command " + lines[0]
-            : "Your background commands finished:\n" + lines.map { "- " + $0 }.joined(separator: "\n"))
-            + " Continue."
+            : "Your background commands finished:\n" + lines.map { "- " + $0 }.joined(separator: "\n")
         if deliver(agent, text) {
             wakeCount += 1
         }

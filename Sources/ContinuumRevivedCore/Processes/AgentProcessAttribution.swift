@@ -80,6 +80,8 @@ public struct AgentBackgroundJob: Equatable, Sendable, Identifiable {
 /// adopted by launchd, untracked. Two rungs instead — the owner tag every
 /// managed CLI is launched with (inherited through `setsid` and adoption), and,
 /// for a process that does not show it, its nearest tagged ancestor.
+/// LaunchServices also passes on the shell environment, so an app bundle
+/// outside the agent's process tree starts a separate ownership boundary.
 public enum AgentProcessAttribution {
     public static let ownerEnvironmentKey = "ARRAY_AGENT_ID"
     /// Which face of the agent's tile started the process. Set to `terminal`
@@ -101,21 +103,43 @@ public enum AgentProcessAttribution {
     /// that carry no tag and have no tagged ancestor (terminal tiles, the app's
     /// own helpers) own nothing.
     public static func owners(in samples: [ProcessSample], hostPid: Int32) -> [Int32: String] {
+        enum Ownership {
+            case agent(String)
+            case detachedApplication
+            case unowned
+        }
+
         let byPid = Dictionary(samples.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-        var resolved: [Int32: String?] = [:]
-        func owner(of pid: Int32, depth: Int) -> String? {
+        var resolved: [Int32: Ownership] = [:]
+        func ownership(of pid: Int32, depth: Int) -> Ownership {
             if let known = resolved[pid] { return known }
-            guard depth < 64, let sample = byPid[pid] else { return nil }
-            var result = sample.ownerTag
-            if result == nil, sample.parentPid > 1, sample.parentPid != hostPid, sample.parentPid != pid {
-                result = owner(of: sample.parentPid, depth: depth + 1)
+            guard depth < 64, let sample = byPid[pid] else { return .unowned }
+            let parent = sample.parentPid
+            let inherited = parent > 1 && parent != hostPid && parent != pid
+                ? ownership(of: parent, depth: depth + 1) : .unowned
+            let result: Ownership
+            switch inherited {
+            case .agent(let tag):
+                result = .agent(sample.ownerTag ?? tag)
+            case .detachedApplication:
+                // Helpers of the app can inherit the same tag, including
+                // executables outside its bundle.
+                result = .detachedApplication
+            case .unowned:
+                if let tag = sample.ownerTag {
+                    // Xcode's command-line tools live under Contents/Developer.
+                    let isAppExecutable = sample.executablePath.range(of: ".app/Contents/MacOS/", options: .caseInsensitive) != nil
+                    result = parent != hostPid && isAppExecutable ? .detachedApplication : .agent(tag)
+                } else {
+                    result = .unowned
+                }
             }
             resolved[pid] = result
             return result
         }
         var owners: [Int32: String] = [:]
         for sample in samples where sample.pid != hostPid {
-            if let tag = owner(of: sample.pid, depth: 0) { owners[sample.pid] = tag }
+            if case .agent(let tag) = ownership(of: sample.pid, depth: 0) { owners[sample.pid] = tag }
         }
         return owners
     }
