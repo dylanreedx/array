@@ -177,6 +177,7 @@ check --context-meter-contract-check
 check --corner-style-check
 check --cross-project-agents-check
 check --delegation-account-check
+check --delete-guards-check
 check --dictation-vocabulary-check
 check --dictation-warmup-check
 check --diff-review-off-main-check
@@ -352,6 +353,7 @@ check --provider-context-support-check
 check --provider-model-picker-check
 check --provider-request-response-check
 check --push-payload-dump-check
+check --queued-attachment-check
 check --refused-spawn-teardown-check
 check --relationship-geometry-check
 check --replay-containment-check
@@ -816,6 +818,7 @@ leg run_app_check .build/debug/Array --conductor-queue-tile-check
 leg run_app_check .build/debug/Array --corner-style-check
 leg run_app_check .build/debug/Array --cross-project-agents-check
 leg run_app_check .build/debug/Array --delegation-account-check
+leg run_app_check .build/debug/Array --delete-guards-check
 leg run_app_check .build/debug/Array --dictation-warmup-check
 leg run_app_check .build/debug/Array --diff-review-off-main-check
 leg run_app_check .build/debug/Array --diff-tile-check
@@ -985,6 +988,7 @@ leg run_app_check .build/debug/Array --project-root-resolution-check
 leg run_app_check .build/debug/Array --provider-model-picker-check
 leg run_app_check .build/debug/Array --provider-request-response-check
 leg run_app_check .build/debug/Array --push-payload-dump-check
+leg run_app_check .build/debug/Array --queued-attachment-check
 leg run_app_check .build/debug/Array --refused-spawn-teardown-check
 leg run_app_check .build/debug/Array --relationship-geometry-check
 leg run_app_check .build/debug/Array --replay-driver-check

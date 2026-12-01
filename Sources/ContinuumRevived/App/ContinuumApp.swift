@@ -1187,6 +1187,18 @@ enum ContinuumApp {
             }
             RunLoop.main.run()
         }
+        if let index = CommandLine.arguments.firstIndex(of: "--delete-guards-check") {
+            do {
+                let next = CommandLine.arguments.dropFirst(index + 1).first
+                try DeleteGuardChecks.run(only: next?.hasPrefix("-") == true ? nil : next)
+                print("delete guard checks passed")
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: delete guards: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+
         if CommandLine.arguments.contains("--sidebar-bulk-hide-check") {
             _ = NSApplication.shared
             MainActor.assumeIsolated {
@@ -13876,9 +13888,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             let alert = NSAlert()
             alert.messageText = "Delete “\(board.title)”?"
             alert.informativeText = "This deletes the board and its tasks. Closing its tile keeps them saved."
-            alert.addButton(withTitle: "Delete Board")
+            // The first button answers Return, so it must be the harmless one.
             alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            alert.addButton(withTitle: "Delete Board").hasDestructiveAction = true
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
             do {
                 let tiles = try controller.tileSpawner?.savedBoardTiles().filter { $0.metadata.boardId == id } ?? []
                 for tile in tiles {
@@ -19680,12 +19693,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // and said "deleted" would be the same over-claim `ArchiveReport` exists to stop.
         // (Raised in cross-review.)
         let ignored = rowIds.count - selected.count
-        let (targets, keptLeads) = sparingLeads(selected)
+        let (targets, askedKeptLeads) = sparingLeads(selected)
         lastDeleteUndo = nil
         guard !targets.isEmpty else {
             setWorkspaceManagementMessage("\(verb) ignored: no managed agent was selected.")
             return false
         }
+        let runningWhenAsked = Set(targets.map(\.id).filter {
+            agentSupervisor.isRunning($0) || agentSupervisor.isTerminalFaceBusy($0)
+        })
         let request = AgentDeleteConfirmationRequest(
             verb: verb,
             agentNames: targets.map(\.displayName),
@@ -19694,7 +19710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             }.count,
             branchesAtStake: targets.compactMap(\.worktreeBranch),
             helperCounts: targets.map { agentSupervisor.children(of: $0.id).count },
-            keptLeadNames: keptLeads.map(\.displayName))
+            keptLeadNames: askedKeptLeads.map(\.displayName))
         guard agentDeleteConfirmationProvider?(request) ?? confirmDeleteAgents(request) else {
             setWorkspaceManagementMessage(
                 "\(verb) canceled; \(countedAgents(targets.count)) kept.")
@@ -19703,9 +19719,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // Delete is the pair operation: unlike closing/detaching or Archive, it
         // takes both the agent and its canvas view binding out of the workspace. Documents the agent referenced remain; only the workspace
         // relationship edges are removed.
+        // Agents keep working under the dialog. Resolve again, and keep any that
+        // started a turn the dialog did not mention.
+        // Re-run the lead filter too: an agent that gained helpers under the
+        // dialog is kept as a lead.
+        let (stillTargets, keptLeads) = sparingLeads(managedAgents(for: rowIds))
+        let confirmed = stillTargets.filter {
+            runningWhenAsked.contains($0.id)
+                || !(agentSupervisor.isRunning($0.id) || agentSupervisor.isTerminalFaceBusy($0.id))
+        }
+        let started = stillTargets.filter { record in !confirmed.contains { $0.id == record.id } }
+        let startedSentence = started.isEmpty ? ""
+            : " Kept \(countedAgents(started.count)) that started working while you were asked: \(agentNameList(started))."
+        guard !confirmed.isEmpty else {
+            setWorkspaceManagementMessage("\(verb) skipped." + startedSentence, kind: .warning)
+            return false
+        }
         var reports: [AgentSupervisor.ArchiveReport] = []
-        let targetIds = Set(targets.map(\.id))
-        for record in targets {
+        let targetIds = Set(confirmed.map(\.id))
+        for record in confirmed {
             let tileId = agentSupervisor.records[record.id]?.tileId
             let memo = tileId.flatMap { deletedTileMemo($0, of: record) }
             let helperTiles = helperTileMemos(of: record.id, excluding: targetIds)
@@ -19728,8 +19760,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 rememberSiblingsAfterClose(of: record.id, in: &deletedAgentTiles)
             }
         }
-        let removed = zip(targets, reports).filter { $0.1.recordDeleted }.map(\.0)
-        var sentence = agentArchiveMessage(verb: verb, targets: targets, reports: reports, ignored: ignored)
+        let removed = zip(confirmed, reports).filter { $0.1.recordDeleted }.map(\.0)
+        var sentence = agentArchiveMessage(verb: verb, targets: confirmed, reports: reports, ignored: ignored)
         if !keptLeads.isEmpty { sentence += " " + keptLeadSentence(keptLeads, verb: verb) }
         if !removed.isEmpty {
             var words = removed.count == 1 ? "Deleted \(removed[0].displayName)" : "Deleted \(removed.count)"
@@ -19739,8 +19771,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             lastDeleteUndo = (removed.map(\.id.rawValue), words)
         }
         setWorkspaceManagementMessage(
-            sentence,
-            kind: ignored == 0 && keptLeads.isEmpty && reports.allSatisfy { $0.recordDeleted && $0.branchRetained == nil && $0.worktreeRetained == nil } ? .success : .warning)
+            sentence + startedSentence,
+            kind: started.isEmpty && ignored == 0 && keptLeads.isEmpty && reports.allSatisfy { $0.recordDeleted && $0.branchRetained == nil && $0.worktreeRetained == nil } ? .success : .warning)
         refreshAgentSurfaces(notify: false)
         return true
     }
