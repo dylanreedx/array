@@ -11295,6 +11295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             }
         }
         agentSignalCenter.markViewed(tileID: tileId)
+        helperTilesViewedAt[tileId] = helperTileTidyNow()
     }
 
     private func completionHoverChanged(tileId: UUID, hovered: Bool) {
@@ -12115,14 +12116,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     func helperTileUserActivity(tileId: UUID, agentId: AgentID) -> HelperTileUserActivity? {
         guard let canvasView else { return nil }
         if canvasView.tileSelection.ownsPointer || canvasView.isGeometryGestureActive { return .gestureActive }
+        // Focus Mode takes the tile out of the canvas and makes the broker's scope
+        // modal: the tile is not "focused", and closing it would pull it out from
+        // under the person reading it (and out of the snapshot Focus Mode restores).
+        if focusModeSession?.protectedTileIds.contains(tileId) == true { return .focusMode }
         if focusBroker.activeSurface == .tile(tileId) || agentSupervisor.focusedAgentID == agentId { return .focused }
         if canvasView.tileSelection.ids.contains(tileId) { return .selected }
         if hoveredCompletionTileID == tileId { return .hovered }
         if (canvasView.tileView(for: tileId) as? ManagedAgentTileNSView)?.hasUnsentDraft == true { return .typedInto }
-        if let handled = helperTilesHandledAt[tileId],
-           helperTileTidyNow().timeIntervalSince(handled) < HelperTileUserActivity.recentWindow { return .recentlyUsed }
+        // Used a moment ago, whatever they are on now: typed or moved it, read it
+        // (focus, stamped as it was taken AND as it was let go), visited it, or had
+        // it open in Focus Mode.
+        let lastUse = [helperTilesHandledAt[tileId], helperTilesViewedAt[tileId], focusBroker.tileFocusedAt[tileId]]
+            .compactMap { $0 }.max()
+        if let lastUse, helperTileTidyNow().timeIntervalSince(lastUse) < HelperTileUserActivity.recentWindow { return .recentlyUsed }
         return nil
     }
+
+    /// Tiles the person looked at without focusing them (a visit, Focus Mode),
+    /// and when. `agent.close_tile` counts it as use.
+    private var helperTilesViewedAt: [UUID: Date] = [:]
 
     private func noteUserHandledTiles(_ tileIds: Set<UUID>) {
         let now = helperTileTidyNow()
@@ -14983,6 +14996,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         guard let session = focusModeSession else { return }
         focusBroker.closeModal(.focusMode)
         session.restore()
+        for id in session.protectedTileIds { helperTilesViewedAt[id] = helperTileTidyNow() }
         focusModeSession = nil
         canvasView?.isHidden = false
     }
@@ -26370,6 +26384,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         if let monitor = tileFocusMonitor { NSEvent.removeMonitor(monitor) }
         tileFocusMonitor = nil
     }
+
+    /// QA: Focus Mode exactly as the key opens and closes it, on a check's own
+    /// window (the delegate has none). Returns whether it is now open.
+    @discardableResult
+    func qaOpenFocusMode(tileId: UUID, in window: NSWindow) -> Bool {
+        self.window = window
+        openFocusMode(primaryTileId: tileId)
+        return focusModeSession != nil
+    }
+    func qaCloseFocusMode() { closeFocusMode() }
 
     /// QA (M1.11): the palette surface, so a leg can assert it actually opened in a
     /// workspace with no active controller.

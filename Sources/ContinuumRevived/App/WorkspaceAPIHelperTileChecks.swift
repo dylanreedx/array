@@ -58,6 +58,10 @@ func runWorkspaceAPIHelperTileChecks() async throws {
     let zoneA = UUID(uuidString: "00000000-0000-0000-0000-0000000CD204")!
     let zoneB = UUID(uuidString: "00000000-0000-0000-0000-0000000CD205")!
     let noteA = UUID(uuidString: "00000000-0000-0000-0000-0000000CD206")!
+    // A second Pb zone far from the camera: never installed, so a lead whose tile
+    // sits in it has a zone that is not loaded.
+    let zoneB2 = UUID(uuidString: "00000000-0000-0000-0000-0000000CD207")!
+    let hiddenB = UUID(uuidString: "00000000-0000-0000-0000-0000000CD208")!
 
     func makeProject(id: UUID, name: String, root: URL) -> Project {
         Project(id: id, name: name, rootPath: root.path, createdAt: now, updatedAt: now,
@@ -75,7 +79,10 @@ func runWorkspaceAPIHelperTileChecks() async throws {
     noteTile.zoneId = zoneA
     try storePa.saveCanvas(CanvasState(viewport: CanvasViewport(x: 0, y: 0, zoom: 1), tiles: [noteTile], groups: [], lastActiveTileId: noteA))
     try storePb.saveProject(projectPbObj)
-    try storePb.saveCanvas(CanvasState(viewport: CanvasViewport(x: 0, y: 0, zoom: 1), tiles: [], groups: [], lastActiveTileId: nil))
+    var hiddenTile = Tile(id: hiddenB, kind: .note, title: "hidden", frame: TileFrame(x: 9100, y: 9100, width: 220, height: 140),
+                          zPosition: .fromLegacyRank(1), runtimeRef: nil, metadata: TileMetadata(noteId: hiddenB))
+    hiddenTile.zoneId = zoneB2
+    try storePb.saveCanvas(CanvasState(viewport: CanvasViewport(x: 0, y: 0, zoom: 1), tiles: [hiddenTile], groups: [], lastActiveTileId: nil))
 
     func placement(_ zone: UUID, project: UUID, x: Double, y: Double, w: Double, h: Double, color: String, policy: ZoneHydrationPolicy) -> ZonePlacement {
         ZonePlacement(zoneId: zone, projectId: project, origin: ZonePoint(x: x, y: y),
@@ -84,8 +91,9 @@ func runWorkspaceAPIHelperTileChecks() async throws {
     let docA = WorkspaceDocument(
         viewport: CanvasViewport(x: 0, y: 0, zoom: 1),
         zones: [placement(zoneA, project: projectPa, x: 600, y: 200, w: 900, h: 700, color: "blue", policy: .automatic),
-                placement(zoneB, project: projectPb, x: 3000, y: 400, w: 2400, h: 1800, color: "red", policy: .pinnedLive)],
-        zoneZOrder: [zoneA, zoneB], lastActiveZoneId: zoneA)
+                placement(zoneB, project: projectPb, x: 3000, y: 400, w: 2400, h: 1800, color: "red", policy: .pinnedLive),
+                placement(zoneB2, project: projectPb, x: 9000, y: 9000, w: 900, h: 700, color: "green", policy: .automatic)],
+        zoneZOrder: [zoneA, zoneB, zoneB2], lastActiveZoneId: zoneA)
     try WorkspaceStore(workspaceId: workspaceId, applicationSupportDirectory: appSupport).save(docA)
     var appRegistry = Registry.empty()
     appRegistry.lastActiveWorkspaceId = workspaceId
@@ -109,16 +117,37 @@ func runWorkspaceAPIHelperTileChecks() async throws {
         canvasState: bootCanvasState, activeZone: docA.zones.first(where: { $0.projectId == projectPa }),
         zoneRenderModels: docA.zones.map { CanvasNSView.ZoneRenderModel(placement: $0, displayName: "Zone") })
     canvas.frame = CGRect(x: 0, y: 0, width: 2000, height: 1200)
+    // A real window (offscreen), so the drag in the gesture probe is a real pointer
+    // drag through NSApp.sendEvent and Focus Mode has a content view to cover.
+    let hostView = NSView(frame: canvas.frame)
+    hostView.addSubview(canvas)
+    let window = HelperTileKeyWindow(contentRect: canvas.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    window.contentView = hostView
+    window.orderFrontOffscreenForChecks()
+    window.makeKey()
+    defer { window.orderOut(nil) }
 
     let delegate = AppDelegate()
     delegate.qaSettingsDefaults = settings
     // Every runner holds its turn open until it is stopped: "the agent is
     // running" is then a fact of the supervisor, not of this fixture's timing.
     var runners: [AgentID: ScriptedAgentRunner] = [:]
+    // While set, the helpers `agent.delegate` makes (and every lead's wake turn)
+    // finish their turn instead of holding it: the Tidy probe needs finished helpers.
+    var finishingHelpers = false
     let agentStoreDirectory = URL(fileURLWithPath: appSupportPath, isDirectory: true).appendingPathComponent("workspace-api-helper-tile-check", isDirectory: true)
     let supervisor = AgentSupervisor(
         store: AgentStore(applicationSupportDirectory: agentStoreDirectory),
         makeRunner: { launch -> AgentRunning in
+            if finishingHelpers {
+                let turn = UUID().uuidString
+                let finishing = ScriptedAgentRunner(script: [
+                    .turnStarted(threadId: "fixture", turnId: turn),
+                    .turnCompleted(threadId: "fixture", turnId: turn, outcome: .completed, errorMessage: nil),
+                ])
+                runners[launch.record.id] = finishing
+                return finishing
+            }
             let runner = ScriptedAgentRunner(
                 script: [.turnStarted(threadId: "fixture", turnId: "held-\(launch.record.id.rawValue.uuidString)")],
                 holdUntilStopped: true)
@@ -140,6 +169,8 @@ func runWorkspaceAPIHelperTileChecks() async throws {
         canvasView: canvas, spawner: bootSpawner, projectStore: storePa,
         canvasState: bootCanvasState, installsGlobalEventMonitors: false)
     canvas.layoutSubtreeIfNeeded()
+    // Managed mode from the private suite (off), never this machine's defaults.
+    supervisor.configureManagedMode(defaults: settings)
     supervisor.workspaceToolsPermission = { .askFirst }
     defer { supervisor.stopAll() }
 
@@ -199,10 +230,11 @@ func runWorkspaceAPIHelperTileChecks() async throws {
 
     var requestCounter = 0
     func nextRequestId() -> String { requestCounter += 1; return "helper-tile-req-\(requestCounter)" }
-    func dispatch(_ op: String, _ agent: AgentID?, as caller: AgentID? = nil, _ extra: [String: Any] = [:]) -> WorkspaceAPIService.Reply {
+    func dispatch(_ op: String, _ agent: AgentID?, as caller: AgentID? = nil, _ extra: [String: Any] = [:],
+                  isCancelled: @escaping () -> Bool = { false }) -> WorkspaceAPIService.Reply {
         var payload = extra
         if let agent { payload["agentId"] = agent.rawValue.uuidString }
-        return api.dispatch(agentId: caller ?? lead, requestId: nextRequestId(), op: op, payload: payload)
+        return api.dispatch(agentId: caller ?? lead, requestId: nextRequestId(), op: op, payload: payload, isCancelled: isCancelled)
     }
     func result(_ reply: WorkspaceAPIService.Reply, _ what: String) throws -> [String: AnyHashableJSON] {
         guard case let .result(object) = reply else { throw Failure(message: "\(what): expected a result, got \(reply)") }
@@ -327,7 +359,7 @@ func runWorkspaceAPIHelperTileChecks() async throws {
     // A user who just acted wins: the tile is still opened, the camera is not moved.
     // (a real keystroke through the app's event path, as the open check does)
     let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                               windowNumber: canvas.window?.windowNumber ?? 0, context: nil, characters: "x",
+                               windowNumber: window.windowNumber, context: nil, characters: "x",
                                charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7)!
     NSApp.sendEvent(key)
     let h3Open = try result(dispatch("agent.open_tile", grandchild, ["presentation": ["camera": "revealResult"]]), "open with a recently active user")
@@ -484,10 +516,338 @@ func runWorkspaceAPIHelperTileChecks() async throws {
         makeRunner: { _ in ScriptedAgentRunner(script: []) },
         submissionRecoveryStore: AgentComposerDraftStore(applicationSupportDirectory: appSupport),
         transcriptStore: AgentTranscriptStore(root: appSupport.appendingPathComponent("transcripts")))
+    coldSupervisor.configureManagedMode(defaults: settings)
     _ = coldSupervisor.restore()
     try expect(coldSupervisor.records[h1] != nil && coldSupervisor.records[h1]?.tileId == nil && coldSupervisor.records[h1]?.parentAgentID == lead,
                "reload: a supervisor that restores from disk finds the helper tile-less and still the lead's")
     try expect(coldSupervisor.records[lead]?.tileId == leadTile, "reload: and the lead keeps its own tile")
     coldSupervisor.stopAll()
     print("PASS after a reload the closed state persists: record unbound, canvas.json and session store without the tile")
+
+    // MARK: Review blockers
+    //
+    // Each probe is independent and reports on its own, so a run shows every
+    // blocker's state rather than stopping at the first. The state they share is
+    // put back between them (`resetProbeState`).
+    var probeFailures: [String] = []
+    let agentStore = { AgentStore(applicationSupportDirectory: agentStoreDirectory) }
+    // The records live in the store's `agents` folder; read-only, no save lands.
+    func setAgentStoreWritable(_ writable: Bool) {
+        try? FileManager.default.setAttributes([.posixPermissions: writable ? 0o755 : 0o555],
+                                               ofItemAtPath: agentStoreDirectory.appendingPathComponent("agents").path)
+    }
+    @MainActor func expectSavesFail() throws {
+        guard var changed = try agentStore().load(id: h1) else { throw Failure(message: "control: the store holds no record for the helper") }
+        changed.displayName += " (control)"
+        var failed = false
+        do { try agentStore().upsert(changed) } catch { failed = true }
+        try expect(failed, "control: with the store read-only a save really fails")
+    }
+    func resetProbeState() {
+        setAgentStoreWritable(true)
+        api._beforeCommitHook = nil
+        api._beforePresentationHook = nil
+        delegate.qaCloseFocusMode()
+        if canvas.isGeometryGestureActive { canvas.cancelGeometryEdit() }
+        supervisor.workspaceToolsPermission = { .free }
+        decisions = []
+        api.approvalHandler = { prompt in
+            prompts.append(prompt)
+            return decisions.isEmpty ? .deny : decisions.removeFirst()
+        }
+        delegate.helperTileTidyNow = { Date().addingTimeInterval(HelperTileUserActivity.recentWindow + 60) }
+        finishingHelpers = false
+        // Put the tiles away without the code under test: a probe's failure must
+        // not become the next one's.
+        for toClose in [h1, h2, grandchild, stranger] { try? supervisor.foldBack(toClose) }
+    }
+    func probe(_ name: String, _ body: () async throws -> Void) async {
+        resetProbeState()
+        do {
+            try await body()
+            print("PASS \(name)")
+        } catch {
+            probeFailures.append("\(name): \(error)")
+            print("FAIL: \(name): \(error)")
+        }
+        resetProbeState()
+    }
+    func settle(_ seconds: Double) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+
+    // B1 · A pointer drag is live while the lead opens a helper (auto layout on).
+    //      Adding a tile settles the zone, and the settle commits the geometry
+    //      transaction that is open: the person's drag. Refused instead.
+    await probe("open while the user drags a tile is refused (gesture_active); the drag completes, a later open works") {
+        try expect(canvas.isAutoLayoutEnabled, "control: auto layout is on — the settle that touches the open transaction only runs then")
+        let host: NSView = canvas.superview ?? canvas
+        guard let noteView = canvas.tileView(for: noteA) else { throw Failure(message: "the note has no view") }
+        var grab: NSPoint?
+        scan: for y in [0.5, 0.35, 0.65, 0.8, 0.2].map({ noteView.chromeBarHeight * $0 }) {
+            for step in [0.1, 0.14, 0.9, 0.86, 0.5, 0.3, 0.7, 0.06, 0.94] {
+                let local = NSPoint(x: noteView.bounds.width * step, y: y)
+                guard noteView.qaDragKindIsMove(at: local) else { continue }
+                let candidate = noteView.convert(local, to: nil)
+                let hit = canvas.hitTest(canvas.convert(canvas.convert(candidate, from: nil), to: host))
+                if hit === noteView || (hit?.isDescendant(of: noteView) == true && !(hit is NSControl)) { grab = candidate; break scan }
+            }
+        }
+        guard let start = grab else { throw Failure(message: "control: the note has no empty title-bar point to grab") }
+        var clock = ProcessInfo.processInfo.systemUptime
+        @MainActor func send(_ type: NSEvent.EventType, _ point: NSPoint) throws {
+            clock += 0.016
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: clock,
+                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                                 pressure: type == .leftMouseUp ? 0 : 1)
+            else { throw Failure(message: "could not synthesize \(type)") }
+            NSApp.sendEvent(event)
+            canvas.layoutSubtreeIfNeeded()
+        }
+        let noteBefore = worldRect(noteA)
+        let tilesBefore = agentTileIds()
+        // The person's app is active when they click; an inactive check app would
+        // eat the press as an activation click (as in `AutoLayoutFanoutChecks`).
+        guard let firstMouse = class_getInstanceMethod(NSView.self, #selector(NSView.acceptsFirstMouse(for:))) else {
+            throw Failure(message: "could not prepare the pointer events")
+        }
+        let always: @convention(block) (NSView, NSEvent?) -> Bool = { _, _ in true }
+        let usual = method_setImplementation(firstMouse, imp_implementationWithBlock(always))
+        defer { method_setImplementation(firstMouse, usual) }
+        try send(.leftMouseDown, start)
+        var last = start
+        for i in 1...8 {
+            last = NSPoint(x: start.x + Double(i) * 6, y: start.y - Double(i) * 3)
+            try send(.leftMouseDragged, last)
+        }
+        var inFlight: Error?
+        do {
+            try expect(canvas.isGeometryGestureActive, "control: the pointer drag is a live geometry gesture")
+            let during = try failure(dispatch("agent.open_tile", h1), .targetConflict, "open during a drag")
+            try expect(during.message.hasPrefix("gesture_active"), "open during a drag: the reason is gesture_active, got \(during.message)")
+            try expect(agentTileIds() == tilesBefore && supervisor.records[h1]?.tileId == nil, "open during a drag: nothing was created")
+            try expect(canvas.isGeometryGestureActive, "open during a drag: the user's gesture is still live")
+        } catch { inFlight = error }
+        try send(.leftMouseUp, last)
+        if let inFlight { throw inFlight }
+        try expect(!canvas.isGeometryGestureActive, "the drag ended with the mouse-up")
+        try expect(worldRect(noteA) != noteBefore, "the user's drag finished: the note moved (\(String(describing: noteBefore)) → \(String(describing: worldRect(noteA))))")
+        let later = try result(dispatch("agent.open_tile", h1), "open once the drag is over")
+        try expect(later["created"]?.bool == true, "open once the drag is over: the tile is created")
+    }
+
+    // B2 · Focus Mode and reading time protect a tile from a close.
+    await probe("close refuses a tile open in Focus Mode, and for the reading time after; the protection expires") {
+        delegate.helperTileTidyNow = { Date() }
+        let opened1 = try result(dispatch("agent.open_tile", h1), "open for Focus Mode")
+        guard let t1 = uuid(opened1["tileId"]) else { throw Failure(message: "no tile") }
+        try expect(delegate.qaOpenFocusMode(tileId: t1, in: window), "control: Focus Mode is open on the helper's tile")
+        let inside = try failure(dispatch("agent.close_tile", h1), .targetConflict, "close a tile open in Focus Mode")
+        try expect(inside.message.hasPrefix("focus_mode"), "close in Focus Mode: the reason is focus_mode, got \(inside.message)")
+        try expect(canvas.tileRecord(for: t1) != nil && supervisor.records[h1]?.tileId == t1, "close in Focus Mode: the tile is still there and bound")
+        delegate.qaCloseFocusMode()
+        let after = try failure(dispatch("agent.close_tile", h1), .targetConflict, "close right after Focus Mode")
+        try expect(after.message.hasPrefix("recently_used"), "close right after Focus Mode: the person was reading it, got \(after.message)")
+        // Reading one tile and moving on to another does not end the protection.
+        let opened2 = try result(dispatch("agent.open_tile", h2), "open a second helper to read")
+        guard let t2 = uuid(opened2["tileId"]) else { throw Failure(message: "no second tile") }
+        try expect(delegate.qaFocusBroker.enterScope(.tile(t2), reason: .tileSpawned), "user: read the second helper")
+        try expect(delegate.qaFocusBroker.enterScope(.tile(leadTile), reason: .tileSpawned), "user: move to the lead's tile")
+        let moved = try failure(dispatch("agent.close_tile", h2), .targetConflict, "close a tile read a moment ago")
+        try expect(moved.message.hasPrefix("recently_used"), "close after reading and moving on: reason recently_used, got \(moved.message)")
+        // The protection is a window, not a lock.
+        delegate.helperTileTidyNow = { Date().addingTimeInterval(HelperTileUserActivity.recentWindow + 60) }
+        _ = try result(dispatch("agent.close_tile", h1), "close after the window")
+        _ = try result(dispatch("agent.close_tile", h2), "close the second after the window")
+    }
+
+    // B3 · A caller that cancelled gets nothing — above all, no grant.
+    await probe("cancellation: a prompt answered after the cancel mints no grant; cancel before and after the effect is honoured") {
+        supervisor.workspaceToolsPermission = { .askFirst }
+        let leadC = supervisor.spawn(role: nil, prompt: nil, cwd: pbRoot, harness: .claudeCode, model: model, thinking: "low",
+                                     projectId: projectPb, projectRoot: pbRoot, displayName: "Second lead")
+        try expect(supervisor.setWorkspaceToolsEnabled(agentID: leadC, true) || supervisor.records[leadC]?.workspaceToolsEnabled == true, "setup: tools on")
+        _ = try agentTile(for: leadC, in: spawner, scope: zoneBScope)
+        let c1 = try await helper("Second lead's helper one", of: leadC, running: false)
+        let c2 = try await helper("Second lead's helper two", of: leadC, running: false)
+        @MainActor func grantsFor(_ op: WorkspaceAPIOp) -> [WorkspaceToolGrant] { api.qaGrants(for: leadC).filter { $0.operations.contains(op) } }
+        let tilesBefore = agentTileIds()
+        var cancelled = false
+        prompts.removeAll()
+        api.approvalHandler = { prompt in prompts.append(prompt); cancelled = true; return .allowForProjectSession }
+        let reply = dispatch("agent.open_tile", c1, as: leadC, isCancelled: { cancelled })
+        try expect(reply == .cancelled(result: nil), "open cancelled while the prompt was up: expected cancelled, got \(reply)")
+        try expect(supervisor.records[c1]?.tileId == nil && agentTileIds() == tilesBefore, "open cancelled at the prompt: no tile")
+        try expect(grantsFor(.agentOpenTile).isEmpty, "open cancelled at the prompt: no grant was minted from the answer (\(grantsFor(.agentOpenTile).count))")
+        cancelled = false
+        api.approvalHandler = { prompt in prompts.append(prompt); return .deny }
+        let asked = try failure(dispatch("agent.open_tile", c1, as: leadC), .scopeApprovalRequired, "the same caller asks again")
+        try expect(prompts.count == 2 && asked.approvalRequestId == prompts.last?.requestId, "asking again prompts again — nothing is left over from the cancelled request")
+        // A real grant, then a cancel BEFORE the effect.
+        api.approvalHandler = { prompt in prompts.append(prompt); return .allowForSession }
+        let c1Open = try result(dispatch("agent.open_tile", c1, as: leadC), "open with a real grant")
+        guard let c1Tile = uuid(c1Open["tileId"]) else { throw Failure(message: "no tile for the second lead's helper") }
+        var flip = false
+        api._beforeCommitHook = { flip = true }
+        let tilesNow = agentTileIds()
+        let early = dispatch("agent.open_tile", c2, as: leadC, isCancelled: { flip })
+        api._beforeCommitHook = nil
+        try expect(early == .cancelled(result: nil), "open cancelled before the effect: expected cancelled, got \(early)")
+        try expect(supervisor.records[c2]?.tileId == nil && agentTileIds() == tilesNow, "open cancelled before the effect: no tile")
+        // Cancel AFTER the effect: what happened is reported, nothing is presented.
+        let applies = canvas.qaViewportApplyCount
+        let late = dispatch("agent.open_tile", c2, as: leadC, ["presentation": ["camera": "revealResult"]],
+                            isCancelled: { supervisor.records[c2]?.tileId != nil })
+        guard case let .cancelled(committed?) = late else { throw Failure(message: "open cancelled after the effect: expected the committed result, got \(late)") }
+        try expect(committed["created"]?.bool == true && uuid(committed["tileId"]) == supervisor.records[c2]?.tileId && supervisor.records[c2]?.tileId != nil,
+                   "open cancelled after the effect: the result names the tile it made")
+        try expect(canvas.qaViewportApplyCount == applies, "open cancelled after the effect: nothing was presented")
+        // CLOSE: a cancel while its own prompt is up leaves the tile and mints no close grant.
+        var cancelClose = false
+        api.approvalHandler = { prompt in prompts.append(prompt); cancelClose = true; return .allowForSession }
+        let closeReply = dispatch("agent.close_tile", c1, as: leadC, isCancelled: { cancelClose })
+        try expect(closeReply == .cancelled(result: nil), "close cancelled at the prompt: expected cancelled, got \(closeReply)")
+        try expect(canvas.tileRecord(for: c1Tile) != nil && supervisor.records[c1]?.tileId == c1Tile, "close cancelled at the prompt: the tile is still there")
+        try expect(grantsFor(.agentCloseTile).isEmpty, "close cancelled at the prompt: no grant was minted")
+        // With a real close grant, a cancel BEFORE the close's effect leaves the tile.
+        api.approvalHandler = { prompt in prompts.append(prompt); return .allowForSession }
+        _ = try result(dispatch("agent.close_tile", c1, as: leadC), "close with a real grant")
+        try expect(canvas.tileRecord(for: c1Tile) == nil, "close with a real grant: the tile closed")
+        guard let c2Tile = supervisor.records[c2]?.tileId else { throw Failure(message: "the second helper lost its tile") }
+        var flipClose = false
+        api._beforeCommitHook = { flipClose = true }
+        let earlyClose = dispatch("agent.close_tile", c2, as: leadC, isCancelled: { flipClose })
+        api._beforeCommitHook = nil
+        try expect(earlyClose == .cancelled(result: nil) && canvas.tileRecord(for: c2Tile) != nil && supervisor.records[c2]?.tileId == c2Tile,
+                   "close cancelled before the effect: expected cancelled with the tile kept, got \(earlyClose)")
+        _ = try result(dispatch("agent.close_tile", c2, as: leadC), "close the second helper's tile")
+    }
+
+    // B4 · Durability: a save that fails must fail the operation cleanly.
+    await probe("a failed binding save fails the open cleanly; a failed close finishes on retry") {
+        let tilesBefore = agentTileIds()
+        let persistedBefore = Set(try persistedTiles().map(\.id))
+        setAgentStoreWritable(false)
+        try expectSavesFail()
+        let failedOpen = dispatch("agent.open_tile", h1)
+        setAgentStoreWritable(true)
+        let openError = try failure(failedOpen, .durabilityFailed, "open while the agent store cannot be written")
+        try expect(openError.message.contains("durability_failed"), "open that could not save: the message says so, got \(openError.message)")
+        try expect(agentTileIds() == tilesBefore && supervisor.records[h1]?.tileId == nil,
+                   "open that could not save: no tile is left and the agent is still unbound")
+        try expect(Set(try persistedTiles().map(\.id)) == persistedBefore, "open that could not save: canvas.json holds no tile for it")
+        try expect(try agentStore().load(id: h1)?.tileId == nil, "open that could not save: the store holds no binding")
+        let retried = try result(dispatch("agent.open_tile", h1), "open again once the store is writable")
+        guard let tile = uuid(retried["tileId"]) else { throw Failure(message: "no tile on the retry") }
+        try expect(retried["created"]?.bool == true && (try agentStore().load(id: h1)?.tileId) == tile, "the retry creates the tile and the store holds its binding")
+        // Close: the canvas half commits, the binding save fails.
+        setAgentStoreWritable(false)
+        try expectSavesFail()
+        let failedClose = dispatch("agent.close_tile", h1)
+        setAgentStoreWritable(true)
+        _ = try failure(failedClose, .durabilityFailed, "close while the agent store cannot be written")
+        try expect(canvas.tileRecord(for: tile) == nil && !(try persistedTiles().contains { $0.id == tile }),
+                   "close that could not save the binding: the tile itself is gone from the canvas and canvas.json")
+        let healed = try result(dispatch("agent.close_tile", h1), "close again once the store is writable")
+        try expect(healed["closed"]?.bool == true && supervisor.records[h1]?.tileId == nil && (try agentStore().load(id: h1)?.tileId) == nil,
+                   "the retry finishes the close: the record and the store are unbound — got \(healed)")
+        try expect(supervisor.isRunning(h1) && supervisor.records[h1]?.archivedAt == nil, "the helper itself was never touched")
+    }
+
+    // B5 · The lead's OWN zone, or nothing.
+    await probe("open for a lead whose zone is not loaded is refused (zone_unhydrated), never placed in another zone") {
+        let remote = supervisor.spawn(role: nil, prompt: nil, cwd: pbRoot, harness: .claudeCode, model: model, thinking: "low",
+                                      projectId: projectPb, projectRoot: pbRoot, displayName: "Remote lead")
+        try expect(supervisor.setWorkspaceToolsEnabled(agentID: remote, true) || supervisor.records[remote]?.workspaceToolsEnabled == true, "setup: tools on")
+        supervisor.attach(agentID: remote, to: hiddenB)
+        let remoteHelper = try await helper("Remote lead's helper", of: remote, running: false)
+        try expect(canvas.tileRecord(for: hiddenB) == nil && canvas.zoneId(containing: hiddenB) == nil,
+                   "control: the remote lead's tile is in a zone that is not loaded")
+        let before = agentTileIds()
+        let refused = try failure(dispatch("agent.open_tile", remoteHelper, as: remote), .unsupported, "open for a lead in an unloaded zone")
+        try expect(refused.message.hasPrefix("zone_unhydrated"), "open for a lead in an unloaded zone: reason zone_unhydrated, got \(refused.message)")
+        try expect(supervisor.records[remoteHelper]?.tileId == nil && agentTileIds() == before,
+                   "open for a lead in an unloaded zone: no tile was put in any other zone")
+    }
+
+    // B6 · A mounted helper that is in no zone (dragged out) is not "unhydrated".
+    await probe("a helper's tile in the bare layer is still its tile: open returns it, close closes it") {
+        let opened = try result(dispatch("agent.open_tile", h1), "open")
+        guard let tile = uuid(opened["tileId"]), let rect = worldRect(tile) else { throw Failure(message: "no tile") }
+        let outcome = canvas.applyProgrammaticTileGeometry(
+            tileId: tile, in: zoneB, worldFrame: TileFrame(x: 7200, y: 600, width: rect.width, height: rect.height), action: .moveTile)
+        guard case .committed = outcome else { throw Failure(message: "control: moving the tile out of its zone did not commit: \(outcome)") }
+        try expect(canvas.zoneId(containing: tile) == nil && canvas.tileRecord(for: tile) != nil,
+                   "control: the tile is bare — mounted, in no zone")
+        let again = try result(dispatch("agent.open_tile", h1), "open for a helper whose tile is bare")
+        try expect(uuid(again["tileId"]) == tile && again["created"]?.bool == false, "open: the bare tile is returned, not reported unhydrated: \(again)")
+        let closed = try result(dispatch("agent.close_tile", h1), "close a bare tile")
+        try expect(closed["closed"]?.bool == true && canvas.tileRecord(for: tile) == nil && supervisor.records[h1]?.tileId == nil,
+                   "close: the bare tile is closed: \(closed)")
+    }
+
+    // B7 · A lead keeps a few helper tiles open, not all of them.
+    await probe("a lead may keep three helper tiles open; the fourth open is refused until one closes") {
+        for helperId in [h1, h2, grandchild] { _ = try result(dispatch("agent.open_tile", helperId), "open \(helperId.rawValue)") }
+        let fourth = try failure(dispatch("agent.open_tile", stranger), .targetConflict, "the fourth helper tile")
+        try expect(fourth.message.hasPrefix("helper_tile_limit") && supervisor.records[stranger]?.tileId == nil,
+                   "the fourth open: refused with helper_tile_limit and no tile, got \(fourth.message)")
+        let existing = try result(dispatch("agent.open_tile", h1), "open one that is already open")
+        try expect(existing["created"]?.bool == false, "an open that only returns an existing tile is never refused by the limit")
+        _ = try result(dispatch("agent.close_tile", h1), "close one")
+        let room = try result(dispatch("agent.open_tile", stranger), "open once there is room")
+        try expect(room["created"]?.bool == true, "closing one makes room for another")
+    }
+
+    // B8 · Tidy leaves a tile the lead opened; it still closes one nobody chose.
+    await probe("Tidy keeps a finished helper's tile its lead opened and closes one nobody chose") {
+        delegate.helperTileTidyGrace = 3600
+        delegate.helperTileTidyRetry = 0.05
+        finishingHelpers = true
+        @MainActor func delegateOne(_ name: String) async throws -> (AgentID, UUID) {
+            let key = "tidy-probe-\(name)"
+            let reply = api.dispatch(agentId: lead, requestId: key, op: "agent.delegate",
+                                     payload: ["task": name, "idempotencyKey": key, "presentation": ["camera": "preserve"]])
+            guard case let .result(object) = reply, let child = uuid(object["childAgentId"]).map({ AgentID(rawValue: $0) }) else {
+                throw Failure(message: "agent.delegate refused '\(name)': \(reply)")
+            }
+            guard let tile = supervisor.records[child]?.tileId, canvas.tileRecord(for: tile) != nil else {
+                throw Failure(message: "'\(name)': a Free-mode helper gets its tile at delegation: \(object)")
+            }
+            delegate.wireManagedAgentTile(tile, agentID: child)
+            let done = await waitUntil(timeout: 20, pollInterval: 0.02) {
+                supervisor.helperResultConfirmedAt(child) != nil && !supervisor.isRunning(child)
+            }
+            try expect(done, "'\(name)': the helper finished and the lead finished with its result")
+            return (child, tile)
+        }
+        let (chosen, chosenFirstTile) = try await delegateOne("Chosen helper")
+        let (unchosen, unchosenTile) = try await delegateOne("Unchosen helper")
+        finishingHelpers = false
+        // The lead takes the chosen helper's tile off and puts it back: now it is the lead's.
+        _ = try result(dispatch("agent.close_tile", chosen), "close the chosen helper's tile")
+        let reopened = try result(dispatch("agent.open_tile", chosen), "open the chosen helper's tile")
+        guard let chosenTile = uuid(reopened["tileId"]), chosenTile != chosenFirstTile else { throw Failure(message: "the chosen helper got no fresh tile") }
+        delegate.helperTileTidyGrace = 0.05
+        delegate.sweepFinishedHelperTiles()
+        let tidied = await waitUntil(timeout: 20, pollInterval: 0.05) {
+            delegate.sweepFinishedHelperTiles()
+            return canvas.tileRecord(for: unchosenTile) == nil
+        }
+        try expect(tidied, "control: Tidy closes the finished helper nobody chose (refusal \(String(describing: delegate.qaHelperTileTidyRefusals[unchosen])))")
+        await settle(0.5)
+        try expect(canvas.tileRecord(for: chosenTile) != nil && supervisor.records[chosen]?.tileId == chosenTile,
+                   "Tidy left the tile its lead opened — refusal \(String(describing: delegate.qaHelperTileTidyRefusals[chosen]))")
+        try expect(supervisor.records[chosen]?.archivedAt == nil && delegate.qaHelperTileTidyRefusals[chosen] == "opened by its lead",
+                   "the lead-opened helper was not parked in History, and Tidy says why: \(String(describing: delegate.qaHelperTileTidyRefusals[chosen]))")
+        delegate.helperTileTidyGrace = 120
+    }
+
+    try expect(probeFailures.isEmpty, "review blockers failed:\n" + probeFailures.joined(separator: "\n"))
+    print("PASS all review-blocker probes")
+}
+
+/// A key, main-capable window the pointer events of the gesture probe are sent to.
+private final class HelperTileKeyWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+    override var isKeyWindow: Bool { true }
 }

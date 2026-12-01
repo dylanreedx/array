@@ -57,9 +57,9 @@ func runWorkspaceAPIHelperTileContractChecks() {
            "helper tiles: the close result round-trips; a close with no tile says closed=false")
 
     // The refusal reasons a lead can branch on are the message prefixes.
-    expect(HelperTileUserActivity.allCases.count == 6
+    expect(HelperTileUserActivity.allCases.count == 7
            && HelperTileUserActivity.allCases.allSatisfy { $0.message.hasPrefix($0.rawValue + ":") }
-           && Set(HelperTileUserActivity.allCases.map(\.rawValue)).count == 6,
+           && Set(HelperTileUserActivity.allCases.map(\.rawValue)).count == 7,
            "helper tiles: every refusal reason is distinct and leads its message")
 
     // Published to both transports, with the argument a caller needs.

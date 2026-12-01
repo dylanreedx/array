@@ -651,10 +651,10 @@ final class WorkspaceAPIService {
             return declareStatus(agentId: agentId, ownHandle: ownHandle, payload: payload)
         case .agentOpenTile:
             return openAgentTile(agentId: agentId, record: record, ownHandle: ownHandle, requestId: requestId,
-                                 payload: payload, runtime: runtime, canvas: canvas)
+                                 payload: payload, runtime: runtime, canvas: canvas, isCancelled: isCancelled)
         case .agentCloseTile:
             return closeAgentTile(agentId: agentId, record: record, ownHandle: ownHandle, requestId: requestId,
-                                  payload: payload, runtime: runtime, canvas: canvas)
+                                  payload: payload, runtime: runtime, canvas: canvas, isCancelled: isCancelled)
         }
     }
 

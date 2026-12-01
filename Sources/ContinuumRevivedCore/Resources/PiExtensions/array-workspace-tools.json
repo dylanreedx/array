@@ -740,7 +740,7 @@
       "name": "array_open_agent_tile",
       "label": "Array Open Agent Tile",
       "op": "agent.open_tile",
-      "description": "Put a helper you created (or one of its helpers) on the canvas: opens its tile in YOUR zone, beside you, without starting, stopping or changing the agent. Idempotent: when the agent already has a tile, that tile is returned with created=false. Never moves the camera, focus, selection or the armed zone unless presentation asks. Works only on your own descendants; anyone else is permission_denied. Returns tileId, zone, world rect and whether the agent is running.",
+      "description": "Put a helper you created (or one of its helpers) on the canvas: opens its tile in YOUR zone, beside you, without starting, stopping or changing the agent. Idempotent: when the agent already has a tile, that tile is returned with created=false. Never moves the camera, focus, selection or the armed zone unless presentation asks. Works only on your own descendants; anyone else is permission_denied. Refused with target_conflict while the user is dragging (gesture_active) or when three tiles opened this way are already on the canvas among your helpers and theirs (helper_tile_limit), and unsupported (zone_unhydrated) when your own zone is not loaded. Array's tidying leaves a tile opened this way alone: closing it is yours. Returns tileId, zone, world rect and whether the agent is running.",
       "promptSnippet": "Open the tile of a helper you created on the Array canvas",
       "promptGuidelines": [
         "Use it to keep the helpers that are working visible: open a helper's tile when it becomes active, and close it with array_close_agent_tile when it goes idle.",
@@ -789,7 +789,7 @@
       "name": "array_close_agent_tile",
       "label": "Array Close Agent Tile",
       "op": "agent.close_tile",
-      "description": "Take a helper's tile off the canvas and leave the helper in the inbox. The agent keeps running, keeps its session and transcript, and its sidebar row stays: nothing is stopped, archived or deleted, and no other tile moves. Idempotent: when the agent has no tile, closed=false. Works only on your own descendants; anyone else is permission_denied. A tile the user is using right now (focused, selected, hovered, being dragged, typed in, or used within the last two minutes) is refused with target_conflict, and its message starts with the reason; leave it and try later.",
+      "description": "Take a helper's tile off the canvas and leave the helper in the inbox. The agent keeps running, keeps its session and transcript, and its sidebar row stays: nothing is stopped, archived or deleted, and no other tile moves. Idempotent: when the agent has no tile, closed=false. Works only on your own descendants; anyone else is permission_denied. A tile the user is using right now (focused, open in Focus Mode, selected, hovered, being dragged, typed in, or read or used within the last two minutes) is refused with target_conflict, and its message starts with the reason; leave it and try later.",
       "promptSnippet": "Close a helper's tile on the Array canvas without touching the helper",
       "promptGuidelines": [
         "Use it when a helper goes idle, to free canvas space. It never stops the helper; array_stop_agent does that.",

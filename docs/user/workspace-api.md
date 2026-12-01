@@ -42,7 +42,7 @@ A reply has a status (`ok`, `error`, or `cancelled`), with a result on success o
 | --- | --- |
 | `scope_approval_required` | The necessary scope, browser handover, domain or evaluation approval was not granted. Stop and ask the user. |
 | `not_found` | The requested resource or operation is unavailable in the allowed scope. |
-| `target_conflict` | The target is ambiguous, stale, busy or otherwise conflicts with the request; read the message and refresh context. `board_not_empty` means a board still has tasks; `board_in_use` means the user is working in its tile. For `array_close_agent_tile` the message starts with why: `focused`, `selected`, `hovered`, `gesture_active`, `typed_into` or `recently_used`. |
+| `target_conflict` | The target is ambiguous, stale, busy or otherwise conflicts with the request; read the message and refresh context. `board_not_empty` means a board still has tasks; `board_in_use` means the user is working in its tile. For `array_close_agent_tile` the message starts with why: `gesture_active`, `focus_mode`, `focused`, `selected`, `hovered`, `typed_into` or `recently_used`. For `array_open_agent_tile`, `gesture_active` means the user is dragging or resizing on the canvas, and `helper_tile_limit` means you already have three helper tiles of your own open. |
 | `revision_conflict` | Query the current canvas or board before deciding on another write. |
 | `cursor_expired` | Restart the query; its underlying data changed. |
 | `busy` | A conflicting operation or user gesture is in progress. |
@@ -209,24 +209,42 @@ Present an EXISTING agent's tile on the canvas (yourself or one of your children
 
 ### `array_open_agent_tile`
 
-Put a helper you created (or one of its helpers) on the canvas: opens its tile in YOUR zone, beside you, without starting, stopping or changing the agent. Idempotent: when the agent already has a tile, that tile is returned with created=false. Never moves the camera, focus, selection or the armed zone unless presentation asks. Works only on your own descendants; anyone else is permission_denied. Returns tileId, zone, world rect and whether the agent is running.
+Put a helper you created (or one of its helpers) on the canvas: opens its tile in YOUR zone, beside you, without starting, stopping or changing the agent. Idempotent: when the agent already has a tile (wherever it sits, including outside every zone), that tile is returned with created=false. Never moves the camera, focus, selection or the armed zone unless presentation asks. Works only on your own descendants; anyone else is permission_denied. Returns tileId, zone, world rect and whether the agent is running.
 
 | Input | Meaning |
 | --- | --- |
 | `agentId` | Required. The helper's id (a childAgentId array_delegate returned, or a helper of one). |
 | `presentation` | Optional. The same camera, keyboardFocus and selection requests as `array_reveal_agent`; everything defaults to preserve. A camera reveal into a zone that is not armed is reported `unavailable`, and a reveal while the user is active is `deferred`; the tile is opened either way. |
 
-The tile is placed by the same route as a delegated helper's: beside the lead's own tile, dodging every sibling, framed and installed against the lead's zone (never the armed zone). It is saved with the project canvas. A helper whose tile is in a zone that is not installed right now is `unsupported` (`zone_unhydrated`) rather than given a second tile. Tiles opened this way are not counted by the Managed-mode cap of three popped-out helpers and are not folded back by its timer: the lead decides when they close. Under Ask first the first open asks once; Free asks nothing inside the project.
+The tile is placed by the same route as a delegated helper's: beside the lead's own tile, dodging every sibling, framed and installed against the lead's zone (never the armed zone, and never another zone of the project). It is saved with the project canvas, and the agent's binding is saved with it: if the binding cannot be saved the new tile is taken out again and you get `durability_failed`, so a retry starts clean.
+
+When it cannot open:
+
+- Your own zone is not loaded in this workspace right now, your tile is in no zone, or it is in another project's zone: `unsupported` (`zone_unhydrated`, `lead_has_no_zone`, `zone_unavailable` or `lead_has_no_tile`). Nothing is placed anywhere else. A helper whose own tile is in a zone that is not loaded is `unsupported` (`zone_unhydrated`) rather than given a second tile.
+- The user is dragging or resizing: `target_conflict` (`gesture_active`). Adding a tile settles the zone, which would commit or drop the transaction the user has open under their hand. Try again in a moment.
+- Three tiles opened with this tool are already on the canvas among your helpers and theirs: `target_conflict` (`helper_tile_limit`). Close one first; an open that only returns an existing tile is never refused.
+
+**You own the tiles you open.** Array's automatic rules that close helper tiles ("Tidy finished helper tiles") leave a tile its lead opened alone, so it stays until you close it, and a lead's open or close never parks the helper in History. The three-tile limit is the same number as the Managed-mode cap on popped-out helpers, but it counts only tiles opened with this tool for your helpers and theirs (including ones a helper of yours opened for its own helpers), and no tidying closes them for you. After Array restarts the tiles stay (they are saved with the canvas) but the memory of who opened them does not, so Tidy treats them as it treats any delegated helper's.
+
+Under Ask first the first open asks once; Free asks nothing inside the project. A request you cancel while the prompt is still up gets nothing, and the answer, if the user gives one, grants nothing.
 
 ### `array_close_agent_tile`
 
-Take a helper's tile off the canvas and leave the helper in the inbox. The agent keeps running, keeps its session and transcript, and its sidebar row stays: nothing is stopped, archived or deleted, and no other tile moves. Idempotent: when the agent has no tile, closed=false. Works only on your own descendants; anyone else is permission_denied. A tile the user is using right now (focused, selected, hovered, being dragged, typed in, or used within the last two minutes) is refused with target_conflict, and its message starts with the reason; leave it and try later.
+Take a helper's tile off the canvas and leave the helper in the inbox. The agent keeps running, keeps its session and transcript, and its sidebar row stays: nothing is stopped, archived or deleted, and no other tile moves. Idempotent: when the agent has no tile, closed=false. Works only on your own descendants; anyone else is permission_denied. A tile the user is using is refused with target_conflict, and its message starts with the reason; leave it and try later:
+
+| Reason | Meaning |
+| --- | --- |
+| `gesture_active` | A drag, resize or pan is in flight. |
+| `focus_mode` | The tile is open in Focus Mode. |
+| `focused`, `selected`, `hovered` | The tile has focus (or is the focused agent), is selected, or has the pointer on it. |
+| `typed_into` | The composer holds words nobody has sent. |
+| `recently_used` | The user read it (it had focus, was visited, or was open in Focus Mode) or typed in it within the last two minutes, whatever they are on now. |
 
 | Input | Meaning |
 | --- | --- |
 | `agentId` | Required. The helper's id (a childAgentId array_delegate returned, or a helper of one). |
 
-This is the sidebar’s **Fold back** on a helper, called by its lead: the tile leaves the canvas, the saved canvas and the tile’s session record, and nothing else changes. `array_open_agent_tile` brings a tile back, in the lead’s zone, for the same running agent. Under Ask first the first close asks once, separately from the first open.
+This is the sidebar’s **Fold back** on a helper, called by its lead: the tile leaves the canvas, the saved canvas and the tile’s session record, and nothing else changes. A tile in the bare layer (outside every zone) closes the same way. If the agent's binding cannot be saved after the tile is gone, you get `durability_failed` and the agent is untouched; closing it again finishes the job. `array_open_agent_tile` brings a tile back, in the lead’s zone, for the same running agent. Under Ask first the first close asks once, separately from the first open. A request you cancel while the prompt is still up closes nothing and grants nothing.
 
 ### `array_get_operation`
 

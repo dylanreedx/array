@@ -9386,10 +9386,15 @@ final class AgentSupervisor {
     /// `first(where:)` over the records — would answer nondeterministically after
     /// Phase 3's "open in tile" retargets a tile, and the losing agent would keep a
     /// stale binding that says it is visible when it is not.
-    func attach(agentID id: AgentID, to tileId: UUID) {
+    ///
+    /// Returns whether the binding is durable: false when the record could not be
+    /// saved, in which case memory says bound and the store says unbound. Existing
+    /// callers ignore it; `agent.open_tile` must not report a tile it could lose.
+    @discardableResult
+    func attach(agentID id: AgentID, to tileId: UUID) -> Bool {
         guard var record = records[id] else {
             warn("AgentSupervisor.attach: no agent \(id.rawValue.uuidString)")
-            return
+            return false
         }
         for (otherId, other) in records where otherId != id && other.tileId == tileId {
             var displaced = other
@@ -9399,10 +9404,10 @@ final class AgentSupervisor {
             setRecord(displaced, for: otherId)
             persist(displaced)
         }
-        guard record.tileId != tileId else { return }
+        guard record.tileId != tileId else { return true }
         record.tileId = tileId
         setRecord(record, for: id)
-        persist(record)
+        return persist(record)
     }
 
     /// Unbinds the view and NOTHING ELSE: the runner keeps running, the record stays
@@ -9421,6 +9426,23 @@ final class AgentSupervisor {
         record.helperTileOpenedAt = nil
         setRecord(record, for: id)
         persist(record)
+    }
+
+    // MARK: - Tiles a lead opened (`agent.open_tile`)
+
+    /// The tile each helper was last opened on by its LEAD through
+    /// `agent.open_tile`, this launch. The lead decides when such a tile closes, so
+    /// the automatic rules that close helper tiles ("Tidy finished helper tiles")
+    /// leave it alone, and a lead may keep only `helperTileCap` of them open at
+    /// once. Keyed by the tile id, so it clears itself when the agent's binding
+    /// changes: no other site that unbinds a helper has to know about it.
+    private var leadOpenedTiles: [AgentID: UUID] = [:]
+
+    func noteLeadOpenedTile(_ id: AgentID, tile: UUID) { leadOpenedTiles[id] = tile }
+
+    func isLeadOpenedTile(_ id: AgentID) -> Bool {
+        guard let tile = records[id]?.tileId else { return false }
+        return leadOpenedTiles[id] == tile
     }
 
     // MARK: - Helper tile lifecycle (.plans/102 D2)
@@ -9684,6 +9706,10 @@ final class AgentSupervisor {
         guard record.archivedAt == nil, record.closeRequestedAt == nil else { return "already closed" }
         // A Managed lead's popped-out helper folds back by its own rule.
         guard record.helperTileOpenedAt == nil, !record.pinned else { return "pinned or popped out" }
+        // Its lead opened this tile on purpose (`agent.open_tile`) and closes it
+        // itself: Array must not close it, and certainly not park the helper in
+        // History, which a lead's close never does.
+        guard !isLeadOpenedTile(id) else { return "opened by its lead" }
         guard !isRunning(id) else { return "running" }
         guard let terminal = record.latestTerminalEvent, terminal.outcome == .succeeded else { return "did not succeed" }
         guard terminal.endedAt >= (record.latestPromptAt ?? record.createdAt) else { return "a turn is pending" }

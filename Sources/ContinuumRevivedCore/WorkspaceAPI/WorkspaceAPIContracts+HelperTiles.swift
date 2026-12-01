@@ -120,6 +120,9 @@ public struct AgentTileCloseResult: Codable, Equatable, Sendable {
 public enum HelperTileUserActivity: String, Sendable, CaseIterable {
     /// A pointer drag, resize or pan is in flight.
     case gestureActive = "gesture_active"
+    /// The tile is open in Focus Mode (its scope is modal, so it is not "focused"
+    /// as far as the keyboard goes, but the person is reading it).
+    case focusMode = "focus_mode"
     /// The tile has keyboard focus, or is the focused agent.
     case focused
     /// The tile is selected.
@@ -128,7 +131,8 @@ public enum HelperTileUserActivity: String, Sendable, CaseIterable {
     case hovered
     /// The composer holds words nobody has sent.
     case typedInto = "typed_into"
-    /// The user focused or typed in it within `recentWindow`.
+    /// The user read it (it had focus, was visited or was open in Focus Mode)
+    /// or typed in it within `recentWindow`, whatever they are looking at now.
     case recentlyUsed = "recently_used"
 
     /// How long a look or a keystroke keeps a tile the user's.
