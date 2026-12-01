@@ -246,7 +246,12 @@ final class AgentProcessTracker {
         guard let onJobsEnded else { stoppedByUser.removeAll(); return }
         for (agent, jobs) in previous {
             let alive = Set((next[agent] ?? []).map(\.id))
-            let ended = jobs.filter { !alive.contains($0.id) && !stoppedByUser.contains($0.id) }
+            let ended = jobs.filter { job in
+                // Ownership can change while a process is still running,
+                // for example when its app bundle root loses its shell parent.
+                !alive.contains(job.id) && !stoppedByUser.contains(job.id)
+                    && !AgentProcessControl.isSameProcess(job.rootPid, startedAt: job.startedAt)
+            }
             if !ended.isEmpty { onJobsEnded(agent, ended) }
         }
         let current = Set(next.values.flatMap { $0.map(\.id) })

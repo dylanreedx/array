@@ -126,6 +126,15 @@ Witnesses: `--helper-liveness-check` (the real switch both ways; with it off the
 lead's stream equals a run with classification inert) and `--helper-watchdog-check`
 (off).
 
+The idle waker batches finished background commands into one internal prompt
+for the same idle agent. The prompt reports each command, elapsed time and
+that the exit status is unknown. An eligible wake enters the normal managed
+turn path (**SRC-01**). Busy or held agents and CLI-owned background work
+stay quiet. GUI processes handed off to LaunchServices stay out of the agent's
+job list. A job whose root stays alive after losing attribution also stays
+quiet. The witnesses are
+`--idle-waker-check` and `--agent-idle-waker-open-app-check`.
+
 The stale board task nudge (`BoardUpkeep`, 2026-11-23) is an internal agent
 message too, so it has no path ID: it adds no Mac banner, sound, badge, phone
 push, widget or Live Activity sender, and Settings has no switch for it.

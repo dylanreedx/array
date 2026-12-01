@@ -15,6 +15,7 @@ check --agent-fanout-check
 check --agent-file-index-memory-check
 check --agent-first-paint-check
 check --agent-identity-color-check
+check --agent-idle-waker-open-app-check
 check --agent-inbox-check
 check --agent-incremental-refresh-check
 check --agent-input-check
@@ -618,6 +619,7 @@ leg run_app_check .build/debug/Array --agent-fanout-check
 leg run_app_check .build/debug/Array --agent-file-index-memory-check
 leg run_app_check .build/debug/Array --agent-first-paint-check
 leg run_app_check .build/debug/Array --agent-identity-color-check
+leg run_app_check .build/debug/Array --agent-idle-waker-open-app-check
 leg run_app_check .build/debug/Array --agent-inbox-check
 leg run_app_check .build/debug/Array --agent-incremental-refresh-check
 leg run_app_check .build/debug/Array --agent-input-check

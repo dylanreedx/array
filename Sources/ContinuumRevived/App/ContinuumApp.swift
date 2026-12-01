@@ -1254,11 +1254,12 @@ enum ContinuumApp {
                 }
             }
         }
-        if CommandLine.arguments.contains("--idle-waker-check") {
+        let idleWakerOpenAppCheck = CommandLine.arguments.contains("--agent-idle-waker-open-app-check")
+        if idleWakerOpenAppCheck || CommandLine.arguments.contains("--idle-waker-check") {
             _ = NSApplication.shared
             Task { @MainActor in
                 do {
-                    try await AgentIdleWakerChecks.run()
+                    try await AgentIdleWakerChecks.run(checkOpenApp: idleWakerOpenAppCheck)
                     print("AgentIdleWakerChecks passed")
                     Foundation.exit(0)
                 } catch {
