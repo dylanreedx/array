@@ -342,18 +342,24 @@ extension AgentMessageEnvelope {
         return "<\(titleChangeTag)>Your title in Array changed from \(quoted(notice.from)) to \(quoted(notice.to)), \(by).</\(titleChangeTag)>"
     }
 
-    /// Recovers a rename row from the suffix appended to a provider prompt.
-    /// Remove only that suffix and its separator, preserving the original
-    /// prompt and any other occurrences of the tag verbatim.
+    /// Recovers a rename row from provider history. Older sends put the line
+    /// before serialized references and file paths. Keep those intact for
+    /// transcript projection.
     static func restoredTitleChange(in text: String) -> (prompt: String, row: String)? {
         let prefix = "<\(titleChangeTag)>Your title in Array changed from “"
         let suffix = ".</\(titleChangeTag)>"
-        guard text.hasSuffix(suffix),
-              let start = text.range(of: prefix, options: .backwards) else { return nil }
-        let leading = text[..<start.lowerBound]
-        let separator = "\n\n"
-        guard leading.isEmpty || leading.hasSuffix(separator) else { return nil }
-        let body = String(text[start.upperBound...].dropLast(suffix.count))
+        let start: Range<String.Index>
+        if let embedded = text.range(of: "\n\n" + prefix, options: .backwards) {
+            start = embedded
+        } else if let atStart = text.range(of: prefix, options: .anchored) {
+            start = atStart
+        } else {
+            return nil
+        }
+        guard let end = text.range(of: suffix, range: start.upperBound..<text.endIndex) else { return nil }
+        let trailing = text[end.upperBound...]
+        guard trailing.isEmpty || (trailing.hasPrefix("\n") && containsOnlyPromptReferences(trailing)) else { return nil }
+        let body = String(text[start.upperBound..<end.lowerBound])
         guard !body.contains(where: \.isNewline), !body.contains("<"), !body.contains(">") else { return nil }
         guard let toStart = body.range(of: "” to “"),
               !body[..<toStart.lowerBound].isEmpty,
@@ -372,6 +378,16 @@ extension AgentMessageEnvelope {
             actor = unescape(String(by.dropFirst(heading.count).dropLast()))
         }
         guard !name.isEmpty, !actor.isEmpty else { return nil }
-        return (String(leading.dropLast(separator.count)), "Renamed to “\(name)” by \(actor)")
+        let leading = text[..<start.lowerBound]
+        let prompt = leading.isEmpty ? String(trailing.drop(while: { $0 == "\n" })) : String(leading) + String(trailing)
+        return (prompt, "Renamed to “\(name)” by \(actor)")
+    }
+
+    /// A literal example followed by prose does not have the transport's tail.
+    private static func containsOnlyPromptReferences(_ trailing: Substring) -> Bool {
+        let text = String(trailing)
+        let afterBoards = BoardReferencePromptEnvelope.parse(text)?.text ?? text
+        let afterAgents = AgentReferencePromptEnvelope.parse(afterBoards)?.text ?? afterBoards
+        return afterAgents.split(separator: "\n").allSatisfy { $0.hasPrefix("@/") }
     }
 }

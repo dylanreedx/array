@@ -9883,8 +9883,7 @@ final class AgentSupervisor {
         record.pendingTitleNotice = nil
         persist(record)
         var carried = prompt
-        let line = AgentMessageEnvelope.titleChangeLine(notice)
-        carried.text = prompt.text.isEmpty ? line : prompt.text + "\n\n" + line
+        carried.titleChangeNotice = notice
         return carried
     }
 

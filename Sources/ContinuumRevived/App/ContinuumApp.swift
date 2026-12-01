@@ -3169,6 +3169,21 @@ enum ContinuumApp {
             RunLoop.main.run()
             return
         }
+        if CommandLine.arguments.contains("--agent-title-change-replay-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    let summary = try await TitleChangeReplayChecks.run()
+                    print("TitleChangeReplayChecks passed: \(summary)")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL --agent-title-change-replay-check: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            RunLoop.main.run()
+            return
+        }
         if CommandLine.arguments.contains("--agent-tile-rename-check") {
             _ = NSApplication.shared
             Task { @MainActor in

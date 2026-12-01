@@ -79,6 +79,9 @@ enum TitleChangeAckChecks {
         let f = try WorkspaceAPIChecks.makeFixture(configureDelegate: { $0.agentSupervisor = supervisor })
         defer { f.tearDown() }
         defer { supervisor.stopAll() }
+        // The lead's Pi probe owns its next turn. Its helpers can finish
+        // independently without waking it during the title checks.
+        supervisor.helperCompletionEnabled = { _ in false }
         let lead = f.agentId
         supervisor.setWorkspaceToolsEnabled(agentID: lead, true)
         _ = supervisor.rename(agentID: lead, to: "Integration lead")
@@ -101,12 +104,17 @@ enum TitleChangeAckChecks {
             return false
         }
         func prompts(_ harness: AgentHarness) -> [String] {
-            runners.made.filter { $0.harness == harness }.flatMap { $0.runner.prompts }
+            runners.made.filter { $0.harness == harness }.flatMap { entry in
+                entry.runner.agentPrompts.map { prompt in
+                    switch harness {
+                    case .claudeCode: return ClaudeAgentRunner.userMessageText(prompt)
+                    case .codex: return CodexCLIBackend.promptArgument(prompt)
+                    case .pi: return prompt.text
+                    }
+                }
+            }
         }
-        // A real turn's own events, each with a fresh turn id. A run that emits
-        // nothing gets a synthesized "no-result:<thread>" completion, and a second
-        // one reuses that id, which the transcript archive refuses (and then
-        // stops saving).
+        // A successful fixture turn emits the same lifecycle as a real reply.
         func turn(_ id: AgentID, _ text: String, reply: String = "Done.") async -> Bool {
             let thread = AgentSupervisor.threadId(for: id)
             let turnId = "turn-\(UUID().uuidString)"
@@ -182,7 +190,7 @@ enum TitleChangeAckChecks {
         check(f.delegate.renameAgentFromInbox(lead.rawValue, to: "Lead renamed"), "pi rename")
         check(supervisor.records[lead]?.pendingTitleNotice == nil, "pi owes no line")
         check(await turn(lead, "Pi turn."), "pi turn sent")
-        check(lines(prompts(.pi).last) == 0, "pi's turn carries no line, got: \(prompts(.pi).last ?? "nil")")
+        check(prompts(.pi) == ["Pi turn."], "pi's turn carries only the submitted text, got: \(prompts(.pi))")
 
         // (b) The rows, live and after a reload.
         let rows = ["Renamed itself to “Parser tests”", "Renamed to “User's title” by you",

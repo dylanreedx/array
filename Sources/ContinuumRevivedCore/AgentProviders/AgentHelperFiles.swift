@@ -183,8 +183,11 @@ public enum AgentHelperFiles {
             case let .userPrompt(text):
                 waiting = []
                 guard let at = stamp else { continue }
+                // A rename rides after the helper envelope. Preserve the step
+                // for the divider and classify the original helper message.
+                let messageText = AgentMessageEnvelope.restoredTitleChange(in: text)?.prompt ?? text
                 let senders: [UUID]
-                switch AgentMessageEnvelope.classify(text) {
+                switch AgentMessageEnvelope.classify(messageText) {
                 case let .agentMessage(message): senders = message.senderAgentID.map { [$0] } ?? []
                 case let .agentMessages(messages): senders = messages.compactMap(\.senderAgentID)
                 default: senders = []

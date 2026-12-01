@@ -120,11 +120,8 @@ public enum CodexCLIBackend {
     /// attachment's `@/local/file` reference join with newlines — codex reads
     /// @-references itself, same as claude's.
     public static func promptArgument(_ prompt: AgentPrompt) -> String {
-        var segments: [String] = []
-        if !prompt.providerText.isEmpty { segments.append(prompt.providerText) }
-        segments.append(contentsOf: prompt.imageAttachments.map(\.piPathReference))
-        segments.append(contentsOf: prompt.fileReferences.map(\.piPathReference))
-        return segments.joined(separator: "\n")
+        prompt.serializedProviderText(
+            pathReferences: prompt.imageAttachments.map(\.piPathReference) + prompt.fileReferences.map(\.piPathReference))
     }
 
     /// Managed agents start with the ChatGPT app's own computer use and browser

@@ -54,6 +54,7 @@ check --agent-tile-fit-check
 check --agent-tile-reference-check
 check --agent-tile-rename-check
 check --agent-title-ack-check
+check --agent-title-change-replay-check
 check --agent-tool-detail-store-check
 check --agent-transcript-projection-check
 check --agent-usage-limit-check
@@ -659,6 +660,7 @@ leg run_app_check .build/debug/Array --agent-tile-fit-check
 leg run_app_check .build/debug/Array --agent-tile-reference-check
 leg run_app_check .build/debug/Array --agent-tile-rename-check
 leg run_app_check .build/debug/Array --agent-title-ack-check
+leg run_app_check .build/debug/Array --agent-title-change-replay-check
 leg run_app_check .build/debug/Array --agent-usage-resume-check
 leg run_app_check .build/debug/Array --ambient-tile-frame-space-check
 leg run_app_check .build/debug/Array --app-support-channel-check

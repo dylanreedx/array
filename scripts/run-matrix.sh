@@ -958,6 +958,7 @@ run_agent_title_checks() {
   # Two CLI exits without a result must leave transcript saving intact.
   run_app_check .build/debug/Array --agent-no-result-transcript-check
   run_app_check .build/debug/Array --agent-first-automatic-title-check
+  run_app_check .build/debug/Array --agent-title-change-replay-check
 }
 
 # The caller supplies the build for this targeted transcript verification.
