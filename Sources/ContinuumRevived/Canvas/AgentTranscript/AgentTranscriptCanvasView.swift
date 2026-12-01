@@ -634,14 +634,23 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         let hasToolDetailUpdates = !pendingToolDetailEntries.isEmpty
         var detailStart: Int?
         var changesFileFold = false
+        var unindexedPlaced = false
         for id in pendingToolDetailEntries {
-            guard let index = toolEntryIndices[id] else { continue }
+            guard let index = toolEntryIndices[id] else {
+                // A detail landing for an entry the document already holds but the
+                // placed rows never indexed (a restored step) cannot be patched in
+                // place; only a whole rebuild presents it. An entry the document
+                // does not hold yet takes its detail on its first layout.
+                if document.entries.contains(where: { $0.id == id }) { unindexedPlaced = true }
+                continue
+            }
             let entry = document.entries[index]
             detailStart = min(detailStart ?? index, index)
             if entry.blocks.contains(where: { $0.kind == .diff }) { changesFileFold = true }
         }
         pendingToolDetailEntries.removeAll(keepingCapacity: true)
-        if hasToolDetailUpdates && (detailStart != nil || pendingDocument != nil) { qaToolDetailUpdatesApplied += 1 }
+        if unindexedPlaced { changesFileFold = true }
+        if hasToolDetailUpdates && (detailStart != nil || pendingDocument != nil || unindexedPlaced) { qaToolDetailUpdatesApplied += 1 }
         if let nextDocument = pendingDocument {
             pendingDocument = nil
             let oldCount = document.entries.count
@@ -659,9 +668,9 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
                     rebuild()
                 }
             }
-        } else if let detailStart {
+        } else if detailStart != nil || unindexedPlaced {
             preservingTail {
-                if changesFileFold || !rebuildPlacements(from: detailStart) {
+                if changesFileFold || !rebuildPlacements(from: detailStart!) {
                     qaToolDetailFullRebuildCount += 1
                     rebuild()
                 }
