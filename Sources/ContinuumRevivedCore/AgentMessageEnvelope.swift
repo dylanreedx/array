@@ -322,3 +322,56 @@ extension AgentComposerIntent {
         }
     }
 }
+
+// MARK: - Title-change context line
+
+extension AgentMessageEnvelope {
+    public static let titleChangeTag = "array-title-change"
+
+    /// The one context line an agent's next turn carries after somebody else
+    /// renamed it. Appended after the turn's own text, so an envelope or a
+    /// command at the start of that text still opens it.
+    public static func titleChangeLine(_ notice: AgentTitleNotice) -> String {
+        func quoted(_ name: String) -> String {
+            let label = escape(name.filter { !$0.isNewline })
+                .replacingOccurrences(of: "“", with: "&#8220;")
+                .replacingOccurrences(of: "”", with: "&#8221;")
+            return "“\(label)”"
+        }
+        let by = escape(notice.by.filter { !$0.isNewline })
+        return "<\(titleChangeTag)>Your title in Array changed from \(quoted(notice.from)) to \(quoted(notice.to)), \(by).</\(titleChangeTag)>"
+    }
+
+    /// Recovers a rename row from the suffix appended to a provider prompt.
+    /// Remove only that suffix and its separator, preserving the original
+    /// prompt and any other occurrences of the tag verbatim.
+    static func restoredTitleChange(in text: String) -> (prompt: String, row: String)? {
+        let prefix = "<\(titleChangeTag)>Your title in Array changed from “"
+        let suffix = ".</\(titleChangeTag)>"
+        guard text.hasSuffix(suffix),
+              let start = text.range(of: prefix, options: .backwards) else { return nil }
+        let leading = text[..<start.lowerBound]
+        let separator = "\n\n"
+        guard leading.isEmpty || leading.hasSuffix(separator) else { return nil }
+        let body = String(text[start.upperBound...].dropLast(suffix.count))
+        guard !body.contains(where: \.isNewline), !body.contains("<"), !body.contains(">") else { return nil }
+        guard let toStart = body.range(of: "” to “"),
+              !body[..<toStart.lowerBound].isEmpty,
+              let byStart = body.range(of: "”, renamed by ", range: toStart.upperBound..<body.endIndex) else { return nil }
+        let name = unescape(String(body[toStart.upperBound..<byStart.lowerBound])
+            .replacingOccurrences(of: "&#8220;", with: "“")
+            .replacingOccurrences(of: "&#8221;", with: "”"))
+        let by = body[byStart.upperBound...]
+        let actor: String
+        switch by {
+        case "the user": actor = "you"
+        case "Array": actor = "Array"
+        default:
+            guard let heading = ["your lead, “", "the agent “"].first(where: { by.hasPrefix($0) }),
+                  by.hasSuffix("”") else { return nil }
+            actor = unescape(String(by.dropFirst(heading.count).dropLast()))
+        }
+        guard !name.isEmpty, !actor.isEmpty else { return nil }
+        return (String(leading.dropLast(separator.count)), "Renamed to “\(name)” by \(actor)")
+    }
+}

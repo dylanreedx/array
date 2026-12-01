@@ -3124,6 +3124,21 @@ enum ContinuumApp {
                 Foundation.exit(1)
             }
         }
+        if CommandLine.arguments.contains("--agent-title-ack-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    let summary = try await TitleChangeAckChecks.run()
+                    print("TitleChangeAckChecks passed: \(summary)")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL --agent-title-ack-check: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            RunLoop.main.run()
+            return
+        }
         if CommandLine.arguments.contains("--agent-tile-rename-check") {
             _ = NSApplication.shared
             Task { @MainActor in

@@ -1096,6 +1096,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                 if (try? model.appendBrowserScreenshot(id: notice.id, metadata: image)) != nil {
                     hydrateManagedImages([image])
                 }
+            } else if let symbol = notice.boundarySymbol {
+                model.appendSessionBoundary(id: notice.id, text: notice.body, symbolName: symbol, holdWhileStreaming: true)
             } else {
                 model.appendNotice(id: notice.id, title: notice.title, text: notice.body)
             }
@@ -2879,7 +2881,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             AgentTranscriptClock.withWallClock(timestamp) {
                 switch step {
                 case .userPrompt(let text):
-                    model.appendUserPrompt(text)
+                    model.appendRehydratedUserPrompt(text)
                 case .event(let event):
                     // The model filters on this tile's thread id; rebind exactly as
                     // the live subscription does, but ingest DIRECTLY (never via the

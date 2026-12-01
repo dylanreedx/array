@@ -5367,7 +5367,9 @@ final class AgentSupervisor {
         // the turn it began. Every send of every origin passes here once.
         publishPrompt(prompt, author: author, sharedText: sharedInputPermit?.requester == nil ? nil : sharedInputPermit?.namingText, for: id)
         chooserChildStarting(id)
-        startTurn(on: runner, for: id) { onEvent in try runner.run(prompt: prompt, onEvent: onEvent) }
+        // A rename somebody else made rides this turn as one context line.
+        let runPrompt = takeTitleChangeLine(into: prompt, for: id)
+        startTurn(on: runner, for: id) { onEvent in try runner.run(prompt: runPrompt, onEvent: onEvent) }
         // Title from the prompt NOW, not after the first turn: a long first turn
         // showed the raw prompt as its name for as long as it ran. The titler is
         // detached and never blocks the turn; `.turnCompleted` stays the retry,
@@ -6782,7 +6784,7 @@ final class AgentSupervisor {
                 switch step {
                 case .userPrompt(let text):
                     guard let promptID = AgentNodeID(rawValue: "outside-prompt-\(UUID().uuidString)") else { return }
-                    projection.appendUserPrompt(id: promptID, prompt: AgentPrompt(text))
+                    projection.appendRehydratedUserPrompt(text, id: promptID)
                 case .event(let event):
                     projection.ingest(event.withThreadId(threadId))
                 case .observation:
@@ -9780,8 +9782,12 @@ final class AgentSupervisor {
     /// agent set; the API, not this method, owns the rule about which of those may
     /// replace which. Nothing changes in memory unless the store write succeeds,
     /// so a false return after a valid name means the save failed.
+    ///
+    /// `actor` is the agent that asked, for the workspace API; nil is a person
+    /// for `.manual` and Array otherwise. It decides who the rename row and the
+    /// agent's next-turn line name.
     @discardableResult
-    func rename(agentID id: AgentID, to name: String, source: AgentDisplayNameSource = .manual) -> Bool {
+    func rename(agentID id: AgentID, to name: String, source: AgentDisplayNameSource = .manual, by actor: AgentID? = nil) -> Bool {
         guard var record = records[id] else {
             warn("AgentSupervisor.rename: no agent \(id.rawValue.uuidString)")
             return false
@@ -9804,16 +9810,80 @@ final class AgentSupervisor {
             || record.namingRequest != nil || recordHumanChoice
         if recordHumanChoice { record.helperNaming = .init() }
         guard changed else { return false }
+        let previousName = record.displayName
         record.displayName = label
         record.displayNameSource = source
         // A chosen title owns the record again. Clear the marker before persisting
         // so no already-started provider completion can find a live request.
         record.namingRequest = nil
+        let row = prepareTitleChange(&record, from: previousName,
+                                     by: actor.map { .agent($0) } ?? (source == .manual ? .user : .array))
         // `persist` installs the live copy on success, so a failed save leaves
         // every view on the old name rather than showing one that is not on disk.
         guard persist(record) else { return false }
         onDisplayNameRenamed?(id)
+        if let row { appendLocalBoundary(id: id, key: "title-change", text: row, symbolName: Self.titleChangeSymbol) }
         return true
+    }
+
+    /// Who changed an agent's title, for its transcript row and its next turn.
+    private enum TitleChangeActor {
+        case user
+        case agent(AgentID)
+        case array
+    }
+
+    /// A title change lands in two places. The agent's transcript gets one
+    /// quiet row where it happened ("Renamed to “X” by you"). And unless the
+    /// agent made the change itself, its NEXT turn carries one context line
+    /// (`takeTitleChangeLine`): this never starts a turn and never steers a
+    /// running one. Renames before that turn collapse into the latest, from
+    /// the name the agent last knew; a rename back to that name says nothing.
+    /// Pi agents get the row only.
+    private func prepareTitleChange(_ record: inout AgentRecord, from old: String, by actor: TitleChangeActor) -> String? {
+        let new = record.displayName
+        guard old != new else { return nil }
+        let row: String
+        let phrase: String?
+        switch actor {
+        case .user:
+            row = "Renamed to “\(new)” by you"
+            phrase = "renamed by the user"
+        case .array:
+            row = "Renamed to “\(new)” by Array"
+            phrase = "renamed by Array"
+        case .agent(let other) where other == record.id:
+            row = "Renamed itself to “\(new)”"
+            phrase = nil
+        case .agent(let other):
+            let name = records[other]?.humanDisplayName ?? "another agent"
+            row = "Renamed to “\(new)” by \(name)"
+            phrase = other == record.parentAgentID ? "renamed by your lead, “\(name)”" : "renamed by the agent “\(name)”"
+        }
+        if let phrase, record.harness == .claudeCode || record.harness == .codex {
+            let known = record.pendingTitleNotice?.from ?? old
+            record.pendingTitleNotice = known == new ? nil : AgentTitleNotice(from: known, to: new, by: phrase)
+        } else {
+            record.pendingTitleNotice = nil
+        }
+        return row
+    }
+
+    static let titleChangeSymbol = "pencil"
+
+    /// The turn `prompt` is about to start, with the owed title-change line
+    /// appended, which clears it. A slash command is sent as typed; the line
+    /// waits for the next turn.
+    private func takeTitleChangeLine(into prompt: AgentPrompt, for id: AgentID) -> AgentPrompt {
+        guard var record = records[id], let notice = record.pendingTitleNotice,
+              record.harness == .claudeCode || record.harness == .codex,
+              !prompt.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") else { return prompt }
+        record.pendingTitleNotice = nil
+        persist(record)
+        var carried = prompt
+        let line = AgentMessageEnvelope.titleChangeLine(notice)
+        carried.text = prompt.text.isEmpty ? line : prompt.text + "\n\n" + line
+        return carried
     }
 
     /// CX-01 (§14.1): the persisted per-agent workspace-tools POLICY. The host
@@ -10292,8 +10362,11 @@ final class AgentSupervisor {
             }
             return false
         }
-        setRecord(record, for: id)
-        persist(record)
+        // Array's own rename of an agent that has already worked under its old
+        // name. The first title, landing during the first turn, tells nobody.
+        let row = record.latestTurnAt == nil ? nil : prepareTitleChange(&record, from: request.expectedName, by: .array)
+        guard persist(record) else { return false }
+        if let row { appendLocalBoundary(id: id, key: "title-change", text: row, symbolName: Self.titleChangeSymbol) }
         return true
     }
 
@@ -14320,6 +14393,33 @@ final class AgentSupervisor {
     /// QA: how many Array-owned notices this agent has been sent this session.
     func qaArrayOwnedNoticeCount(for id: AgentID) -> Int { arrayOwnedNoticeCounts[id] ?? 0 }
 
+    /// A quiet one-line row (the session-boundary divider) written like a
+    /// local notice: live tiles hear it at once, the canonical transcript
+    /// keeps it, and a streaming reply is never cut by it.
+    private func appendLocalBoundary(id: AgentID, key: String, text: String, symbolName: String?) {
+        let ordinal = (arrayOwnedNoticeCounts[id] ?? 0) + 1
+        arrayOwnedNoticeCounts[id] = ordinal
+        let rowID = "\(key)#\(arrayOwnedNoticeEpoch)-\(ordinal)"
+        for observe in (localNoticeObservers[id] ?? [:]).values {
+            observe(AgentLocalNotice(id: rowID, title: "", body: text, boundarySymbol: symbolName,
+                                     afterEvent: tailEventCount[id] ?? 0))
+        }
+        guard transcriptStore != nil else { return }
+        let write: DeferredTranscriptWrite = { [weak self] in
+            guard let self else { return }
+            self.recordCanonicalTranscriptMutation(for: id) {
+                $0.appendSessionBoundary(id: rowID, text: text, symbolName: symbolName, holdWhileStreaming: true)
+                return true
+            }
+            var projection = self.transcriptProjection(for: id)
+            projection.appendSessionBoundary(id: rowID, text: text, symbolName: symbolName, holdWhileStreaming: true)
+            self.transcriptProjections[id] = projection
+            self.scheduleTranscriptPersist(for: id, final: true)
+        }
+        if deferUntilTranscriptReloaded(id, write) { return }
+        write()
+    }
+
     private func appendLocalNotice(id: AgentID, key: String, title: String, body: String, persistCanonical: Bool = true) {
         let ordinal = (arrayOwnedNoticeCounts[id] ?? 0) + 1
         arrayOwnedNoticeCounts[id] = ordinal
@@ -17815,6 +17915,9 @@ struct AgentLocalNotice: Equatable {
     let title: String
     let body: String
     var screenshot: AgentImageAttachmentMetadata? = nil
+    /// Set for a one-line divider row (a rename): `body` is its label and
+    /// this its glyph, drawn as a session boundary rather than a notice card.
+    var boundarySymbol: String? = nil
     /// The agent's `tailEventCount` when the notice was written: it belongs
     /// after that many tail events, and before the next.
     var afterEvent: UInt64 = 0

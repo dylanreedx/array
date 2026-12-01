@@ -951,6 +951,21 @@ if [[ "${CONTINUUM_PI_ROLE_CONTEXT_ONLY:-0}" == "1" ]]; then
   exit $?
 fi
 
+run_agent_title_checks() {
+  # A rename reaches the agent as one line on its next turn and leaves a
+  # transcript row that survives a reload.
+  run_app_check .build/debug/Array --agent-title-ack-check
+}
+
+# The caller supplies the build for this targeted transcript verification.
+if [[ "${CONTINUUM_AGENT_TITLE_CHECKS_ONLY:-0}" == "1" ]]; then
+  run_leg scripts/check-matrix-inventory.sh
+  run_agent_title_checks
+  matrix_finish_jobs
+  matrix_report "Agent title and transcript matrix (targeted; already built)"
+  exit $?
+fi
+
 # Already-built targeted gate: production app plus packaged-resource witness.
 # Builds are deliberately external so callers can enforce resource admission.
 if [[ "${CONTINUUM_PREPASS_ONLY:-0}" == "1" ]]; then
@@ -2534,6 +2549,7 @@ run_app_check .build/debug/Array --workspace-api-agent-rename-check
 # Agent rename from the tile: double-click the title (or the menu's Rename),
 # type, Enter / Escape / empty, through NSApp.sendEvent into a production mount.
 run_app_check .build/debug/Array --agent-tile-rename-check
+run_agent_title_checks
 run_app_check .build/debug/Array --workspace-api-agents-check
 # CX-01 Phase 4: canvas.query paging/coverage/byte cap, and canvas.apply through
 # the drag's own owner route — the persisted WORLD frame, untouched and

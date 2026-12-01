@@ -244,6 +244,22 @@ public struct ManagedAgentTranscriptModel: Equatable, Sendable {
         catch { /* fail closed; provider events remain authoritative */ }
     }
 
+    /// A provider log contains the context Array added when it sent the
+    /// prompt. Recover its rename divider before replaying the original text.
+    public mutating func appendRehydratedUserPrompt(_ text: String, id: AgentNodeID? = nil) {
+        let titleChange = AgentMessageEnvelope.restoredTitleChange(in: text)
+        if let titleChange {
+            let rowID = "restored-title-change-\(id?.rawValue ?? UUID().uuidString)"
+            appendSessionBoundary(id: rowID, text: titleChange.row, symbolName: "pencil", holdWhileStreaming: true)
+        }
+        let promptText = titleChange?.prompt ?? text
+        if let id {
+            appendUserPrompt(id: id, prompt: AgentPrompt(promptText))
+        } else {
+            appendUserPrompt(promptText)
+        }
+    }
+
     /// Canonical persistence must observe a failed prompt mutation rather than
     /// silently saving a document that omitted the accepted prompt.
     public mutating func appendUserPromptChecked(id: AgentNodeID, prompt: AgentPrompt) throws {
@@ -261,8 +277,8 @@ public struct ManagedAgentTranscriptModel: Equatable, Sendable {
 
     /// "In Terminal · 2 turns" (`.plans/79`): what follows was taken outside
     /// this tile.
-    public mutating func appendSessionBoundary(id: String, text: String, symbolName: String?) {
-        semanticProjection.appendSessionBoundary(id: id, text: text, symbolName: symbolName)
+    public mutating func appendSessionBoundary(id: String, text: String, symbolName: String?, holdWhileStreaming: Bool = false) {
+        semanticProjection.appendSessionBoundary(id: id, text: text, symbolName: symbolName, holdWhileStreaming: holdWhileStreaming)
     }
 
     /// Removes an optimistic prompt the supervisor refused; see

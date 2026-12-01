@@ -63,6 +63,20 @@ public struct AgentHelperNamingContext: Codable, Equatable, Sendable {
     }
 }
 
+/// A rename the agent has not heard about: the name it last knew, the name it
+/// has now, and who changed it, as the agent should read it ("by the user").
+public struct AgentTitleNotice: Codable, Equatable, Sendable {
+    public var from: String
+    public var to: String
+    public var by: String
+
+    public init(from: String, to: String, by: String) {
+        self.from = from
+        self.to = to
+        self.by = by
+    }
+}
+
 public enum AgentDisplayNameSource: String, Codable, Sendable {
     /// The shared sentinel is the only title the supervisor may replace
     /// automatically.
@@ -413,6 +427,10 @@ public struct AgentRecord: Codable, Equatable, Sendable {
     public var characterName: String? = nil
     /// Host-assigned once; survives pack changes and restarts.
     public var automaticCharacterIndex: Int? = nil
+    /// A title change somebody other than the agent made, not yet told to it.
+    /// Its next turn carries one context line and clears it; renames before
+    /// then collapse into one, keeping the name the agent last knew.
+    public var pendingTitleNotice: AgentTitleNotice? = nil
     public var createdAt: Date
     /// Metadata activity: the store hears this for every runtime event. It is
     /// intentionally not an auto-settle input.
@@ -1053,7 +1071,7 @@ public struct AgentRecord: Codable, Equatable, Sendable {
         case schemaVersion, id, displayName, displayNameSource, namingRequest, role, harness, mode, model, thinking, cwd
         case projectRoot, checkoutRoot, homeRelativePath, lastObservedWhere, worktreeId
         case worktreeBranch, projectId, parentAgentID, supersededBy, capabilities, sourceItemId
-        case delegationContext, helperNaming, spawnResultHandle, workspaceToolsEnabled, identityColor, characterName, automaticCharacterIndex
+        case delegationContext, helperNaming, spawnResultHandle, workspaceToolsEnabled, identityColor, characterName, automaticCharacterIndex, pendingTitleNotice
         case parentRelativeOrdinal, nextChildOrdinal
         case createdAtReferenceInterval, lastActivityAtReferenceInterval
         case latestPromptAtReferenceInterval, latestTurnAtReferenceInterval
@@ -1135,6 +1153,7 @@ public struct AgentRecord: Codable, Equatable, Sendable {
         automaticCharacterIndex = (try? container.decodeIfPresent(Int.self, forKey: .automaticCharacterIndex)) ?? nil
         if let index = automaticCharacterIndex, index < 0 { automaticCharacterIndex = nil }
         characterName = (try? container.decodeIfPresent(String.self, forKey: .characterName)) ?? nil
+        pendingTitleNotice = (try? container.decodeIfPresent(AgentTitleNotice.self, forKey: .pendingTitleNotice)) ?? nil
         parentRelativeOrdinal = try container.decodeIfPresent(Int.self, forKey: .parentRelativeOrdinal)
         supersededBy = try container.decodeIfPresent(AgentID.self, forKey: .supersededBy)
         nextChildOrdinal = max(1, try container.decodeIfPresent(Int.self, forKey: .nextChildOrdinal) ?? 1)
@@ -1251,6 +1270,7 @@ public struct AgentRecord: Codable, Equatable, Sendable {
         try container.encodeIfPresent(identityColor, forKey: .identityColor)
         try container.encodeIfPresent(automaticCharacterIndex, forKey: .automaticCharacterIndex)
         try container.encodeIfPresent(characterName, forKey: .characterName)
+        try container.encodeIfPresent(pendingTitleNotice, forKey: .pendingTitleNotice)
         try container.encodeIfPresent(parentRelativeOrdinal, forKey: .parentRelativeOrdinal)
         try container.encodeIfPresent(supersededBy, forKey: .supersededBy)
         if nextChildOrdinal != 1 {

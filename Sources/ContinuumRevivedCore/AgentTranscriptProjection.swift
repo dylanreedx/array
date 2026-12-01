@@ -58,10 +58,11 @@ public struct AgentTranscriptProjection: Sendable {
     private enum HeldInsertion: Sendable {
         case prompt(id: AgentNodeID, prompt: AgentPrompt, receivedAt: Date?)
         case notice(id: AgentNodeID, title: String, body: String)
+        case boundary(id: AgentNodeID, text: String, symbolName: String?)
 
         var id: AgentNodeID {
             switch self {
-            case let .prompt(id, _, _), let .notice(id, _, _): return id
+            case let .prompt(id, _, _), let .notice(id, _, _), let .boundary(id, _, _): return id
             }
         }
     }
@@ -836,17 +837,30 @@ public struct AgentTranscriptProjection: Sendable {
     /// Adds an idempotent session boundary (`.plans/79`): the turns that follow
     /// were taken outside this tile — its Terminal face, or the shell the
     /// session was opened from.
+    ///
+    /// `holdWhileStreaming` places it like a notice: at the next block
+    /// boundary of a reply that is still streaming, never inside it. A rename
+    /// row uses it; a boundary in front of replayed turns must not wait.
     @discardableResult
     public mutating func appendSessionBoundary(
         id: AgentNodeID,
         text: String,
-        symbolName: String?
+        symbolName: String?,
+        holdWhileStreaming: Bool = false
     ) throws -> [AgentDocumentPatch] {
-        guard !document.entries.contains(where: { $0.id == id }) else { return [] }
-
+        guard !document.entries.contains(where: { $0.id == id }), !isHeld(id) else { return [] }
+        if holdWhileStreaming, openStream != nil {
+            heldInsertions.append(.boundary(id: id, text: text, symbolName: symbolName))
+            return []
+        }
         var patches = try applyReturningPatches(closeStreamingRun())
+        patches += try applyReturningPatches(boundaryMutations(id: id, text: text, symbolName: symbolName))
+        return patches
+    }
+
+    private mutating func boundaryMutations(id: AgentNodeID, text: String, symbolName: String?) -> [AgentDocumentMutation] {
         compatibilityIDs[id] = id.rawValue
-        patches += try applyReturningPatches([
+        return [
             .beginEntry(id: id, role: .system, provenance: .localNotice(reason: id.rawValue)),
             .upsertStructured(entryID: id, block: AgentBlock(
                 id: childID(of: id, key: "boundary"),
@@ -854,8 +868,7 @@ public struct AgentTranscriptProjection: Sendable {
                 payload: .sessionBoundary(.init(text: text, symbolName: symbolName))
             )),
             .finishEntry(id: id)
-        ])
-        return patches
+        ]
     }
 
     // Compatibility APIs remain until the card projection is removed.
@@ -881,10 +894,10 @@ public struct AgentTranscriptProjection: Sendable {
         }
     }
 
-    public mutating func appendSessionBoundary(id: String, text: String, symbolName: String?) {
+    public mutating func appendSessionBoundary(id: String, text: String, symbolName: String?, holdWhileStreaming: Bool = false) {
         let entryID = makeID(scope: "session-boundary", providerID: id)
         do {
-            _ = try appendSessionBoundary(id: entryID, text: text, symbolName: symbolName)
+            _ = try appendSessionBoundary(id: entryID, text: text, symbolName: symbolName, holdWhileStreaming: holdWhileStreaming)
             compatibilityIDs[entryID] = id
         } catch {
             rejectedMutationCount += 1
@@ -1046,6 +1059,8 @@ public struct AgentTranscriptProjection: Sendable {
                                        inbound: AgentMessageEnvelope.classify(prompt.text), receivedAt: receivedAt)
             case let .notice(id, title, body):
                 return noticeMutations(id: id, title: title, body: body)
+            case let .boundary(id, text, symbolName):
+                return boundaryMutations(id: id, text: text, symbolName: symbolName)
             }
         }
     }
