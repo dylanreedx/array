@@ -724,9 +724,19 @@ final class TileSpawner {
             completion(finishTerminalRestart(plan, wrappedProfile: wrapped))
             return false
         case let .ready(plan, .query(query, finish)):
-            Task { @MainActor [weak self] in
+            let placeholder = canvasView?.tileView(for: tileId) as? DescriptorTileNSView
+            placeholder?.showRestoreStatus("reconnecting\u{2026}")
+            // One restore at a time: two queries racing for a session that does not
+            // exist yet (every project after a reboot) would both try to create it,
+            // and the loser's terminal would stay dead.
+            let previous = Self.parallelRestoresForQA ? nil : Self.deferredRestoreTail
+            Self.deferredRestoreTail = Task { @MainActor [weak self] in
+                await previous?.value
+                // Left the scene while waiting its turn: create nothing.
+                guard stillWanted(), self?.canvasView?.tileView(for: tileId) is DescriptorTileNSView else { return }
                 let resolution: TmuxPaneQuery.Resolution
                 do { resolution = try await query.run() } catch {
+                    placeholder?.showRestoreStatus("could not reconnect")
                     completion(.failure(error))
                     return
                 }
@@ -739,14 +749,27 @@ final class TileSpawner {
                     return
                 }
                 do {
-                    completion(self.finishTerminalRestart(plan, wrappedProfile: try finish(resolution)))
+                    // Swapping the placeholder for the terminal drops the focus it
+                    // held; hand it to the terminal that replaced it.
+                    let broker = self.canvasView?.focusBroker
+                    let held = broker?.activeSurface == .tile(tileId)
+                    let outcome = self.finishTerminalRestart(plan, wrappedProfile: try finish(resolution))
+                    if held, !Self.dropsRestoreFocusForQA { broker?.requestFocus(.tile(tileId), reason: .appActivated) }
+                    if case .failure = outcome { placeholder?.showRestoreStatus("could not reconnect") }
+                    completion(outcome)
                 } catch {
+                    placeholder?.showRestoreStatus("could not reconnect")
                     completion(.failure(error))
                 }
             }
             return true
         }
     }
+
+    private static var deferredRestoreTail: Task<Void, Never>?
+    /// RED arms of `--workspace-switch-confidence-check`.
+    private static var parallelRestoresForQA: Bool { ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_PARALLEL_TMUX_RESTORE"] == "1" }
+    private static var dropsRestoreFocusForQA: Bool { ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_RESTORE_FOCUS"] == "1" }
 
     private struct TerminalRestartPlan {
         let existing: Tile

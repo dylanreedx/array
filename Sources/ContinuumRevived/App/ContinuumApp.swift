@@ -27256,6 +27256,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// `materializeProjectTile`: a hydration is not a spawn, and it moves nothing.
     /// (Until `.plans/67` ARC-4a they ended in `installProjectTile`, which
     /// re-settled the whole zone, so this block had to suppress auto-layout.)
+    /// `CONTINUUM_LEGACY_SYNC_TMUX_RESTORE=1` restores the old blocking boot, for the RED arm.
+    private static var defersBootTmuxRestores: Bool {
+        ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_SYNC_TMUX_RESTORE"] != "1"
+    }
+
     private func hydrateRuntimeBackedTiles(
         in layer: CanvasNSView.ZoneLayer,
         controller: ZoneRuntimeController,
@@ -27304,10 +27309,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                     self?.wireRuntimeExitHandler(runtime)
                     controller.runtimes.append(runtime)
                 }
-                if workspaceRuntime?.isSwitching == true {
+                if workspaceRuntime?.isSwitching == true || Self.defersBootTmuxRestores {
                     // `.plans/70` S5: on a switch the tmux round trips run off the
                     // main thread and the terminal comes live a moment later. The
-                    // restore is dropped if its scene has been left by then.
+                    // restore is dropped if its scene has been left by then. Boot
+                    // does the same: each terminal showed a placeholder until its
+                    // pane query answers instead of the window waiting for all of
+                    // them (about 7 s on a store of real size).
                     let epoch = workspaceRuntime?.mountEpoch
                     spawner.restartTerminalTileDeferringTmux(
                         tileId: tile.id,

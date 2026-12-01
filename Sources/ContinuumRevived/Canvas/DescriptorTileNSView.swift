@@ -52,6 +52,14 @@ final class DescriptorTileNSView: TileNSView {
         setContentView(container)
     }
 
+    /// What a tile waiting on its runtime says about itself, so it never reads as
+    /// a picture of a live terminal.
+    func showRestoreStatus(_ status: String) {
+        bodyLabel.stringValue = "\(tile.title) \u{00B7} \(status)"
+    }
+
+    var qaBodyText: String { bodyLabel.stringValue }
+
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
     }
