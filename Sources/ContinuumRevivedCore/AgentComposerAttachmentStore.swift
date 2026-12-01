@@ -790,7 +790,7 @@ public actor AgentComposerAttachmentStore {
         guard let value else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return URL(fileURLWithPath: trimmed).lastPathComponent
+        return (trimmed as NSString).lastPathComponent
     }
 
     private static func safeLocalURL(root: URL, relativePath: String) throws -> URL {

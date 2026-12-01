@@ -140,7 +140,24 @@ func runTranscriptProjectionTransportChecks() async throws {
     let received = await receiver.currentDocument(agentID: agentID)
     expect(received == document,
            "negotiated encrypted transcript must converge through the real demux/transport seam")
+    // A peer's snapshot with a repeated id is refused: held, the next delta traps.
+    let repeatedID = UUID(uuidString: "72000000-0000-4000-8000-000000000003")!
+    let repeated = AgentDocument(version: 1, entries: document.entries + document.entries)
+    let badSender = TranscriptProjectionSender(
+        demux: hostDemux, authorizedScope: [.transcriptRead], channelKey: key, keyID: keyID,
+        documentProvider: { requested in requested == repeatedID ? ("repeated-session", repeated) : nil })
     await sender.stop()
+    await badSender.start()
+    await receiver.connect(agentIDs: [repeatedID])
+    let refusalDeadline = ContinuousClock.now.advanced(by: .seconds(1))
+    while ContinuousClock.now < refusalDeadline,
+          await receiver.currentDocument(agentID: repeatedID) == nil {
+        await fake.tick()
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    let held = await receiver.currentDocument(agentID: repeatedID)
+    expect(held == nil, "a snapshot with a repeated entry id must not be held")
+    await badSender.stop()
     await receiver.stop()
     print("Transcript projection transport checks passed: subscribe → encrypted snapshot → authenticated semantic document")
 }

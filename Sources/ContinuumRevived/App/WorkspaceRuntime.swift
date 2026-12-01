@@ -1529,12 +1529,12 @@ final class WorkspaceRuntime {
                 rect.x += dx
             }
             let newZoneId = UUID()
-            let moved = Dictionary(uniqueKeysWithValues: tiles.map { tile -> (UUID, Tile) in
+            let moved = Dictionary(tiles.map { tile -> (UUID, Tile) in
                 var copy = tile
                 copy.frame.x += dx
                 copy.zoneId = newZoneId
                 return (tile.id, copy)
-            })
+            }, uniquingKeysWith: { first, _ in first })
             guard var canvas = try controller.projectStore.tryLoadCanvas() else { continue }
             canvas.tiles = canvas.tiles.map { moved[$0.id] ?? $0 }
             try controller.projectStore.saveCanvas(canvas)

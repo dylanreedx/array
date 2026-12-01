@@ -487,6 +487,7 @@ check --ui-test-support-check
 check --ui-tour-check
 check --undo-toast-placement-check
 check --unified-model-boot-check
+check --untrusted-input-check
 check --update-channel-check
 check --usage-account-fallback-check
 check --usage-hold-truth-check
@@ -1150,6 +1151,7 @@ leg run_leg .build/debug/ContinuumRevivedCollaborationChecks --terminal-stream-o
 leg run_leg .build/debug/ContinuumRevivedCollaborationServiceChecks
 leg run_leg .build/debug/ContinuumRevivedCoreChecks
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --activity-snapshot-scaling-check
+leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-awareness-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-composer-draft-store-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-prompt-image-contract-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-report-contract-check
@@ -1179,6 +1181,7 @@ leg run_leg .build/debug/ContinuumRevivedCoreChecks --role-registry-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --settings-schema-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --sidebar-history-scope-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --tile-selection-geometry-check
+leg run_leg .build/debug/ContinuumRevivedCoreChecks --untrusted-input-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --uuid-string-order-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --workspace-api-agents-contract-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --workspace-api-board-contract-check
@@ -1265,11 +1268,11 @@ count ContinuumRevivedAgentContentChecks 25
 count ContinuumRevivedAgentUIChecks 24
 count ContinuumRevivedCollaborationChecks 25
 count ContinuumRevivedCollaborationServiceChecks 29
-count ContinuumRevivedCoreChecks 220
+count ContinuumRevivedCoreChecks 221
 count ContinuumRevivedFileTreeChecks 0
 count ContinuumRevivedPaletteChecks 0
 count ContinuumRevivedPerfChecks 0
-count ContinuumRevivedRelayChecks 7
+count ContinuumRevivedRelayChecks 8
 count ContinuumRevivedRelayCoreChecks 3
 count ContinuumRevivedRelayIntegrationChecks 4
 count ContinuumRevivedRelayProtocolChecks 0

@@ -19,6 +19,15 @@ func runAgentAwarenessChecks() throws {
            "quoted/output text is not classified")
     expect(AgentGitOperationClassifier.operations(in: "github push").isEmpty,
            "lookalike executable is not classified")
+    // A subagent's JS once reached this classifier: `||` splits a segment whose
+    // first token is URL-shaped, and a file-URL initializer fed that token traps
+    // in a binary linked with SDK 14.0 (the app's link).
+    let scriptWithURL = #"node -e "const base = x" && const url = process.env.MAIL_URL || 'http://127.0.0.1:8025').replace(/\/+$/, '')"#
+    expect(AgentGitOperationClassifier.operations(in: scriptWithURL).isEmpty,
+           "a URL-shaped shell token is not classified")
+    expect(AgentGitOperationClassifier.operations(in: "a || 'http://127.0.0.1:8025').replace(/\\/+$/, ''); git push; /usr/bin/git merge topic")
+           == [.gitPushSucceeded, .gitMergeSucceeded],
+           "git after a URL-shaped segment is still classified")
 
     let tileID = UUID(uuidString: "10000000-0000-4000-8000-000000000001")!
     let agentID = AgentID(rawValue: UUID(uuidString: "10000000-0000-4000-8000-000000000002")!)

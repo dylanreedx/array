@@ -62,7 +62,7 @@ public enum BrowserElementPromptComposer {
     }
 
     private static func format(_ value: Double) -> String {
-        if value.rounded() == value { return String(Int(value)) }
+        if let whole = Int(exactly: value) { return String(whole) }
         return String(format: "%.2f", value)
     }
 }

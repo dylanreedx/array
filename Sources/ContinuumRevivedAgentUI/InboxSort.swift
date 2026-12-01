@@ -85,7 +85,7 @@ public struct BoundedInbox: Equatable, Sendable {
     }
 
     public var remainderByParent: [UUID: FanoutRemainder] {
-        Dictionary(uniqueKeysWithValues: remainders.map { ($0.parentId, $0) })
+        Dictionary(remainders.map { ($0.parentId, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     /// A visible child can be the final visible child of its parent while also
@@ -419,7 +419,7 @@ public enum InboxSort {
         guard !rows.isEmpty else { return BoundedInbox(rows: [], remainders: []) }
 
         let present = Set(rows.map(\.id))
-        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var childrenOf: [UUID: [AgentInboxRow]] = [:]
         var roots: [AgentInboxRow] = []
         for row in rows {

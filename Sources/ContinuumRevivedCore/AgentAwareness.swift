@@ -370,8 +370,10 @@ public enum AgentGitOperationClassifier {
         // Wrapper recognition is deliberately structural; quoted mentions in
         // arbitrary output never reach this classifier.
         if tokens.first == "command" { tokens.removeFirst() }
+        // Pure string basename: a file URL traps on an unparsable `http:` token
+        // in a binary linked with SDK 14.0, and these tokens are agent-written.
         guard let executable = tokens.first,
-              URL(fileURLWithPath: executable).lastPathComponent == "git" else { return nil }
+              (executable as NSString).lastPathComponent == "git" else { return nil }
         tokens.removeFirst()
         let optionsWithValue: Set<String> = ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"]
         var index = 0

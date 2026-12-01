@@ -47,7 +47,7 @@ public enum SharedArtifactSource: Equatable, Sendable {
         case .file:
             guard let path = tile.metadata.documentLocation?.path ?? tile.metadata.filePath else { return nil }
             let root = projectRoot.standardizedFileURL.resolvingSymlinksInPath().path
-            let file = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+            let file = URL(fileURLWithPath: UntrustedPath.text(path)).standardizedFileURL.resolvingSymlinksInPath().path
             guard file.hasPrefix(root + "/") else { return nil }
             let relative = String(file.dropFirst(root.count + 1))
             return Collaboration.Artifact.isPortablePath(relative) ? .file(root: projectRoot, path: relative) : nil

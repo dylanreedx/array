@@ -435,6 +435,24 @@ public enum CanvasEngine {
             notes.append("sanitized persisted viewport")
         }
 
+        // Two records with one id trap every id-keyed table built from the canvas.
+        // The first keeps the id. A later one is kept too, under a fresh id and
+        // offset so it can be seen: dropping it would erase it for good at the
+        // next save. It gets no runtime, so two tiles never share one terminal.
+        var seenTileIds: Set<UUID> = []
+        sanitized.tiles = sanitized.tiles.map { tile in
+            if seenTileIds.insert(tile.id).inserted { return tile }
+            var copy = Tile(id: UUID(), kind: tile.kind, title: tile.title, frame: tile.frame, zPosition: tile.zPosition,
+                            zoneId: tile.zoneId, runtimeRef: nil, metadata: tile.metadata)
+            copy.isBare = tile.isBare
+            copy.frame.x += 32
+            copy.frame.y += 32
+            seenTileIds.insert(copy.id)
+            changed = true
+            notes.append("re-keyed duplicate persisted tile \(tile.id.uuidString) as \(copy.id.uuidString)")
+            return copy
+        }
+
         sanitized.tiles = sanitized.tiles.map { tile in
             var next = tile
             let originalFrame = next.frame

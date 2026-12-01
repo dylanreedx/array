@@ -92,7 +92,7 @@ public struct CodexSubagentNamingEvidence: Sendable {
 
     static func pathLabel(_ path: String?) -> String? {
         guard let path, !path.isEmpty else { return nil }
-        let leaf = URL(fileURLWithPath: path).lastPathComponent
+        let leaf = (path as NSString).lastPathComponent
         return leaf.isEmpty ? nil : leaf.replacingOccurrences(of: "_", with: " ")
     }
 

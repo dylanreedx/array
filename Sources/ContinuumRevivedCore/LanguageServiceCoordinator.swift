@@ -83,8 +83,8 @@ public actor JSONRPCLanguageServerTransport: LanguageServerTransport {
     }
     private func handle(_ data: Data) {
         guard let value = try? JSONDecoder().decode(LSPValue.self, from: data), case .object(let object) = value else { return }
-        if case .number(let rawID) = object["id"], let continuation = pending.removeValue(forKey: Int(rawID)) {
-            if case .object(let error) = object["error"], case .number(let code) = error["code"], case .string(let message) = error["message"] { continuation.resume(throwing: LanguageServerTransportError.serverError(code: Int(code), message: message)) }
+        if case .number(let rawID) = object["id"], let id = Int(exactly: rawID), let continuation = pending.removeValue(forKey: id) {
+            if case .object(let error) = object["error"], case .number(let code) = error["code"], case .string(let message) = error["message"] { continuation.resume(throwing: LanguageServerTransportError.serverError(code: Int(exactly: code) ?? 0, message: message)) }
             else if let result = object["result"] { continuation.resume(returning: result) }
             else { continuation.resume(throwing: LanguageServerTransportError.invalidResponse("Response has neither result nor error")) }
         } else if case .string(let method) = object["method"] {
@@ -194,7 +194,8 @@ public struct LSPContentLengthFramer: Sendable {
         while let boundary = buffer.range(of: Data("\r\n\r\n".utf8)) {
             let header = String(decoding: buffer[..<boundary.lowerBound], as: UTF8.self)
             guard let line = header.split(separator: "\r\n").first(where: { $0.lowercased().hasPrefix("content-length:") }),
-                  let length = Int(line.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)), length >= 0 else { throw FramingError.invalidHeader }
+                  let value = line.split(separator: ":", maxSplits: 1).dropFirst().first,
+                  let length = Int(value.trimmingCharacters(in: .whitespaces)), length >= 0 else { throw FramingError.invalidHeader }
             let bodyStart = boundary.upperBound; guard buffer.count - bodyStart >= length else { break }
             messages.append(buffer.subdata(in: bodyStart..<(bodyStart + length)))
             buffer.removeSubrange(0..<(bodyStart + length))

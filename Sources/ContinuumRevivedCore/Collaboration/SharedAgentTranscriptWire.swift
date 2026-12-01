@@ -224,6 +224,15 @@ public enum SharedAgentTranscriptWire {
         return ids
     }
 
+    /// The viewer keys its rows by entry and block id, and a repeat traps it.
+    /// Only uniqueness: the publisher's byte budget may replace a block that the
+    /// stricter host-side invariants would require.
+    static func uniqueIDs(in entries: [AgentEntry]) -> Bool {
+        var seen: Set<AgentNodeID> = []
+        func visit(_ block: AgentBlock) -> Bool { seen.insert(block.id).inserted && block.children.allSatisfy(visit) }
+        return entries.allSatisfy { seen.insert($0.id).inserted && $0.blocks.allSatisfy(visit) }
+    }
+
     // MARK: - Guest
 
     /// The guest's copy of the host's document. It applies only what it was
@@ -269,7 +278,8 @@ public enum SharedAgentTranscriptWire {
             if let roster = checkpoint.helpers, !SharedAgentTranscriptWire.valid(helpers: roster) { throw Failure.invalidHelpers }
             let validIDs = SharedAgentTranscriptWire.blockIDs(in: checkpoint.entries)
             guard checkpoint.toolDetails.allSatisfy({ validIDs.contains($0.block) }),
-                  Set(checkpoint.toolDetails.map(\.block)).count == checkpoint.toolDetails.count else { throw Failure.schema }
+                  Set(checkpoint.toolDetails.map(\.block)).count == checkpoint.toolDetails.count,
+                  SharedAgentTranscriptWire.uniqueIDs(in: checkpoint.entries) else { throw Failure.schema }
             toolDetails = Dictionary(uniqueKeysWithValues: checkpoint.toolDetails.map { ($0.block, $0.detail) })
             images = SharedAgentTranscriptImages.Receiver()
             themeAssembly = CharacterTheme.Assembly()
@@ -373,6 +383,7 @@ public enum SharedAgentTranscriptWire {
                     entries[at].blocks[slot] = block
                 }
             }
+            guard SharedAgentTranscriptWire.uniqueIDs(in: entries) else { throw Failure.schema }
             let validIDs = SharedAgentTranscriptWire.blockIDs(in: entries)
             guard touched.ids.filter({ details[$0] != nil }).allSatisfy(validIDs.contains) else { throw Failure.schema }
             toolDetails = details.filter { validIDs.contains($0.key) }

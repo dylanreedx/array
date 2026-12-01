@@ -40,7 +40,7 @@ public struct PiAgentStateReader: AgentStateReader {
     }
 
     public func locate(pid: pid_t?, cwd: String, runId: String?) -> URL? {
-        locate(runId: runId, projectRoot: URL(fileURLWithPath: cwd, isDirectory: true))
+        locate(runId: runId, projectRoot: URL(fileURLWithPath: UntrustedPath.text(cwd), isDirectory: true))
     }
 
     public func locate(runId: String?, projectRoot: URL) -> URL? {

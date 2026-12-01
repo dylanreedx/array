@@ -246,7 +246,7 @@ public enum CodexRolloutTelemetry {
 
     public static func effectiveCodexHome(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
         if let configured = environment["CODEX_HOME"], !configured.isEmpty {
-            return URL(fileURLWithPath: configured, isDirectory: true).standardizedFileURL
+            return URL(fileURLWithPath: UntrustedPath.text(configured), isDirectory: true).standardizedFileURL
         }
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex", isDirectory: true)

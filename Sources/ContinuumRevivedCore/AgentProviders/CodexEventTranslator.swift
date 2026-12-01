@@ -396,7 +396,7 @@ public struct CodexEventTranslator {
                   !path.isEmpty,
                   !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
             else { return nil }
-            return URL(fileURLWithPath: path).lastPathComponent
+            return (path as NSString).lastPathComponent
         }
     }
 
@@ -423,16 +423,5 @@ public struct CodexEventTranslator {
         return !raw.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
     }
 
-    private static func intValue(_ value: Any?) -> Int? {
-        switch value {
-        case let value as Int:
-            return value
-        case let value as NSNumber:
-            return value.intValue
-        case let value as Double where value.isFinite:
-            return Int(value)
-        default:
-            return nil
-        }
-    }
+    private static func intValue(_ value: Any?) -> Int? { UntrustedNumber.int(value) }
 }

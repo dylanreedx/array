@@ -149,7 +149,7 @@ public struct CodexAgentStateReader: AgentStateReader {
             return threadName
         }
         guard let cwd, !cwd.isEmpty else { return nil }
-        return URL(fileURLWithPath: cwd, isDirectory: true).lastPathComponent
+        return (cwd as NSString).lastPathComponent
     }
 
     private func threadNameFromIndex(for rolloutURL: URL) -> String? {
@@ -182,7 +182,7 @@ public struct CodexAgentStateReader: AgentStateReader {
     }
 
     private static func canonicalPath(_ path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        URL(fileURLWithPath: UntrustedPath.text(path)).resolvingSymlinksInPath().path
     }
 
     private func rolloutFiles() -> [URL] {

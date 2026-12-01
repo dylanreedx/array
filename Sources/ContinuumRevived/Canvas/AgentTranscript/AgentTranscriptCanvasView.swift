@@ -1467,7 +1467,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         hasher.combine(renderContext.actions.presentationRevision(blockID: unit.id))
         switch unit {
         case let .reasoning(entry, duration):
-            hasher.combine(duration.map { Int($0) } ?? -1)
+            hasher.combine(duration.map { UntrustedNumber.wholeSeconds($0) } ?? -1)
             for block in entry.blocks { hasher.combine(renderContext.actions.presentationRevision(blockID: block.id)) }
             return (entry.revision, nil, hasher.finalize())
         case let .block(block, entry):

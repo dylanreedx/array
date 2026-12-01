@@ -164,6 +164,6 @@ public enum ExternalSessionRows {
     public static let terminalFaceMarker = InboxWhereMarker(symbol: "terminal", text: "Terminal")
 
     static func canonical(_ path: String) -> String {
-        URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        URL(fileURLWithPath: UntrustedPath.text(path)).standardizedFileURL.resolvingSymlinksInPath().path
     }
 }

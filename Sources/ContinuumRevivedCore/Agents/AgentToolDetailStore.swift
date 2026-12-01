@@ -1636,7 +1636,7 @@ public enum AgentToolDetailPresenter {
 
     private static func safeBasenameArgument(_ detail: AgentToolDetailRecord, keys: Set<String>) -> String? {
         guard let value = safeArgument(detail, keys: keys) else { return nil }
-        let basename = URL(fileURLWithPath: value).lastPathComponent
+        let basename = (value as NSString).lastPathComponent
         return basename.isEmpty ? nil : basename
     }
 
@@ -1672,7 +1672,8 @@ public enum AgentToolDetailPresenter {
         if duration < 10 {
             return String(format: "%.1fs", duration)
         }
-        return "\(Int(duration.rounded()))s"
+        // A provider's `durationMs` is untrusted, and `Int` traps past its range.
+        return Int(exactly: duration.rounded()).map { "\($0)s" } ?? "—"
     }
 
     private static func accessibilitySummary(for detail: AgentToolDetailRecord, status: String) -> String {
