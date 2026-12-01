@@ -2951,7 +2951,10 @@ enum FileOpenChecks {
             repeat {
                 tile.layoutSubtreeIfNeeded(); canvas.flushPendingVisualUpdate(); canvas.layoutSubtreeIfNeeded()
                 RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-            } while (canvas.toolDetail.qaHeldRecordCount < 1 || !canvas.qaLaidOutText.contains("Long bash closing text.")) && Date() < settle
+            // The detail record lands asynchronously and its presentation is coalesced with
+            // the next visual update, so wait for the row itself, not only the record.
+            } while (canvas.toolDetail.qaHeldRecordCount < 1 || !canvas.qaLaidOutText.contains("Long bash closing text.")
+                     || canvas.qaToolCalls.first?.presentedShell == nil) && Date() < settle
             let tools = canvas.qaToolCalls
             let described = tools.map { "\($0.name)|\($0.presentedToolNameText ?? "-")|\($0.presentedShell?.command.prefix(30) ?? "-")|\(($0.summary ?? "-").prefix(30))" }
             try expect(tools.count == 1 && !tools[0].name.isEmpty && tools[0].name != "Tool" && (tools[0].presentedShell?.command.contains("long-bash-folder") ?? false),
