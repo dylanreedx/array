@@ -172,7 +172,7 @@ enum QuickHideChecks {
     /// the flag, when one is given. Never part of what passes or fails.
     static var sheetDirectory: String? {
         let args = CommandLine.arguments
-        guard let index = args.firstIndex(where: { $0.hasPrefix("--sidebar-") && $0.hasSuffix("-check") }),
+        guard let index = args.firstIndex(where: { ($0.hasPrefix("--sidebar-") || $0 == "--agent-bulk-delete-check") && $0.hasSuffix("-check") }),
               args.indices.contains(index + 1), !args[index + 1].hasPrefix("-") else { return nil }
         return args[index + 1]
     }

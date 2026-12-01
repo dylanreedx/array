@@ -1773,6 +1773,14 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         }
         if session.isBusy, let environment = terminalFaceEnvironment,
            !environment.confirm("Claude is working in this terminal.", "Stop and Close") { return }
+        endTerminalFace()
+        super.handleCloseRequest()
+    }
+
+    /// The face's half of closing this tile, with nothing asked: × asks first,
+    /// and Delete has already asked.
+    func endTerminalFace() {
+        guard let session = terminalFaceSession else { return }
         let watch = session.watch
         watch.onHostEnded = nil
         watch.onHostClientDetached = nil
@@ -1790,7 +1798,6 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         }
         persistTerminalFace(nil)
         setContentView(arrayFaceBody)
-        super.handleCloseRequest()
     }
 
     /// QA: how many turns the last flip back appended.

@@ -7906,6 +7906,20 @@ enum ContinuumApp {
             }
         }
 
+        if CommandLine.arguments.contains("--agent-delete-recovery-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    print(try await AgentDeleteRecoveryChecks.run())
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            RunLoop.main.run()
+        }
+
         // The Settings witnesses mount the production window around a real Ghostty
         // terminal tile, so they need the global bootstrap above.
         if CommandLine.arguments.contains("--settings-modal-check") {
@@ -9071,8 +9085,8 @@ struct AgentDeleteConfirmationRequest: Equatable {
     /// list, and its wording rule too: unmerged work is KEPT, not "these branches are
     /// kept", because a row cannot know what is merged.
     let branchesAtStake: [String]
-    /// Agents being removed that lead subagents, with how many.
-    let leadHelperCounts: [String: Int]
+    /// How many subagents each of `agentNames` leads, in the same order.
+    let helperCounts: [Int]
     /// Leads left out because the selection also holds subagents.
     let keptLeadNames: [String]
 }
@@ -11733,6 +11747,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         return prompt
     }
 
+    /// Witness seam: answers the tile's own delete confirmation.
+    var qaTileDeleteAlertRunner: ((NSAlert) -> NSApplication.ModalResponse)?
+
     func deleteTile(id: UUID) {
         deleteTile(id: id, parksAgent: true)
     }
@@ -11750,7 +11767,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         } else { deleteTileAfterEditorBarrier(id: id, parksAgent: parksAgent) }
     }
 
-    private func deleteTileAfterEditorBarrier(id: UUID, parksAgent: Bool = true, unattended: Bool = false) {
+    /// `confirmed`: whoever asked for this close has already confirmed it.
+    private func deleteTileAfterEditorBarrier(id: UUID, parksAgent: Bool = true, unattended: Bool = false,
+                                              confirmed: Bool = false) {
         guard let canvasView else { return }
         // `projectTiles()`, not the flat collection: once the active project's tiles
         // live in a ZoneLayer, looking a tile up here found nothing and deleteTile
@@ -11806,7 +11825,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         }
 
         let policy = DeleteConfirmPolicy.current
-        if !unattended, !zoneDeleteConfirmed, policy.requiresConfirmation(for: tile.kind) {
+        if !unattended, !confirmed, !zoneDeleteConfirmed, policy.requiresConfirmation(for: tile.kind) {
             let configuration = policy.alertConfiguration(for: tile.kind)
             let alert = NSAlert()
             alert.messageText = configuration.message
@@ -11817,7 +11836,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             delete.hasDestructiveAction = true
             delete.keyEquivalent = configuration.destructiveKeyEquivalent
             cancel.keyEquivalent = configuration.cancelKeyEquivalent
-            if alert.runModal() != .alertSecondButtonReturn {
+            if (qaTileDeleteAlertRunner?(alert) ?? alert.runModal()) != .alertSecondButtonReturn {
                 deleteOutcome = "skipped"
                 return
             }
@@ -18494,10 +18513,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         memos[agentId]?.siblingsAfter = canvasView?.tilesInWorldFrames(forZoneId: memo.zoneId) ?? []
     }
 
+    struct SavedTileProject {
+        let id: UUID
+        let root: URL
+    }
+
     /// A settled agent's tile, as it stood before Settle closed it.
     struct SettledAgentTile {
         /// The tile record with its frame in WORLD coordinates.
-        let worldTile: Tile
+        var worldTile: Tile
         let zoneId: UUID
         let session: ManagedAgentSessionRecord?
         /// The zone's other members (WORLD frames) before the close, and as the
@@ -18507,6 +18531,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         /// Close order: a bulk Undo reopens the gaps last-closed first, so each
         /// one finds the zone exactly as its own close left it.
         let sequence: Int
+        /// Whose saved canvas held it, when Delete took it.
+        var savedIn: SavedTileProject? = nil
     }
 
     /// Put a settled agent's tile back where Settle took it from: same id, same
@@ -18751,9 +18777,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         guard selected.contains(where: { $0.parentAgentID != nil }) else { return (selected, []) }
         let parents = Set(agentSupervisor.records.values.compactMap(\.parentAgentID))
         // A top-level agent with subagents, or any agent above another selected one.
-        let selectedParents = Set(selected.compactMap(\.parentAgentID))
+        var ancestors: Set<AgentID> = []
+        for record in selected {
+            var next = record.parentAgentID
+            while let id = next, ancestors.insert(id).inserted { next = agentSupervisor.records[id]?.parentAgentID }
+        }
         let kept = selected.filter {
-            selectedParents.contains($0.id) || ($0.parentAgentID == nil && parents.contains($0.id))
+            ancestors.contains($0.id) || ($0.parentAgentID == nil && parents.contains($0.id))
         }
         let keptIDs = Set(kept.map(\.id))
         return (selected.filter { !keptIDs.contains($0.id) }, kept)
@@ -18776,30 +18806,156 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// Tiles Delete closed this session, for putting each back where it was.
     private var deletedAgentTiles: [AgentID: SettledAgentTile] = [:]
 
+    /// A deleted lead's helper tiles, which Delete folds away with it.
+    private struct DeletedHelperTile {
+        let helper: AgentID
+        let memo: SettledAgentTile
+        let pinned: Bool
+        let openedAt: Date?
+    }
+    private var deletedHelperTiles: [AgentID: [DeletedHelperTile]] = [:]
+
+    /// The project whose saved canvas holds `tileId`, the agent's own first.
+    private func savedTileProject(_ tileId: UUID, preferring projectId: UUID?) -> SavedTileProject? {
+        let projects = ((try? registryStore?.loadOrEmpty()) ?? Registry.empty()).projects
+        for project in projects.sorted(by: { a, _ in a.id == projectId }) where !project.missing {
+            let root = URL(fileURLWithPath: project.rootPath, isDirectory: true)
+            try? workspaceRuntime?.controller(for: project.id)?.flushCanvasSave()
+            if (try? ProjectStore(projectRoot: root).loadCanvas())?.tiles.contains(where: { $0.id == tileId }) == true {
+                return SavedTileProject(id: project.id, root: root)
+            }
+        }
+        return nil
+    }
+
+    /// An agent's tile as it stands, wherever it is: on this canvas, or only
+    /// in the saved canvas of a project another workspace shows.
+    private func deletedTileMemo(_ tileId: UUID, of record: AgentRecord) -> SettledAgentTile? {
+        let place = savedTileProject(tileId, preferring: record.projectId)
+        var memo = tileMemo(tileId)
+        if memo == nil, let place,
+           let tile = (try? ProjectStore(projectRoot: place.root).loadCanvas())?.tiles.first(where: { $0.id == tileId }) {
+            settledAgentTileSequence += 1
+            memo = SettledAgentTile(
+                worldTile: tile, zoneId: tile.zoneId ?? UUID(),
+                session: (try? ManagedAgentSessionStore(projectRoot: place.root).load(tileId: tileId)) ?? nil,
+                siblingsBefore: [], siblingsAfter: [], sequence: settledAgentTileSequence)
+        }
+        memo?.savedIn = place
+        // The face ends with the Delete; a restored tile must not look for it.
+        memo?.worldTile.metadata.agentTerminalFace = nil
+        return memo
+    }
+
+    private func helperTileMemos(of lead: AgentID, excluding targets: Set<AgentID>) -> [DeletedHelperTile] {
+        var pending = agentSupervisor.children(of: lead)
+        var seen: Set<AgentID> = [lead]
+        var memos: [DeletedHelperTile] = []
+        while let id = pending.popLast() {
+            guard seen.insert(id).inserted else { continue }
+            pending.append(contentsOf: agentSupervisor.children(of: id))
+            guard !targets.contains(id), let record = agentSupervisor.records[id], let tileId = record.tileId,
+                  let memo = deletedTileMemo(tileId, of: record) else { continue }
+            memos.append(DeletedHelperTile(helper: id, memo: memo, pinned: record.pinned,
+                                           openedAt: record.helperTileOpenedAt))
+        }
+        return memos
+    }
+
+    /// A project's saved canvas, edited after its owner's queued writes.
+    private func editSavedCanvas(
+        _ place: SavedTileProject, _ edit: (inout CanvasState, ManagedAgentSessionStore) throws -> Void
+    ) throws {
+        let owner = workspaceRuntime?.controller(for: place.id)
+        let lock = owner == nil ? ProjectLock(root: place.root) : nil
+        defer { lock?.release() }
+        try lock?.acquire()
+        try owner?.flushCanvasSave()
+        let store: any ProjectStoring = owner?.projectStore ?? ProjectStore(projectRoot: place.root)
+        var saved = try store.loadCanvas()
+        try edit(&saved, owner?.managedSessionStore ?? ManagedAgentSessionStore(projectRoot: place.root))
+        try store.saveCanvas(saved)
+        reconciledManagedSessionSource.invalidateCache()
+        workspaceRuntime?.noteStructuralCommit()
+    }
+
+    /// Delete closes the tile wherever it is, asking nothing more.
+    private func closeDeletedAgentTile(_ tileId: UUID, memo: SettledAgentTile?) {
+        if canvasView?.allWorkspaceTiles().contains(where: { $0.id == tileId }) == true {
+            deleteTileAfterEditorBarrier(id: tileId, confirmed: true)
+            return
+        }
+        guard let place = memo?.savedIn else { return }
+        do {
+            try editSavedCanvas(place) { saved, sessions in
+                saved.tiles.removeAll { $0.id == tileId }
+                if saved.lastActiveTileId == tileId { saved.lastActiveTileId = nil }
+                try sessions.delete(tileId: tileId)
+            }
+            workspaceRuntime?.removeParkedHelperTile(tileId, projectId: place.id)
+        } catch {
+            fputs("Delete could not close tile \(tileId.uuidString) in its project: \(error)\n", stderr)
+        }
+    }
+
+    /// Puts a deleted agent's tile back: on this canvas, or into the saved
+    /// canvas (and warm scene) of the workspace it was in.
+    private func restoreDeletedTile(_ memo: SettledAgentTile, of agentId: AgentID) {
+        settledAgentTiles[agentId] = memo
+        if restoreTileOfSettledAgent(agentId) { return }
+        settledAgentTiles[agentId] = nil
+        guard let place = memo.savedIn, agentSupervisor.records[agentId]?.tileId == nil,
+              workspaceRuntime?.document.zones.contains(where: { $0.zoneId == memo.zoneId }) != true else { return }
+        let tile = memo.worldTile
+        do {
+            try editSavedCanvas(place) { saved, sessions in
+                if !saved.tiles.contains(where: { $0.id == tile.id }) { saved.tiles.append(tile) }
+                if let session = memo.session { try sessions.upsert(session) }
+            }
+        } catch {
+            fputs("Restore could not put tile \(tile.id.uuidString) back: \(error)\n", stderr)
+            return
+        }
+        workspaceRuntime?.insertParkedTile(tile, zoneId: memo.zoneId, projectId: place.id) {
+            ManagedAgentTileNSView(tile: $0)
+        }
+        agentSupervisor.attach(agentID: agentId, to: tile.id)
+    }
+
     /// Undo, and the command center's restore: the agent returns with its
     /// transcript, and with its tile where that is still remembered.
     @discardableResult
     func restoreDeletedAgents(_ rowIds: [UUID]) async -> Int {
         var restored: [AgentRecord] = []
+        var refusals: [String] = []
         // Last-closed first: see `SettledAgentTile.sequence`.
         let ordered = rowIds.map(AgentID.init(rawValue:)).sorted {
             (deletedAgentTiles[$0]?.sequence ?? 0) > (deletedAgentTiles[$1]?.sequence ?? 0)
         }
         for id in ordered {
+            if let reason = agentSupervisor.restoreRefusal(for: id) {
+                let name = agentSupervisor.deletedAgents().first { $0.id == id }?.displayName ?? "An agent"
+                refusals.append("\(name) was not restored: \(reason)")
+                continue
+            }
             guard let record = await agentSupervisor.restoreDeleted(id) else { continue }
             restored.append(record)
             if let tileId = record.tileId { agentSupervisor.allowAgentRespawn(forTile: tileId) }
-            if let memo = deletedAgentTiles.removeValue(forKey: id) {
-                settledAgentTiles[id] = memo
-                restoreTileOfSettledAgent(id)
+            if let memo = deletedAgentTiles.removeValue(forKey: id) { restoreDeletedTile(memo, of: id) }
+            for kept in (deletedHelperTiles.removeValue(forKey: id) ?? []).sorted(by: { $0.memo.sequence > $1.memo.sequence }) {
+                agentSupervisor.allowAgentRespawn(forTile: kept.memo.worldTile.id)
+                restoreDeletedTile(kept.memo, of: kept.helper)
+                agentSupervisor.restoreHelperPresentation(kept.helper, pinned: kept.pinned, openedAt: kept.openedAt)
             }
         }
-        if restored.isEmpty {
-            setWorkspaceManagementMessage("Nothing was restored.")
-        } else {
-            setWorkspaceManagementMessage(
-                "Restored \(countedAgents(restored.count)): \(agentNameList(restored)).", kind: .success)
+        var sentences: [String] = []
+        if !restored.isEmpty {
+            sentences.append("Restored \(countedAgents(restored.count)): \(agentNameList(restored)).")
         }
+        sentences += refusals
+        setWorkspaceManagementMessage(
+            sentences.isEmpty ? "Nothing was restored." : sentences.joined(separator: " "),
+            kind: !restored.isEmpty && refusals.isEmpty ? .success : .warning)
         refreshAgentSurfaces(notify: false)
         return restored.count
     }
@@ -18830,12 +18986,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         let request = AgentDeleteConfirmationRequest(
             verb: verb,
             agentNames: targets.map(\.displayName),
-            runningCount: targets.filter { agentSupervisor.isRunning($0.id) }.count,
+            runningCount: targets.filter {
+                agentSupervisor.isRunning($0.id) || agentSupervisor.isTerminalFaceBusy($0.id)
+            }.count,
             branchesAtStake: targets.compactMap(\.worktreeBranch),
-            leadHelperCounts: Dictionary(targets.compactMap { record in
-                let count = agentSupervisor.children(of: record.id).count
-                return count > 0 ? (record.displayName, count) : nil
-            }, uniquingKeysWith: +),
+            helperCounts: targets.map { agentSupervisor.children(of: $0.id).count },
             keptLeadNames: keptLeads.map(\.displayName))
         guard agentDeleteConfirmationProvider?(request) ?? confirmDeleteAgents(request) else {
             setWorkspaceManagementMessage(
@@ -18846,15 +19001,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // takes both the agent and its canvas view binding out of the workspace. Documents the agent referenced remain; only the workspace
         // relationship edges are removed.
         var reports: [AgentSupervisor.ArchiveReport] = []
+        let targetIds = Set(targets.map(\.id))
         for record in targets {
-            if let tileId = record.tileId { agentSupervisor.suppressAgentRespawn(forTile: tileId) }
+            let tileId = agentSupervisor.records[record.id]?.tileId
+            let memo = tileId.flatMap { deletedTileMemo($0, of: record) }
+            let helperTiles = helperTileMemos(of: record.id, excluding: targetIds)
+            // The tile's own close teardown, first: a claude in its Terminal
+            // face must not keep writing a session nobody can see.
+            if let tileId, !Self.qaLegacyDeleteKeepsFace {
+                let parked = record.projectId.flatMap { workspaceRuntime?.parkedTileView(for: tileId, projectId: $0) }
+                ((canvasView?.tileView(for: tileId) ?? parked) as? ManagedAgentTileNSView)?.endTerminalFace()
+            }
+            endSavedTerminalFace(of: record.id, tileId: tileId)
             let report = agentSupervisor.delete(record.id)
             reports.append(report)
             guard report.recordDeleted else { continue }
             try? workspaceRuntime?.removeDocumentLinks(agentId: record.id)
-            if let tileId = record.tileId {
-                if let memo = tileMemo(tileId) { deletedAgentTiles[record.id] = memo }
-                deleteTile(id: tileId)
+            if !helperTiles.isEmpty { deletedHelperTiles[record.id] = helperTiles }
+            if let tileId {
+                agentSupervisor.suppressAgentRespawn(forTile: tileId)
+                if let memo { deletedAgentTiles[record.id] = memo }
+                closeDeletedAgentTile(tileId, memo: memo)
                 rememberSiblingsAfterClose(of: record.id, in: &deletedAgentTiles)
             }
         }
@@ -18873,6 +19040,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             kind: ignored == 0 && keptLeads.isEmpty && reports.allSatisfy { $0.recordDeleted && $0.branchRetained == nil && $0.worktreeRetained == nil } ? .success : .warning)
         refreshAgentSurfaces(notify: false)
         return true
+    }
+
+    /// QA seam: `CONTINUUM_QA_LEGACY_DELETE_KEEPS_FACE=1` leaves a deleted
+    /// agent's Terminal face alone, as before, so one binary shows both.
+    static let qaLegacyDeleteKeepsFace = ProcessInfo.processInfo.environment["CONTINUUM_QA_LEGACY_DELETE_KEEPS_FACE"] == "1"
+
+    /// Ends the Terminal face of an agent being deleted, with a tile or not:
+    /// the watched one, and a saved one whose tmux session this launch has not
+    /// looked at yet.
+    private func endSavedTerminalFace(of id: AgentID, tileId: UUID?) {
+        if Self.qaLegacyDeleteKeepsFace { return }
+        let watched = agentSupervisor.terminalFaceWatch(for: id) != nil
+        agentSupervisor.endTerminalFaceForDelete(id)
+        guard !watched, let tileId, savedTerminalFaces()[tileId] != nil else { return }
+        let defaults = UserDefaults.standard
+        guard TmuxPersistenceConfig.enabled(defaults: defaults), let path = TmuxLocator.resolve(defaults: defaults) else { return }
+        let control = ProcessTmuxControl(tmuxPath: path, defaults: defaults)
+        let name = TmuxSession.sessionName(tileId: tileId)
+        Task.detached(priority: .userInitiated) { _ = try? control.run(["kill-session", "-t", name]) }
     }
 
     /// The inbox's aggregate ids resolved to records, in the order they were handed
@@ -18931,6 +19117,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// The modal, reached only when no provider answered. Cancel is the DEFAULT button
     /// (first), the same way `confirmDeleteWorkspace` orders its two.
     private func confirmDeleteAgents(_ request: AgentDeleteConfirmationRequest) -> Bool {
+        let alert = Self.deleteConfirmationAlert(request)
+        return (qaDeleteAlertRunner?(alert) ?? alert.runModal()) == .alertSecondButtonReturn
+    }
+
+    /// Witness seam: answers the real dialog without putting it on screen.
+    var qaDeleteAlertRunner: ((NSAlert) -> NSApplication.ModalResponse)?
+
+    /// Built apart from `runModal` so the check can picture the real dialog.
+    static func deleteConfirmationAlert(_ request: AgentDeleteConfirmationRequest) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = request.agentNames.count == 1
@@ -18939,16 +19134,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         alert.informativeText = Self.deleteConfirmationText(request)
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: request.verb)
-        return alert.runModal() == .alertSecondButtonReturn
+        return alert
     }
 
     /// The dialog's body. Static so the check reads the words a person reads.
     static func deleteConfirmationText(_ request: AgentDeleteConfirmationRequest) -> String {
-        let listed = request.agentNames.prefix(12).map { name in
-            request.leadHelperCounts[name].map { "\(name) (leads \($0) \($0 == 1 ? "subagent" : "subagents"))" } ?? name
+        // Every lead by name with its own count, however many were chosen;
+        // other names fill the rest of the first twelve lines.
+        let named = zip(request.agentNames, request.helperCounts)
+        let leads = named.filter { $0.1 > 0 }
+        let others = named.filter { $0.1 == 0 }.map(\.0).prefix(max(0, 12 - leads.count))
+        var informative = (leads.map { "• \($0.0) (leads \($0.1) \($0.1 == 1 ? "subagent" : "subagents"))" }
+            + others.map { "• \($0)" }).joined(separator: "\n")
+        let hidden = request.agentNames.count - leads.count - others.count
+        if hidden > 0 { informative += "\n• and \(hidden) more" }
+        if !leads.isEmpty {
+            informative += leads.count == 1
+                ? "\n\n1 lead is being deleted. Its subagents are not."
+                : "\n\n\(leads.count) leads are being deleted. Their subagents are not."
         }
-        var informative = listed.map { "• \($0)" }.joined(separator: "\n")
-        if request.agentNames.count > listed.count { informative += "\n• and \(request.agentNames.count - listed.count) more" }
         if !request.keptLeadNames.isEmpty {
             informative += "\n\nKept, because subagents are selected: \(request.keptLeadNames.joined(separator: ", "))."
         }
@@ -26553,6 +26757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     var qaAgentSupervisor: AgentSupervisor { agentSupervisor }
     /// QA: ⌘K through the production opener, so the palette carries the app's own wiring.
     func qaProfilePaletteAfterOpening() -> LaunchProfilePalette? { openProfilePalette(); return profilePalette }
+    var qaShownProfilePalette: LaunchProfilePalette? { profilePalette }
     func qaBindAgentComposerState(_ view: ManagedAgentTileNSView) {
         view.bindV2ComposerState(draftStore: agentComposerDraftStore, promptHistory: agentPromptHistory,
                                  attachmentStore: agentComposerAttachmentStore)

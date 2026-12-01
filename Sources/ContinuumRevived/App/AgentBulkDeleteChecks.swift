@@ -41,12 +41,19 @@ enum AgentBulkDeleteChecks {
         let inbox = h.inbox
         inbox.presentsPopoversOffscreenForQA = true
         inbox.undoToastDuration = 120
-        var asked: [(names: [String], text: String)] = []
-        var dialogs: [String] = []
-        delegate.agentDeleteConfirmationProvider = { request in
-            asked.append((request.agentNames, String(describing: request)))
-            dialogs.append(AppDelegate.deleteConfirmationText(request))
-            return true
+        // The app builds the real dialog; only the click on it is the check's.
+        var dialogs: [(title: String, text: String)] = []
+        var dialogFaults: [String] = []
+        delegate.qaDeleteAlertRunner = { alert in
+            dialogs.append((alert.messageText, alert.informativeText))
+            let name = "dialog-\(dialogs.count)"
+            do { try render(alert, name, into: QuickHideChecks.sheetDirectory) }
+            catch { dialogFaults.append("\(name): \(error)") }
+            guard let index = alert.buttons.firstIndex(where: { $0.title == "Delete" }) else {
+                dialogFaults.append("\(name) has no Delete button: \(alert.buttons.map(\.title))")
+                return .alertFirstButtonReturn
+            }
+            return NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + index)
         }
 
         func spawn(_ name: String, parent: AgentID? = nil) -> AgentID {
@@ -143,13 +150,15 @@ enum AgentBulkDeleteChecks {
                    "precondition: the opened lead stays in the ⌘-selection — got \(selected().count): \(inbox.titlesForQA)")
         try bulkDelete()
         try expect(supervisor.records[lead] != nil && onDisk(lead),
-                   "(a) THE LEAD WAS DELETED by a cleanup of its subagents — asked about \(asked.last?.names ?? [])")
+                   "(a) THE LEAD WAS DELETED by a cleanup of its subagents — \(String(describing: dialogs.last))")
         try expect(supervisor.records[helpers[0]] == nil && supervisor.records[helpers[1]] == nil,
                    "(a) the two chosen subagents are deleted")
-        try expect(asked.last.map { Set($0.names) == ["Reader 1", "Reader 2"] && $0.text.contains("keptLeadNames: [\"Profiler lead\"]") } == true,
-                   "(a) the confirmation names who goes and who is kept — \(asked.last?.text ?? "never asked")")
+        try expect(dialogs.last.map { $0.title == "Delete 2 agents?" && $0.text.contains("• Reader 1") && $0.text.contains("• Reader 2")
+                       && $0.text.contains("Kept, because subagents are selected: Profiler lead.") } == true,
+                   "(a) the dialog names who goes and who is kept — \(String(describing: dialogs.last))")
         try expect(inbox.undoToastTextForQA.contains("kept lead Profiler lead"),
                    "(a) the notice says the lead was kept — '\(inbox.undoToastTextForQA)'")
+        QuickHideChecks.photograph(h.sidebar, "undo-notice")
         try undo()
         for _ in 0..<300 where supervisor.records[helpers[0]] == nil || supervisor.records[helpers[1]] == nil { try await Task.sleep(for: .milliseconds(10)) }
         try expect(supervisor.records[helpers[0]] != nil && supervisor.records[helpers[1]] != nil, "(a) after ⌘Z: \(undoState); now restorable=\(helpers.prefix(2).map { supervisor.isRestorableDeleted($0) }) deleted=\(supervisor.deletedAgents().map(\.displayName))")
@@ -189,10 +198,8 @@ enum AgentBulkDeleteChecks {
         try QuickHideChecks.rightClick(alone, at: NSPoint(x: alone.bounds.width * 0.4, y: alone.bounds.midY))
         try pickInList("Delete")
         try expect(supervisor.records[lead] == nil && !onDisk(lead), "(b) a lead chosen by itself is deleted")
-        try expect(asked.last?.text.contains("\"Profiler lead\": 5") == true,
-                   "(b) the confirmation says it leads 5 — \(asked.last?.text ?? "")")
         try expect(h.fixture.canvas.tileRecord(for: tileBefore!) == nil, "(b) its tile closed")
-        let dialog = dialogs.last ?? ""
+        let dialog = dialogs.last?.text ?? ""
         try expect(dialog.contains("Profiler lead (leads 5 subagents)") && dialog.contains("Their tiles close")
                     && !dialog.contains("stays on the canvas") && !dialog.contains("record is removed"),
                    "(b) the dialog says what really happens — '\(dialog)'")
@@ -211,20 +218,41 @@ enum AgentBulkDeleteChecks {
         try QuickHideChecks.rightClick(again, at: NSPoint(x: again.bounds.width * 0.4, y: again.bounds.midY))
         try pickInList("Delete")
         try expect(supervisor.records[lead] == nil, "(c) deleted again")
-        let relaunched = AgentSupervisor(store: AgentStore(smokeTest: false))
+        // A new app over the same stores: new delegate, supervisor and sidebar.
+        let after = try QuickHideChecks.makeHarness(name: "bulk-delete-relaunch")
+        defer { after.tearDown() }
+        let relaunched = after.delegate.qaAgentSupervisor
         relaunched.restore()
+        after.delegate.qaRefreshAgentSurfaces()
         try expect(relaunched.records[lead] == nil, "(c) a relaunch does not bring a deleted agent back by itself")
-        try expect(relaunched.deletedAgents().contains { $0.id == lead }, "(c) it is listed as deleted after a relaunch")
         // ⌘K needs the app's main window; an offscreen one, never the screen.
         let main = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900), styleMask: [.borderless], backing: .buffered, defer: true)
-        delegate.qaAttachWindowForOfflineCheck(main)
-        guard let palette = delegate.qaProfilePaletteAfterOpening() else { throw Failure(description: "(c) no command center") }
+        if QuickHideChecks.sheetDirectory != nil {
+            main.contentView = after.fixture.canvas
+            main.orderFrontOffscreenForChecks()
+        }
+        after.delegate.qaAttachWindowForOfflineCheck(main)
+        guard let commandK = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: main.windowNumber, context: nil, characters: "k", charactersIgnoringModifiers: "k",
+            isARepeat: false, keyCode: 40) else { throw Failure(description: "(c) no ⌘K event") }
+        // A restored sidebar leaves a text field focused, where app chords are
+        // withheld; the user presses ⌘K from the canvas.
+        after.window.makeFirstResponder(after.fixture.canvas)
+        try expect(after.delegate.handleHotkey(commandK), "(c) ⌘K is handled")
+        guard let palette = after.delegate.qaShownProfilePalette else { throw Failure(description: "(c) ⌘K opened no command center") }
         palette.typeForQA("deleted profiler")
         try expect(palette.filteredDisplayNamesForQA == ["Restore Profiler lead"],
                    "(c) the command center offers the restore — got \(palette.filteredDisplayNamesForQA)")
+        QuickHideChecks.photograph(after.fixture.canvas, "restore-in-command-center", panel: palette.panelViewForQA)
         try expect(palette.keyForQA(keyCode: 36), "(c) Return runs it")
-        try await eventually("(c) the command center restores the lead") { supervisor.records[lead] != nil }
-        try await awaitSavedReply("(c) with its transcript")
+        try await eventually("(c) the command center restores the lead") { relaunched.records[lead] != nil }
+        var restoredText = false
+        for _ in 0..<300 where !restoredText {
+            restoredText = await relaunched.qaSavedTranscriptContains(reply, for: lead)
+            if !restoredText { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        try expect(restoredText, "(c) with its transcript")
 
         // (d) An agent the idle-record archive holds: Delete used to erase that
         // copy too. It must move aside and come back like any other.
@@ -239,9 +267,46 @@ enum AgentBulkDeleteChecks {
         let back = await supervisor.restoreDeleted(shelved)
         try expect(back?.displayName == "Shelved reader" && onDisk(shelved), "(d) and it restores")
 
+        try expect(dialogs.count >= 4 && dialogFaults.isEmpty, "the real dialog renders every time — \(dialogs.count) shown, \(dialogFaults)")
+
         return "AgentBulkDelete passed: a ⌘-selection and a ⇧-range holding a lead delete only the subagents and name the kept lead; "
             + "a lead chosen alone is deleted after saying what it leads; ⌘Z returns record, tile and transcript; "
             + "after the notice the command center restores it, and a relaunch never does so by itself; "
             + "the dialog says tiles close; an archived record moves aside instead of being erased"
+    }
+
+    /// Lays out the real alert in light and dark, never on screen, checks its
+    /// words are inside it, and pictures it when a folder was given.
+    private static func render(_ alert: NSAlert, _ name: String, into directory: String?) throws {
+        for (appearance, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            alert.window.appearance = NSAppearance(named: appearance)
+            alert.layout()
+            alert.window.orderFrontOffscreenForChecks()
+            guard let view = alert.window.contentView else { throw Failure(description: "the alert has no view") }
+            view.layoutSubtreeIfNeeded()
+            view.displayIfNeeded()
+            for text in [alert.messageText, alert.informativeText] {
+                guard let field = QuickHideChecks.views(in: view, where: { ($0 as? NSTextField)?.stringValue == text }).first,
+                      !field.isHiddenOrHasHiddenAncestor, field.frame.height > 0 else {
+                    throw Failure(description: "'\(text.prefix(40))' is not drawn in \(suffix)")
+                }
+            }
+            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds),
+                  let context = NSGraphicsContext(bitmapImageRep: rep) else { throw Failure(description: "could not picture the alert") }
+            // The window's material is not part of the view's drawing: paint its colour first.
+            NSAppearance(named: appearance)?.performAsCurrentDrawingAppearance {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = context
+                NSColor.windowBackgroundColor.setFill()
+                NSRect(origin: .zero, size: view.bounds.size).fill()
+                NSGraphicsContext.restoreGraphicsState()
+                view.cacheDisplay(in: view.bounds, to: rep)
+            }
+            guard let directory else { alert.window.orderOut(nil); continue }
+            let url = URL(fileURLWithPath: directory).appendingPathComponent("\(name)-\(suffix).png")
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try rep.representation(using: .png, properties: [:])?.write(to: url)
+            alert.window.orderOut(nil)
+        }
     }
 }

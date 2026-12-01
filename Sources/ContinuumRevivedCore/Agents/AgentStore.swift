@@ -308,15 +308,19 @@ public final class AgentStore: @unchecked Sendable {
     }
 
     public func delete(id: AgentID) throws {
-        // Every copy: a quarantined one left behind would bring a deleted
-        // agent back on the next lookup by id.
-        for copy in try [layout.archivedAgentFile(id: id)] + quarantinedCopies(id: id)
-            where FileManager.default.fileExists(atPath: copy.path) {
-            try FileManager.default.removeItem(at: copy)
-        }
+        try removeSideCopies(id: id, keeping: nil)
         let url = layout.agentFile(id: id)
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try FileManager.default.removeItem(at: url)
+    }
+
+    /// Every copy outside the live file: a quarantined one left behind would
+    /// bring a deleted agent back on the next lookup by id.
+    private func removeSideCopies(id: AgentID, keeping: URL?) throws {
+        for copy in try [layout.archivedAgentFile(id: id)] + quarantinedCopies(id: id)
+            where copy.path != keeping?.path && FileManager.default.fileExists(atPath: copy.path) {
+            try FileManager.default.removeItem(at: copy)
+        }
     }
 
     // MARK: - Delete, recoverably
@@ -329,7 +333,12 @@ public final class AgentStore: @unchecked Sendable {
         let target = layout.deletedAgentFile(id: id)
         try FileManager.default.createDirectory(at: layout.deletedDirectory, withIntermediateDirectories: true)
         let sources = [layout.agentFile(id: id), layout.archivedAgentFile(id: id)]
-        if let source = sources.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+        let source = sources.first(where: { FileManager.default.fileExists(atPath: $0.path) })
+        // The other copies go FIRST. If one cannot, nothing has moved and the
+        // agent really did stay; failing after the move reported an agent as
+        // kept that was gone at the next launch.
+        try removeSideCopies(id: id, keeping: source)
+        if let source {
             guard Darwin.rename(source.path, target.path) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
@@ -338,8 +347,13 @@ public final class AgentStore: @unchecked Sendable {
         }
         // The file's time is when it was deleted; the list is ordered by it.
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: target.path)
-        // No second copy may answer for this id.
-        try delete(id: id)
+    }
+
+    /// One deleted record, nil when `id` was not deleted.
+    public func loadDeleted(id: AgentID) throws -> AgentRecord? {
+        let url = layout.deletedAgentFile(id: id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try JSONCodec.makeDecoder().decode(AgentRecord.self, from: Data(contentsOf: url))
     }
 
     /// Puts a deleted record back in the live set; nil when `id` was not
