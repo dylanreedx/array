@@ -32,29 +32,33 @@ enum UnloadedAgentBoardTask {
                 data, displayName: image.filename, validation: validation, forDraftOf: agentID)
             copied.append(stored.draftAttachment)
         }
-        var draft = await drafts.load(for: agentID)
-            ?? ContinuumRevivedCore.AgentComposerDraft(text: "", selection: 0..<0, updatedAt: Date())
-        if let previous = draft.taskContext {
-            draft.imageAttachments.removeAll { previous.imageAttachmentIDs.contains($0.attachmentID) }
+        // A check may mount the agent's tile here, between the image import
+        // and the merge, to prove the merge neither loses its text nor strands
+        // the chip on disk.
+        await beforeMergeForQA?()
+        let imported = copied
+        try await drafts.mergeDraft(for: agentID) { draft in
+            if let previous = draft.taskContext {
+                draft.imageAttachments.removeAll { previous.imageAttachmentIDs.contains($0.attachmentID) }
+            }
+            draft.imageAttachments.append(contentsOf: imported)
+            draft.taskContext = BoardTaskContext(
+                boardID: boardID, card: card, revision: revision,
+                imageAttachmentIDs: imported.map(\.attachmentID))
         }
-        draft.imageAttachments.append(contentsOf: copied)
-        draft.taskContext = BoardTaskContext(
-            boardID: boardID, card: card, revision: revision,
-            imageAttachmentIDs: copied.map(\.attachmentID))
-        draft.updatedAt = Date()
-        await drafts.save(draft, for: agentID)
-        try await drafts.flushReportingFailure(agentID: agentID)
     }
+
+    /// Runs inside `stage` after the images are imported and before the draft
+    /// is merged. Checks only.
+    nonisolated(unsafe) static var beforeMergeForQA: (@Sendable () async -> Void)?
 
     /// Removes only this card's context and the images it owns.
     static func clear(boardID: UUID, cardID: UUID, agentID: AgentID, drafts: AgentComposerDraftStore) async {
-        guard var draft = await drafts.load(for: agentID),
-              let context = draft.taskContext,
-              context.boardID == boardID, context.cardID == cardID else { return }
-        draft.imageAttachments.removeAll { context.imageAttachmentIDs.contains($0.attachmentID) }
-        draft.taskContext = nil
-        draft.updatedAt = Date()
-        await drafts.save(draft, for: agentID)
-        try? await drafts.flushReportingFailure(agentID: agentID)
+        try? await drafts.mergeDraft(for: agentID) { draft in
+            guard let context = draft.taskContext,
+                  context.boardID == boardID, context.cardID == cardID else { return }
+            draft.imageAttachments.removeAll { context.imageAttachmentIDs.contains($0.attachmentID) }
+            draft.taskContext = nil
+        }
     }
 }

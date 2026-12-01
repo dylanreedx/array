@@ -34,7 +34,8 @@ enum UnloadedZonePathsChecks {
         var failures: [String] = []
         let scenarios: [(String, () throws -> [String])] = [
             ("reach and board", reachAndBoard),
-            ("workspace switch", workspaceSwitch),
+            ("workspace switch", { try workspaceSwitch(awayMidPacing: false) }),
+            ("switch away mid-pacing", { try workspaceSwitch(awayMidPacing: true) }),
             ("spawn into an unloaded zone", spawnIntoUnloadedZone),
         ]
         for (label, scenario) in scenarios {
@@ -195,7 +196,7 @@ enum UnloadedZonePathsChecks {
     private static func boardScenes() throws -> [String] {
         var report: [String] = []
         // Shared between items: a board and a card in the agent's project.
-        func makeCard(_ s: Scene) throws -> (BoardRuntime, UUID, BoardCard) {
+        func makeCard(_ s: Scene, title: String = "Hand me over") throws -> (BoardRuntime, UUID, BoardCard) {
             guard let boardRuntime = s.f.api.boardRuntimeProvider(s.f.projectPb) else {
                 throw Failure(description: "board: the production board provider has no runtime for the agent's project")
             }
@@ -205,7 +206,7 @@ enum UnloadedZonePathsChecks {
             }
             let cardID = UUID()
             _ = boardRuntime.apply(
-                .createCard(id: cardID, columnId: board.orderedColumns[0].id, title: "Hand me over", after: nil, before: nil),
+                .createCard(id: cardID, columnId: board.orderedColumns[0].id, title: title, after: nil, before: nil),
                 to: boardID)
             guard let card = boardRuntime.board(id: boardID)?.card(cardID) else {
                 throw Failure(description: "board: could not create the card")
@@ -279,20 +280,107 @@ enum UnloadedZonePathsChecks {
             }
             return "  H7: Prepare task reveals the agent in an unloaded zone and stages the task in its composer"
         })
+        // Two cards to one agent in quick succession, the first slow to stage.
+        report.append(try withScene { s in
+            try s.requireUnloaded("order")
+            let (runtime, boardID, cardA) = try makeCard(s, title: "Slow card A")
+            let columnID = runtime.board(id: boardID)!.orderedColumns[0].id
+            let cardBID = UUID()
+            _ = runtime.apply(.createCard(id: cardBID, columnId: columnID, title: "Quick card B", after: nil, before: nil), to: boardID)
+            saveDraft(s, ContinuumRevivedCore.AgentComposerDraft(text: ownText, selection: 0..<0, updatedAt: Date()))
+            final class Calls: @unchecked Sendable { var count = 0 }
+            let calls = Calls()
+            UnloadedAgentBoardTask.beforeMergeForQA = { [calls] in
+                calls.count += 1
+                if calls.count == 1 { try? await Task.sleep(nanoseconds: 600_000_000) }
+            }
+            defer { UnloadedAgentBoardTask.beforeMergeForQA = nil }
+            _ = runtime.apply(.setCardAssignees(id: cardA.id, agents: [s.dormantAgent]), to: boardID)
+            _ = runtime.apply(.setCardAssignees(id: cardBID, agents: [s.dormantAgent]), to: boardID)
+            guard pump(until: { calls.count >= 2 }, timeout: 5) else {
+                throw Failure(description: "order: the second hand-off never staged")
+            }
+            spin(1.0)
+            let saved = savedDraft(s)
+            guard saved?.taskContext?.cardID == cardBID else {
+                throw Failure(description: "order: the slow first card overwrote the newer one; the draft holds \(saved?.taskContext?.title ?? "nothing") instead of Quick card B")
+            }
+            guard saved?.text == ownText else { throw Failure(description: "order: staging replaced the agent's own text") }
+            return "  order: two cards handed to one unloaded agent in quick succession leave the newer one, in order"
+        })
+        // The user's own save lands while the hand-off is being staged.
+        report.append(try withScene { s in
+            try s.requireUnloaded("text race")
+            let (runtime, boardID, card) = try makeCard(s)
+            saveDraft(s, ContinuumRevivedCore.AgentComposerDraft(text: ownText, selection: 0..<0, updatedAt: Date()))
+            let drafts = s.f.delegate.qaAgentComposerDraftStore
+            let agent = s.dormantAgent
+            UnloadedAgentBoardTask.beforeMergeForQA = { @Sendable in
+                await drafts.save(
+                    ContinuumRevivedCore.AgentComposerDraft(text: "typed meanwhile", selection: 0..<0, updatedAt: Date()),
+                    for: agent)
+            }
+            defer { UnloadedAgentBoardTask.beforeMergeForQA = nil }
+            _ = runtime.apply(.setCardAssignees(id: card.id, agents: [s.dormantAgent]), to: boardID)
+            guard pump(until: { savedDraft(s)?.taskContext?.cardID == card.id }, timeout: 5) else {
+                throw Failure(description: "text race: the task never reached the saved draft")
+            }
+            guard savedDraft(s)?.text == "typed meanwhile" else {
+                throw Failure(description: "text race: staging overwrote the text the user saved meanwhile with \"\(savedDraft(s)?.text ?? "")\"")
+            }
+            return "  text race: a save that lands mid-staging survives next to the staged task"
+        })
+        // The agent's tile mounts while its draft is being written.
+        report.append(try withScene { s in
+            try s.requireUnloaded("mount")
+            let (runtime, boardID, card) = try makeCard(s)
+            saveDraft(s, ContinuumRevivedCore.AgentComposerDraft(text: ownText, selection: 0..<0, updatedAt: Date()))
+            let zone = dormantZone
+            let tile = s.f.hiddenB
+            let runtimeBox = s.f.runtime
+            UnloadedAgentBoardTask.beforeMergeForQA = { @Sendable in
+                await MainActor.run { runtimeBox.prepareTileForReveal(tile, inZone: zone) }
+                // Let the mounted composer read the draft as it stands: no chip yet.
+                try? await Task.sleep(nanoseconds: 700_000_000)
+            }
+            defer { UnloadedAgentBoardTask.beforeMergeForQA = nil }
+            _ = runtime.apply(.setCardAssignees(id: card.id, agents: [s.dormantAgent]), to: boardID)
+            guard pump(until: { (s.f.canvas.tileView(for: tile) as? ManagedAgentTileNSView) != nil }, timeout: 5) else {
+                throw Failure(description: "mount: the tile never mounted")
+            }
+            let shown = pump(until: {
+                (s.f.canvas.tileView(for: tile) as? ManagedAgentTileNSView)?.qaPageZoomComposerView?.draft.taskContext?.cardID == card.id
+            }, timeout: 5)
+            guard shown else {
+                throw Failure(description: "mount: the tile that mounted during the write never learned of the task; its next save would drop it")
+            }
+            let view = s.f.canvas.tileView(for: tile) as? ManagedAgentTileNSView
+            guard view?.qaPageZoomComposerView?.draft.text == ownText else {
+                throw Failure(description: "mount: the mounted composer lost the agent's own text")
+            }
+            spin(0.5)
+            let saved = savedDraft(s)
+            guard saved?.taskContext?.cardID == card.id, saved?.text == ownText else {
+                throw Failure(description: "mount: the saved draft lost the task or the text after the tile mounted (\(saved?.taskContext?.title ?? "no task"), \"\(saved?.text ?? "")\")")
+            }
+            return "  mount: a tile that mounts while its draft is written receives the card and keeps the user's text"
+        })
         return report
     }
 
     // MARK: - H9
 
     /// Three live zones of twenty notes each in the target workspace.
-    private static func workspaceSwitch() throws -> [String] {
+    private static func workspaceSwitch(awayMidPacing: Bool) throws -> [String] {
         guard let settings = QAIsolatedDefaults(isolatedSuiteName: "array.qa.unloaded-zone-switch.\(UUID().uuidString)") else {
             throw Failure(description: "no isolated defaults suite")
         }
         defer { settings.removePersistentDomain(forName: settings.suiteDomainName) }
         let zones = (0..<3).map { UUID(uuidString: "00000000-0000-0000-0000-00000000D00\($0)")! }
         var noteIds: [UUID] = []
+        var pcRoot: URL?
         let f = try WorkspaceAPIChecks.makeFixture(settings: settings, beforeMount: { _, root in
+            pcRoot = root.appendingPathComponent("Pc")
             let store = ProjectStore(projectRoot: root.appendingPathComponent("Pc"))
             var canvas = try store.loadCanvas()
             canvas.tiles = []
@@ -342,6 +430,36 @@ enum UnloadedZonePathsChecks {
             noteIds.allSatisfy { id in f.canvas.tileView(for: id).map { !($0 is DescriptorTileNSView) } ?? false }
         }
         var failures: [String] = []
+        func isReal(_ id: UUID) -> Bool { f.canvas.tileView(for: id).map { !($0 is DescriptorTileNSView) } ?? false }
+        // The focused zone is built before the switch returns; only the rest is paced.
+        let focusedBuilt = noteIds.prefix(20).filter(isReal).count
+        if focusedBuilt != 20 {
+            failures.append("only \(focusedBuilt) of the focused zone's 20 tiles were real when the switch returned")
+        }
+        if awayMidPacing {
+            // Leave while the other zones are still placeholders. Leaving saves the
+            // canvas; it must still hold every tile, built or not.
+            try f.runtime.switchWorkspace(to: f.workspaceWA)
+            spin(0.5)
+            func savedCount() throws -> Int {
+                guard let root = pcRoot else { return -1 }
+                return try ProjectStore(projectRoot: root).loadCanvas().tiles.filter { noteIds.contains($0.id) }.count
+            }
+            let afterLeaving = try savedCount()
+            if afterLeaving != noteIds.count {
+                failures.append("leaving mid-pacing left \(afterLeaving) of \(noteIds.count) tiles in the saved canvas")
+            }
+            try f.runtime.switchWorkspace(to: f.workspaceWB)
+            if !pump(until: allReal, timeout: 30) { failures.append("coming back, not every tile became a real view") }
+            try f.runtime.switchWorkspace(to: f.workspaceWA)
+            spin(0.3)
+            let afterReturn = try savedCount()
+            if afterReturn != noteIds.count {
+                failures.append("after coming back and leaving again \(afterReturn) of \(noteIds.count) tiles were saved")
+            }
+            guard failures.isEmpty else { throw Failure(description: "H9: " + failures.joined(separator: "; ")) }
+            return ["  H9: leaving a workspace mid-pacing and coming back keeps all \(noteIds.count) tiles, saved and live"]
+        }
         if mounted != zones.count { failures.append("only \(mounted) of \(zones.count) zones mounted") }
         if builtInSwitch > 20 {
             failures.append("the switch built \(builtInSwitch) tile views before returning; the focused zone has 20")
@@ -453,6 +571,22 @@ enum UnloadedZonePathsChecks {
         // The zone's saved note and terminals, plus the one just spawned.
         if after != 1 + terminalCount + 1 {
             failures.append("the note did not land in the armed zone (\(after) tiles, expected \(1 + terminalCount + 1))")
+        }
+        // The new tile belongs on the armed zone's own ground, not displaced by
+        // another zone's origin.
+        if let placement = f.canvas.installedZonePlacement(for: f.zoneB2),
+           let tiles = f.canvas.tilesInWorldFrames(forZoneId: f.zoneB2) {
+            let rect = CGRect(x: placement.origin.x, y: placement.origin.y,
+                              width: placement.size.width, height: placement.size.height)
+            let outside = tiles.filter { tile in
+                !rect.contains(CGRect(x: tile.frame.x, y: tile.frame.y, width: tile.frame.width, height: tile.frame.height))
+            }
+            if !outside.isEmpty {
+                failures.append("\(outside.count) tile(s) in the armed zone lie outside its rect \(rect): "
+                    + outside.map { "\($0.title) \($0.frame.x),\($0.frame.y)" }.joined(separator: "; "))
+            }
+        } else {
+            failures.append("the armed zone has no installed placement after the click")
         }
         let allReal = pump(until: {
             runtimeTiles.allSatisfy { f.canvas.tileView(for: $0).map { !($0 is DescriptorTileNSView) } ?? false }
