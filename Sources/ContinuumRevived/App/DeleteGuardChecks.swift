@@ -106,6 +106,9 @@ enum DeleteGuardChecks {
 
     // MARK: D4
 
+    // NOT YET A WITNESS for the Return key: this case also passes with the old
+    // button order, because the synthetic Return never reaches the dialog of a
+    // check app that has no key window. Only the click half is proven.
     private static func boardReturn() throws {
         let fixture = try BoardLibraryChecks.Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
