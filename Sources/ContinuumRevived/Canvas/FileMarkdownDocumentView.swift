@@ -277,6 +277,7 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
         private var context = AgentRenderContext(actions: .disabled, tokens: .transcript, appearance: .dark)
         private var lastReportedHeight: CGFloat = -1
         private var measuredWidth: CGFloat = -1
+        private var measuredPixel: CGFloat = 0
         private(set) var measurementCount = 0
         private(set) var layoutCount = 0
         private(set) var truncatedBlockCount = 0
@@ -490,11 +491,11 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
         static private(set) var qaTotalMeasurePasses = 0
 
         private func measureIfNeeded(width: CGFloat) {
-            // Same tolerance as `AssistantProseView.widthTolerance(in:)`, for
+            // Same tolerance as `AssistantProseView.widthTolerance`, for
             // the same measured reason: zoom-driven pixel snapping jiggles this
             // width by up to a device pixel per step, and re-measuring a whole
             // markdown document for ±1.3 pt is what made zooming horrendous.
-            guard abs(measuredWidth - width) > AssistantProseView.widthTolerance(in: self) else { return }
+            guard abs(measuredWidth - width) > AssistantProseView.widthTolerance(in: self, measuredPixel: measuredPixel) else { return }
             Self.qaLastMeasureTrigger = String(format: "markdown %.1f->%.1f", measuredWidth, width)
             Self.qaTotalMeasurePasses += 1
             let available = max(1, width - Self.documentInset * 2)
@@ -507,6 +508,7 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
                 )
             }
             measuredWidth = width
+            measuredPixel = AssistantProseView.devicePixelWidth(in: self)
         }
 
         override func layout() {

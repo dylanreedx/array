@@ -382,6 +382,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     private var contentHeight: CGFloat = 0
     private var blocksBottom: CGFloat = 0
     private var laidWidth: CGFloat = -1
+    private var laidPixel: CGFloat = 0
     private var needsDeferredRebuild = false
     private var scrollOffset: CGFloat = 0
     private let nearBottomThreshold = AgentTranscriptScrollController().nearBottomThreshold
@@ -803,7 +804,9 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     /// The same band `AssistantProseView` uses: pixel snapping during a camera
     /// zoom re-rounds widths by about a device pixel, and that must not re-shape
     /// every line. Lines are drawn at the width they were laid out at.
-    private var widthHysteresis: CGFloat { AssistantProseView.widthTolerance(in: self) }
+    private var widthHysteresis: CGFloat {
+        AssistantProseView.widthTolerance(in: self, measuredPixel: laidPixel)
+    }
 
     override func setFrameSize(_ newSize: NSSize) {
         let oldSize = frame.size
@@ -1037,7 +1040,10 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         needsDeferredRebuild = false
         qaLastRebuildVisitedBlockCount = 0
         let width = (laidWidth > 0 && abs(columnWidth - laidWidth) <= widthHysteresis) ? laidWidth : columnWidth
-        if width != laidWidth { qaFullRelayoutCount += 1 }
+        if width != laidWidth {
+            qaFullRelayoutCount += 1
+            laidPixel = AssistantProseView.devicePixelWidth(in: self)
+        }
         laidWidth = width
         let signature = Self.signature(of: renderContext)
         let zoom = renderContext.pageZoom

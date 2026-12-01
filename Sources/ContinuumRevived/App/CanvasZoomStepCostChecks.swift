@@ -410,24 +410,27 @@ enum CanvasZoomStepCostChecks {
         guard AssistantProseView.qaMeasurementCount > 0, !markdownDocuments(in: canvas).isEmpty else {
             throw Failure(description: "positive control: the scene measured no Markdown rows")
         }
-        var lowest = startZoom
-        // Out to under 0.2 and back in many small steps, so the sweep passes
-        // through the pixel roundings a pinch does.
-        for (pass, step) in [0.9983, 0.9969].enumerated() {
-            let posts = Int((log(0.19 / startZoom) / log(step)).rounded(.up))
-            for factor in [step, 1 / step] {
+        var lowest = startZoom, highest = startZoom
+        // The motion probe's whole range and beyond (out under 0.2, in past 0.5)
+        // in many small steps: a width measured at one zoom is compared with the
+        // same width rounded at another.
+        for (pass, step) in [0.9983, 0.9969, 0.9941].enumerated() {
+            for target in [0.19, 0.53, 0.19, startZoom] {
+                let from = canvas.viewport.zoom
+                let factor = target < from ? step : 1 / step
                 // Anchored where the motion probe anchors its zoom.
-                for _ in 0..<posts {
+                for _ in 0..<Int((log(target / from) / log(factor)).rounded(.up)) {
                     fixture.postMagnify(delta: factor - 1)
                     await spin(1.0 / 120)
                 }
                 lowest = min(lowest, canvas.viewport.zoom)
+                highest = max(highest, canvas.viewport.zoom)
                 await spin(0.5)
             }
-            print("[zoom-reflow] pass \(pass): scale \(canvas.window?.backingScaleFactor ?? 0), zoom \(startZoom) down to \(lowest), \(posts) steps each way, width re-measures \(AssistantProseView.qaWidthRemeasures - startWidth) \(AssistantProseView.qaRecentWidthTriggers.last ?? "-")")
+            print("[zoom-reflow] pass \(pass): scale \(canvas.window?.backingScaleFactor ?? 0), zoom \(lowest) to \(highest), width re-measures \(AssistantProseView.qaWidthRemeasures - startWidth) \(AssistantProseView.qaRecentWidthTriggers.last ?? "-")")
         }
-        guard lowest < 0.23 else {
-            throw Failure(description: "positive control: the zoom only reached \(lowest)")
+        guard lowest < 0.23, highest > 0.5 else {
+            throw Failure(description: "positive control: the zoom only covered \(lowest) to \(highest)")
         }
         let jiggle = AssistantProseView.qaWidthRemeasures - startWidth
         guard jiggle == 0 else {
@@ -442,13 +445,28 @@ enum CanvasZoomStepCostChecks {
         guard let tile = CanvasZoomStepCostChecks.tile(containing: document) else {
             throw Failure(description: "positive control: the document is in no tile")
         }
+        // The jiggle an on-screen window measured at the motion probe's zoom
+        // (602.44 -> 605.34 pt): two device-pixel roundings of one width.
+        func resize(by delta: CGFloat) async -> Int {
+            let count = AssistantProseView.qaMeasurementCount
+            tile.setFrameSize(NSSize(width: tile.frame.width + delta, height: tile.frame.height))
+            tile.layoutSubtreeIfNeeded()
+            await spin(0.3)
+            return AssistantProseView.qaMeasurementCount - count
+        }
+        var replayed = 0
+        for delta in [-2.9, 2.9, -2.9, 2.9] { replayed += await resize(by: delta) }
+        guard replayed == 0 else {
+            throw Failure(description: "a 2.9 pt rounding jiggle at zoom \(canvas.viewport.zoom) re-wrapped \(replayed) rows: "
+                + AssistantProseView.qaRecentWidthTriggers.suffix(4).joined(separator: "; "))
+        }
         tile.setFrameSize(NSSize(width: tile.frame.width - 120, height: tile.frame.height))
         tile.layoutSubtreeIfNeeded()
         await spin(0.3)
         guard AssistantProseView.qaMeasurementCount > before else {
             throw Failure(description: "a 120 pt narrower tile did not re-wrap")
         }
-        print("[zoom-reflow] no re-wrap across two zoom sweeps; a real resize re-wrapped")
+        print("[zoom-reflow] no re-wrap across the zoom sweeps; a real resize re-wrapped")
     }
 
     static func tile(containing view: NSView) -> TileNSView? {
