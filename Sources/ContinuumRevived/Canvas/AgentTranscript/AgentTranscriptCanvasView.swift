@@ -996,7 +996,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     private func rebuildPlacements(from start: Int) -> Bool {
         let entries = document.entries
         guard entryPlacementStarts.indices.contains(start), entries.indices.contains(start),
-              bounds.width > 0, laidWidth > 0, abs(columnWidth - laidWidth) <= Self.widthHysteresis else { return false }
+              bounds.width > 0, laidWidth > 0, abs(columnWidth - laidWidth) <= widthHysteresis else { return false }
         let first = entryPlacementStarts[start]
         guard first <= placed.count else { return false }
         var oldSuffixIDs: Set<AgentNodeID> = []
