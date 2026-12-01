@@ -13,9 +13,8 @@ import Foundation
 /// camera is the tile's reveal framing and the tile holds focus — never which
 /// method ran.
 ///
-/// Variants: a tile in the armed zone, a tile in another zone, after an app
-/// switch away and back (the 0.7.51 activation path), and after agent events
-/// have streamed (the in-place activity fold).
+/// Includes a dormant zone reached from the sidebar and the Command Center.
+/// The palette case starts from a fresh mount with saved agent history.
 @MainActor
 enum SidebarRowRevealChecks {
     struct Failure: Error, CustomStringConvertible {
@@ -43,6 +42,9 @@ enum SidebarRowRevealChecks {
             report += lines.map { "  [\(tag)]" + $0 }
             failures += failed.map { "[\(tag)] " + $0 }
         }
+        let (paletteLines, paletteFailures) = try scenario(multiWorkspaceScope: false, sharedWindow: true, commandCenterOnly: true)
+        report += paletteLines
+        failures += paletteFailures
         guard failures.isEmpty else {
             throw Failure(description: "sidebar-row-reveal: \(failures.count) failing:\n  " + failures.joined(separator: "\n  "))
         }
@@ -58,7 +60,9 @@ enum SidebarRowRevealChecks {
         override var isKeyWindow: Bool { true }
     }
 
-    private static func scenario(multiWorkspaceScope: Bool, sharedWindow: Bool) throws -> (report: [String], failures: [String]) {
+    private static func scenario(
+        multiWorkspaceScope: Bool, sharedWindow: Bool, commandCenterOnly: Bool = false
+    ) throws -> (report: [String], failures: [String]) {
         guard let settings = QAIsolatedDefaults(isolatedSuiteName: "array.qa.sidebar-row-reveal.\(UUID().uuidString)") else {
             throw Failure(description: "no isolated defaults suite")
         }
@@ -91,7 +95,8 @@ enum SidebarRowRevealChecks {
             role: nil, prompt: nil, cwd: f.pbRoot, harness: .pi,
             model: WorkspaceAgentReportChecks.model, thinking: "high",
             projectId: f.projectPb, projectRoot: f.pbRoot, tileId: f.hiddenB)
-        _ = supervisor.rename(agentID: dormantAgent, to: "Unhydrated zone agent")
+        let dormantName = "Unhydrated zone agent"
+        _ = supervisor.rename(agentID: dormantAgent, to: dormantName)
 
         try delegate.reconciledManagedSessionSource.reconcile(
             registry: delegate.registryStore!.loadOrEmpty(), reason: .continuumRestarted, now: Date())
@@ -160,19 +165,46 @@ enum SidebarRowRevealChecks {
             }
         }
 
-        // 0.7.64 report: the row of an agent in an unhydrated zone did nothing.
-        // The click must hydrate the zone, then reveal and focus the tile.
+        // The row and palette each start from a scene booted without this layer.
+        // The palette also checks the ready view at return, because Share and
+        // Try Terminal immediately use the view returned by the same reveal.
         do {
-            let label = "tile in an unhydrated zone"
+            let label = commandCenterOnly ? "Command Center tile in an unhydrated zone" : "tile in an unhydrated zone"
             f.canvas.navigationFlightOverrideForQA = false
             f.canvas.setViewport(away)
             _ = delegate.qaFocusBroker.enterScope(.canvas, reason: .userClick)
             spin(0.2)
-            if f.canvas.installedZonePlacement(for: f.zoneB2) != nil {
-                failures.append("[\(label)] precondition: zoneB2 already has a layer")
+            if f.canvas.installedZonePlacement(for: f.zoneB2) != nil || f.canvas.tileView(for: f.hiddenB) != nil {
+                failures.append("[\(label)] precondition: zoneB2 already has a layer or target view")
             } else {
                 do {
-                    try click(row: dormantAgent.rawValue, in: sidebar, window: window)
+                    if commandCenterOnly {
+                        supervisor.seedRehydratedTranscript(
+                            ZoneHydrationStallChecks.longTranscript(for: dormantAgent, index: 0), for: dormantAgent)
+                        delegate.qaAttachWindowForOfflineCheck(window)
+                        guard let palette = delegate.qaProfilePaletteAfterOpening(), palette.isVisible else {
+                            throw Failure(description: "the production Command Center did not open")
+                        }
+                        palette.typeForQA(dormantName)
+                        guard palette.selectedDisplayNameForQA == "Jump to \(dormantName)" else {
+                            throw Failure(description: "the saved tile was absent from Jump to: \(palette.filteredDisplayNamesForQA)")
+                        }
+                        guard supervisor.providerHistoryForInitialProjection(for: dormantAgent) != nil else {
+                            throw Failure(description: "precondition: the saved transcript already has a projection")
+                        }
+                        guard palette.keyForQA(keyCode: 36), !palette.isVisible else {
+                            throw Failure(description: "Command Center Return did not reveal the selected tile")
+                        }
+                        guard let view = f.canvas.tileView(for: f.hiddenB) as? ManagedAgentTileNSView,
+                              view.isAttachedToAgent else {
+                            throw Failure(description: "the shared reveal returned before the real agent view was ready")
+                        }
+                        guard view.qaLastAssistantCardBody?.contains(ZoneHydrationStallChecks.marker) == true else {
+                            throw Failure(description: "the real tile omitted its saved transcript")
+                        }
+                    } else {
+                        try click(row: dormantAgent.rawValue, in: sidebar, window: window)
+                    }
                     spin(0.3)
                     let hydrated = f.canvas.installedZonePlacement(for: f.zoneB2) != nil
                     let target = f.canvas.framedViewportForTileJump(f.hiddenB)
@@ -194,6 +226,7 @@ enum SidebarRowRevealChecks {
                 }
             }
         }
+        if commandCenterOnly { return (report, failures) }
         variant("tile in the armed zone", agent: armedAgent, tile: armedTile)
         variant("tile in another zone", agent: f.agentId, tile: f.agentTileB)
         variant("after an app switch away and back", agent: armedAgent, tile: armedTile) {

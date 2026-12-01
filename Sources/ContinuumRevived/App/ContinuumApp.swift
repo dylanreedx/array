@@ -24161,8 +24161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             #endif
         }
         focusHistory.recordTileFocus(tileId, zoneId: zoneContainingTile(tileId), reason: historyReason)
-        focusBroker.enterScope(.tile(tileId), reason: scopeReason)
-        return true
+        return focusBroker.enterScope(.tile(tileId), reason: scopeReason)
     }
 
     /// Focus a tile with as much of it on screen as possible
@@ -27098,8 +27097,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             guard let descriptor else { return false }
             return self?.workspaceRuntime?.mountEpoch == epoch && canvas?.tileView(for: tileId) === descriptor
         }
-        guard stillWanted(), descriptor.beginHydration(for: epoch), let tile = canvas.tileRecord(for: tileId) else { return }
-        if tile.kind == .managedAgent, let agentID = agentSupervisor.agent(forTile: tileId),
+        guard stillWanted(), let tile = canvas.tileRecord(for: tileId) else { return }
+        // Reveal also serves actions that need this agent's composer or share
+        // anchor immediately. Finish the selected view on this turn. Any queued
+        // work for that tile will see that its descriptor has been replaced.
+        let needsAgentViewNow = prioritizing && tile.kind == .managedAgent
+        guard descriptor.beginHydration(for: epoch, takingPriority: needsAgentViewNow) else { return }
+        if !needsAgentViewNow, tile.kind == .managedAgent, let agentID = agentSupervisor.agent(forTile: tileId),
            let history = agentSupervisor.providerHistoryForInitialProjection(for: agentID) {
             let preparation = Task.detached(priority: .utility) {
                 await ManagedAgentTileNSView.hydrationHistoryPreparer.prepare(history)

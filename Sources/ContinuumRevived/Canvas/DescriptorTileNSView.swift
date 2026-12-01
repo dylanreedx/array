@@ -43,8 +43,8 @@ final class DescriptorTileNSView: TileNSView {
         return true
     }
 
-    func beginHydration(for epoch: UInt64) -> Bool {
-        guard loadingEpoch == epoch, !startedLoading else { return false }
+    func beginHydration(for epoch: UInt64, takingPriority: Bool = false) -> Bool {
+        guard loadingEpoch == epoch, takingPriority || !startedLoading else { return false }
         startedLoading = true
         return true
     }
