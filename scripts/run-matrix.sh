@@ -1974,6 +1974,9 @@ run_app_check .build/debug/Array --account-switch-stuck-check
 # A live turn that goes silent reads "No output for N min" with Stop and Retry,
 # clears when output resumes, and is never stopped by Array.
 run_app_check .build/debug/Array --turn-stall-check
+# A CLI that ignores SIGTERM, or leaves a helper holding its output, still lets
+# readiness settle, and the next probe runs.
+run_app_check .build/debug/Array --cli-probe-hang-check
 run_app_check .build/debug/Array --usage-account-fallback-check
 run_app_check .build/debug/Array --helper-retry-session-check
 # A usage stop holds a queue for usage (never as a Stop) and the reset releases it.

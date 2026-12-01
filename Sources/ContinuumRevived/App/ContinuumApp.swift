@@ -4668,6 +4668,16 @@ enum ContinuumApp {
         }
 
         // A silent live turn reads as stalled, with Stop and Retry; never auto-stopped.
+        if CommandLine.arguments.contains("--cli-probe-hang-check") {
+            do {
+                try runCLIProbeHangChecks()
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+
         if CommandLine.arguments.contains("--turn-stall-check") {
             _ = NSApplication.shared
             Task { @MainActor in

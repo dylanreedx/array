@@ -716,16 +716,76 @@ public final class AgentModelCatalog: @unchecked Sendable {
         return cacheRoot.appendingPathComponent("models_cache.json")
     }
 
+    /// How long a CLI that has exited may leave its output open (a helper it
+    /// started can hold the pipe) before what arrived is taken as the answer.
+    private static let probeDrainGrace: TimeInterval = 0.5
+
+    /// Returns by `timeout` plus the termination graces whatever the CLI does:
+    /// nothing here blocks on a pipe or a process, and a probe that overruns has
+    /// its whole group sent SIGTERM and then SIGKILL.
+    private static func runProbe(
+        command: PiAgentRunner.ResolvedCommand,
+        arguments: [String],
+        includeStderr: Bool,
+        timeout: TimeInterval
+    ) -> String? {
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = PiAgentRunner.augmentedPath(
+            basePath: environment["PATH"] ?? "", extraDirs: PiAgentRunner.liveExtraDirs())
+        guard let child = try? ProcessGroupChild.spawn(
+            executable: command.executable,
+            arguments: command.prefixArgs + arguments,
+            environment: environment,
+            currentDirectory: nil,
+            standardInput: .nullDevice)
+        else { return nil }
+        let descriptors = [child.standardOutput.fileDescriptor, child.standardError.fileDescriptor]
+        for descriptor in descriptors {
+            let flags = fcntl(descriptor, F_GETFL)
+            if flags >= 0 { _ = fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) }
+        }
+        var output = [Data(), Data()]
+        var open = [true, true]
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        var deadline = Date().addingTimeInterval(timeout)
+        var status: Int32?
+        while true {
+            // Reaped before the read, so a read after an exit sees all it wrote.
+            if status == nil, let raw = child.pollExitRaw() {
+                status = raw
+                deadline = min(deadline, Date().addingTimeInterval(probeDrainGrace))
+            }
+            for (index, descriptor) in descriptors.enumerated() where open[index] {
+                // One read per pass: a CLI that never stops writing must not
+                // keep this loop from reaching its deadline.
+                let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress!, $0.count) }
+                if count > 0 { output[index].append(contentsOf: buffer.prefix(count)) }
+                if count == 0 { open[index] = false }
+            }
+            if (status != nil && !open.contains(true)) || deadline.timeIntervalSinceNow <= 0 { break }
+            var fds = zip(descriptors, open).filter(\.1).map { pollfd(fd: $0.0, events: Int16(POLLIN), revents: 0) }
+            if fds.isEmpty {
+                Thread.sleep(forTimeInterval: 0.01)
+            } else {
+                _ = poll(&fds, nfds_t(fds.count), 20)
+            }
+        }
+        // Something is still running or still holding the output: end it all.
+        if status == nil || open.contains(true) { child.terminateGroup(graceSeconds: ProcessGroupChild.Grace.harness) }
+        // Zero is a normal exit with code 0.
+        guard status == 0 else { return nil }
+        guard let text = String(data: output[0], encoding: .utf8) else { return nil }
+        return includeStderr ? text + (String(data: output[1], encoding: .utf8) ?? "") : text
+    }
+
     /// One bounded subprocess: output on success, nil on launch failure,
     /// nonzero exit, or timeout. Silent on every failure — the fallback (or
     /// the previous probe's result) still stands. `includeStderr` appends the
     /// stderr text to the returned output — codex reports login state there —
     /// and stays false for pi/claude, whose parsers (a table, JSON) must not
-    /// see stderr noise like update nags. Both pipes are drained concurrently
-    /// either way, so a chatty stream can never wedge the child against a full
-    /// pipe buffer; the timeout terminator bounds both reads via EOF.
+    /// see stderr noise like update nags. Both pipes are drained either way, so
+    /// a chatty stream can never wedge the child against a full pipe buffer.
     private func boundedProbeOutput(
-
         command: PiAgentRunner.ResolvedCommand,
         arguments: [String],
         includeStderr: Bool = false,
@@ -736,40 +796,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
             return probeExecutor
         }
         if let injected { return injected(command, arguments, timeout) }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: command.executable)
-        process.arguments = command.prefixArgs + arguments
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = PiAgentRunner.augmentedPath(
-            basePath: environment["PATH"] ?? "", extraDirs: PiAgentRunner.liveExtraDirs())
-        process.environment = environment
-        let stdout = Pipe()
-        let stderr = Pipe()
-        process.standardOutput = stdout
-        process.standardError = stderr
-        do { try process.run() } catch { return nil }
-        let killer = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: killer)
-        // Drain stderr off-thread while stdout reads here: two blocking reads on
-        // one thread (or an unread stderr pipe filling its buffer) can deadlock
-        // the child. The semaphore also publishes the box's bytes to this thread.
-        final class StderrBox: @unchecked Sendable { var data = Data() }
-        let stderrBox = StderrBox()
-        let stderrDrained = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .utility).async {
-            stderrBox.data = stderr.fileHandleForReading.readDataToEndOfFile()
-            stderrDrained.signal()
-        }
-        let data = stdout.fileHandleForReading.readDataToEndOfFile()
-        stderrDrained.wait()
-        process.waitUntilExit()
-        killer.cancel()
-        guard process.terminationStatus == 0 else { return nil }
-        let stdoutText = String(data: data, encoding: .utf8)
-        guard includeStderr else { return stdoutText }
-        return (stdoutText ?? "") + (String(data: stderrBox.data, encoding: .utf8) ?? "")
+        return Self.runProbe(command: command, arguments: arguments, includeStderr: includeStderr, timeout: timeout)
     }
     #else
     private func startProbe(timeout: TimeInterval = 5.0) { finishRefresh() }
