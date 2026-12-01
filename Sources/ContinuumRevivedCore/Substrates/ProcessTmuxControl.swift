@@ -33,7 +33,11 @@ public struct TmuxProcessError: Error, Equatable {
 
     /// The exit code a command gets when tmux did not answer in time and was stopped.
     public static let timedOutExitCode: Int32 = -2
-    public var timedOut: Bool { exitCode == Self.timedOutExitCode }
+    /// A server was not started because its config cannot be read yet.
+    public static let awaitingConfigExitCode: Int32 = -3
+    public var awaitingConfig: Bool { exitCode == Self.awaitingConfigExitCode }
+    /// No answer to be had from tmux for now, for either reason above.
+    public var timedOut: Bool { exitCode == Self.timedOutExitCode || awaitingConfig }
 }
 
 /// A command's stdout and stderr, filled from two reader threads.
@@ -57,6 +61,7 @@ private enum UnresponsiveTmux {
         return (until[path] ?? .distantPast) > Date()
     }
     static func mark(_ path: String) { lock.lock(); until[path] = Date().addingTimeInterval(coolDown); lock.unlock() }
+    static func forget() { lock.lock(); until = [:]; lock.unlock() }
 }
 
 public final class ProcessTmuxControl: TmuxControl, @unchecked Sendable {
@@ -69,6 +74,12 @@ public final class ProcessTmuxControl: TmuxControl, @unchecked Sendable {
     /// wait on this from the main thread, so the wait must end.
     private let timeout: TimeInterval
     public static let defaultTimeout: TimeInterval = 5
+
+    /// The commands that start a server when none is running.
+    private static let serverStartingCommands: Set<String> = ["new-session", "start-server", "attach-session"]
+
+    /// The user asked to try again: ask tmux now rather than failing fast.
+    public static func forgetUnansweredCommands() { UnresponsiveTmux.forget() }
 
     public init(
         tmuxPath: String,
@@ -210,6 +221,11 @@ public final class ProcessTmuxControl: TmuxControl, @unchecked Sendable {
             invocation = try resolvedInvocation(arguments: arguments)
         } catch {
             return RunResult(exitCode: -1, stdout: "", stderr: String(describing: error))
+        }
+        if reach == .localhost, let verb = arguments.first, Self.serverStartingCommands.contains(verb),
+           let path = TmuxConfigAccess.blockedPath() {
+            return RunResult(exitCode: TmuxProcessError.awaitingConfigExitCode, stdout: "",
+                             stderr: "macOS has not let Array read \(path) yet; no tmux server was started")
         }
         if UnresponsiveTmux.isHeld(invocation.command) {
             return RunResult(exitCode: TmuxProcessError.timedOutExitCode, stdout: "",

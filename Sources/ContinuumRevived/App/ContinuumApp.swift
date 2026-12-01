@@ -8640,6 +8640,19 @@ enum ContinuumApp {
                 Foundation.exit(1)
             }
         }
+        // No tmux server is started while its config cannot be read.
+        if CommandLine.arguments.contains("--terminal-tmux-config-gate-check") {
+            setbuf(stdout, nil)
+            NSApplication.shared.setActivationPolicy(.accessory)
+            do {
+                try TerminalTmuxConfigGateChecks.run()
+                print("TerminalTmuxConfigGateChecks passed")
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
         // `.plans/114-terminal-sharing`: a teammate's shared terminal, drawn by a
         // real Ghostty surface from the host's stream, light and dark, as PNGs.
         // Below `ghostty_init()`: it makes a surface.

@@ -63,6 +63,10 @@ final class DescriptorTileNSView: TileNSView {
         bodyLabel.stringValue = tile.title
     }
 
+    private var detailLabel: NSTextField?
+    private var retryButton: AgentRequestChoiceButton?
+    private var onRetry: (() -> Void)?
+
     override init(tile: Tile) {
         let container = NSView(frame: .zero)
         container.wantsLayer = true
@@ -87,10 +91,81 @@ final class DescriptorTileNSView: TileNSView {
     /// What a tile waiting on its runtime says about itself, so it never reads as
     /// a picture of a live terminal.
     func showRestoreStatus(_ status: String) {
+        isReconnecting = false
+        heldKeys = []
         bodyLabel.stringValue = "\(tile.title) \u{00B7} \(status)"
+        detailLabel?.removeFromSuperview()
+        retryButton?.removeFromSuperview()
+        (detailLabel, retryButton, onRetry) = (nil, nil, nil)
     }
 
+    // MARK: - Keys typed before the terminal is there
+
+    private var isReconnecting = false
+    private var heldKeys: [NSEvent] = []
+
+    /// The terminal is on its way: keys typed here are kept for it rather than
+    /// falling through to the canvas.
+    func showReconnecting() {
+        showRestoreStatus("reconnecting\u{2026}")
+        if getenv("CONTINUUM_LEGACY_PLACEHOLDER_KEYS") != nil { return }
+        isReconnecting = true
+        if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) {
+            window?.makeFirstResponder(self)
+        }
+    }
+
+    func takeHeldKeys() -> [NSEvent] {
+        defer { heldKeys = [] }
+        return heldKeys
+    }
+
+    override var acceptsFirstResponder: Bool { isReconnecting }
+
+    override func acquireFocus(reason: FocusRequest) -> Bool {
+        let acquired = super.acquireFocus(reason: reason)
+        if isReconnecting { window?.makeFirstResponder(self) }
+        return acquired
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard isReconnecting else { return super.keyDown(with: event) }
+        if heldKeys.count < 1000 { heldKeys.append(event) }
+    }
+
+    /// A restore that gave up: says why and offers to try again.
+    func showRestoreFailure(reason: String, retry: @escaping () -> Void) {
+        showRestoreStatus("could not reconnect")
+        if getenv("CONTINUUM_LEGACY_RESTORE_RETRY") != nil { return }
+        let detail = NSTextField(wrappingLabelWithString: reason)
+        detail.font = NSFont.token(.caption)
+        detail.alignment = .center
+        detail.isSelectable = false
+        let button = AgentRequestChoiceButton(title: "Retry")
+        button.target = self
+        button.action = #selector(retryRestore)
+        for view in [detail, button] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            body.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            detail.topAnchor.constraint(equalTo: bodyLabel.bottomAnchor, constant: 8),
+            detail.centerXAnchor.constraint(equalTo: body.centerXAnchor),
+            detail.widthAnchor.constraint(lessThanOrEqualTo: body.widthAnchor, constant: -32),
+            button.topAnchor.constraint(equalTo: detail.bottomAnchor, constant: 12),
+            button.centerXAnchor.constraint(equalTo: body.centerXAnchor),
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 80),
+            button.heightAnchor.constraint(equalToConstant: 28),
+        ])
+        (detailLabel, retryButton, onRetry) = (detail, button, retry)
+        applyTokens()
+    }
+
+    @objc private func retryRestore() { onRetry?() }
+
     var qaBodyText: String { bodyLabel.stringValue }
+    var qaRestoreDetail: String? { detailLabel?.stringValue }
+    var qaRetryButton: NSButton? { retryButton }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
@@ -110,5 +185,7 @@ final class DescriptorTileNSView: TileNSView {
         // are already in place when the override first runs.
         body.layer?.backgroundColor = SurfaceToken.tileBody.color.cgColor(in: self)
         bodyLabel.textColor = TextToken.textSecondary.color.nsColor(in: self)
+        detailLabel?.textColor = TextToken.textSecondary.color.nsColor(in: self)
+        retryButton?.applyTokens(theme: effectiveAppearance.tokenTheme)
     }
 }

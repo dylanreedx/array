@@ -3220,6 +3220,9 @@ run_app_check .build/debug/Array --terminal-tmux-persistence-check
 # A terminal spawn whose tmux never answers (a server held on a consent
 # prompt) must not freeze the app; uses a stand-in tmux, never a real server.
 run_app_check .build/debug/Array --terminal-tmux-unresponsive-check
+# No tmux server is started while its config cannot be read (an unanswered
+# consent prompt); the waiting terminals say why and Retry brings them back.
+run_app_check .build/debug/Array --terminal-tmux-config-gate-check
 run_app_check .build/debug/Array --terminal-tmux-no-mirror-check
 run_app_check .build/debug/Array --new-tile-cwd-check
 run_app_check .build/debug/Array --terminal-tmux-delete-lifecycle-check
