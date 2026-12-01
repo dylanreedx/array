@@ -8185,6 +8185,19 @@ enum ContinuumApp {
             }
         }
 
+        // Its spawn scenario creates real terminal surfaces, so it needs the initialized Ghostty runtime.
+        if CommandLine.arguments.contains("--unloaded-zone-paths-check") {
+            do {
+                _ = NSApplication.shared
+                print(try UnloadedZonePathsChecks.run())
+                print("ContinuumRevivedUnloadedZonePathsChecks passed: chips, jumps, board hand-offs, switches and spawns reach tiles in unloaded zones")
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+
         // This fixture constructs terminal surfaces through the initialized Ghostty runtime.
         if CommandLine.arguments.contains("--zone-hydration-stall-check") {
             do {
@@ -13296,9 +13309,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             let oldAgents = old?.assignees ?? []
             let newAgents = new?.assignees ?? []
             for oldAgent in oldAgents where !newAgents.contains(oldAgent) {
-                if let tileID = agentSupervisor.records[oldAgent]?.tileId,
-                   let view = canvasView?.tileView(for: tileID) as? ManagedAgentTileNSView {
+                guard let tileID = agentSupervisor.records[oldAgent]?.tileId else { continue }
+                if let view = canvasView?.tileView(for: tileID) as? ManagedAgentTileNSView {
                     Task { await view.clearBoardTask(boardID: transaction.after.id, cardID: cardID) }
+                } else {
+                    // No view (an unloaded zone, or a loading placeholder): the
+                    // saved draft is what the tile will show when it attaches.
+                    let drafts = agentComposerDraftStore
+                    let boardID = transaction.after.id
+                    Task { await UnloadedAgentBoardTask.clear(boardID: boardID, cardID: cardID, agentID: oldAgent, drafts: drafts) }
                 }
             }
             let contentChanged = old.map { BoardTaskContent(card: $0) } != new.map { BoardTaskContent(card: $0) }
@@ -13320,8 +13339,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                       !oldAgents.contains(newAgent) || contentChanged || taskFieldsEdited,
                       let record = agentSupervisor.records[newAgent], record.projectId == projectID,
                       record.archivedAt == nil, record.capabilities.locallyManaged,
-                      let tileID = record.tileId,
-                      let view = canvasView?.tileView(for: tileID) as? ManagedAgentTileNSView else { continue }
+                      let tileID = record.tileId else { continue }
+                guard let view = canvasView?.tileView(for: tileID) as? ManagedAgentTileNSView else {
+                    let drafts = agentComposerDraftStore
+                    let composerAttachments = agentComposerAttachmentStore
+                    let boardID = transaction.after.id
+                    let revision = transaction.after.revision
+                    Task { [weak runtime] in
+                        guard let runtime else { return }
+                        try? await UnloadedAgentBoardTask.stage(
+                            boardID: boardID, card: card, revision: revision, agentID: newAgent,
+                            boardAttachments: attachmentStore, composerAttachments: composerAttachments, drafts: drafts)
+                        // A rapid reassignment can land while images import.
+                        if runtime.board(id: boardID)?.card(cardID)?.assignees.contains(newAgent) != true {
+                            await UnloadedAgentBoardTask.clear(boardID: boardID, cardID: cardID, agentID: newAgent, drafts: drafts)
+                        }
+                    }
+                    continue
+                }
                 Task { [weak runtime, weak view] in
                     guard let runtime, let view else { return }
                     try? await view.prepareBoardTask(
@@ -26297,6 +26332,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// QA (M1.11): drive a palette action the way the palette does.
     @discardableResult
     func qaPerformPaletteAction(_ action: LaunchPaletteAction) -> Bool { performPaletteAction(action) }
+    /// QA: the composer draft store a tile reads its saved draft from.
+    var qaAgentComposerDraftStore: AgentComposerDraftStore { agentComposerDraftStore }
     /// QA: the projects the last layout commit loaded and wrote, in that order.
     var qaLastLayoutCommitProjects: (loaded: [UUID], written: [UUID])?
     /// QA (`.plans/67` ARC-4a): the restart a terminal placeholder's button fires.
@@ -27483,7 +27520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // tile must install into. Without one it fell to the retired flat model.
         spawner.creationScopeProvider = { [weak self] in
             let scope = self?.resolvedCreationScope()
-            if let zoneId = scope?.zoneId { self?.workspaceRuntime?.ensureZoneLayer(forZone: zoneId) }
+            if let zoneId = scope?.zoneId { self?.workspaceRuntime?.ensureZoneLayer(forZone: zoneId, incrementally: true) }
             return scope
         }
         spawner.terminalProjectContextProvider = { [weak self] in self?.activeZoneProjectEntry() }
