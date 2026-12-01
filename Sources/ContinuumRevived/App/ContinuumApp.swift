@@ -819,6 +819,11 @@ enum ContinuumApp {
         }
         // Before any leg or launch: AppKit reads it when the app first runs.
         WindowRestoration.registerDefaults()
+        // A traced launch measures a copy of a store; it never runs on a real one.
+        if let refusal = LaunchTimeline.traceRefusal() {
+            fputs("ARRAY_LAUNCH_TRACE refused: \(refusal)\n", stderr)
+            Foundation.exit(2)
+        }
         // Plan 110: the character-set validator agents call. First, so it never
         // touches the app's state, a window or a lock; prints JSON and exits.
         if let index = CommandLine.arguments.firstIndex(of: AgentCharacterValidator.flag) {
@@ -2644,6 +2649,11 @@ enum ContinuumApp {
             }
             CFRunLoopRun()
             return
+        }
+        if CommandLine.arguments.contains("--launch-trace-guard-check") {
+            _ = NSApplication.shared
+            do { try LaunchTraceGuardChecks.run(); Foundation.exit(0) }
+            catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
         }
         if CommandLine.arguments.contains("--window-restoration-check") {
             _ = NSApplication.shared
@@ -9748,6 +9758,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // Names whatever blocks the main run loop for 50 ms or more (one log line,
         // `continuum.canvas` / `stall`). Idle, it never runs.
         LaunchTimeline.shared.mark("didFinishLaunching")
+        // On every way out, including a project-free boot that returns early.
+        defer { LaunchTimeline.shared.startProbe() }
         MainThreadStallWatchdog.install()
         // Continuum's canvas is a dark surface: every tile/card fill is a dark
         // literal. The text, however, used dynamic system colors, which resolve

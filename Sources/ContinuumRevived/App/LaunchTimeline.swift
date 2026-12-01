@@ -16,6 +16,39 @@ final class LaunchTimeline: @unchecked Sendable {
 
     static let traceEnvironmentKey = "ARRAY_LAUNCH_TRACE"
     static var tracePath: String? { ProcessInfo.processInfo.environment[traceEnvironmentKey] }
+    /// A copy of a store carries this file; `make-fixture` and the launch script write it.
+    static let fixtureMarkerName = ".array-launch-fixture"
+    /// A check points the trace somewhere of its own.
+    var outputPathForQA: String?
+
+    /// Why a traced launch may not run, or nil. It swaps in inert runners but keeps
+    /// the stores it was given, so it may only run on a store a fixture made: the
+    /// app-support directory is not the live one and holds the fixture marker, and
+    /// the project root lies beside it. `CONTINUUM_LEGACY_TRACE_GUARD=1` turns the
+    /// guard off for the RED arm.
+    static func traceRefusal(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        liveSupportPath: String = RegistryStore.defaultApplicationSupportDirectory().standardizedFileURL.path
+    ) -> String? {
+        guard environment[traceEnvironmentKey] != nil else { return nil }
+        if ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_TRACE_GUARD"] == "1" { return nil }
+        guard let support = environment["CONTINUUM_APP_SUPPORT"], !support.isEmpty else {
+            return "CONTINUUM_APP_SUPPORT is not set, so this would trace on the live store"
+        }
+        let supportURL = URL(fileURLWithPath: support).standardizedFileURL
+        guard supportURL.path != liveSupportPath else { return "CONTINUUM_APP_SUPPORT is the live app-support directory" }
+        guard FileManager.default.fileExists(atPath: supportURL.appendingPathComponent(fixtureMarkerName).path) else {
+            return "\(supportURL.path) is not a launch fixture (no \(fixtureMarkerName))"
+        }
+        guard let project = environment["CONTINUUM_PROJECT_ROOT"], !project.isEmpty else {
+            return "CONTINUUM_PROJECT_ROOT is not set"
+        }
+        let fixtureRoot = supportURL.deletingLastPathComponent().path + "/"
+        guard URL(fileURLWithPath: project).standardizedFileURL.path.hasPrefix(fixtureRoot) else {
+            return "the project root is outside the fixture"
+        }
+        return nil
+    }
 
     /// The runner a launch builds: the real one, or an inert one when traced.
     static func runner(for launch: AgentRunnerLaunch) -> AgentRunning {
@@ -63,8 +96,17 @@ final class LaunchTimeline: @unchecked Sendable {
                 let asked = now()
                 let reply = DispatchSemaphore(value: 0)
                 DispatchQueue.main.async { reply.signal() }
-                reply.wait()
+                // A main thread that never answers still ends the probe, with a trace.
+                let remaining = max(1, giveUp - now())
+                let timedOut = Self.legacyUntimedWait
+                    ? { reply.wait(); return false }()
+                    : reply.wait(timeout: .now() + .milliseconds(Int(remaining))) == .timedOut
                 let answered = now()
+                if timedOut {
+                    worst = max(worst, answered - asked)
+                    blocked += answered - asked
+                    break
+                }
                 let latency = answered - asked
                 if firstReply == nil {
                     firstReply = answered
@@ -87,12 +129,15 @@ final class LaunchTimeline: @unchecked Sendable {
         }
     }
 
+    /// `CONTINUUM_LEGACY_PROBE_WAIT=1`: the old wait with no deadline (the RED arm).
+    private static var legacyUntimedWait: Bool { ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_PROBE_WAIT"] == "1" }
+
     private func finish(settled: Double?, blocked: Double, worst: Double) {
         if let settled { lock.withLock { marks.append(("settled", settled)) } }
         let all = lock.withLock { marks }
         let stages = all.map { "\($0.stage) \(Int($0.ms))" }.joined(separator: " | ")
         logger.log("launch: \(stages, privacy: .public) | blocked after launch \(Int(blocked)) ms, worst reply \(Int(worst)) ms")
-        guard let path = Self.tracePath else { return }
+        guard let path = outputPathForQA ?? Self.tracePath else { return }
         let payload: [String: Any] = [
             "marks": all.map { ["stage": $0.stage, "ms": $0.ms] },
             "blockedAfterLaunchMs": blocked,

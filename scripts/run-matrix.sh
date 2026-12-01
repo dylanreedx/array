@@ -1988,6 +1988,7 @@ run_app_check .build/debug/Array --restore-scaling-check
 # A launch lists each helper journal and reads each Codex rollout once, not per agent.
 run_app_check .build/debug/Array --boot-read-budget-check
 run_app_check .build/debug/Array --window-restoration-check
+run_app_check .build/debug/Array --launch-trace-guard-check
 # A check that spends subscription usage refuses to run without its opt-in.
 run_app_check .build/debug/Array --live-check-guard-check
 run_leg .build/debug/ContinuumRevivedCoreChecks --live-check-guard-check
