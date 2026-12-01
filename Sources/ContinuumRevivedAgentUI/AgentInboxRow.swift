@@ -23,6 +23,12 @@ public enum AgentName {
     /// The one truncation marker, included in whichever cap applied.
     public static let ellipsis = "…"
 
+    private static let labelWhitespace = CharacterSet.whitespacesAndNewlines
+    private static let labelControls = CharacterSet.controlCharacters
+    private static let combiningCharacters = CharacterSet.nonBaseCharacters
+    private static let commandBodyCharacters = CharacterSet.alphanumerics.union(
+        CharacterSet(charactersIn: "-_:."))
+
     /// Human-cased prompt twin of `WorktreeManager.slug`: preserve case and
     /// punctuation, collapse whitespace, discard controls, then apply the one
     /// cap. A prompt with no drawable content leaves the sentinel in place.
@@ -44,8 +50,7 @@ public enum AgentName {
         else { return false }
         let body = token.dropFirst()
         guard let initial = body.first, initial.isLetter else { return false }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_:."))
-        return body.unicodeScalars.allSatisfy { allowed.contains($0) }
+        return body.unicodeScalars.allSatisfy { commandBodyCharacters.contains($0) }
     }
 
     public static func fromPrompt(_ prompt: String) -> String? {
@@ -127,17 +132,19 @@ public enum AgentName {
     /// Normalize a label without deriving anything from it. Grapheme-aware
     /// prefixing keeps combining marks and emoji clusters intact.
     public static func normalizedLabel(_ raw: String) -> String? {
+        let whitespace = labelWhitespace
+        let controls = labelControls
         var collapsed = ""
         var pendingSpace = false
         for scalar in raw.unicodeScalars {
-            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+            if whitespace.contains(scalar) {
                 pendingSpace = !collapsed.isEmpty
                 continue
             }
             // Strip C0/C1 controls and the invisible bidi formatting marks that
             // can otherwise make a title read in a different order than it is
             // stored. Real RTL letters are retained.
-            if CharacterSet.controlCharacters.contains(scalar) || isBidiControl(scalar.value) {
+            if controls.contains(scalar) || isBidiControl(scalar.value) {
                 continue
             }
             if pendingSpace {
@@ -149,7 +156,7 @@ public enum AgentName {
         guard !collapsed.isEmpty else { return nil }
         // A string made only of combining marks has no stable drawable subject;
         // keep the sentinel rather than rendering an apparently blank title.
-        guard collapsed.unicodeScalars.contains(where: { !CharacterSet.nonBaseCharacters.contains($0) }) else {
+        guard collapsed.unicodeScalars.contains(where: { !combiningCharacters.contains($0) }) else {
             return nil
         }
         return truncate(collapsed, to: storageLimit)
@@ -1393,7 +1400,7 @@ public struct AgentInboxRow: Equatable, Sendable, Identifiable {
     }
 
     /// The same row with the three fields tool chatter moves inside a turn
-    /// (`AgentInboxRowBuilder.refreshingChatter`). A copy of `self`, so no other
+    /// (`AgentInboxRowBuilder.chatterActivity`). A copy of `self`, so no other
     /// field can be dropped on the way.
     public func refreshingActivity(
         lastActiveAt: Date?,
@@ -1411,9 +1418,13 @@ public struct AgentInboxRow: Equatable, Sendable, Identifiable {
     /// view's shared clock advances that number on the cell, so a push that only
     /// moved it changes nothing to redraw (plan 87, Step 4).
     public func matchesIgnoringLiveElapsed(_ other: AgentInboxRow) -> Bool {
-        guard elapsedStartedAt != nil, elapsedStartedAt == other.elapsedStartedAt,
+        guard !isUnconfirmed, !other.isUnconfirmed,
+              elapsedStartedAt != nil, elapsedStartedAt == other.elapsedStartedAt,
               let otherElapsed = other.elapsed else { return self == other }
-        return withUnconfirmed(isUnconfirmed, elapsed: otherElapsed) == other
+        if elapsed == otherElapsed { return self == other }
+        var comparable = self
+        comparable.elapsed = otherElapsed
+        return comparable == other
     }
 
     /// The status words the row may paint. Unconfirmed is a confidence modifier,

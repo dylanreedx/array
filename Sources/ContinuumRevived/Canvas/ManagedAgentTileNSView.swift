@@ -177,14 +177,12 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     private var branchContext: AgentRowContext?
     private var locationProjectName: String?
     private var locationStaleTimer: Timer?
-    /// Advances the compact row's elapsed reading while a phase is live.
-    /// `AgentRuntimeEvent`s are the only other thing that repaints the row, so
-    /// without this the reading freezes at whatever the last event produced and
-    /// then jumps — the "delayed and wrong" status. Runs ONLY while a live phase
-    /// is on screen; idle/silent states tear it down.
     private var compactStatusTickTimer: Timer?
+    private var statusViewportVisible = false
+    private var tailHasQuietOrRetryNotice = false
     private var streamingMarkupParseTimer: Timer?
     private var streamingMarkupParseTimerScheduledDelay: TimeInterval?
+    private var streamingMarkupParseTimerDeadline: TimeInterval?
     private var streamingMarkupParseTimerGeneration: UInt64 = 0
 
     private let transcriptCollectionFixture: (any AgentTranscriptSurface)?
@@ -275,6 +273,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     private var outsideHistoryObserverToken: UUID?
     private var runtimeObservationObserverToken: UUID?
     private var sharedToolDetailObserverToken: UUID?
+    private var pendingRestoredToolEntryChanges: Set<AgentNodeID> = []
     /// .plans/101 — a live account read (no turn involved) repaints the row.
     private var accountUsageObserver: NSObjectProtocol?
     private var displayNameObserverToken: UUID?
@@ -347,6 +346,10 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     private(set) var attachedAgentID: AgentID?
     private var eventSubscription: Task<Void, Never>?
     private var eventSubscriptionGeneration: UUID?
+    private var transcriptDeltaVisibility: AgentSupervisor.TranscriptDeltaVisibility?
+    private var transcriptResumeScheduled = false
+    private var wasInCanvasWindow = false
+    private var streamPresentationTimer: Timer?
     /// Checks can pause after a buffered event is read but before it is applied.
     var qaBeforeTailEvent: (@MainActor (AgentRuntimeEvent) async -> Void)?
     var qaEventSubscription: Task<Void, Never>? { eventSubscription }
@@ -543,6 +546,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         agentHeader.installStatusBadge(awarenessBadge)
         enableTitleBarActions()
         compactStatusRow.hideLocationActions()
+        transcriptCollectionFixture?.onLiveStatusVisibilityChange = { [weak self] in self?.syncCompactStatusTick() }
         refreshTitleBarIdentity()
         // TileNSView establishes its compatibility border after its polymorphic
         // token call; re-apply once subclass initialization is complete so the
@@ -840,19 +844,6 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         projectedAgentID = agentID
         transcriptAttachmentOwnerAgentID = agentID
         transcriptCollectionFixture?.bindToolDetailAgent(agentID)
-        var restoredEntries: [AgentNodeID: AgentEntry] = [:]
-        func indexRestored(_ block: AgentBlock, entry: AgentEntry) {
-            if restoredEntries[block.id] == nil { restoredEntries[block.id] = entry }
-            block.children.forEach { indexRestored($0, entry: entry) }
-        }
-        (supervisor.transcriptDocument(for: agentID)?.entries ?? []).forEach { entry in
-            entry.blocks.forEach { indexRestored($0, entry: entry) }
-        }
-        let entriesAtAttach = restoredEntries
-        transcriptCollectionFixture?.setFallbackToolPresentation { [weak supervisor] block in
-            guard let supervisor, let entry = entriesAtAttach[block.id] else { return nil }
-            return supervisor.sharedTranscriptPresentedBlock(for: agentID, block: block, entry: entry)
-        }
         // The stream is created HERE, not inside the task: the snapshot is taken
         // when `events(for:)` is called, so deferring it to the task's first
         // suspension would widen the window in which events land in neither the
@@ -862,15 +853,6 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         // event, and without the tile ever reading a repository itself.
         agentSource = supervisor
         supervisor.registerShownChrome(self, for: agentID)
-        if restoredEntries.values.contains(where: { entry in
-            entry.blocks.contains { block in
-                switch block.payload { case .toolCall, .diff: return true; default: return false }
-            }
-        }) {
-            sharedToolDetailObserverToken = supervisor.addSharedTranscriptDetailObserver(for: agentID) { [weak self] in
-                self?.transcriptCollectionFixture?.refreshFallbackToolPresentation()
-            }
-        }
         leadPlanObserverToken = supervisor.addLeadPlanObserver(for: agentID) { [weak self] in self?.refreshLeadPlan() }
         leadPlanView.leadID = agentID
         leadPlanView.onRevealOwner = { [weak self] helperID in self?.onRevealAgent?(helperID, agentID) }
@@ -1014,8 +996,12 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             // producing any runtime EVENT, so nothing else in this tile would
             // repaint it.
             if case .accountQuota = observation { self?.refreshCompactStatus() }
-            // S3: a retry changes what the tail says without any runtime event.
-            if case .providerRetry = observation { self?.refreshCompactStatus() }
+            // These facts can change without a normalized runtime event.
+            switch observation {
+            case .workingDirectory, .toolActivity: self?.refreshLocationStatus()
+            case .providerRetry: self?.refreshCompactStatus()
+            default: break
+            }
         }
         accountUsageObserver = NotificationCenter.default.addObserver(
             forName: AgentSupervisor.accountUsageDidChangeNotification, object: supervisor, queue: .main
@@ -1042,9 +1028,35 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             }
             self.synchronizeV2Transcript(final: true)
         }
-        let attachment = ZoneHydrationStageClock.measure("transcript.attach") {
-            supervisor.transcriptAttachment(for: agentID, reboundTo: threadId)
+        if supervisor.hasTranscriptSnapshotBoundary, !Self.qaLegacyFarParkKeepsTail, canvas != nil {
+            let visibility = AgentSupervisor.TranscriptDeltaVisibility()
+            visibility.acceptsDeltas = isAgentTileInViewport
+            transcriptDeltaVisibility = visibility
         }
+        startFollowingTranscript(for: agentID, supervisor: supervisor, preparedHistory: preparedHistory)
+        transcriptVisibilityMayHaveChanged()
+        refreshTranscriptThinkingIndicator()
+        refreshFaceSwitch()
+    }
+
+    private func startFollowingTranscript(for agentID: AgentID, supervisor: AgentSupervisor,
+                                          resumingVisibility: Bool = false,
+                                          preparedHistory: PreparedHydrationHistory? = nil) {
+        cancelTranscriptTail(for: agentID)
+        cancelStreamPresentation()
+        // Gate ownership belongs to the new subscription; the old stream's
+        // cancellation handler may remove it from the supervisor a turn later.
+        if let prior = transcriptDeltaVisibility {
+            let next = AgentSupervisor.TranscriptDeltaVisibility()
+            next.acceptsDeltas = prior.acceptsDeltas
+            next.missedDeltas = prior.missedDeltas
+            transcriptDeltaVisibility = next
+        }
+        let gate = transcriptDeltaVisibility
+        let attachment = ZoneHydrationStageClock.measure("transcript.attach") {
+            supervisor.transcriptAttachment(for: agentID, reboundTo: threadId, deltaVisibility: gate)
+        }
+        bindRestoredToolDetails(for: agentID, in: attachment.snapshot?.document, supervisor: supervisor)
         if attachment.reload != nil {
             // Keep listening after a failed read. A later write can retry it;
             // once that succeeds, install a fresh snapshot and tail together.
@@ -1054,15 +1066,14 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                 Task { @MainActor [weak self, weak supervisor] in
                     guard let self, let supervisor, self.attachedAgentID == agentID,
                           self.transcriptReloadGeneration == generation else { return }
-                    let projectName = self.locationProjectName
-                    self.eventSubscription?.cancel()
-                    self.eventSubscription = nil
-                    self.attach(agentID: agentID, supervisor: supervisor, projectName: projectName)
+                    self.startFollowingTranscript(for: agentID, supervisor: supervisor)
                 }
             }
         }
         if let snapshot = attachment.snapshot {
-            ZoneHydrationStageClock.measure("transcript.present") { installTranscriptSnapshot(snapshot) }
+            ZoneHydrationStageClock.measure("transcript.present") {
+                installTranscriptSnapshot(snapshot, replacingHiddenProjection: resumingVisibility)
+            }
             // The agent's transcript starts from its restore: it is drawn.
             if supervisor.rehydratedTranscript(for: agentID) != nil { hasRenderedRehydratedSession = true }
         }
@@ -1104,16 +1115,87 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                 // carrying the agent's thread are rebound on the way in — the same
                 // rebinding the app did at this boundary before the tile owned it.
                 self.consumeTailEvent(event, generation: subscriptionGeneration)
+                if case .contentDelta = event { continue }
+                if let gate, gate.pendingLifecycleEvents > 0 {
+                    gate.pendingLifecycleEvents -= 1
+                    if gate.pendingLifecycleEvents == 0, !gate.acceptsDeltas {
+                        self.refreshTranscriptTailVisibility(visible: self.isAgentTileInViewport)
+                    }
+                }
             }
             // The tail ended (the agent was removed): nothing more precedes them.
             if let self, !Task.isCancelled { self.appendNoticesReachedByTail(all: true) }
         }
-        refreshTranscriptThinkingIndicator()
-        refreshFaceSwitch()
+    }
+
+    private func cancelTranscriptTail(for agentID: AgentID) {
+        eventSubscriptionGeneration = nil
+        eventSubscription?.cancel()
+        eventSubscription = nil
+        if let transcriptReloadObserverToken {
+            agentSource?.removeTranscriptReloadObserver(transcriptReloadObserverToken, for: agentID)
+        }
+        transcriptReloadObserverToken = nil
+        transcriptReloadGeneration = nil
+        discardDeferredTailEvents()
+    }
+
+    private func discardDeferredTailEvents() {
+        guard !deferredTailEvents.isEmpty else { return }
+        FrameGovernor.shared.noteFlushed(owner: self, count: deferredTailEvents.count)
+        deferredTailEvents.removeAll()
+    }
+
+    private func bindRestoredToolDetails(for agentID: AgentID, in document: AgentDocument?,
+                                         supervisor: AgentSupervisor) {
+        if let sharedToolDetailObserverToken {
+            supervisor.removeSharedTranscriptDetailObserver(sharedToolDetailObserverToken, for: agentID)
+        }
+        sharedToolDetailObserverToken = nil
+        pendingRestoredToolEntryChanges.removeAll()
+        var restoredEntries: [AgentNodeID: AgentEntry] = [:]
+        func indexRestored(_ block: AgentBlock, entry: AgentEntry) {
+            switch block.payload {
+            case .toolCall, .diff:
+                if restoredEntries[block.id] == nil { restoredEntries[block.id] = entry }
+            default:
+                break
+            }
+            block.children.forEach { indexRestored($0, entry: entry) }
+        }
+        (document?.entries ?? []).forEach { entry in
+            entry.blocks.forEach { indexRestored($0, entry: entry) }
+        }
+        let entriesAtAttach = restoredEntries
+        transcriptCollectionFixture?.setFallbackToolPresentation { [weak supervisor] block in
+            guard let supervisor, let entry = entriesAtAttach[block.id] else { return nil }
+            return supervisor.sharedTranscriptPresentedBlock(for: agentID, block: block, entry: entry)
+        }
+        let restoredToolEntryIDs = Set(restoredEntries.values.map(\.id))
+        if !restoredToolEntryIDs.isEmpty {
+            sharedToolDetailObserverToken = supervisor.addSharedTranscriptDetailObserver(for: agentID) { [weak self] changed in
+                guard let self else { return }
+                self.pendingRestoredToolEntryChanges.formUnion(restoredToolEntryIDs.intersection(changed))
+                self.presentPendingRestoredToolChanges()
+            }
+        }
+    }
+
+    private func presentPendingRestoredToolChanges() {
+        guard isAgentTileInViewport, !pendingRestoredToolEntryChanges.isEmpty else { return }
+        let affected = pendingRestoredToolEntryChanges
+        pendingRestoredToolEntryChanges.removeAll()
+        if let canvas = transcriptCollectionFixture as? AgentTranscriptCanvasView {
+            canvas.refreshFallbackToolPresentation(for: affected)
+        } else {
+            transcriptCollectionFixture?.refreshFallbackToolPresentation()
+        }
     }
 
     /// Appends, oldest first, every waiting notice whose preceding events this
-    /// tile has read (`all`: every waiting notice).
+    /// tile has read (`all`: every waiting notice). After hidden delivery drops
+    /// deltas, these absolute positions are caught up by the canonical snapshot,
+    /// which already includes the notices and supplies its exact tail base.
     private func appendNoticesReachedByTail(all: Bool = false) {
         var appended = false
         while let notice = noticesAheadOfTail.first, all || notice.afterEvent <= tailEventsRead {
@@ -1137,14 +1219,20 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// The view's prior projection was already reset by `attach`; forcing a full
     /// document handoff here makes a workspace round trip independent of raw-event
     /// replay caps and preserves an unfinished streamed response.
-    private func installTranscriptSnapshot(_ snapshot: ManagedAgentTranscriptModel) {
-        prepareStreamingMarkupForTeardown(final: true)
+    private func installTranscriptSnapshot(_ snapshot: ManagedAgentTranscriptModel,
+                                           replacingHiddenProjection: Bool = false) {
+        if replacingHiddenProjection {
+            cancelStreamingMarkupParseTimer()
+        } else {
+            prepareStreamingMarkupForTeardown(final: true)
+        }
         model = snapshot
+        if replacingHiddenProjection { _ = model.flushPendingStreamingMarkup() }
         hydrateManagedImagesFromDocument()
         descriptor.status = model.currentStatus
         agentStatus = model.currentStatus
         lastForwardedDocumentVersion = nil
-        synchronizeV2Transcript(final: true)
+        synchronizeV2Transcript(final: true, replacingSnapshot: replacingHiddenProjection)
         scheduleStreamingMarkupParseTimerIfNeeded()
     }
 
@@ -2321,19 +2409,13 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         settleLocationForDetach()
         locationStaleTimer?.invalidate()
         locationStaleTimer = nil
-        eventSubscriptionGeneration = nil
-        deferredTailEvents.removeAll()
-        eventSubscription?.cancel()
-        eventSubscription = nil
         if let agentID = attachedAgentID {
+            cancelTranscriptTail(for: agentID)
             agentSource?.setEventsPresented(false, for: agentID)
             agentSource?.unregisterShownChrome(self, for: agentID)
         }
-        if let transcriptReloadObserverToken, let agentID = attachedAgentID {
-            agentSource?.removeTranscriptReloadObserver(transcriptReloadObserverToken, for: agentID)
-        }
-        transcriptReloadObserverToken = nil
-        transcriptReloadGeneration = nil
+        transcriptDeltaVisibility = nil
+        transcriptResumeScheduled = false
         if let capabilityObserverToken {
             agentSource?.removeTurnCapabilitiesObserver(capabilityObserverToken)
             self.capabilityObserverToken = nil
@@ -2346,6 +2428,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             agentSource?.removeSharedTranscriptDetailObserver(sharedToolDetailObserverToken, for: agentID)
             self.sharedToolDetailObserverToken = nil
         }
+        pendingRestoredToolEntryChanges.removeAll()
         if let runtimeObservationObserverToken, let agentID = attachedAgentID {
             agentSource?.removeRuntimeObservationObserver(runtimeObservationObserverToken, for: agentID)
             self.runtimeObservationObserverToken = nil
@@ -3151,6 +3234,10 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
 
     private func consumeTailEvent(_ event: AgentRuntimeEvent, generation: UUID) {
         if case .contentDelta = event, let agentID = attachedAgentID {
+            if let gate = transcriptDeltaVisibility, !gate.acceptsDeltas {
+                gate.missedDeltas = true
+                return
+            }
             let governor = FrameGovernor.shared
             if governor.shouldDefer(), !governor.agentIsVisible(agentID),
                deferredTailEvents.count < Self.deferredTailEventCap {
@@ -3167,9 +3254,12 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     nonisolated(unsafe) static var qaTailEventsApplied = 0
     nonisolated(unsafe) static var qaParkedTailEventsApplied = 0
     nonisolated(unsafe) static var qaTailEventSeconds = 0.0
+    private(set) var qaTailContentDeltasApplied = 0
+    private(set) var qaStreamPresentationFrames = 0
 
     private func applyTailEvent(_ event: AgentRuntimeEvent) {
         Self.qaTailEventsApplied &+= 1
+        if case .contentDelta = event { qaTailContentDeltasApplied &+= 1 }
         if isFarParked { Self.qaParkedTailEventsApplied &+= 1 }
         let started = CACurrentMediaTime()
         defer { Self.qaTailEventSeconds += CACurrentMediaTime() - started }
@@ -3262,27 +3352,25 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                 _ = transcriptCollectionFixture?.bindToolDetailIdentity(identity, to: candidates[0].id)
             }
         }
-        // A streamed chunk moves no turn fact either: re-reading the snapshot and
-        // repainting both headers per chunk was the largest slice of tile-side
-        // ingest with 20 agents streaming. Chunks coalesce onto the chunk timer.
+        // Text can move Thinking to Responding or clear a quiet/retry notice.
+        // The stream kind alone does not change the displayed status, and a
+        // boundary may have already painted the phase observed by this chunk.
         if case .contentDelta = event {
-            chunkSnapshotRefreshPending = true
+            let presence = currentPresence
+            let next = StatusPhase(presence)
+            if next != lastStatusPhase || (tailHasQuietOrRetryNotice && presence.retry == nil) {
+                lastStatusPhase = next
+                qaChunkStatusRefreshCount &+= 1
+                Self.qaChunkStatusRefreshes &+= 1
+                refreshV2TurnSnapshot()
+                refreshLocationStatus()
+            }
         } else {
-            chunkSnapshotRefreshPending = false
+            updateCompactStatusFacts(for: event)
+            lastStatusPhase = StatusPhase(currentPresence)
             refreshV2TurnSnapshot()
-        }
-        updateCompactStatusFacts(for: event)
-        // A streamed chunk changes no status fact (the location projector dedupes
-        // it, and the elapsed clock has its own tick), but rebuilding the row per
-        // chunk was a tenth of the main thread with eight agents streaming
-        // (`.plans/84`). Chunks refresh it at most every `chunkStatusInterval`;
-        // every other event refreshes it at once.
-        if case .contentDelta = event {
-            scheduleChunkStatusRefresh()
-        } else {
             refreshLocationStatus()
         }
-        refreshTranscriptThinkingIndicator()
         // Streamed chunks ride the 30Hz visual gate. A turn boundary or an opened
         // request is the last frame of that stream and the moment the reader acts
         // on, so it presents immediately rather than waiting out the interval.
@@ -3295,8 +3383,14 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         default:
             settles = false
         }
-        if settles { cancelStreamingMarkupParseTimer() }
-        synchronizeV2Transcript(final: settles)
+        if settles {
+            cancelStreamingMarkupParseTimer()
+            synchronizeV2Transcript(final: true)
+        } else if originalEvent != nil {
+            scheduleStreamPresentation()
+        } else {
+            synchronizeV2Transcript()
+        }
         if !settles { scheduleStreamingMarkupParseTimerIfNeeded() }
     }
 
@@ -3386,6 +3480,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// clock the header's own elapsed readout uses, so the two never disagree.
     private func refreshCompactStatus(at now: Date = AgentElapsedClock.now(), location: AgentLocationSnapshot? = nil) {
         if holdsStatusWhileParked() { return }
+        guard settlingForDetach || isAgentTileInViewport else { return }
         let hitchTag = MainThreadActivity.begin("status-tick")
         defer { hitchTag.end() }
         let started = CACurrentMediaTime()
@@ -3422,20 +3517,15 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                 location: snapshot,
                 projectName: locationProjectName ?? branchContext?.projectName,
                 activity: input,
+                locationDetail: locationPresentation,
                 now: now,
                 contextWindow: compactContextWindow,
                 accountQuota: currentAccountQuota(),
                 accountIdentity: currentAccountIdentity(),
                 enabledElements: AgentStatusElementConfig.visibleElements())
             compactStatusRow.apply(presentationWithoutThinkingIndicator(presented))
-            // A running compaction names itself; the silence and tool
-            // overrides describe a turn, which this is not.
-            let compacting = compactionSessionFact != nil
-            setLiveTailStatusText(
-                (compacting ? nil : presenceTailOverride(now: now)) ?? Self.tailStatusText(
-                    for: presented.activity, liveToolVerb: liveToolVerb?.text,
-                    startupDetail: currentPresence.startupDetail, compacting: compacting))
-            syncCompactStatusTick(for: presented.activity)
+            updateLiveTailClock(for: presented.activity, at: now)
+            syncCompactStatusTick()
             return
         }
         activity = unknownCompactActivity()
@@ -3449,27 +3539,55 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             enabledElements: AgentStatusElementConfig.visibleElements())))
         setLiveTailStatusText(Self.tailStatusText(
             for: activity, liveToolVerb: liveToolVerb?.text, compacting: compactionSessionFact != nil))
-        syncCompactStatusTick(for: activity)
+        cancelCompactStatusTick()
     }
 
-    /// Runs the elapsed tick exactly while the row is showing a live, elapsed-
-    /// bearing phase. Silence, a missing anchor, and a detached/offscreen tile
-    /// all stop it, so an idle canvas schedules nothing.
-    private func syncCompactStatusTick(for activity: AgentCompactStatusPresentation.Activity) {
-        let wantsTick = !activity.isSilent
-            && activity.elapsedText != nil
-            && window != nil
-        guard wantsTick else {
+    private func updateLiveTailClock(for activity: AgentCompactStatusPresentation.Activity, at now: Date) {
+        let presence = currentPresence
+        // A compaction names itself. The quiet and retry notices concern turns.
+        let compacting = compactionSessionFact != nil
+        let override = compacting ? nil : presenceTailOverride(presence, now: now)
+        tailHasQuietOrRetryNotice = override?.clearsWithOutput == true
+        setLiveTailStatusText(override?.text ?? Self.tailStatusText(
+            for: activity, liveToolVerb: liveToolVerb?.text,
+            startupDetail: presence.startupDetail, compacting: compacting))
+    }
+
+    private func elapsedStatusCanBeSeen(_ phase: AgentCompactActivityPhase) -> Bool {
+        guard window != nil, isAgentTileInViewport else { return false }
+        // The geometry witness injects status facts without attaching a runner.
+        if injectedCompactFacts != nil { return true }
+        if Self.footerRetainsPhase(phase) { return compactStatusRow.elapsedClockIsVisible }
+        return transcriptCollectionFixture?.isLiveStatusVisible == true
+    }
+
+    private func refreshStatusVisibility() {
+        let visible = window != nil && isAgentTileInViewport
+        guard visible != statusViewportVisible else { return }
+        statusViewportVisible = visible
+        if visible {
+            if projectedAgentID != nil { refreshLocationStatus() }
+            syncCompactStatusTick()
+        } else {
+            cancelCompactStatusTick()
+            locationStaleTimer?.invalidate()
+            locationStaleTimer = nil
+        }
+    }
+
+    private func syncCompactStatusTick() {
+        guard let phase = compactStatusResolution.phase, phase.displaysElapsed,
+              compactStatusResolution.phaseStartedAt != nil, elapsedStatusCanBeSeen(phase) else {
             cancelCompactStatusTick()
             return
         }
         guard compactStatusTickTimer == nil else { return }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.window != nil else {
-                    // The tile went away or left the window between ticks; a
-                    // repeating timer that outlives its view is a leak.
-                    self?.cancelCompactStatusTick()
+                guard let self else { return }
+                self.qaCompactStatusTickFireCount &+= 1
+                guard let phase = self.compactStatusResolution.phase, self.elapsedStatusCanBeSeen(phase) else {
+                    self.cancelCompactStatusTick()
                     return
                 }
                 // A camera gesture is not the moment to rebuild every working
@@ -3478,18 +3596,12 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                 // gesture) and runs once, instead of once per tile per second.
                 if Self.qaStatusTickDeferEnabled,
                    FrameGovernor.shared.deferKeyed(ObjectIdentifier(self), { [weak self] in
-                       guard let self, self.window != nil else { return }
-                       Self.qaStatusTickRuns &+= 1
-                       self.refreshCompactStatus()
+                       self?.refreshElapsedStatus()
                    }) {
                     Self.qaStatusTickDeferred &+= 1
                     return
                 }
-                Self.qaStatusTickRuns &+= 1
-                if self.isFarParked { Self.qaParkedStatusTickRuns &+= 1 }
-                let started = CACurrentMediaTime()
-                self.refreshCompactStatus()
-                Self.qaStatusTickSeconds += CACurrentMediaTime() - started
+                self.refreshElapsedStatus()
             }
         }
         timer.tolerance = 0.25
@@ -3497,12 +3609,26 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         compactStatusTickTimer = timer
     }
 
+    private func refreshElapsedStatus(at now: Date = AgentElapsedClock.now()) {
+        guard let input = compactStatusResolution.activityInput, elapsedStatusCanBeSeen(input.phase) else { return }
+        Self.qaStatusTickRuns &+= 1
+        if isFarParked { Self.qaParkedStatusTickRuns &+= 1 }
+        let started = CACurrentMediaTime()
+        defer { Self.qaStatusTickSeconds += CACurrentMediaTime() - started }
+        if Self.footerRetainsPhase(input.phase) {
+            refreshCompactStatus(at: now)
+        } else {
+            let activity = AgentCompactStatusPresentation.presentActivity(input, now: now)
+            updateLiveTailClock(for: activity, at: now)
+        }
+    }
+
     /// QA: the 1 Hz status tick's gesture deferral (off = legacy, runs every tick).
     nonisolated(unsafe) static var qaStatusTickDeferEnabled = true
     nonisolated(unsafe) static var qaStatusTickRuns = 0
     nonisolated(unsafe) static var qaStatusTickDeferred = 0
     /// QA (`--idle-frames-check`): ticks that ran on a far-parked tile, and the
-    /// main-thread seconds every tick spent refreshing the row.
+    /// main-thread seconds spent updating elapsed status.
     nonisolated(unsafe) static var qaParkedStatusTickRuns = 0
     nonisolated(unsafe) static var qaStatusTickSeconds = 0.0
 
@@ -3516,8 +3642,9 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// with no output while no tool is running ("No output for 1m · still
     /// running" — calm, not a failure; a running tool may legitimately be
     /// quiet and keeps its own clock).
-    private func presenceTailOverride(now: Date) -> String? {
-        let presence = currentPresence
+    private func presenceTailOverride(
+        _ presence: AgentTurnPresence, now: Date
+    ) -> (text: String, clearsWithOutput: Bool)? {
         guard presence.isLive else { return nil }
         if let retry = presence.retry {
             var text = "Retrying"
@@ -3530,7 +3657,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                 let remaining = Int((delay - now.timeIntervalSince(retry.observedAt)).rounded(.up))
                 if remaining > 0 { text += " in \(remaining)s" }
             }
-            return text
+            return (text, true)
         }
         if case let .tool(tool) = presence.phase {
             // An open tool keeps its verb and its clock even when the
@@ -3539,11 +3666,11 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             if let phase = compactStatusResolution.phase,
                [.reading, .searching, .editing, .running].contains(phase) { return nil }
             let verb = liveToolVerb?.text ?? "Running \(Self.shortToolTitle(tool))"
-            guard let since = presence.currentToolStartedAt else { return verb }
-            return "\(verb) · \(Self.liveElapsedText(now.timeIntervalSince(since)))"
+            guard let since = presence.currentToolStartedAt else { return (verb, false) }
+            return ("\(verb) · \(Self.liveElapsedText(now.timeIntervalSince(since)))", false)
         }
         guard let quiet = presence.quietInterval(now: now), quiet >= Self.quietThreshold else { return nil }
-        return "No output for \(Self.quietDurationText(quiet)) · still running"
+        return ("No output for \(Self.quietDurationText(quiet)) · still running", true)
     }
 
     static let quietThreshold: TimeInterval = 60
@@ -3624,6 +3751,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         cancelCompactStatusTick()
         compactStatusPhaseAdapter.reset()
         compactStatusResolution = .unknown
+        lastStatusPhase = nil
+        tailHasQuietOrRetryNotice = false
         compactionSessionFact = nil
         injectedCompactFacts = nil
         compactStatusInteraction = nil
@@ -3649,6 +3778,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
 
     private func applyUnknownCompactStatus() {
         defer { chromeDidChange() }
+        cancelCompactStatusTick()
         lastLocationPresentation = nil
         compactStatusResolution = .unknown
         compactStatusRow.apply(presentationWithoutThinkingIndicator(AgentCompactStatusPresentation(
@@ -3855,7 +3985,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             // `compactStatusRow.apply` with a presentation of its own.
             compactStatusRow.apply(presentationWithoutThinkingIndicator(presented))
             setLiveTailStatusText(Self.tailStatusText(for: presented.activity, liveToolVerb: liveToolVerb?.text))
-            syncCompactStatusTick(for: presented.activity)
+            syncCompactStatusTick()
         } else {
             let detail = AgentLocationStatusPresenter.present(
                 location,
@@ -3878,7 +4008,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                     enabledElements: AgentStatusElementConfig.visibleElements()),
                 enabledElements: AgentStatusElementConfig.visibleElements())))
             setLiveTailStatusText(Self.tailStatusText(for: activity, liveToolVerb: liveToolVerb?.text))
-            syncCompactStatusTick(for: activity)
+            cancelCompactStatusTick()
         }
     }
 
@@ -4767,12 +4897,19 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         streamingMarkupParseTimer?.invalidate()
         streamingMarkupParseTimer = nil
         streamingMarkupParseTimerScheduledDelay = nil
+        streamingMarkupParseTimerDeadline = nil
         streamingMarkupParseTimerGeneration &+= 1
     }
 
     private func scheduleStreamingMarkupParseTimerIfNeeded() {
+        guard transcriptDeltaVisibility?.acceptsDeltas != false else { return }
+        guard let deadline = model.nextStreamingMarkupParseDeadline else {
+            if streamingMarkupParseTimer != nil { cancelStreamingMarkupParseTimer() }
+            return
+        }
+        guard streamingMarkupParseTimerDeadline != deadline else { return }
         cancelStreamingMarkupParseTimer()
-        guard let deadline = model.nextStreamingMarkupParseDeadline else { return }
+        streamingMarkupParseTimerDeadline = deadline
         let generation = streamingMarkupParseTimerGeneration
         let delay = max(0, deadline - projectionMonotonicNow())
         streamingMarkupParseTimerScheduledDelay = delay
@@ -4789,6 +4926,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         guard generation == streamingMarkupParseTimerGeneration else { return }
         streamingMarkupParseTimer = nil
         streamingMarkupParseTimerScheduledDelay = nil
+        streamingMarkupParseTimerDeadline = nil
         // Off screen while the camera moves: the parse is a visual-only cost, and
         // it runs once at the drain (a boundary flush parses it sooner).
         if let agentID = attachedAgentID, !FrameGovernor.shared.agentIsVisible(agentID),
@@ -4796,7 +4934,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                self?.scheduleStreamingMarkupParseTimerIfNeeded()
            }) { return }
         if model.flushPendingStreamingMarkupIfDue() {
-            synchronizeV2Transcript()
+            if attachedAgentID != nil { scheduleStreamPresentation() } else { synchronizeV2Transcript() }
         }
         scheduleStreamingMarkupParseTimerIfNeeded()
     }
@@ -4808,12 +4946,41 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     }
 
     private func prepareStreamingMarkupForTeardown(final: Bool) {
-        flushPendingStreamingMarkupForBoundary(final: final)
+        if streamPresentationTimer != nil {
+            _ = model.flushPendingStreamingMarkup()
+            synchronizeV2Transcript(final: final)
+        } else {
+            flushPendingStreamingMarkupForBoundary(final: final)
+        }
         cancelStreamingMarkupParseTimer()
     }
 
-    private func synchronizeV2Transcript(final: Bool = false) {
-        guard let transcript = transcriptCollectionFixture else { return }
+    private func cancelStreamPresentation() {
+        streamPresentationTimer?.invalidate()
+        streamPresentationTimer = nil
+    }
+
+    private func scheduleStreamPresentation() {
+        guard transcriptDeltaVisibility?.acceptsDeltas != false,
+              model.document.version != lastForwardedDocumentVersion,
+              streamPresentationTimer == nil else { return }
+        let interval = 1.0 / Double(AgentTranscriptUpdateScheduler.maximumVisualUpdatesPerSecond)
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.streamPresentationTimer = nil
+                self.qaStreamPresentationFrames &+= 1
+                self.synchronizeV2Transcript(final: true)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        streamPresentationTimer = timer
+    }
+
+    private func synchronizeV2Transcript(final: Bool = false, replacingSnapshot: Bool = false) {
+        cancelStreamPresentation()
+        guard transcriptDeltaVisibility?.acceptsDeltas != false,
+              let transcript = transcriptCollectionFixture else { return }
         // The content reducer owns the semantic document (locked rule 6): request
         // blocks arrive from AgentTranscriptProjection like every other event, so
         // the tile composes and never maintains a parallel request model. The
@@ -4849,7 +5016,11 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             // in a new place: this asks the reducer, which already computed it,
             // and costs a set union per chunk.
             let touched = model.drainTouchedNodes()
-            try v2Feed.present(document.entries, touched: touched, final: final, to: transcript)
+            if replacingSnapshot {
+                try v2Feed.present(document.entries, touched: [], structural: true, final: final, to: transcript)
+            } else {
+                try v2Feed.present(document.entries, touched: touched, final: final, to: transcript)
+            }
             v2RenderError = nil
             if case .needsAction = v2TurnSnapshot?.state {
                 // A pending request is an interaction boundary, not a streaming
@@ -5282,9 +5453,16 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         refreshCompactStatus(at: now, location: settled)
     }
 
-    static let chunkStatusInterval: TimeInterval = 0.25
-    private var chunkStatusTimer: Timer?
-    private var chunkSnapshotRefreshPending = false
+    private struct StatusPhase: Equatable {
+        let phase: AgentTurnPresence.Phase
+        let submission: UInt64
+
+        init(_ presence: AgentTurnPresence) {
+            phase = presence.phase
+            submission = presence.submission
+        }
+    }
+    private var lastStatusPhase: StatusPhase?
     static let viewParsesPerSecond: Double = 30
     /// Off by default (same as at rest): a visible stream is never slowed. The
     /// mechanism is witnessed at 10 Hz, pending a clean A/B on a quiet Mac.
@@ -5293,32 +5471,21 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     private(set) var qaTurnSnapshotRefreshCount = 0
     /// QA: status-row refreshes, however they were triggered.
     private(set) var qaLocationRefreshCount = 0
-
-    private func scheduleChunkStatusRefresh() {
-        guard chunkStatusTimer == nil else { return }
-        let timer = Timer(timeInterval: Self.chunkStatusInterval, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshLocationStatus() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        chunkStatusTimer = timer
-    }
+    private(set) var qaCompactStatusTickFireCount = 0
+    private(set) var qaChunkStatusRefreshCount = 0
+    nonisolated(unsafe) static var qaChunkStatusRefreshes = 0
 
     private func refreshLocationStatus(at now: Date = AgentElapsedClock.now()) {
-        if chunkSnapshotRefreshPending {
-            chunkSnapshotRefreshPending = false
-            refreshV2TurnSnapshot()
-        }
-        chunkStatusTimer?.invalidate()
-        chunkStatusTimer = nil
         locationStaleTimer?.invalidate()
         locationStaleTimer = nil
         if holdsStatusWhileParked() { return }
+        guard isAgentTileInViewport else { return }
         defer { chromeDidChange() }
         qaLocationRefreshCount += 1
         guard let agentID = projectedAgentID,
               let snapshot = agentSource?.locationSnapshot(for: agentID, at: now) else { return }
         refreshCompactStatus(at: now, location: snapshot)
-        guard let expiresAt = snapshot.whatExpiresAt, expiresAt > now else { return }
+        guard window != nil, let expiresAt = snapshot.whatExpiresAt, expiresAt > now else { return }
         let timer = Timer(timeInterval: expiresAt.timeIntervalSince(now), repeats: false) {
             [weak self] _ in
             MainActor.assumeIsolated { self?.refreshLocationStatus(at: expiresAt) }
@@ -5376,8 +5543,96 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         transcriptVisibilityMayHaveChanged()
     }
 
+    var isAgentTileInViewport: Bool {
+        guard !isFarParked, !hasRetiredFromScene else { return false }
+        guard let canvas else { return true }
+        guard windowVisibleState, !isHiddenOrHasHiddenAncestor,
+              window != nil || (!wasInCanvasWindow && canvas.window == nil) else { return false }
+        // The world-plane test is for a tile that lives on the world plane. A tile
+        // hosted elsewhere (Focus Mode's overlay pane, a pop-out) has a frame in
+        // that host's coordinates, so comparing it to the world bounds would read
+        // the agent the person is looking at as clipped and freeze its stream.
+        // Away from the plane, being in a visible window is the whole test.
+        guard isDescendant(of: canvas.worldPlane) else { return window != nil }
+        let rect = superview === canvas.worldPlane ? frame : canvas.worldPlane.convert(bounds, from: self)
+        return canvas.worldPlane.bounds.intersects(rect)
+    }
+
+    override func windowOcclusionChanged(visible: Bool) {
+        super.windowOcclusionChanged(visible: visible)
+        transcriptVisibilityMayHaveChanged()
+    }
+
+    override func viewDidMoveToWindow() {
+        if window != nil, canvas != nil { wasInCanvasWindow = true }
+        super.viewDidMoveToWindow()
+        if window == nil { transcriptVisibilityMayHaveChanged() }
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        transcriptVisibilityMayHaveChanged()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        transcriptVisibilityMayHaveChanged()
+    }
+
     func transcriptVisibilityMayHaveChanged() {
+        let visible = isAgentTileInViewport
+        canvas?.noteAgentTranscriptVisibility(tileID: tile.id, visible: visible)
+        refreshTranscriptTailVisibility(visible: visible)
+        if visible, transcriptDeltaVisibility?.acceptsDeltas != false { presentPendingRestoredToolChanges() }
         transcriptCollectionFixture?.visibilityMayHaveChanged()
+        refreshStatusVisibility()
+    }
+
+    /// The next free frame slot for a catch-up snapshot. The first resume in a
+    /// burst runs at once; each further one waits one more frame.
+    private static var nextResumeSlot: CFTimeInterval = 0
+    private static func nextResumeDelay() -> TimeInterval {
+        let now = CACurrentMediaTime()
+        let slot = max(now, nextResumeSlot)
+        nextResumeSlot = slot + 1.0 / 60.0
+        return slot - now
+    }
+
+    private func refreshTranscriptTailVisibility(visible: Bool) {
+        guard let gate = transcriptDeltaVisibility else { return }
+        if !visible {
+            guard gate.acceptsDeltas else { return }
+            gate.acceptsDeltas = false
+            gate.missedDeltas = !deferredTailEvents.isEmpty
+            discardDeferredTailEvents()
+            cancelStreamPresentation()
+            cancelStreamingMarkupParseTimer()
+            return
+        }
+        guard !gate.acceptsDeltas, !transcriptResumeScheduled,
+              !gate.missedDeltas || gate.pendingLifecycleEvents == 0 else { return }
+        transcriptResumeScheduled = true
+        // A camera pass only records the transition. The snapshot can lay out
+        // text, so take it outside AppKit's geometry/occlusion pass, and one
+        // frame apart from the other tiles revealed with it (a window coming
+        // back from occlusion reveals them all at once).
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.nextResumeDelay()) { [weak self] in
+            guard let self, self.transcriptDeltaVisibility === gate else { return }
+            self.transcriptResumeScheduled = false
+            guard self.isAgentTileInViewport,
+                  !gate.missedDeltas || gate.pendingLifecycleEvents == 0,
+                  let supervisor = self.agentSource, let agentID = self.attachedAgentID else { return }
+            gate.acceptsDeltas = true
+            if gate.missedDeltas {
+                gate.missedDeltas = false
+                self.startFollowingTranscript(for: agentID, supervisor: supervisor, resumingVisibility: true)
+            } else {
+                self.presentPendingRestoredToolChanges()
+                self.scheduleStreamPresentation()
+                self.scheduleStreamingMarkupParseTimerIfNeeded()
+            }
+            self.refreshV2TurnSnapshot()
+        }
     }
 
     var qaTranscriptForChecks: AgentTranscriptListView? { listTranscript }

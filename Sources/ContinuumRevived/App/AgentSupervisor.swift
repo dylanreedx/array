@@ -1308,7 +1308,7 @@ final class AgentSupervisor {
     private(set) var qaQuotaLastRoutingInspections = 0
     private var sharedTranscriptDetails: [AgentID: AgentTranscriptCanvasToolDetail] = [:]
     private var sharedTranscriptDetailRevisions: [AgentID: UInt64] = [:]
-    private var sharedTranscriptDetailObservers: [AgentID: [UUID: () -> Void]] = [:]
+    private var sharedTranscriptDetailObservers: [AgentID: [UUID: (Set<AgentNodeID>) -> Void]] = [:]
     private var sharedTranscriptImageCache: [AgentID: [AgentImageAttachmentID: (updatedAt: Date, data: Data)]] = [:]
     private var sharedDiffLineCounts: [AgentID: [AgentNodeID: (revision: UInt64, count: Int)]] = [:]
     /// ST-01 — ACCOUNT quota, keyed by HARNESS rather than by agent.
@@ -1637,7 +1637,22 @@ final class AgentSupervisor {
     private var idleSessionRunners: [AgentID: AgentRunning] = [:] {
         didSet { quotaObservationIndexDirty = true }
     }
-    private var subscribers: [AgentID: [UUID: AsyncStream<AgentRuntimeEvent>.Continuation]] = [:]
+    /// A managed tile can stop receiving pure text while its body is outside
+    /// the viewport without giving up lifecycle events such as a failed send.
+    @MainActor
+    final class TranscriptDeltaVisibility {
+        var acceptsDeltas = true
+        var missedDeltas = false
+        // A reveal must let buffered lifecycle events reach the composer
+        // before replacing the snapshot and its subscription fence.
+        var pendingLifecycleEvents = 0
+    }
+
+    private struct EventSubscriber {
+        let continuation: AsyncStream<AgentRuntimeEvent>.Continuation
+        let deltaVisibility: TranscriptDeltaVisibility?
+    }
+    private var subscribers: [AgentID: [UUID: EventSubscriber]] = [:]
 
     /// The tile attached to each agent, read for what it SHOWS: its title-bar
     /// chip and context meter. A shared agent's guest must show those same
@@ -9125,7 +9140,7 @@ final class AgentSupervisor {
         recoveredContextFailureTurns.removeValue(forKey: id)
         advertisedCommandNames.removeValue(forKey: id)
         arrayOwnedNoticeCounts.removeValue(forKey: id)
-        for continuation in (subscribers[id] ?? [:]).values { continuation.finish() }
+        for subscriber in (subscribers[id] ?? [:]).values { subscriber.continuation.finish() }
         subscribers.removeValue(forKey: id)
         restoredIDs.remove(id)
         // C4: cancel a pending save before quarantining, so a debounced write
@@ -13850,8 +13865,10 @@ final class AgentSupervisor {
 
     func sharedTranscriptDetailRevision(for id: AgentID) -> UInt64 { sharedTranscriptDetailRevisions[id] ?? 0 }
 
-    func addSharedTranscriptDetailObserver(for id: AgentID, _ observer: @escaping () -> Void) -> UUID {
-        let token = UUID(); sharedTranscriptDetailObservers[id, default: [:]][token] = observer; return token
+    func addSharedTranscriptDetailObserver(for id: AgentID, _ observer: @escaping (Set<AgentNodeID>) -> Void) -> UUID {
+        let token = UUID()
+        sharedTranscriptDetailObservers[id, default: [:]][token] = observer
+        return token
     }
     func removeSharedTranscriptDetailObserver(_ token: UUID, for id: AgentID) {
         sharedTranscriptDetailObservers[id]?[token] = nil
@@ -13971,7 +13988,9 @@ final class AgentSupervisor {
     /// Atomically snapshot the complete transcript and register its live tail.
     /// `AgentSupervisor` is main-actor isolated, so no delivery can interleave the
     /// snapshot read and continuation registration.
-    func transcriptAttachment(for id: AgentID, reboundTo threadId: String) -> TranscriptAttachment {
+    func transcriptAttachment(
+        for id: AgentID, reboundTo threadId: String, deltaVisibility: TranscriptDeltaVisibility? = nil
+    ) -> TranscriptAttachment {
         // A snapshot taken over held chunks would miss them, and the tail starts after.
         flushGestureDeferredIngest(for: id)
         // A later explicit view can retry a failed read after storage returns.
@@ -13985,10 +14004,15 @@ final class AgentSupervisor {
             // historical snapshot-then-tail contract. Production has `snapshot`
             // and therefore yields no bounded replay into its transcript.
             if snapshot == nil {
-                for event in recent { continuation.yield(event) }
+                for event in recent {
+                    continuation.yield(event)
+                    if case .contentDelta = event { continue }
+                    deltaVisibility?.pendingLifecycleEvents += 1
+                }
             }
             let token = UUID()
-            subscribers[id, default: [:]][token] = continuation
+            subscribers[id, default: [:]][token] = EventSubscriber(
+                continuation: continuation, deltaVisibility: deltaVisibility)
             continuation.onTermination = { [weak self] _ in
                 Task { @MainActor in self?.removeSubscriber(token, for: id) }
             }
@@ -14008,7 +14032,8 @@ final class AgentSupervisor {
                 continuation.yield(event)
             }
             let token = UUID()
-            subscribers[id, default: [:]][token] = continuation
+            subscribers[id, default: [:]][token] = EventSubscriber(
+                continuation: continuation, deltaVisibility: nil)
             continuation.onTermination = { [weak self] _ in
                 Task { @MainActor in self?.removeSubscriber(token, for: id) }
             }
@@ -14164,7 +14189,9 @@ final class AgentSupervisor {
         capture.onRefresh = { [weak self] in
             guard let self else { return }
             self.sharedTranscriptDetailRevisions[id, default: 0] &+= 1
-            self.sharedTranscriptDetailObservers[id]?.values.forEach { $0() }
+        }
+        capture.onPresentationRefresh = { [weak self] entryIDs in
+            self?.sharedTranscriptDetailObservers[id]?.values.forEach { $0(entryIDs) }
         }
         sharedTranscriptDetails[id] = capture
         return capture
@@ -17210,8 +17237,15 @@ final class AgentSupervisor {
 
         tailEventCount[id, default: 0] &+= 1
         notifyReferenceStatusIfChanged(id)
-        for continuation in (subscribers[id] ?? [:]).values {
-            continuation.yield(event)
+        let isDelta: Bool = if case .contentDelta = event { true } else { false }
+        for subscriber in (subscribers[id] ?? [:]).values {
+            if isDelta, let visibility = subscriber.deltaVisibility, !visibility.acceptsDeltas {
+                visibility.missedDeltas = true
+                continue
+            }
+            if case .enqueued = subscriber.continuation.yield(event), !isDelta {
+                subscriber.deltaVisibility?.pendingLifecycleEvents += 1
+            }
         }
         for observe in deliveredEventObservers.values { observe(id, event) }
         noteLeadPlanActivity(id)
@@ -19475,6 +19509,11 @@ func runAgentSupervisorChecks() async throws {
         metadata: TileMetadata(launchProfileId: "managed")
     ))
     locationTile.frame = NSRect(x: 0, y: 0, width: 520, height: 360)
+    let locationWindow = NSWindow(contentRect: locationTile.frame, styleMask: [.borderless],
+                                  backing: .buffered, defer: false)
+    locationWindow.contentView = locationTile
+    locationWindow.orderFrontOffscreenForChecks()
+    defer { locationWindow.orderOut(nil) }
     locationTile.attach(
         agentID: locationAgentId,
         supervisor: locationSupervisor,

@@ -175,30 +175,41 @@ public enum AgentsBoardProjection {
     /// still moves there, and neither it nor the kind is touched by renumbering.
     public static func changeSet(
         from old: ActivityLogSnapshot,
-        to new: ActivityLogSnapshot
+        to new: ActivityLogSnapshot,
+        candidates: Set<UUID>? = nil
     ) -> AgentsBoardChangeSet {
-        func rowFields(_ activity: AgentActivity) -> [String] {
-            [
-                activity.status.rawValue,
-                activity.lastSummary,
-                String(activity.updatedAt.timeIntervalSinceReferenceDate),
-                activity.tileId?.uuidString ?? "-",
-                String(activity.recent.count),
-                activity.recent.last?.kind ?? "-",
-                activity.recent.first.map { String($0.occurredAt.timeIntervalSinceReferenceDate) } ?? "-",
-            ]
+        func changed(_ before: AgentActivity, _ after: AgentActivity) -> Bool {
+            before.status != after.status
+                || before.lastSummary != after.lastSummary
+                || before.updatedAt != after.updatedAt
+                || before.tileId != after.tileId
+                || before.recent.count != after.recent.count
+                || before.recent.last?.kind != after.recent.last?.kind
+                || before.recent.first?.occurredAt != after.recent.first?.occurredAt
         }
 
         var added: Set<UUID> = []
         var updated: Set<UUID> = []
-        for (agentId, activity) in new.byAgent {
-            guard let before = old.byAgent[agentId] else {
-                added.insert(agentId)
-                continue
+        var removed: Set<UUID> = []
+        func compare(_ id: UUID, _ after: AgentActivity) {
+            guard let before = old.byAgent[id] else {
+                added.insert(id)
+                return
             }
-            if rowFields(before) != rowFields(activity) { updated.insert(agentId) }
+            if changed(before, after) { updated.insert(id) }
         }
-        let removed = Set(old.byAgent.keys).subtracting(new.byAgent.keys)
+        if let candidates {
+            for id in candidates {
+                if let after = new.byAgent[id] {
+                    compare(id, after)
+                } else if old.byAgent[id] != nil {
+                    removed.insert(id)
+                }
+            }
+        } else {
+            for (id, after) in new.byAgent { compare(id, after) }
+            removed = Set(old.byAgent.keys).subtracting(new.byAgent.keys)
+        }
         return AgentsBoardChangeSet(added: added, updated: updated, removed: removed)
     }
 

@@ -8,6 +8,9 @@ import Foundation
 /// contain host-local tooltip text. Sync/storage payloads continue to carry only
 /// their existing snapshots.
 struct AgentCompactStatusPresentation: Equatable {
+    private static let labelWhitespace = CharacterSet.whitespacesAndNewlines
+    private static let labelControls = CharacterSet.controlCharacters
+
     struct Location: Equatable {
         let symbolName: String
         let text: String
@@ -145,6 +148,7 @@ struct AgentCompactStatusPresentation: Equatable {
         location snapshot: AgentLocationSnapshot,
         projectName: String? = nil,
         activity: AgentCompactActivityInput,
+        locationDetail: AgentLocationStatusPresentation? = nil,
         now: Date,
         contextWindow: AgentContextWindowSnapshot?,
         contextPolicy: AgentRadialContextMeterPolicy = .productionDefault,
@@ -152,7 +156,7 @@ struct AgentCompactStatusPresentation: Equatable {
         accountIdentity: AgentAccountIdentity? = nil,
         enabledElements: [AgentStatusElement] = AgentStatusElementConfig.visibleElements()
     ) -> AgentCompactStatusPresentation {
-        let locationDetail = AgentLocationStatusPresenter.present(snapshot, projectName: projectName)
+        let locationDetail = locationDetail ?? AgentLocationStatusPresenter.present(snapshot, projectName: projectName)
         let quotas = enabledElements
             .filter(\.isAccountScoped)
             .compactMap { AgentAccountQuotaPresenter.present(accountQuota, element: $0, now: now) }
@@ -300,11 +304,12 @@ struct AgentCompactStatusPresentation: Equatable {
         fallback: String?,
         maximumLength: Int
     ) -> String {
-        let source = candidate?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallbackSource = fallback?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = candidate?.trimmingCharacters(in: labelWhitespace)
+        let fallbackSource = fallback?.trimmingCharacters(in: labelWhitespace)
         let chosen = source?.isEmpty == false ? source! : (fallbackSource?.isEmpty == false ? fallbackSource! : "—")
+        let controls = labelControls
         let flattened = chosen.unicodeScalars.map { scalar -> Character in
-            CharacterSet.controlCharacters.contains(scalar) ? " " : Character(String(scalar))
+            controls.contains(scalar) ? " " : Character(String(scalar))
         }
         let normalized = String(flattened).split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
@@ -314,6 +319,9 @@ struct AgentCompactStatusPresentation: Equatable {
 }
 
 struct AgentCompactActivityInput: Equatable {
+    private static let toolLabelCharacters = CharacterSet.alphanumerics.union(
+        CharacterSet(charactersIn: " ._+-@#"))
+
     let phase: AgentCompactActivityPhase
     let phaseStartedAt: Date?
     let safeToolLabel: String?
@@ -344,9 +352,9 @@ struct AgentCompactActivityInput: Equatable {
 
     private static func sanitizedToolLabel(_ candidate: String?) -> String? {
         guard let candidate else { return nil }
+        let allowed = toolLabelCharacters
         let scalars = candidate.unicodeScalars.map { scalar -> Character in
-            if CharacterSet.alphanumerics.contains(scalar)
-                || CharacterSet(charactersIn: " ._+-@#").contains(scalar) {
+            if allowed.contains(scalar) {
                 return Character(String(scalar))
             }
             return " "
@@ -505,6 +513,9 @@ struct AgentRadialContextMeterPresentation: Equatable {
 }
 
 enum AgentRadialContextMeterPresenter {
+    // Every streaming status refresh can read the same observed timestamp.
+    nonisolated(unsafe) private static let observedAtFormatter = ISO8601DateFormatter()
+
     static func present(
         _ snapshot: AgentContextWindowSnapshot?,
         policy: AgentRadialContextMeterPolicy = .productionDefault
@@ -686,7 +697,7 @@ enum AgentRadialContextMeterPresenter {
         }
         lines.append("Source: \(source)")
         lines.append("Freshness: \(freshness)")
-        lines.append("Observed: \(ISO8601DateFormatter().string(from: snapshot.observedAt))")
+        lines.append("Observed: \(observedAtFormatter.string(from: snapshot.observedAt))")
 
         let usageFields = [
             snapshot.inputTokens.map { "input \($0)" },

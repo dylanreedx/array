@@ -405,6 +405,7 @@ check --sidebar-scope-popover-check
 check --sidebar-screenshot-check
 check --sidebar-sort-check
 check --sidebar-stream-cost-check
+check --sidebar-streaming-budget-check
 check --sidebar-stuck-rows-check
 check --sidebar-truth-check
 check --sidebar-truthful-rows-check
@@ -984,6 +985,7 @@ leg run_app_check .build/debug/Array --sidebar-scope-popover-check
 leg run_app_check .build/debug/Array --sidebar-screenshot-check
 leg run_app_check .build/debug/Array --sidebar-sort-check
 leg run_app_check .build/debug/Array --sidebar-stream-cost-check
+leg run_app_check .build/debug/Array --sidebar-streaming-budget-check
 leg run_app_check .build/debug/Array --sidebar-stuck-rows-check
 leg run_app_check .build/debug/Array --sidebar-truth-check
 leg run_app_check .build/debug/Array --sidebar-truthful-rows-check

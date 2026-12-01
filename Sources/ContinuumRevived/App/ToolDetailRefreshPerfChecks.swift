@@ -57,6 +57,7 @@ enum ToolDetailRefreshPerfChecks {
         do { try await captureBurst() } catch { failures.append("\(error)") }
         do { try await burst() } catch { failures.append("\(error)") }
         do { try await expiry() } catch { failures.append("\(error)") }
+        do { try await groupedFileExpiry() } catch { failures.append("\(error)") }
         guard failures.isEmpty else { throw Failure(description: failures.joined(separator: "\nFAIL: ")) }
         print("PASS: tool detail refresh stays inside its main-thread budget during and after a burst, and holds the store's records")
     }
@@ -169,6 +170,20 @@ enum ToolDetailRefreshPerfChecks {
 
         try expect(percentile(paced, 95) < frameBudgetMilliseconds, String(format:
             "paced tool runs spent %.3f ms of main-thread time per frame at p95, over the %.1f ms budget", percentile(paced, 95), frameBudgetMilliseconds))
+
+        let id = ids[0]
+        let next = runs + 91
+        var changed: Set<AgentNodeID> = []
+        let observer = supervisor.addSharedTranscriptDetailObserver(for: id) { changed.formUnion($0) }
+        defer { supervisor.removeSharedTranscriptDetailObserver(observer, for: id) }
+        deliverTurn(supervisor, id, next)
+        await supervisor.qaSharedTranscriptToolDetail(for: id)?.qaWaitForRefresh()
+        let expected = supervisor.transcriptDocument(for: id)?.entries.first(where: { entry in
+            guard case let .providerItem(_, itemID) = entry.provenance else { return false }
+            return itemID == "c\(next)" && entry.blocks.contains { $0.kind == .toolCall }
+        })?.id
+        try expect(expected.map { changed == [$0] } == true,
+                   "shared tool refresh should invalidate exactly its bound entry, got \(changed)")
     }
 
     /// The capture holds the store's records, and every tool block presents as
@@ -238,5 +253,56 @@ enum ToolDetailRefreshPerfChecks {
         try expect(held.equal && held.held == 1 && held.stored == 1,
                    "an expired record stays in the capture after the store drops it (capture \(held.held), store \(held.stored))")
         print("METRIC tool-detail-refresh expiry records-and-presentations=equal")
+    }
+
+    /// Expiring the first file detail can promote a follower to the lead Changes
+    /// card without a transcript patch. Read back the drawn grouping.
+    private static func groupedFileExpiry() async throws {
+        let clock = TestClock()
+        let store = AgentToolDetailStore(clock: { clock.now }, timeToLive: 60)
+        defer { Task { await store.shutdown() } }
+        let canvas = AgentTranscriptCanvasView(toolDetailStore: store)
+        canvas.frame = CGRect(x: 0, y: 0, width: 620, height: 600)
+        let scope = AgentToolDetailScope(agentID: UUID().uuidString, threadID: "file-thread",
+                                         turnID: "file-turn", provider: "runtime")!
+        var entries: [AgentEntry] = []
+        for (item, file) in [("first", "first.swift"), ("second", "second.swift")] {
+            let itemID = AgentToolDetailID(item)!
+            let key = AgentToolDetailKey(scope: scope, providerItemID: itemID)
+            _ = await store.recordStart(AgentToolDetailStart(
+                identity: key, toolName: "write",
+                fileChanges: [.init(action: .add, path: file, addedLines: 8, removedLines: 0)]))
+            _ = await store.recordEnd(AgentToolDetailEnd(identity: key, status: .completed))
+            let block = AgentBlock(id: AgentNodeID(rawValue: "file-block-\(item)")!,
+                                   revision: 1, kind: .diff,
+                                   payload: .diff(AgentDiffPayload(text: "", summary: "Write")))
+            let entry = AgentEntry(id: AgentNodeID(rawValue: "file-entry-\(item)")!, revision: 1,
+                                   role: .assistant, provenance: .providerItem(provider: "runtime", itemID: item),
+                                   blocks: [block])
+            try expect(canvas.bindToolDetailIdentity(key, to: entry.id), "file detail scope could not bind")
+            entries.append(entry)
+            if item == "first" { clock.advance(40) }
+        }
+        let first = entries[0].blocks[0].id
+        let second = entries[1].blocks[0].id
+        let document = AgentDocument(version: 1, entries: entries)
+        try canvas.enqueue(document: document, patch: AgentDocumentPatch(
+            fromVersion: 0, toVersion: 1, inserted: [first, second]), final: true)
+
+        func filesInCards() -> [[String]] {
+            canvas.qaChangesCards.map { $0.files.map(\.displayName) }.filter { !$0.isEmpty }
+        }
+
+        await canvas.qaAdoptStoreRecords()
+        await canvas.qaWaitForToolDetailRefresh()
+        try expect(filesInCards() == [["first.swift", "second.swift"]] && canvas.qaPlacedBlockIDs == [first],
+                   "expected both files on the first Changes card, got \(filesInCards())")
+
+        clock.advance(30)
+        await canvas.qaAdoptStoreRecords()
+        await canvas.qaWaitForToolDetailRefresh()
+        try expect(filesInCards() == [["second.swift"]] && canvas.qaPlacedBlockIDs.contains(second),
+                   "expiry should promote the surviving file to a Changes card, got \(filesInCards())")
+        print("METRIC tool-detail-refresh expired file lead, surviving Changes card matches")
     }
 }

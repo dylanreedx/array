@@ -23,6 +23,7 @@ final class AgentTranscriptCanvasToolDetail {
     private var pendingEndDetails: [AgentToolDetailKey: AgentToolDetailObservation] = [:]
     private var runtimeTitles: [AgentToolDetailKey: String] = [:]
     private var identityByEntryID: [AgentNodeID: AgentToolDetailKey] = [:]
+    private var entryIDsByIdentity: [AgentToolDetailKey: Set<AgentNodeID>] = [:]
     private var details: [AgentToolDetailKey: AgentToolDetailRecord] = [:]
     private var refreshTask: Task<Void, Never>?
     private var pendingWrites: [AgentToolDetailWrite] = []
@@ -31,8 +32,10 @@ final class AgentTranscriptCanvasToolDetail {
     private let timeToLive: TimeInterval?
     private let clock: @Sendable () -> Date
 
-    /// Called after a store snapshot lands, so the view can re-present rows.
+    /// Called after a batch changes the store snapshot.
     var onRefresh: (() -> Void)?
+    /// Bound rows whose host-local presentation changed in the batch.
+    var onPresentationRefresh: ((Set<AgentNodeID>) -> Void)?
     var fallbackPresentation: ((AgentBlock) -> AgentBlock?)?
 
     init(store: AgentToolDetailStore?) {
@@ -58,10 +61,18 @@ final class AgentTranscriptCanvasToolDetail {
     func bindIdentity(_ identity: AgentToolDetailKey, to entryID: AgentNodeID) -> Bool {
         if let agentID, identity.scope.agentID != agentID.rawValue.uuidString { return false }
         guard let existing = identityByEntryID[entryID] else {
-            identityByEntryID[entryID] = identity
+            setBinding(identity, to: entryID)
             return true
         }
         return existing == identity
+    }
+
+    private func setBinding(_ identity: AgentToolDetailKey, to entryID: AgentNodeID) {
+        if let previous = identityByEntryID.updateValue(identity, forKey: entryID), previous != identity {
+            entryIDsByIdentity[previous]?.remove(entryID)
+            if entryIDsByIdentity[previous]?.isEmpty == true { entryIDsByIdentity[previous] = nil }
+        }
+        entryIDsByIdentity[identity, default: []].insert(entryID)
     }
 
     /// What a released agent keeps of its tool presentation: the detail records
@@ -90,7 +101,7 @@ final class AgentTranscriptCanvasToolDetail {
     /// from their original update times, and pulls the expiry once the last of
     /// them is due, so a quiet capture frees them without waiting for a write.
     func restore(_ state: ReleasedState) async {
-        identityByEntryID.merge(state.identityByEntryID) { _, new in new }
+        for (entryID, identity) in state.identityByEntryID { setBinding(identity, to: entryID) }
         guard let store else {
             details.merge(state.details) { _, new in new }
             presentationGeneration &+= 1
@@ -251,13 +262,24 @@ final class AgentTranscriptCanvasToolDetail {
         storeRevision = changes.revision
         guard !changes.isEmpty else { return }
         var touched = Set(changes.removed)
-        for key in changes.removed { details[key] = nil }
-        if !changes.removed.isEmpty { identityByEntryID = identityByEntryID.filter { !touched.contains($0.value) } }
-        for record in changes.changed { details[record.identity] = record; touched.insert(record.identity) }
+        var affectedEntries: Set<AgentNodeID> = []
+        for key in changes.removed {
+            details[key] = nil
+            if let entries = entryIDsByIdentity.removeValue(forKey: key) {
+                affectedEntries.formUnion(entries)
+                for entry in entries { identityByEntryID[entry] = nil }
+            }
+        }
+        for record in changes.changed {
+            details[record.identity] = record
+            touched.insert(record.identity)
+            if let entries = entryIDsByIdentity[record.identity] { affectedEntries.formUnion(entries) }
+        }
         // A presentation depends on its block and its record only.
         presentedCache = presentedCache.filter { !touched.contains($0.value.identity) }
         presentationGeneration &+= 1
         onRefresh?()
+        if !affectedEntries.isEmpty { onPresentationRefresh?(affectedEntries) }
     }
 
     /// Witness only: takes in the records the store already holds, as a

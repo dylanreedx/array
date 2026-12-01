@@ -1820,6 +1820,25 @@ final class CanvasNSView: NSView, TokenThemed {
         worldPlane.tileViews(intersecting: worldPlane.bounds)
     }
 
+    private var viewportTranscriptTileIDs: Set<UUID> = []
+
+    func noteAgentTranscriptVisibility(tileID: UUID, visible: Bool) {
+        if visible { viewportTranscriptTileIDs.insert(tileID) }
+        else { viewportTranscriptTileIDs.remove(tileID) }
+    }
+
+    /// The spatial index supplies arrivals. Remember only the prior visible
+    /// agents for departures, so a camera step never walks all mounted tiles.
+    private func refreshDepartedTranscriptVisibility() {
+        for id in viewportTranscriptTileIDs {
+            guard let view = tileView(for: id) as? ManagedAgentTileNSView else {
+                viewportTranscriptTileIDs.remove(id)
+                continue
+            }
+            if !view.isAgentTileInViewport { view.transcriptVisibilityMayHaveChanged() }
+        }
+    }
+
     /// QA (WS3): the world plane's visibility-index counters, surfaced here so a
     /// check does not have to reach through `worldPlane`.
     struct VisibilityStats: Equatable {
@@ -4691,6 +4710,7 @@ final class CanvasNSView: NSView, TokenThemed {
         //   `layoutChrome` compares the bar's frame before writing it, so at a
         //   constant zoom every visible tile is a no-op and `pan.chromeRedraws`
         //   and `pan.tileLayoutPasses` both stay at 0 — which the budgets assert.
+        refreshDepartedTranscriptVisibility()
         for view in visibleTileViews {
             view.refreshZoomDependentChrome()
             (view as? ManagedAgentTileNSView)?.transcriptVisibilityMayHaveChanged()
@@ -7298,6 +7318,7 @@ final class CanvasNSView: NSView, TokenThemed {
         // the camera has to be re-applied — a window resize genuinely changes how
         // much world is visible. Tiles still hold world frames and are untouched.
         syncWorldPlaneToCamera()
+        refreshDepartedTranscriptVisibility()
         for case let agent as ManagedAgentTileNSView in visibleTileViews {
             agent.transcriptVisibilityMayHaveChanged()
         }
@@ -9658,6 +9679,7 @@ final class CanvasNSView: NSView, TokenThemed {
     /// kept its subscriptions and its document open.
     private func retireTileView(_ view: TileNSView) {
         view.retireFromScene()
+        viewportTranscriptTileIDs.remove(view.tile.id)
         focusBroker?.unregister(view.focusSurfaceID)
         releaseSurfaceResidency(of: view)
         view.removeFromSuperview()

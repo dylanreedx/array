@@ -6,7 +6,9 @@ import ContinuumRevivedAgentContent
 @MainActor
 final class AgentTranscriptUpdateScheduler {
     static let maximumVisualUpdatesPerSecond = 30
-    private let interval: TimeInterval = 1.0 / 30.0
+    private let interval: TimeInterval = 1.0 / Double(AgentTranscriptUpdateScheduler.maximumVisualUpdatesPerSecond)
+    private static let forceVisualApplyPerEvent =
+        ProcessInfo.processInfo.environment["CONTINUUM_P3_11_NEGATIVE_WITNESS"] == "1"
     private var timer: Timer?
     private var pending: (() -> Void)?
     private(set) var visualApplyCount = 0
@@ -24,14 +26,16 @@ final class AgentTranscriptUpdateScheduler {
 
     func schedule(_ update: @escaping () -> Void, final: Bool = false) {
         pending = update // latest snapshot wins; semantic source remains authoritative
-        if ProcessInfo.processInfo.environment["CONTINUUM_P3_11_NEGATIVE_WITNESS"] == "1" {
+        if Self.forceVisualApplyPerEvent {
             // Deterministic fault injection: recreates one visual apply per token
             // so the 5,000-delta geometry bound must fail red.
             flush()
         } else if final {
             flush()
-        } else {
+        } else if isPresentable?() != false {
             armTimer()
+        } else {
+            Self.qaUnseenDeferrals += 1
         }
     }
 
@@ -48,7 +52,12 @@ final class AgentTranscriptUpdateScheduler {
     /// Called by the canvas and view lifecycle when geometry or visibility changes.
     func visibilityMayHaveChanged() {
         guard pending != nil else { return }
-        armTimer()
+        if isPresentable?() == false {
+            timer?.invalidate()
+            timer = nil
+        } else {
+            armTimer()
+        }
     }
 
     func flush() {

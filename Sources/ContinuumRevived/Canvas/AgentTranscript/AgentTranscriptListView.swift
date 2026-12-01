@@ -229,6 +229,24 @@ final class AgentTranscriptListView: NSView, RichInlineTextSelectionContainer {
     /// state in the newest turn's work strip instead, under its Ask, so the
     /// present tense is never at the foot of the scroll.
     private var tailRowIsPresented: Bool { tailThinkingIndicatorIsVisible && !isTurnCards }
+    var onLiveStatusVisibilityChange: (() -> Void)?
+    private var lastLiveStatusVisibility = false
+
+    var isLiveStatusVisible: Bool {
+        guard tailThinkingIndicatorIsVisible, !tailIsSettled, !isHiddenOrHasHiddenAncestor else { return false }
+        if isTurnCards {
+            return collectionView.visibleItems().contains { ($0 as? AgentTurnCardItem)?.stripView?.model.tone == .working }
+        }
+        return tailStatusLabel.superview != nil && !tailStatusLabel.visibleRect.isEmpty
+    }
+
+    @objc private func updateLiveStatusVisibility() {
+        guard let onLiveStatusVisibilityChange else { return }
+        let visible = isLiveStatusVisible
+        guard lastLiveStatusVisibility != visible else { return }
+        lastLiveStatusVisibility = visible
+        onLiveStatusVisibilityChange()
+    }
     /// The tail row is showing a settled "Worked for Ns" (gyro hidden).
     private var tailIsSettled = false
     /// Whether the newest turn is still producing output.
@@ -560,6 +578,8 @@ final class AgentTranscriptListView: NSView, RichInlineTextSelectionContainer {
             transcriptLayout.maximumColumnWidth = AgentTurnCardMetrics.maximumColumnWidth
         }
         scrollView.documentView = collectionView
+        NotificationCenter.default.addObserver(self, selector: #selector(updateLiveStatusVisibility),
+            name: NSScrollView.didLiveScrollNotification, object: scrollView)
         tailThinkingIndicator.isHidden = true
         tailThinkingIndicator.identifier = NSUserInterfaceItemIdentifier("agentTranscript.tailThinkingIndicator")
         tailStatusLabel.isHidden = true
@@ -962,6 +982,7 @@ final class AgentTranscriptListView: NSView, RichInlineTextSelectionContainer {
     func jumpToLatest() {
         scrollController.jumpToLatest(in: scrollView)
         jumpToLatestButton.isHidden = true
+        updateLiveStatusVisibility()
     }
 
     @objc private func handleJumpToLatest() { jumpToLatest() }
@@ -1786,6 +1807,7 @@ final class AgentTranscriptListView: NSView, RichInlineTextSelectionContainer {
         if abs(collectionView.frame.height - contentHeight) > 0.5 {
             collectionView.setFrameSize(NSSize(width: clipSize.width, height: contentHeight))
         }
+        updateLiveStatusVisibility()
     }
 
     /// Binds a transcript entry to its immutable host-local provider identity.
