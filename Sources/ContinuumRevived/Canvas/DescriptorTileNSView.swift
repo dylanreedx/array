@@ -32,13 +32,15 @@ final class DescriptorTileNSView: TileNSView {
     private let body: NSView
     private var loadingEpoch: UInt64?
     private var startedLoading = false
+    private(set) var waitsForLiveZone = false
 
     var isLoading: Bool { loadingEpoch != nil }
 
     func queueHydration(for epoch: UInt64) -> Bool {
-        guard loadingEpoch != epoch else { return false }
+        guard loadingEpoch != epoch || waitsForLiveZone else { return false }
         loadingEpoch = epoch
         startedLoading = false
+        waitsForLiveZone = false
         bodyLabel.stringValue = "Loading…"
         return true
     }
@@ -49,9 +51,15 @@ final class DescriptorTileNSView: TileNSView {
         return true
     }
 
+    func waitForLiveZone(for epoch: UInt64) {
+        guard loadingEpoch == epoch else { return }
+        waitsForLiveZone = true
+    }
+
     func finishHydration(for epoch: UInt64) {
         guard loadingEpoch == epoch else { return }
         loadingEpoch = nil
+        waitsForLiveZone = false
         bodyLabel.stringValue = tile.title
     }
 

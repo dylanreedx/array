@@ -1659,6 +1659,7 @@ final class WorkspaceRuntime {
         case afterInstall
         case afterIncrementalInstall
         case prioritizeTile(UUID)
+        case resumeBrowsers
         /// A warm scene re-attached: its views are real and its agents wired, so
         /// only a runtime-backed placeholder still waiting for its restore — one
         /// that was in flight when the scene was parked — is restored.
@@ -3045,6 +3046,38 @@ final class WorkspaceRuntime {
     // MARK: - Viewport-driven tier transitions (T10)
 
     private var hydrationReconcileTimer: Timer?
+    private var pendingZoneJump: (zoneId: UUID, viewport: CanvasViewport, epoch: UInt64, generation: UInt64)?
+    private var lastHydrationPlan: (epoch: UInt64, live: Set<UUID>)?
+    var onZoneJumpHydrated: ((UUID) -> Void)?
+
+    func queueZoneJumpHydration(_ zoneId: UUID) {
+        guard let canvasView else { return }
+        pendingZoneJump = (zoneId, canvasView.navigationViewport, mountEpoch, interactionGeneration)
+        onViewportChanged()
+    }
+
+    private func hydrationMargin(for viewport: CanvasViewport, retained: Bool) -> Double {
+        min(retained ? 1536 : 1024, (retained ? 480 : 320) / max(0.1, viewport.zoom))
+    }
+
+    /// A queued browser can run before the camera's next debounced plan. Check
+    /// the current viewport as well as the previous plan's budget admission.
+    func canStartQueuedBrowser(_ tileId: UUID) -> Bool {
+        guard let canvasView, let zoneId = canvasView.zoneId(containing: tileId) else { return true }
+        guard let zone = canvasView.zonePlacement(for: zoneId), !zone.collapsed else { return false }
+        let live = lastHydrationPlan.flatMap { $0.epoch == mountEpoch ? $0.live : nil }
+        if zone.hydrationPolicy == .pinnedLive || canvasView.canvasState.lastActiveTileId.flatMap({ canvasView.zoneId(containing: $0) }) == zoneId {
+            return true
+        }
+        guard live?.contains(zoneId) != false else { return false }
+        let viewport = canvasView.viewport
+        let margin = hydrationMargin(for: viewport, retained: live?.contains(zoneId) == true)
+        let area = CGRect(x: viewport.x - margin, y: viewport.y - margin,
+                          width: Double(canvasView.bounds.width) / viewport.zoom + 2 * margin,
+                          height: Double(canvasView.bounds.height) / viewport.zoom + 2 * margin)
+        let frame = CanvasEngine.zoneWorldFrame(zone)
+        return area.intersects(CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height))
+    }
 
     /// Counter bumped each time `reconcileHydration()` runs; exposed for check assertions.
     private(set) var reconcileCount: Int = 0
@@ -3058,10 +3091,10 @@ final class WorkspaceRuntime {
         guard !isSwitching else { return }
         let intervalMs = ZoneHydrationReconcileConfig.intervalMs()
         hydrationReconcileTimer?.invalidate()
-        if intervalMs == 0 {
+        if intervalMs == 0, pendingZoneJump == nil, canvasView?.cameraDriver.isFlightActive != true {
             reconcileHydration()
         } else {
-            let interval = Double(intervalMs) / 1000.0
+            let interval = Double(max(intervalMs, 16)) / 1000.0
             hydrationReconcileTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
                 Task { @MainActor in self?.reconcileHydration() }
             }
@@ -3078,15 +3111,26 @@ final class WorkspaceRuntime {
 
     /// Re-plan + apply hydration tiers across the registry based on the current viewport.
     func reconcileHydration(rearmForCamera: Bool = true) {
+        guard !isSwitching else { return }
         reconcileCount += 1
         guard let canvasView else { return }
-        let mountedZones = document.zones.filter { !foreignZoneIds.contains($0.zoneId) }
+        if canvasView.cameraDriver.isFlightActive {
+            onViewportChanged()
+            return
+        }
         let viewport = canvasView.viewport
+        let settledJump = pendingZoneJump.flatMap { pending in
+            pending.epoch == mountEpoch && pending.generation == interactionGeneration && pending.viewport == viewport
+                ? pending.zoneId : nil
+        }
+        pendingZoneJump = nil
+        let mountedZones = document.zones.filter { !foreignZoneIds.contains($0.zoneId) }
+            .map { canvasView.zonePlacement(for: $0.zoneId) ?? $0 }
         let visibleSize = CGSize(
             width: canvasView.bounds.width > 0 ? canvasView.bounds.width : 1280,
             height: canvasView.bounds.height > 0 ? canvasView.bounds.height : 720
         )
-        let focusedTileZone = canvasView.canvasState.lastActiveTileId.flatMap { canvasView.zoneId(containing: $0) }
+        let focusedTileZone = settledJump ?? canvasView.canvasState.lastActiveTileId.flatMap { canvasView.zoneId(containing: $0) }
         let runningZones = Set((browserLeaseRunningTileIdsProvider?() ?? []).flatMap { canvasView.installedZoneIds(containing: $0) })
         let planningZones = mountedZones.map { zone in
             var copy = zone
@@ -3099,10 +3143,13 @@ final class WorkspaceRuntime {
             visibleSize: visibleSize,
             focusedTileZone: focusedTileZone,
             maxLiveZones: ZoneHydrationBudgetConfig.maxLiveZones(),
-            // Begin building as the camera approaches, without changing the
-            // viewport used to decide which zone it should arm.
-            prewarmMargin: min(1024, 320 / max(0.1, viewport.zoom))
+            // A completed overview jump admits its destination. Ordinary
+            // camera movement can also prewarm nearby zones.
+            prewarmMargin: settledJump == nil ? hydrationMargin(for: viewport, retained: false) : 0,
+            retainedLiveZones: lastHydrationPlan.flatMap { $0.epoch == mountEpoch ? $0.live : nil } ?? [],
+            prewarmRetentionMargin: hydrationMargin(for: viewport, retained: true)
         )
+        lastHydrationPlan = (mountEpoch, Set(plan.order.filter { plan.tier(for: $0) == .live }))
         // A CONTROLLER and a LIVE TIER are different things, and conflating them
         // is what made this bug unreachable by any amount of panning or clicking.
         // The armed zone must always own a controller, because creation resolves
@@ -3137,7 +3184,12 @@ final class WorkspaceRuntime {
             }
             // A second zone of a project another zone already acquired has a
             // controller and still no layer.
-            if plannedTier == .live { installZoneLayerIfMissing(zone, incrementally: true) }
+            if plannedTier == .live {
+                installZoneLayerIfMissing(zone, incrementally: true)
+                if let layer = installedLayers.first(where: { $0.placement.zoneId == zone.zoneId }) {
+                    hydrateZoneLayerTiles?(canvasView, [layer], .resumeBrowsers)
+                }
+            }
             guard plannedTier != controller.hydrationTier else { continue }
             try? controller.setTier(plannedTier, allowDehydratingFocusedZone: false)
         }
@@ -3162,6 +3214,9 @@ final class WorkspaceRuntime {
             visibleSize: visibleSize
         ) {
             setActiveZone(armed, reason: .camera)
+        }
+        if let settledJump, canvasView.installedZonePlacement(for: settledJump) != nil {
+            onZoneJumpHydrated?(settledJump)
         }
     }
 

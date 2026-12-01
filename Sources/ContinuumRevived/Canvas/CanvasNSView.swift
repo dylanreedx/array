@@ -3902,12 +3902,13 @@ final class CanvasNSView: NSView, TokenThemed {
         if began { _ = commitGeometryEdit() }
     }
 
-    func markActive(tileId: UUID) {
-        focusIsNewerThanCamera = true
+    func markActive(tileId: UUID?) {
+        if tileId != nil { focusIsNewerThanCamera = true }
         canvasState.lastActiveTileId = tileId
         updateFocusBorder(borderedTileId: tileId)
         updateDocumentRelationshipOverlay()
-        delegate?.canvasDidChange(self, tileId: tileId)
+        if let tileId { delegate?.canvasDidChange(self, tileId: tileId) }
+        else { delegate?.canvasDidChange(self) }
     }
 
     /// Tile currently wearing the marching-ants focus border. Exactly one tile

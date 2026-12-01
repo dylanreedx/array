@@ -65,6 +65,7 @@ enum ZoneHydrationStallChecks {
         var agentTiles: [UUID] = []
         var runtimeTiles: [UUID] = []
         var agents: [AgentID] = []
+        var expectedFrames: [UUID: TileFrame] = [:]
         let f = try WorkspaceAPIChecks.makeFixture(
             settings: settings, ghostty: ghostty,
             configureRuntime: { runtime in
@@ -88,6 +89,7 @@ enum ZoneHydrationStallChecks {
                                     zPosition: .fromLegacyRank(30 + index), runtimeRef: nil, metadata: metadata)
                     tile.zoneId = UUID(uuidString: "00000000-0000-0000-0000-0000000CA108")!
                     canvas.tiles.append(tile)
+                    expectedFrames[tile.id] = frame
                     if kind == .managedAgent {
                         agentTiles.append(tile.id)
                         let id = delegate.qaAgentSupervisor.spawn(
@@ -104,6 +106,7 @@ enum ZoneHydrationStallChecks {
             },
             zoneB2Size: ZoneSize(width: 4 * cell.w + 80, height: 4 * cell.h + 80))
         defer { f.tearDown() }
+        f.delegate.wireCanvasCallbacks(f.canvas)
         let supervisor = f.delegate.qaAgentSupervisor
         for (index, id) in agents.enumerated() {
             supervisor.seedRehydratedTranscript(longTranscript(for: id, index: index), for: id)
@@ -127,16 +130,17 @@ enum ZoneHydrationStallChecks {
         spin(0.3)
         let tmuxBefore = WorkspaceSwitchCounters.snapshot()
         let surfaceCountBefore = GhosttyTerminalView.liveSurfaceCount
+        let reconcilesBefore = f.runtime.reconcileCount
         ZoneHydrationStageClock.reset()
         ZoneHydrationStageClock.isRecording = true
         let triggeredAt = ProcessInfo.processInfo.systemUptime
         var triggerMs = 0.0
-        // The camera arrives on the zone and the debounced reconcile fires, as
-        // after a pan. Run from the run loop, so the heartbeat brackets it.
+        let arrival = try panEvent(from: f.canvas.viewport, toX: 8_900, y: 8_900)
+        // The real scroll handler drives the camera and its ordinary settle
+        // debounce. Include the complete input-to-hydrated interval.
         DispatchQueue.main.async {
             let start = ProcessInfo.processInfo.systemUptime
-            f.canvas.setViewport(CanvasViewport(x: 8900, y: 8900, zoom: 1))
-            f.runtime.flushPendingHydrationReconcile()
+            f.canvas.scrollWheel(with: arrival)
             triggerMs = (ProcessInfo.processInfo.systemUptime - start) * 1_000
         }
         func allReal() -> Bool {
@@ -175,7 +179,7 @@ enum ZoneHydrationStallChecks {
             let overlapping = ZoneHydrationStageClock.stages(during: peak).joined(separator: ", ")
             lines.append("  stages in longest gap: " + (overlapping.isEmpty ? "outside instrumented work" : overlapping))
         }
-        lines.append(String(format: "  trigger call (setViewport + reconcile): %.1f ms", triggerMs))
+        lines.append(String(format: "  precise scroll dispatch: %.1f ms", triggerMs))
         lines.append(String(format: "  blocks over one 60 Hz frame: %d, totalling %.1f ms", over16.count, over16.reduce(0, +)))
         lines.append("  every tile real: " + (completedMs.map { String(format: "after %.0f ms", $0) } ?? "NO, not within 15 s"))
         lines.append("  synchronous tmux round trips on main: \(tmux.syncTmuxOperationsOnMain)")
@@ -184,8 +188,22 @@ enum ZoneHydrationStallChecks {
         lines += ZoneHydrationStageClock.report().map { "    " + $0 }
 
         var failures: [String] = []
+        if abs(f.canvas.viewport.x - 8_900) > 1 || abs(f.canvas.viewport.y - 8_900) > 1 {
+            failures.append("scroll did not reach the dormant zone: \(f.canvas.viewport)")
+        }
+        if f.runtime.reconcileCount == reconcilesBefore { failures.append("the scroll never drove a hydration reconcile") }
         if completedMs == nil { failures.append("the zone never finished hydrating") }
         if !historyRendered { failures.append("an agent tile is missing the end of its restored transcript") }
+        if let zone = f.canvas.installedZonePlacement(for: f.zoneB2),
+           let tiles = f.canvas.tilesInWorldFrames(forZoneId: f.zoneB2) {
+            let zoneRect = rect(CanvasEngine.zoneWorldFrame(zone))
+            let actual = Dictionary(uniqueKeysWithValues: tiles.filter { expectedFrames[$0.id] != nil }.map { ($0.id, $0.frame) })
+            if actual != expectedFrames || !actual.values.allSatisfy({ zoneRect.contains(rect($0)) }) {
+                failures.append("installed tiles did not keep their world frames within the zone")
+            }
+        } else {
+            failures.append("could not read installed world frames")
+        }
         if gaps.isEmpty { failures.append("the main-loop heartbeat recorded no gaps") }
         if GhosttyTerminalView.liveSurfaceCount - surfaceCountBefore != 2 {
             failures.append("both terminals must create a real Ghostty surface")
@@ -198,11 +216,17 @@ enum ZoneHydrationStallChecks {
         }
         if longest > budgetMs { failures.append(String(format: "the main thread blocked for %.1f ms (budget %.0f ms)", longest, budgetMs)) }
         if tmux.syncTmuxOperationsOnMain > 0 { failures.append("\(tmux.syncTmuxOperationsOnMain) tmux round trip(s) blocked the main thread") }
-        do {
-            try checkCameraApproach(settings: settings)
-            lines.append("  camera approach: installed a loading tile before the zone entered the viewport, then hydrated its real view")
-        } catch {
-            failures.append(String(describing: error))
+        window.orderOut(nil)
+        f.runtime.closeAll()
+        let scenarios: [(String, (QAIsolatedDefaults) throws -> Void)] = [
+            ("camera approach and browser hysteresis", checkCameraApproach),
+            ("workspace switch during hydration", { try checkDeparture(settings: $0, close: false) }),
+            ("zone close during hydration", { try checkDeparture(settings: $0, close: true) }),
+            ("Command Center zone jumps settle once", checkSettledZoneJump),
+        ]
+        for (label, check) in scenarios {
+            do { try check(settings); lines.append("  \(label): passed") }
+            catch { failures.append("\(label): \(error)") }
         }
         let report = lines.joined(separator: "\n")
         guard failures.isEmpty else {
@@ -211,25 +235,170 @@ enum ZoneHydrationStallChecks {
         return report
     }
 
+    private static func rect(_ frame: TileFrame) -> CGRect {
+        CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
+    }
+
+    private static func scrollEvent(dx: Int32, dy: Int32) throws -> NSEvent {
+        guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                               wheel1: dy, wheel2: dx, wheel3: 0) else {
+            throw Failure(description: "could not construct precise scroll input")
+        }
+        cg.flags = []
+        guard let event = NSEvent(cgEvent: cg) else { throw Failure(description: "could not bridge precise scroll input") }
+        return event
+    }
+
+    private static func browserFixture(settings: QAIsolatedDefaults) throws -> WorkspaceAPIChecks.Fixture {
+        try WorkspaceAPIChecks.makeFixture(settings: settings, beforeMount: { _, root in
+            let store = ProjectStore(projectRoot: root.appendingPathComponent("Pb"))
+            var state = try store.loadCanvas()
+            guard let index = state.tiles.firstIndex(where: { $0.frame.x == 9040 }) else {
+                throw Failure(description: "missing dormant tile in browser fixture")
+            }
+            state.tiles[index].kind = .browser
+            state.tiles[index].metadata.url = "about:blank"
+            try store.saveCanvas(state)
+        })
+    }
+
+    private static func panEvent(from: CanvasViewport, toX x: Double, y: Double) throws -> NSEvent {
+        let dx = Int32(((from.x - x) * from.zoom).rounded())
+        let dy = Int32(((from.y - y) * from.zoom).rounded())
+        return try scrollEvent(dx: dx, dy: dy)
+    }
+
+    private static func pan(_ canvas: CanvasNSView, toX x: Double, y: Double) throws {
+        canvas.scrollWheel(with: try panEvent(from: canvas.viewport, toX: x, y: y))
+        canvas.cameraDriver.qaFlushPending()
+        guard abs(canvas.viewport.x - x) <= 1, abs(canvas.viewport.y - y) <= 1 else {
+            throw Failure(description: "scroll did not reach the fixture position: \(canvas.viewport)")
+        }
+    }
+
     private static func checkCameraApproach(settings: QAIsolatedDefaults) throws {
-        let approach = try WorkspaceAPIChecks.makeFixture(settings: settings)
-        defer { approach.tearDown() }
-        guard approach.canvas.installedZonePlacement(for: approach.zoneB2) == nil else {
-            throw Failure(description: "precondition: a far zone was installed")
+        let f = try browserFixture(settings: settings)
+        defer { f.runtime.closeAll(); f.tearDown() }
+        let initialCreations = f.browserEngine.webViewCreationCountForQA
+        let edge = 9_000 - Double(f.canvas.bounds.width)
+        func settle(_ distance: Double) throws {
+            try pan(f.canvas, toX: edge - distance, y: 8_900)
+            f.runtime.flushPendingHydrationReconcile()
         }
-        let width = approach.canvas.bounds.width
-        // Stop just outside the zone. The real viewport does not reach it.
-        approach.canvas.setViewport(CanvasViewport(x: 8_900 - Double(width), y: 8_900, zoom: 1))
-        approach.runtime.flushPendingHydrationReconcile()
-        guard approach.canvas.installedZonePlacement(for: approach.zoneB2) != nil,
-              (approach.canvas.tileView(for: approach.hiddenB) as? DescriptorTileNSView)?.isLoading == true
-        else { throw Failure(description: "approaching the dormant zone did not install a loading tile") }
-        let approachDeadline = Date().addingTimeInterval(3)
-        while !(approach.canvas.tileView(for: approach.hiddenB) is NoteTileNSView), Date() < approachDeadline {
-            spin(0.01)
+        guard f.canvas.installedZonePlacement(for: f.zoneB2) == nil else {
+            throw Failure(description: "a far zone was already installed")
         }
-        guard approach.canvas.tileView(for: approach.hiddenB) is NoteTileNSView else {
-            throw Failure(description: "approaching the zone did not finish loading its real tile")
+        try settle(100)
+        guard (f.canvas.tileView(for: f.hiddenB) as? DescriptorTileNSView)?.isLoading == true else {
+            throw Failure(description: "approach did not install a loading view outside the viewport")
+        }
+        try settle(400)
+        guard f.runtime.canStartQueuedBrowser(f.hiddenB) else {
+            throw Failure(description: "the 400-point retreat dropped the retained browser")
+        }
+        // Move while the browser is still queued. Its admission must check
+        // the new viewport even before the next debounced reconcile.
+        try pan(f.canvas, toX: edge - 650, y: 8_900)
+        spin(0.1)
+        guard (f.canvas.tileView(for: f.hiddenB) as? DescriptorTileNSView)?.waitsForLiveZone == true,
+              f.browserEngine.webViewCreationCountForQA == initialCreations else {
+            throw Failure(description: "the browser started after the camera left its live band")
+        }
+        f.runtime.flushPendingHydrationReconcile()
+        try settle(400)
+        guard !f.runtime.canStartQueuedBrowser(f.hiddenB) else {
+            throw Failure(description: "the retention band admitted a cold browser")
+        }
+        try settle(100)
+        let deadline = Date().addingTimeInterval(3)
+        while !(f.canvas.tileView(for: f.hiddenB) is BrowserTileNSView), Date() < deadline { spin(0.01) }
+        guard f.canvas.tileView(for: f.hiddenB) is BrowserTileNSView,
+              f.browserEngine.webViewCreationCountForQA == initialCreations + 1 else {
+            throw Failure(description: "the re-entered zone did not start exactly one browser")
+        }
+    }
+
+    private static func checkDeparture(settings: QAIsolatedDefaults, close: Bool) throws {
+        let f = try browserFixture(settings: settings)
+        defer { f.runtime.closeAll(); f.tearDown() }
+        f.delegate.wireCanvasCallbacks(f.canvas)
+        let initialCreations = f.browserEngine.webViewCreationCountForQA
+        try pan(f.canvas, toX: 8_900 - Double(f.canvas.bounds.width), y: 8_900)
+        f.runtime.flushPendingHydrationReconcile()
+        guard (f.canvas.tileView(for: f.hiddenB) as? DescriptorTileNSView)?.isLoading == true,
+              f.runtime.canStartQueuedBrowser(f.hiddenB) else {
+            throw Failure(description: "the departure fixture has no pending browser")
+        }
+        if close {
+            f.delegate.qaZoneCloseResponse = { _ in .alertSecondButtonReturn }
+            f.canvas.onZoneCloseRequested?(f.zoneB2)
+        } else {
+            guard let editor = f.canvas.tileView(for: f.fileTileB) as? FileTileNSView else {
+                throw Failure(description: "the switch fixture has no editor barrier")
+            }
+            editor.qaEditorBarrierNeverAnswers = true
+            try f.runtime.switchWorkspace(to: f.workspaceWB)
+            editor.qaEditorBarrierNeverAnswers = false
+        }
+        spin(0.3)
+        guard f.canvas.installedZonePlacement(for: f.zoneB2) == nil,
+              f.canvas.tileView(for: f.hiddenB) == nil else {
+            throw Failure(description: "the departing zone or tile remains installed")
+        }
+        let extraCreations = f.browserEngine.webViewCreationCountForQA - initialCreations
+        guard extraCreations == 0 else {
+            throw Failure(description: "queued work started \(extraCreations) browser view(s) during or after departure")
+        }
+        if close {
+            guard try f.storePb.loadCanvas().tiles.allSatisfy({ $0.id != f.hiddenB }) else {
+                throw Failure(description: "closed zone reopened its deleted tile in the project store")
+            }
+        } else {
+            try f.runtime.switchWorkspace(to: f.workspaceWA)
+            let deadline = Date().addingTimeInterval(3)
+            while !(f.canvas.tileView(for: f.hiddenB) is BrowserTileNSView), Date() < deadline { spin(0.01) }
+            guard f.canvas.tileView(for: f.hiddenB) is BrowserTileNSView,
+                  f.browserEngine.webViewCreationCountForQA == initialCreations + 1 else {
+                throw Failure(description: "returning to the workspace did not restore exactly one browser")
+            }
+        }
+    }
+
+    private static func checkSettledZoneJump(settings: QAIsolatedDefaults) throws {
+        let f = try WorkspaceAPIChecks.makeFixture(settings: settings, includeColdProjectInWorkspace: true)
+        defer { f.runtime.closeAll(); f.tearDown() }
+        let window = NSWindow(contentRect: f.canvas.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = f.canvas
+        window.orderFrontOffscreenForChecks()
+        defer { window.orderOut(nil) }
+        f.delegate.qaAttachWindowForOfflineCheck(window)
+        f.canvas.navigationFlightOverrideForQA = true
+        f.canvas.markActive(tileId: f.agentTileB)
+        for name in ["Dormant West", "Dormant East"] {
+            guard let palette = f.delegate.qaProfilePaletteAfterOpening(), palette.isVisible else {
+                throw Failure(description: "Command Center did not open")
+            }
+            palette.typeForQA(name)
+            guard palette.selectedDisplayNameForQA == "Jump to \(name)", palette.keyForQA(keyCode: 36) else {
+                throw Failure(description: "Command Center did not offer or select \(name): \(palette.filteredDisplayNamesForQA)")
+            }
+            guard f.canvas.installedZonePlacement(for: f.zoneB2) == nil,
+                  f.canvas.installedZonePlacement(for: f.zoneC) == nil else {
+                throw Failure(description: "a rapid zone jump mounted a zone before settling")
+            }
+            guard f.canvas.canvasState.lastActiveTileId == nil else {
+                throw Failure(description: "the pending jump still targets the previous zone's tile")
+            }
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while !(f.canvas.tileView(for: f.tileC) is NoteTileNSView), Date() < deadline { spin(0.01) }
+        guard f.canvas.tileView(for: f.tileC) is NoteTileNSView,
+              f.canvas.installedZonePlacement(for: f.zoneB2) == nil,
+              f.focusBroker.activeSurface == .canvas,
+              f.canvas.canvasState.lastActiveTileId == f.tileC,
+              f.delegate.navSelectedZoneIdForQA == f.zoneC else {
+            throw Failure(description: "only the final zone should hydrate and keep canvas input")
         }
     }
 

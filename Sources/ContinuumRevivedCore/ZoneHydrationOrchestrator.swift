@@ -44,13 +44,19 @@ public enum ZoneHydrationOrchestrator {
         focusedTileZone: UUID?,
         maxLiveZones: Int,
         snapshotMargin: Double = CanvasEngine.defaultHydrationSnapshotMargin,
-        prewarmMargin: Double = 0
+        prewarmMargin: Double = 0,
+        retainedLiveZones: Set<UUID> = [],
+        prewarmRetentionMargin: Double = 0
     ) -> ZoneHydrationPlan {
         let visibleWorldWidth = Double(visibleSize.width) / viewport.zoom
         let visibleWorldHeight = Double(visibleSize.height) / viewport.zoom
-        let margin = max(0, prewarmMargin)
-        let approach = CGRect(x: viewport.x - margin, y: viewport.y - margin,
-                              width: visibleWorldWidth + 2 * margin, height: visibleWorldHeight + 2 * margin)
+        func approachRect(_ margin: Double) -> CGRect {
+            CGRect(x: viewport.x - margin, y: viewport.y - margin,
+                   width: visibleWorldWidth + 2 * margin, height: visibleWorldHeight + 2 * margin)
+        }
+        let entryMargin = max(0, prewarmMargin)
+        let approach = approachRect(entryMargin)
+        let retention = approachRect(max(entryMargin, prewarmRetentionMargin))
 
         // Step 1: compute base verdict for every zone.
         let bases: [(zone: ZonePlacement, index: Int, tier: HydrationTier, prewarming: Bool)] = zones.enumerated().map { (index, zone) in
@@ -62,8 +68,9 @@ public enum ZoneHydrationOrchestrator {
                 snapshotMargin: snapshotMargin
             )
             let frame = CanvasEngine.zoneWorldFrame(zone)
-            let prewarming = margin > 0 && !zone.collapsed && tier != .live
-                && approach.intersects(CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height))
+            let band = retainedLiveZones.contains(zone.zoneId) ? retention : approach
+            let prewarming = entryMargin > 0 && !zone.collapsed && tier != .live
+                && band.intersects(CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height))
             return (zone, index, prewarming ? .live : tier, prewarming)
         }
 

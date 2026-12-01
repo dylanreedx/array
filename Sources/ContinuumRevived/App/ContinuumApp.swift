@@ -18107,7 +18107,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
 
     @discardableResult
     private func focusZoneFromSidebar(_ zoneId: UUID) -> Bool {
-        workspaceRuntime?.prepareZoneForReveal(zoneId)
         guard let canvasView,
               let viewport = canvasView.fitZoneToViewport(zoneId: zoneId) else { return false }
         recordViewBeforeProgrammaticJumpIfNeeded(targetViewport: viewport)
@@ -18233,7 +18232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
            agentSupervisor.records[lead]?.mode == .managed {
             if let leadTile = agentSupervisor.records[lead]?.tileId,
                canvasView?.navigationTileSnapshot(for: leadTile) == nil,
-               let leadWorkspace = workspaceContainingTile(leadTile) {
+               let leadWorkspace = sidebarPlacement(of: leadTile)?.workspaceId {
                 _ = switchWorkspaceFromSidebarIfNeeded(leadWorkspace)
             }
             do {
@@ -18247,7 +18246,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 helperPopOutRefused = true
             }
         }
-        let boundTileId = record.tileId.flatMap { tileIsReachable($0) ? $0 : nil }
+        // Resolve once: the same placement establishes reachability and
+        // tells the reveal which workspace and zone hold the bound tile.
+        let placement = record.tileId.flatMap { sidebarPlacement(of: $0) }
+        let boundTileId = record.tileId.flatMap { id in
+            placement != nil || canvasView?.navigationTileSnapshot(for: id) != nil ? id : nil
+        }
         if record.tileId != nil, boundTileId == nil {
             fputs("Reveal from inbox: \(agentId.rawValue.uuidString) names tile \(record.tileId!.uuidString), which no canvas holds; giving it a new one\n", stderr)
             agentSupervisor.detachView(agentID: agentId)
@@ -18268,7 +18272,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         settledAgentTiles[agentId] = nil
         guard let tileId = boundTileId
                 ?? attachTileToAgentFromInbox(agentId, popsOutHelper: !helperPopOutRefused) else { return false }
-        guard revealTileFromInbox(tileId) else { return false }
+        let destination = boundTileId == nil ? sidebarPlacement(of: tileId) : placement
+        let revealed = revealTileFromInbox(tileId, placement: destination)
+        guard revealed else { return false }
         // Out of History: reopening a closed agent is asking for it back, and its
         // row must not stay in a section whose promise is "no tile"
         // (.plans/05-close-to-history.md). After the reveal landed, for the same
@@ -18844,31 +18850,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// carried.
     @discardableResult
     private func revealTileFromInbox(_ tileId: UUID) -> Bool {
-        let placement = sidebarPlacement(of: tileId)
+        revealTileFromInbox(tileId, placement: sidebarPlacement(of: tileId))
+    }
+
+    private func revealTileFromInbox(_ tileId: UUID, placement: (workspaceId: UUID, zoneId: UUID)?) -> Bool {
         if let placement, !switchWorkspaceFromSidebarIfNeeded(placement.workspaceId) { return false }
         return focusTileFromSidebar(tileId, inZone: placement?.zoneId)
-    }
-
-    /// Whether anything can still show this tile — the same two places
-    /// `revealTileFromInbox` looks, in the same order: the live canvas first (a
-    /// tile just spawned is there before the tree is re-read), then the workspace
-    /// tree. False means the id names a tile that no longer exists anywhere, which
-    /// is a stale binding rather than a tile in another workspace.
-    private func tileIsReachable(_ tileId: UUID) -> Bool {
-        if canvasView?.navigationTileSnapshot(for: tileId) != nil { return true }
-        return workspaceContainingTile(tileId) != nil
-    }
-
-    /// Which workspace holds this tile, from the same fold the sidebar draws
-    /// (`buildWorkspaceSidebarTree`) — so "where is this tile" has one answer on the
-    /// desktop, and a tile reachable from two workspaces resolves to the first, as
-    /// `AgentContextIndex.tilePlacements` already decided for the row's own chip.
-    ///
-    /// nil for a tile the tree does not mention — a tile just spawned into the live
-    /// canvas, before its project's canvas has been re-read — and the caller then
-    /// focuses it where it is rather than refusing.
-    private func workspaceContainingTile(_ tileId: UUID) -> UUID? {
-        sidebarPlacement(of: tileId)?.workspaceId
     }
 
     private func sidebarPlacement(of tileId: UUID, inWorkspace workspaceId: UUID? = nil)
@@ -24219,13 +24206,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     ///   nothing to strand. Where nav mode leaves scope on exit is nav mode's
     ///   own (legacy) contract, out of this plan's scope.
     private func completeZoneJump(_ zoneId: UUID, landingInputOnCanvas: Bool = true) {
-        workspaceRuntime?.prepareZoneForReveal(zoneId)
         // CX-01: the shared landing for every user zone jump (see `revealTileForWork`).
         workspaceRuntime?.noteUserInteraction()
         if landingInputOnCanvas {
             focusBroker.enterScope(.canvas, reason: .tileSpawned)
         }
-        guard let canvasView, let tileId = currentTileForZone(zoneId) else { return }
+        if let canvasView, canvasView.installedZonePlacement(for: zoneId) == nil,
+           let workspaceRuntime {
+            if canvasView.canvasState.lastActiveTileId != nil { canvasView.markActive(tileId: nil) }
+            workspaceRuntime.queueZoneJumpHydration(zoneId)
+        }
+        markCurrentTileAfterZoneJump(zoneId)
+    }
+
+    private func markCurrentTileAfterZoneJump(_ zoneId: UUID) {
+        guard navSelectedZoneId == zoneId, let canvasView, let tileId = currentTileForZone(zoneId) else { return }
         canvasView.markActive(tileId: tileId)
         focusHistory.recordTileFocus(tileId, zoneId: zoneId, reason: .completedZoneJump)
     }
@@ -26980,6 +26975,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             guard let self, let agentId = agentSupervisor.agent(forTile: tileId) else { return nil }
             return agentSupervisor.records[agentId]?.projectId
         }
+        workspaceRuntime?.onZoneJumpHydrated = { [weak self] zoneId in
+            self?.markCurrentTileAfterZoneJump(zoneId)
+        }
         workspaceRuntime?.hydrateZoneLayerTiles = { [weak self] canvas, layers, phase in
             self?.hydrateZoneLayerTiles(canvas, layers, phase: phase)
         }
@@ -27068,7 +27066,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
             guard let self else { return }
             self.zoneTileHydrationScheduled = false
-            self.pendingZoneTileHydrations.popFirst()?()
+            // The workspace switch may pump the run loop while it flushes editors.
+            // Wait for the commit or failure before touching the departing scene.
+            if self.workspaceRuntime?.isSwitching != true {
+                self.pendingZoneTileHydrations.popFirst()?()
+            }
             if self.pendingZoneTileHydrations.isEmpty { self.pendingZoneTileHydrations = [] }
             self.scheduleZoneTileHydration()
         }
@@ -27098,6 +27100,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             return self?.workspaceRuntime?.mountEpoch == epoch && canvas?.tileView(for: tileId) === descriptor
         }
         guard stillWanted(), let tile = canvas.tileRecord(for: tileId) else { return }
+        if tile.kind == .browser, !prioritizing, workspaceRuntime?.canStartQueuedBrowser(tileId) == false {
+            descriptor.waitForLiveZone(for: epoch)
+            return
+        }
         // Reveal also serves actions that need this agent's composer or share
         // anchor immediately. Finish the selected view on this turn. Any queued
         // work for that tile will see that its descriptor has been replaced.
@@ -27135,7 +27141,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         let view = ZoneHydrationStageClock.measure("view.\(tile.kind.rawValue)") {
             makeHydratedTileView(tile, controller: controller, incremental: true)
         }
-        (view as? ManagedAgentTileNSView)?.preparedHydrationHistory = preparedHistory
+        if let agent = view as? ManagedAgentTileNSView {
+            agent.preparedHydrationHistory = preparedHistory
+            agent.defersInitialHydrationHistory = prioritizing
+        }
         let install: @MainActor () -> Void = { [weak self, weak descriptor, weak controller, weak canvas] in
             guard let self, let descriptor, let controller, let canvas, stillWanted(),
                   let current = canvas.tileRecord(for: tile.id) else { return }
@@ -27147,7 +27156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 self.pendingZoneTileHydrations.append { [weak self, weak canvas, weak agentView] in
                     guard self?.workspaceRuntime?.mountEpoch == epoch, let agentView,
                           canvas?.tileView(for: tile.id) === agentView else { return }
-                    agentView.restChromeIfIdle()
+                    agentView.restChromeAfterIncrementalHydration()
                 }
                 self.scheduleZoneTileHydration()
             }
@@ -27208,6 +27217,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 }
                 if case .afterRemount = phase {
                     hydrateRuntimeBackedTiles(in: layer, controller: controller, canvas: canvas, wiresAgents: false)
+                }
+            case .resumeBrowsers:
+                guard let epoch = workspaceRuntime?.mountEpoch else { continue }
+                for tile in layer.tiles where tile.kind == .browser {
+                    guard let descriptor = canvas.tileView(for: tile.id) as? DescriptorTileNSView,
+                          descriptor.waitsForLiveZone else { continue }
+                    queueZoneTileHydration(descriptor, controller: controller, canvas: canvas, epoch: epoch)
                 }
             case let .prioritizeTile(tileId):
                 guard let epoch = workspaceRuntime?.mountEpoch, let descriptor = layer.tileViews[tileId] as? DescriptorTileNSView else { continue }

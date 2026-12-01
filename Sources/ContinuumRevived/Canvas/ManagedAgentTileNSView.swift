@@ -193,6 +193,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     private let drawsRestingChrome: Bool
     private var chromeCanvas: AgentTileChromeCanvasView?
     private var chromeRestWork: DispatchWorkItem?
+    private var waitsForFirstHydratedChromeRest = false
     private(set) var qaChromeWakeCount = 0
     private(set) var qaChromeSettleWakeCount = 0
     fileprivate(set) var qaChromeMotionRestCount = 0
@@ -485,6 +486,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         usesIncrementalHydration: Bool = false
     ) {
         self.usesIncrementalHydration = usesIncrementalHydration
+        self.waitsForFirstHydratedChromeRest = usesIncrementalHydration
         self.toolDetailStore = toolDetailStore
         let fileIndex = AgentFileIndex()
         // No fixtures. The filter here used to drop `fixture.files` and
@@ -1064,13 +1066,34 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             // The agent's transcript starts from its restore: it is drawn.
             if supervisor.rehydratedTranscript(for: agentID) != nil { hasRenderedRehydratedSession = true }
         }
+        let previous = attachment.snapshot == nil ? supervisor.rehydratedTranscript(for: agentID) : nil
         let stream = attachment.tail
         tailEventsRead = attachment.tailBase
         noticesAheadOfTail.removeAll()
         let subscriptionGeneration = UUID()
         eventSubscriptionGeneration = subscriptionGeneration
         supervisor.setEventsPresented(!isFarParked, for: agentID)
+        var historyPresentation: Task<Void, Never>?
+        if let previous {
+            if let preparedHistory, preparedHistory.source == previous {
+                ZoneHydrationStageClock.measure("transcript.present") { installPreparedHydrationHistory(preparedHistory) }
+            } else if defersInitialHydrationHistory {
+                // Keep the composer available now. Present history before its
+                // live tail or a new submission can append to the projection.
+                historyPresentation = Task { @MainActor [weak self] in
+                    let prepared = await Self.hydrationHistoryPreparer.prepare(previous)
+                    guard !Task.isCancelled, let self,
+                          self.eventSubscriptionGeneration == subscriptionGeneration else { return }
+                    ZoneHydrationStageClock.measure("transcript.present") { self.installPreparedHydrationHistory(prepared) }
+                    self.v2Composer?.initialHistoryPresentation = nil
+                }
+                v2Composer?.initialHistoryPresentation = historyPresentation
+            } else {
+                ZoneHydrationStageClock.measure("transcript.replay") { renderRehydratedPreviousSession(previous) }
+            }
+        }
         eventSubscription = Task { @MainActor [weak self] in
+            await historyPresentation?.value
             for await event in stream {
                 if let pause = self?.qaBeforeTailEvent { await pause(event) }
                 // A cancelled stream may still yield a buffered event. Never
@@ -1084,17 +1107,6 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             }
             // The tail ended (the agent was removed): nothing more precedes them.
             if let self, !Task.isCancelled { self.appendNoticesReachedByTail(all: true) }
-        }
-        // A restored agent may have a prior transcript the supervisor already
-        // read from its session file. Render it directly (display-only, see
-        // renderRehydratedPreviousSession) so any tile attaching to the agent —
-        // including a re-attach after a detach — shows the restored history.
-        if attachment.snapshot == nil, let rehydrated = supervisor.rehydratedTranscript(for: agentID) {
-            if let preparedHistory, preparedHistory.source == rehydrated {
-                ZoneHydrationStageClock.measure("transcript.present") { installPreparedHydrationHistory(preparedHistory) }
-            } else {
-                ZoneHydrationStageClock.measure("transcript.replay") { renderRehydratedPreviousSession(rehydrated) }
-            }
         }
         refreshTranscriptThinkingIndicator()
         refreshFaceSwitch()
@@ -2222,6 +2234,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// transcript snapshot — the same view object, not a rebuilt one. `detach`
     /// is idempotent, so an eviction after a park cancels nothing twice.
     override func prepareForParking() {
+        waitsForFirstHydratedChromeRest = false
         detach()
     }
 
@@ -2284,6 +2297,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     }
 
     func detach() {
+        v2Composer?.initialHistoryPresentation?.cancel()
+        v2Composer?.initialHistoryPresentation = nil
         if let leadPlanObserverToken { agentSource?.removeLeadPlanObserver(leadPlanObserverToken) }
         leadPlanObserverToken = nil
         leadPlanView.update(nil)
@@ -2883,6 +2898,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// observations and binding IDs are applied to the real view in order.
     let usesIncrementalHydration: Bool
     var preparedHydrationHistory: PreparedHydrationHistory?
+    var defersInitialHydrationHistory = false
 
     struct PreparedHydrationHistory: Sendable {
         let source: RehydratedTranscript
@@ -6074,8 +6090,15 @@ extension ManagedAgentTileNSView {
         return true
     }
 
+    func restChromeAfterIncrementalHydration() {
+        waitsForFirstHydratedChromeRest = false
+        restChromeIfIdle()
+    }
+
     func scheduleChromeRest() {
-        guard chromeCanvas?.isResting == false else { return }
+        // Initial binding can update every restored tile in one burst.
+        // The hydration queue already schedules that first chrome pass.
+        guard !waitsForFirstHydratedChromeRest, chromeCanvas?.isResting == false else { return }
         chromeRestWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.chromeRestWork = nil

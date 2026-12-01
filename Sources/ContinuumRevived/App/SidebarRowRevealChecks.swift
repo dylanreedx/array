@@ -45,6 +45,9 @@ enum SidebarRowRevealChecks {
         let (paletteLines, paletteFailures) = try scenario(multiWorkspaceScope: false, sharedWindow: true, commandCenterOnly: true)
         report += paletteLines
         failures += paletteFailures
+        let (priorityLines, priorityFailures) = try scenario(multiWorkspaceScope: false, sharedWindow: true, priorityOnly: true)
+        report += priorityLines
+        failures += priorityFailures
         guard failures.isEmpty else {
             throw Failure(description: "sidebar-row-reveal: \(failures.count) failing:\n  " + failures.joined(separator: "\n  "))
         }
@@ -61,14 +64,34 @@ enum SidebarRowRevealChecks {
     }
 
     private static func scenario(
-        multiWorkspaceScope: Bool, sharedWindow: Bool, commandCenterOnly: Bool = false
+        multiWorkspaceScope: Bool, sharedWindow: Bool, commandCenterOnly: Bool = false, priorityOnly: Bool = false
     ) throws -> (report: [String], failures: [String]) {
         guard let settings = QAIsolatedDefaults(isolatedSuiteName: "array.qa.sidebar-row-reveal.\(UUID().uuidString)") else {
             throw Failure(description: "no isolated defaults suite")
         }
         defer { settings.removePersistentDomain(forName: settings.suiteDomainName) }
 
-        let f = try WorkspaceAPIChecks.makeFixture(settings: settings, hiddenBKind: .managedAgent)
+        var siblingTiles: [UUID] = []
+        let f = try WorkspaceAPIChecks.makeFixture(settings: settings, beforeMount: { _, root in
+            guard priorityOnly else { return }
+            let store = ProjectStore(projectRoot: root.appendingPathComponent("Pb"))
+            var canvas = try store.loadCanvas()
+            let zone = UUID(uuidString: "00000000-0000-0000-0000-0000000CA108")!
+            guard let target = canvas.tiles.firstIndex(where: { $0.zoneId == zone }) else {
+                throw Failure(description: "the priority fixture has no dormant tile")
+            }
+            for index in 0..<9 {
+                var sibling = Tile(id: UUID(), kind: .managedAgent, title: "Sibling \(index)",
+                                   frame: TileFrame(x: 9_080 + Double(index % 3) * 250,
+                                                    y: 9_230 + Double(index / 3) * 220, width: 230, height: 200),
+                                   zPosition: .fromLegacyRank(10 + index), runtimeRef: nil, metadata: .init())
+                sibling.zoneId = zone
+                siblingTiles.append(sibling.id)
+                canvas.tiles.insert(sibling, at: target + index)
+            }
+            try store.saveCanvas(canvas)
+        }, zoneB2Size: priorityOnly ? ZoneSize(width: 900, height: 960) : ZoneSize(width: 900, height: 700),
+           hiddenBKind: .managedAgent)
         defer { f.tearDown() }
         if multiWorkspaceScope {
             settings.set("workspaces:include:\(f.workspaceWA.uuidString.lowercased()),\(f.workspaceWB.uuidString.lowercased())",
@@ -97,6 +120,16 @@ enum SidebarRowRevealChecks {
             projectId: f.projectPb, projectRoot: f.pbRoot, tileId: f.hiddenB)
         let dormantName = "Unhydrated zone agent"
         _ = supervisor.rename(agentID: dormantAgent, to: dormantName)
+        if priorityOnly {
+            supervisor.seedRehydratedTranscript(ZoneHydrationStallChecks.longTranscript(for: dormantAgent, index: 0), for: dormantAgent)
+            for (index, tileId) in siblingTiles.enumerated() {
+                let sibling = supervisor.spawn(
+                    role: nil, prompt: nil, cwd: f.pbRoot, harness: .pi,
+                    model: WorkspaceAgentReportChecks.model, thinking: "high",
+                    projectId: f.projectPb, projectRoot: f.pbRoot, tileId: tileId)
+                supervisor.seedRehydratedTranscript(ZoneHydrationStallChecks.longTranscript(for: sibling, index: index + 1), for: sibling)
+            }
+        }
 
         try delegate.reconciledManagedSessionSource.reconcile(
             registry: delegate.registryStore!.loadOrEmpty(), reason: .continuumRestarted, now: Date())
@@ -169,7 +202,8 @@ enum SidebarRowRevealChecks {
         // The palette also checks the ready view at return, because Share and
         // Try Terminal immediately use the view returned by the same reveal.
         do {
-            let label = commandCenterOnly ? "Command Center tile in an unhydrated zone" : "tile in an unhydrated zone"
+            let label = priorityOnly ? "click and type in the tenth agent" :
+                commandCenterOnly ? "Command Center tile in an unhydrated zone" : "tile in an unhydrated zone"
             f.canvas.navigationFlightOverrideForQA = false
             f.canvas.setViewport(away)
             _ = delegate.qaFocusBroker.enterScope(.canvas, reason: .userClick)
@@ -199,9 +233,50 @@ enum SidebarRowRevealChecks {
                               view.isAttachedToAgent else {
                             throw Failure(description: "the shared reveal returned before the real agent view was ready")
                         }
-                        guard view.qaLastAssistantCardBody?.contains(ZoneHydrationStallChecks.marker) == true else {
-                            throw Failure(description: "the real tile omitted its saved transcript")
+                    } else if priorityOnly {
+                        guard sidebar.agentInbox.scrollToAgentForQA(id: dormantAgent.rawValue) else {
+                            throw Failure(description: "could not scroll to the tenth agent's row")
                         }
+                        let keys: [(String, UInt16)] = [("h", 4), ("i", 34)]
+                        let events = try keys.map { key, code in
+                            guard let event = NSEvent.keyEvent(
+                                with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                windowNumber: window.windowNumber, context: nil, characters: key,
+                                charactersIgnoringModifiers: key, isARepeat: false, keyCode: code
+                            ) else { throw Failure(description: "could not synthesize a draft key") }
+                            return event
+                        }
+                        let broker = delegate.qaFocusBroker
+                        let originalFocus = broker.appAcceptedTileFocusWithReason
+                        var clickStarted = 0.0
+                        var focusedAt: TimeInterval?
+                        broker.appAcceptedTileFocusWithReason = { id, reason in
+                            if id == f.hiddenB, focusedAt == nil { focusedAt = ProcessInfo.processInfo.systemUptime }
+                            originalFocus?(id, reason)
+                        }
+                        defer { broker.appAcceptedTileFocusWithReason = originalFocus }
+                        try click(row: dormantAgent.rawValue, in: sidebar, window: window, beforeDispatch: {
+                            for event in events { NSApp.postEvent(event, atStart: false) }
+                            clickStarted = ProcessInfo.processInfo.systemUptime
+                        })
+                        let clickMs = (ProcessInfo.processInfo.systemUptime - clickStarted) * 1_000
+                        guard let view = f.canvas.tileView(for: f.hiddenB) as? ManagedAgentTileNSView,
+                              view.isAttachedToAgent, let composer = view.qaComposerForChecks,
+                              window.firstResponder === composer.textView,
+                              siblingTiles.allSatisfy({ f.canvas.tileView(for: $0) is DescriptorTileNSView }) else {
+                            throw Failure(description: "the click did not focus the real tenth agent before its siblings")
+                        }
+                        for _ in events {
+                            guard let key = NSApp.nextEvent(matching: .keyDown, until: Date(), inMode: .default, dequeue: true) else {
+                                throw Failure(description: "a key posted during the click was lost")
+                            }
+                            window.sendEvent(key)
+                        }
+                        guard view.qaComposerDraftText == "hi" else {
+                            throw Failure(description: "immediate keys did not reach the tenth agent: \(view.qaComposerDraftText)")
+                        }
+                        let focusMs = focusedAt.map { ($0 - clickStarted) * 1_000 } ?? clickMs
+                        report.append(String(format: "  tenth agent captured focus in %.1f ms and received queued draft keys (click %.1f ms)", focusMs, clickMs))
                     } else {
                         try click(row: dormantAgent.rawValue, in: sidebar, window: window)
                     }
@@ -216,6 +291,18 @@ enum SidebarRowRevealChecks {
                     spin(1.0)
                     let focused = delegate.qaFocusBroker.activeSurface == .tile(f.hiddenB)
                     let real = (f.canvas.tileView(for: f.hiddenB) as? ManagedAgentTileNSView)?.isAttachedToAgent == true
+                    if commandCenterOnly || priorityOnly {
+                        let deadline = Date().addingTimeInterval(3)
+                        while (f.canvas.tileView(for: f.hiddenB) as? ManagedAgentTileNSView)?
+                            .qaLastAssistantCardBody?.contains(ZoneHydrationStallChecks.marker) != true, Date() < deadline {
+                            spin(0.02)
+                        }
+                        guard let view = f.canvas.tileView(for: f.hiddenB) as? ManagedAgentTileNSView,
+                              view.qaLastAssistantCardBody?.contains(ZoneHydrationStallChecks.marker) == true,
+                              !priorityOnly || view.qaComposerDraftText == "hi" else {
+                            throw Failure(description: "saved history did not arrive with the typed draft intact")
+                        }
+                    }
                     if hydrated, landed, focused, real {
                         report.append("  \(label): zone hydrated, camera on the tile, tile focused, real view built")
                     } else {
@@ -226,7 +313,7 @@ enum SidebarRowRevealChecks {
                 }
             }
         }
-        if commandCenterOnly { return (report, failures) }
+        if commandCenterOnly || priorityOnly { return (report, failures) }
         variant("tile in the armed zone", agent: armedAgent, tile: armedTile)
         variant("tile in another zone", agent: f.agentId, tile: f.agentTileB)
         variant("after an app switch away and back", agent: armedAgent, tile: armedTile) {
@@ -384,7 +471,7 @@ enum SidebarRowRevealChecks {
     /// `pressedRow` presses there and drags to `id` before releasing.
     static func click(row id: UUID, in sidebar: WorkspaceSidebarView, window: NSWindow,
                               betweenDownAndUp: (() -> Void)? = nil, pressedRow: UUID? = nil,
-                              modifiers: NSEvent.ModifierFlags = []) throws {
+                              modifiers: NSEvent.ModifierFlags = [], beforeDispatch: (() -> Void)? = nil) throws {
         let inbox = sidebar.agentInbox
         sidebar.layoutSubtreeIfNeeded()
         inbox.layoutForQA()
@@ -417,6 +504,7 @@ enum SidebarRowRevealChecks {
             if pressPoint != releasePoint { NSApp.postEvent(try mouse(.leftMouseDragged), atStart: false) }
             NSApp.postEvent(up, atStart: false)
         }
+        beforeDispatch?()
         NSApp.sendEvent(try mouse(.leftMouseDown))
         while let pending = NSApp.nextEvent(matching: [.leftMouseUp, .leftMouseDragged], until: Date(), inMode: .default, dequeue: true) {
             NSApp.sendEvent(pending)

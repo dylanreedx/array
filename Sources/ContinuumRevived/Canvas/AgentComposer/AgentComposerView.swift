@@ -155,6 +155,9 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     /// Synchronous visual acknowledgement seam. Fired before draft-journal or
     /// attachment awaits so the transcript can respond in the submit frame.
     var onSubmissionStarted: ((AgentPrompt) -> Void)?
+    /// A newly revealed tile accepts draft keys while its saved transcript
+    /// loads. Sending waits for the saved history to precede the new turn.
+    var initialHistoryPresentation: Task<Void, Never>?
     var onSubmissionFinished: ((Bool) -> Void)?
     /// Why the sink refused the submission, delivered just before
     /// `onSubmissionFinished(false)`. Absent when the submission never reached
@@ -1462,7 +1465,8 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         case .compact: previewPrompt = nil
         default: previewPrompt = nil
         }
-        if let previewPrompt { onSubmissionStarted?(previewPrompt) }
+        let historyPresentation = previewPrompt == nil ? nil : initialHistoryPresentation
+        if let previewPrompt, historyPresentation == nil { onSubmissionStarted?(previewPrompt) }
         actionTask = Task { @MainActor [weak self, weak actionSink] in
             var reportedResolution = false
             // Install this before any actor await. An exclusive-lease rejection,
@@ -1475,7 +1479,10 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
                     }
                 }
             }
-            guard let self, self.isCurrentBinding(agentID: agentID, generation: generation) else { return }
+            if let historyPresentation { await historyPresentation.value }
+            guard !Task.isCancelled, let self,
+                  self.isCurrentBinding(agentID: agentID, generation: generation) else { return }
+            if historyPresentation != nil, let previewPrompt { self.onSubmissionStarted?(previewPrompt) }
             let draftStore = self.draftStore
             var lease: AgentComposerSubmissionLease?
             if isPromptSubmission {
