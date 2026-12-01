@@ -20690,7 +20690,10 @@ func runAgentSupervisorChecks() async throws {
     guard scannedFiles > 0 else {
         throw fail("the source scan found no Swift files — it is looking in the wrong place")
     }
-    guard constructionSites == ["App/AgentSupervisor.swift"] else {
+    // The orphan reaper check builds one fixture runner against a fake `pi`
+    // to read the environment and launch record a real launch writes; it
+    // never attaches a tile, so it is not a second owner either.
+    guard constructionSites.subtracting(["App/OrphanedAgentReaperChecks.swift"]) == ["App/AgentSupervisor.swift"] else {
         throw fail("PiAgentRunner is constructed outside AgentSupervisor.swift: \(constructionSites.sorted()) (the supervisor owns the runner; a view that makes its own is a second owner and will double-spawn)")
     }
     // The opt-in paid live acceptance check builds tool-less runners for its
@@ -28310,7 +28313,7 @@ private func checkSpawnResultFileChannel(
         throw fail("the completed result file lost the child's identity or endedAt")
     }
 
-    // MARK: 3 · an interrupted child says so, and archiving it removes the file
+    // MARK: 3 · an interrupted child says so, and archiving it keeps the file
 
     let interruptedHandle = "call_interrupted"
     guard let interruptedChildId = supervisor.handleSpawnRequest(
@@ -28323,8 +28326,9 @@ private func checkSpawnResultFileChannel(
         throw fail("an interrupted child's result file never reached interrupted; last status \(String(describing: resultFile(interruptedHandle)?.status))")
     }
     _ = supervisor.archive(interruptedChildId)
-    guard resultFile(interruptedHandle) == nil else {
-        throw fail("archiving a spawned child left its result file behind")
+    // The result file is the lead's copy of the work (delete guards, D5).
+    guard resultFile(interruptedHandle)?.status == .interrupted else {
+        throw fail("archiving a spawned child removed the lead's result file")
     }
 
     // A handle that cannot be a filename writes nothing, anywhere.
