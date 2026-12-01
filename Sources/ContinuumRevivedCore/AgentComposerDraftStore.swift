@@ -489,6 +489,24 @@ public actor AgentComposerDraftStore {
         }
     }
 
+    /// Load, change and save one agent's draft as a single actor step. Callers
+    /// that hand work to an agent with no mounted composer use this instead of a
+    /// separate `load` then `save`: every `await` between those two lets a
+    /// mounted composer's own save land in the gap, and a stale copy saved over
+    /// it would erase what the user typed. The stamp is always newer than any
+    /// edit already accepted, so the merge is never dropped as out of date.
+    public func mergeDraft(
+        for agentID: AgentID,
+        transform: @Sendable (inout AgentComposerDraft) -> Void
+    ) throws {
+        var draft = load(for: agentID)
+            ?? AgentComposerDraft(text: "", selection: 0..<0, updatedAt: Date())
+        transform(&draft)
+        draft.updatedAt = max(Date(), (newestSeen[agentID] ?? .distantPast).addingTimeInterval(0.001))
+        save(draft, for: agentID)
+        try flushReportingFailure(agentID: agentID)
+    }
+
     /// Returns the newest in-memory edit when a debounce is outstanding.
     /// Missing or malformed files fail closed to no draft and never touch agent records.
     public func load(for agentID: AgentID) -> AgentComposerDraft? {

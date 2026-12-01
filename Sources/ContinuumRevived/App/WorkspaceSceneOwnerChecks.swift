@@ -382,6 +382,12 @@ enum WorkspaceSceneOwnerChecks {
                        "return: tile \(original.id) must be live again; got "
                        + "\(describe(canvas.tileView(for: original.id)))")
         }
+        // A cold switch builds the focused zone at once and the rest across
+        // later turns, so give the paced hydration a moment to land.
+        let hydrationDeadline = Date().addingTimeInterval(10)
+        while !(canvas.tileView(for: noteC) is NoteTileNSView), Date() < hydrationDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
         try expect(canvas.tileView(for: noteC) is NoteTileNSView,
                    "return: the second project must hydrate again without another relaunch")
         // The repair landed, and it landed on the project's OWN zone.

@@ -949,6 +949,7 @@ fi
 if [[ "${CONTINUUM_ZONE_HYDRATION_ONLY:-0}" == "1" ]]; then
   run_app_check .build/debug/Array --sidebar-row-reveal-check
   run_app_check .build/debug/Array --zone-hydration-stall-check
+  run_app_check .build/debug/Array --unloaded-zone-paths-check
   run_app_check .build/debug/Array --agent-jump-composer-check
   run_app_check .build/debug/Array --workspace-api-open-check
   run_app_check .build/debug/Array --workspace-api-grants-check
@@ -2466,6 +2467,7 @@ run_app_check .build/debug/Array --workspace-switch-check
 # first in-process switch has been green this whole time.
 run_app_check .build/debug/Array --zone-tile-hydration-check
 run_app_check .build/debug/Array --zone-hydration-stall-check
+run_app_check .build/debug/Array --unloaded-zone-paths-check
 run_app_check .build/debug/Array --collaboration-native-check
 run_app_check .build/debug/Array --collaboration-full-access-check
 run_app_check .build/debug/Array --shared-host-idle-check

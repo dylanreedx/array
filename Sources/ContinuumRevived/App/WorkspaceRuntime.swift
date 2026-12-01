@@ -1798,9 +1798,14 @@ final class WorkspaceRuntime {
     /// history a relaunch cannot reproduce (`--workspace-restart-fault-check`
     /// compares the two). The creation scope still names the armed zone from
     /// the document, and the spawn's scope lookup builds the layer.
-    func ensureZoneLayer(forZone zoneId: UUID) {
+    ///
+    /// `incrementally` installs the layer over loading placeholders and lets the
+    /// paced hydration queue build the views, so a click that only needs a place
+    /// to put one new tile does not build every other tile of the zone, and every
+    /// terminal restart's tmux round trip, inside that click.
+    func ensureZoneLayer(forZone zoneId: UUID, incrementally: Bool = false) {
         guard let zone = document.zones.first(where: { $0.zoneId == zoneId }) else { return }
-        installZoneLayerIfMissing(zone)
+        installZoneLayerIfMissing(zone, incrementally: incrementally)
     }
 
     /// Start loading an explicit navigation destination. Acquire the
@@ -2850,7 +2855,14 @@ final class WorkspaceRuntime {
         for projectId in departing.acquiredProjectIds where !targetAcquired.contains(projectId) {
             registry.controller(for: projectId)?.parkUI()
         }
-        if warm == nil { hydrateZoneLayerTiles?(canvas, layers, .beforeInstall) }
+        // A cold arrival builds the focused zone's views now, so the person lands
+        // on real tiles, and leaves every other live zone as loading placeholders
+        // for the paced hydration queue. Building all of them here made the
+        // switch cost the number of live zones times the tiles in each.
+        let focusedZoneId = targetDocument.lastActiveZoneId
+        let eagerLayers = warm == nil ? layers.filter { $0.placement.zoneId == focusedZoneId } : layers
+        let pacedLayers = warm == nil ? layers.filter { $0.placement.zoneId != focusedZoneId } : []
+        if warm == nil { hydrateZoneLayerTiles?(canvas, eagerLayers, .beforeInstall) }
         canvas.setZones(layers, documentZones: Self.zoneRenderModels(for: targetZones, layers: layers, registry: appRegistry))
         installedLayers = layers
         foreignZoneIds = Set(targetDocument.zones.map(\.zoneId)).subtracting(targetZoneIds)
@@ -2882,7 +2894,8 @@ final class WorkspaceRuntime {
         attachActiveControllerUI(canvasView: canvas)
         // Phase B needs the active controller's spawner, built on the line above.
         // A warm scene only finishes what it had not finished.
-        hydrateZoneLayerTiles?(canvas, layers, warm == nil ? .afterInstall : .afterRemount)
+        hydrateZoneLayerTiles?(canvas, eagerLayers, warm == nil ? .afterInstall : .afterRemount)
+        if !pacedLayers.isEmpty { hydrateZoneLayerTiles?(canvas, pacedLayers, .afterIncrementalInstall) }
 
         clock.begin("focus")
         restoreFocus(from: canvas)
