@@ -149,19 +149,28 @@ public enum CodexRolloutTelemetry {
         // a small tail and widen only when it holds none. Boot asks this once
         // per Codex agent: reading the whole bound every time was gigabytes.
         var window: UInt64 = legacyFullSplit ? maximumBytes : initialTailBytes
+        // Windows never overlap: each reads only bytes no earlier window read, so the
+        // whole scan costs at most `maximumBytes`. A line a window boundary cuts in
+        // two is carried (its tail, up to the first newline) into the next, older one.
+        var end = size
+        var carry = Data()
         while true {
-            let start = max(floor, size > window ? size - window : 0)
+            let start = max(floor, end > window ? end - window : 0)
             var discardFirst = false
+            var chunk = Data()
             do {
                 if start > 0 {
                     try handle.seek(toOffset: start - 1)
                     discardFirst = handle.readData(ofLength: 1).first != 0x0A
                 }
                 try handle.seek(toOffset: start)
+                chunk = handle.readData(ofLength: Int(end - start))
             } catch { return nil }
-            let data = handle.readDataToEndOfFile()
-            guard !data.isEmpty else { return nil }
-            tailBytes.add(data.count)
+            guard !chunk.isEmpty else { return nil }
+            tailBytes.add(chunk.count)
+            if Thread.isMainThread { mainTailBytes.add(chunk.count) }
+            var data = chunk
+            data.append(carry)
 
             if legacyFullSplit {
                 var lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
@@ -176,12 +185,21 @@ public enum CodexRolloutTelemetry {
             }
             if let result = newestSnapshot(in: data, discardFirst: discardFirst, freshness: freshness) { return result }
             guard start > floor else { return nil }
+            if discardFirst {
+                carry = data.firstIndex(of: 0x0A).map { Data(data[data.startIndex...$0]) } ?? data
+            } else {
+                carry = Data()
+            }
+            end = start
             window *= 8
         }
     }
 
     static let initialTailBytes: UInt64 = 64 * 1024
     private static let tailBytes = QACounter()
+    private static let mainTailBytes = QACounter()
+    /// The part of those bytes read on the main thread.
+    public static var mainThreadTailBytesReadForQA: Int { mainTailBytes.value }
     /// Bytes read from rollout tails, for the boot read budget.
     public static var tailBytesReadForQA: Int { tailBytes.value }
 

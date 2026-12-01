@@ -35,6 +35,10 @@ enum BootReadBudgetChecks {
 
         let agents = 240
         let codexAgents = 120
+        // One Codex agent whose newest reading sits 7 MiB from the end of a 9 MiB rollout:
+        // the boot read cannot find it in its main-thread window, so a full scan finds it
+        // afterwards, off the main thread.
+        let deepRolloutBytes = 9 * 1_048_576
         let rolloutBytes = 1_048_576
         let date = Date()
         let filler = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"content\":\"" + String(repeating: "x", count: 900) + "\"}}\n"
@@ -47,6 +51,7 @@ enum BootReadBudgetChecks {
             var record = AgentRecord(id: id, displayName: "Fixture \(i)", harness: codex ? .codex : .claudeCode,
                 model: "fixture", thinking: "none", cwd: checkouts[i % checkouts.count],
                 projectId: UUID(), createdAt: date, lastActivityAt: date)
+            record.workspaceToolsEnabled = true
             if codex {
                 let thread = UUID().uuidString.lowercased()
                 record.codexThreadId = thread
@@ -56,6 +61,22 @@ enum BootReadBudgetChecks {
                 try data.write(to: rollouts.appendingPathComponent("rollout-2026-11-01T00-00-00-\(thread).jsonl"))
             }
             try JSONCodec.makeEncoder().encode(record).write(to: store.layout.agentFile(id: id))
+        }
+        let deepID = AgentID(rawValue: UUID())
+        let deepThread = UUID().uuidString.lowercased()
+        do {
+            var record = AgentRecord(id: deepID, displayName: "Deep rollout", harness: .codex, model: "fixture", thinking: "none",
+                cwd: checkouts[0], projectId: UUID(), createdAt: date, lastActivityAt: date)
+            record.codexThreadId = deepThread
+            record.workspaceToolsEnabled = true
+            var data = Data("{\"type\":\"session_meta\",\"payload\":{\"id\":\"\(deepThread)\"}}\n".utf8)
+            let filler = Data(String(repeating: "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"content\":\"" + String(repeating: "y", count: 900) + "\"}}\n", count: 1).utf8)
+            func pad(_ n: Int) { for _ in 0..<(n / filler.count) { data.append(filler) } }
+            pad(2 * 1_048_576)
+            data.append(Data("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"total_tokens\":7777},\"model_context_window\":200000}}}\n".utf8))
+            pad(deepRolloutBytes - data.count)
+            try data.write(to: rollouts.appendingPathComponent("rollout-2026-11-01T00-00-00-\(deepThread).jsonl"))
+            try JSONCodec.makeEncoder().encode(record).write(to: store.layout.agentFile(id: deepID))
         }
         // A delivered history for every agent, and one result still owed.
         for (i, lead) in ids.enumerated() {
@@ -68,7 +89,20 @@ enum BootReadBudgetChecks {
         }
         let owedLead = ids[agents - 1]
         let owedCwd = checkouts[(agents - 1) % checkouts.count]
-        let owed = SpawnResultFile.Delivery(helper: ids[agents - 2].rawValue, turn: "owed", recipient: owedLead.rawValue,
+        // Finished helpers, idle for a month, that the archive pass may archive: one per
+        // checkout whose lead owes them nothing, and one whose result is still owed.
+        let longAgo = date.addingTimeInterval(-30 * 86_400)
+        func idleHelper(of lead: AgentID, cwd: String, name: String) throws -> AgentID {
+            let id = AgentID(rawValue: UUID())
+            var record = AgentRecord(id: id, displayName: name, harness: .claudeCode, model: "fixture", thinking: "none",
+                cwd: cwd, projectId: UUID(), createdAt: longAgo, lastActivityAt: longAgo)
+            record.parentAgentID = lead
+            try JSONCodec.makeEncoder().encode(record).write(to: store.layout.agentFile(id: id))
+            return id
+        }
+        let archivable = try (0..<checkouts.count).map { try idleHelper(of: ids[$0], cwd: checkouts[$0], name: "Idle helper \($0)") }
+        let owedHelper = try idleHelper(of: owedLead, cwd: owedCwd, name: "Helper with a result owed")
+        let owed = SpawnResultFile.Delivery(helper: owedHelper.rawValue, turn: "owed", recipient: owedLead.rawValue,
             wakeID: UUID(), text: "Helper owed", now: date.addingTimeInterval(-60))
         try SpawnResultFile.saveDelivery(owed, parentCwd: owedCwd)
 
@@ -77,11 +111,17 @@ enum BootReadBudgetChecks {
             submissionRecoveryStore: AgentComposerDraftStore(applicationSupportDirectory: support))
         supervisor.codexRestoreHomeForQA = home
         supervisor.helperCompletionEnabled = { _ in true }
-        defer { supervisor.stopAll() }
+        let suite = "array.boot-read-budget.\(UUID().uuidString)"
+        guard let archiveDefaults = UserDefaults(suiteName: suite) else { throw Failure(message: "could not create a defaults suite") }
+        archiveDefaults.set(true, forKey: AgentRecordArchiveConfig.enabledKey)
+        supervisor.recordArchiveDefaults = archiveDefaults
+        supervisor.recordArchiveNow = { date }
+        defer { supervisor.stopAll(); archiveDefaults.removePersistentDomain(forName: suite) }
         let app = AppDelegate()
         app.agentSupervisor = supervisor
         let listingsBefore = SpawnResultFile.deliveryListingsForQA
         let bytesBefore = CodexRolloutTelemetry.tailBytesReadForQA
+        let mainBytesBefore = CodexRolloutTelemetry.mainThreadTailBytesReadForQA
         let canvas = CanvasState(viewport: .init(x: 0, y: 0, zoom: 1), tiles: [], groups: [], lastActiveTileId: nil)
         let start = ContinuousClock.now
         try app.mountWorkspaceSceneAtBoot(canvasView: CanvasNSView(canvasState: canvas), spawner: nil,
@@ -91,27 +131,43 @@ enum BootReadBudgetChecks {
         var delivered = false
         for _ in 0..<6_000 {
             let row = try SpawnResultFile.delivery(parentCwd: owedCwd, helper: owed.helper, turn: owed.turn, recipient: owed.recipient)
-            if let phase = row?.phase, phase != .available { delivered = true; break }
+            if row?.phase == .delivered { delivered = true; break }
             try await Task.sleep(for: .milliseconds(10))
         }
         // The flush's closing journal read and the archive pass follow the commit.
         try await Task.sleep(for: .milliseconds(500))
         await supervisor.recordArchivePassForQA?.value
+        await supervisor.deepRolloutScanForQA?.value
         let listings = SpawnResultFile.deliveryListingsForQA - listingsBefore
         let bytes = CodexRolloutTelemetry.tailBytesReadForQA - bytesBefore
+        let mainBytes = CodexRolloutTelemetry.mainThreadTailBytesReadForQA - mainBytesBefore
         // Recovery, the read after commit and the archive pass: once per journal each.
         let listingBudget = checkouts.count * 3
-        let byteBudget = codexAgents * 64 * 1_024
-        print("METRIC boot reads agents=\(agents) journalListings=\(listings) budget=\(listingBudget) rolloutBytes=\(bytes) budget=\(byteBudget) mount=\(mounted) (informational)")
-        try expect(delivered, "the helper result still owed at launch must be picked up by recovery")
-        for (i, id) in ids.prefix(codexAgents).enumerated() {
-            try expect(supervisor.records[id].map { $0.lastContextWindow?.usedTokens == 1_000 + i } ?? true,
-                       "agent \(i) must restore the newest rollout reading")
-        }
+        // 64 KB per Codex agent on the main thread, plus up to 1 MiB for the one whose
+        // reading is deep; a full scan of that one (8 MiB, no byte read twice) runs off it.
+        let mainByteBudget = codexAgents * 64 * 1_024 + Int(AgentSupervisor.restoreRolloutMainBytes)
+        let byteBudget = mainByteBudget + 8 * 1_048_576
+        print("METRIC boot reads agents=\(agents) journalListings=\(listings) budget=\(listingBudget) rolloutBytes=\(bytes) budget=\(byteBudget) mainThreadRolloutBytes=\(mainBytes) budget=\(mainByteBudget) mount=\(mounted) (informational)")
         var failures: [String] = []
+        if !delivered { failures.append("the helper result owed at launch was never durably delivered (row not in phase delivered)") }
+        for (i, id) in (ids.prefix(codexAgents) + [deepID]).enumerated() {
+            guard let record = supervisor.records[id] else { failures.append("agent \(i) was not adopted at boot"); continue }
+            let expected = i == codexAgents ? 7_777 : 1_000 + i
+            if record.lastContextWindow?.usedTokens != expected {
+                failures.append("agent \(i) restored reading \(record.lastContextWindow?.usedTokens.map(String.init) ?? "none"), expected \(expected)")
+            }
+        }
+        for id in ids + [owedHelper] where supervisor.records[id] == nil { failures.append("agent \(id.rawValue) was not adopted at boot") }
+        for id in archivable where fm.fileExists(atPath: store.layout.agentFile(id: id).path) {
+            failures.append("an idle helper with nothing owed was not archived: the archive pass did not run its journal check")
+        }
+        if !fm.fileExists(atPath: store.layout.agentFile(id: owedHelper).path) {
+            failures.append("a helper whose result is still owed was archived")
+        }
         if listings > listingBudget { failures.append("launch listed helper journals \(listings) times, budget \(listingBudget)") }
+        if mainBytes > mainByteBudget { failures.append("launch read \(mainBytes) rollout bytes on the main thread, budget \(mainByteBudget)") }
         if bytes > byteBudget { failures.append("launch read \(bytes) rollout bytes, budget \(byteBudget)") }
         try expect(failures.isEmpty, failures.joined(separator: "; "))
-        print("MATRIX-NOTE: --boot-read-budget-check passed: \(agents) agents, \(listings) journal listings (<=\(listingBudget)), \(bytes) rollout bytes (<=\(byteBudget)).")
+        print("MATRIX-NOTE: --boot-read-budget-check passed: \(agents) agents, owed result delivered, \(archivable.count) idle helpers archived, \(listings) journal listings (<=\(listingBudget)), \(mainBytes) main-thread rollout bytes (<=\(mainByteBudget)), \(bytes) in all (<=\(byteBudget)).")
     }
 }

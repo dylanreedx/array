@@ -3934,6 +3934,30 @@ final class AgentSupervisor {
     /// tile reads this buffer directly. See `seedRehydratedTranscript`.
     private var rehydratedTranscripts: [AgentID: RehydratedTranscript] = [:]
 
+    static let restoreRolloutMainBytes: UInt64 = 1_048_576
+    private(set) var deepRolloutScanForQA: Task<Void, Never>?
+
+    private func startDeepRolloutScans(_ scans: [(AgentID, URL)]) {
+        guard !scans.isEmpty else { return }
+        deepRolloutScanForQA = Task.detached(priority: .utility) { [weak self] in
+            for (id, url) in scans {
+                guard let snapshot = CodexRolloutTelemetry.latestSnapshot(in: url, afterOffset: 0, freshness: .stale) else { continue }
+                await self?.applyDeepRolloutReading(snapshot, to: id)
+            }
+        }
+    }
+
+    /// The reading a full scan found after boot: stored like the boot read would have.
+    private func applyDeepRolloutReading(_ snapshot: AgentContextWindowSnapshot, to id: AgentID) {
+        guard var record = records[id], !isRunning(id), record.lastContextWindow != snapshot else { return }
+        var exact = snapshot
+        exact.freshness = .stale
+        record.lastContextWindow = exact
+        setRecord(record, for: id)
+        do { try withAgentStoreLock { try upsertRecord(record) } }
+        catch { warn("AgentSupervisor.restore: could not persist the rollout reading for \(id.rawValue.uuidString): \(error)") }
+    }
+
     /// Adopts every record `AgentStore` holds into `records`.
     ///
     /// NO PROVIDER PROCESS IS STARTED, which is the whole shape of this method: a
@@ -3983,10 +4007,18 @@ final class AgentSupervisor {
         let rolloutIndex = codexRestoredContextSnapshot == nil ? CodexRolloutTelemetry.RestoreIndex(
             threadIds: Set(stored.filter { records[$0.id] == nil }.compactMap(\.codexThreadId)),
             codexHome: codexRestoreHomeForQA) : nil
+        // Boot reads at most `restoreRolloutMainBytes` of a rollout on the main thread.
+        // A rollout with no reading in that tail is scanned in full afterwards, off it.
+        var deepRolloutScans: [(AgentID, URL)] = []
         let restoreContext: (AgentRecord) -> AgentContextWindowSnapshot? = { record in
             if let custom = self.codexRestoredContextSnapshot { return custom(record) }
             guard let id = record.codexThreadId, let url = rolloutIndex?.rolloutURL(threadId: id) else { return nil }
-            return CodexRolloutTelemetry.latestSnapshot(in: url, afterOffset: 0, freshness: .stale)
+            let tail = CodexRolloutTelemetry.latestSnapshot(
+                in: url, afterOffset: 0, freshness: .stale, maximumBytes: Self.restoreRolloutMainBytes)
+            if tail == nil, (CodexRolloutTelemetry.fileSize(of: url) ?? 0) > Self.restoreRolloutMainBytes {
+                deepRolloutScans.append((record.id, url))
+            }
+            return tail
         }
 
         LaunchTimeline.shared.mark("restore.rolloutIndex")
@@ -4143,6 +4175,7 @@ final class AgentSupervisor {
         // from the previous launch are rebuilt there.
         Task { @MainActor [weak self] in await self?.flushHelperCompletions() }
         LaunchTimeline.shared.mark("restore.standards")
+        startDeepRolloutScans(deepRolloutScans)
         publishCharacterPacks()
         return report
     }
@@ -11561,13 +11594,37 @@ final class AgentSupervisor {
             let ids: Set<UUID> = autoreleasepool {
                 guard let states = try? committedJournals[parent.rawValue]?.get() else { return [] }
                 return Set(states.compactMap(\.wakeID)).filter { id in
-                    states.filter { $0.wakeID == id }.allSatisfy { $0.phase == .delivered }
+                    let group = states.filter { $0.wakeID == id }
+                    guard group.allSatisfy({ $0.phase == .delivered }) else { return false }
+                    // The snapshot was taken before earlier leads' releases awaited the
+                    // queue. A helper deleted meanwhile took its rows with it, and a
+                    // lead must not run on a row that is gone: each row is read again,
+                    // as a file and not a listing, at the moment of its own release.
+                    return Self.legacyJournalSnapshot || group.allSatisfy { row in
+                        guard let cwd = records[parent]?.cwd,
+                              let current = try? SpawnResultFile.delivery(parentCwd: cwd, helper: row.helper, turn: row.turn, recipient: row.recipient)
+                        else { return false }
+                        return current.phase == .delivered && current.wakeID == id
+                    }
                 }
             }
             for id in ids { finishScheduledAdmission(id) }
-            if !ids.isEmpty { await releaseScheduledWakeups(for: parent, knownIDs: Set(ids)) }
+            if !ids.isEmpty {
+                qaWakeReleaseLeads.append(parent)
+                await releaseScheduledWakeups(for: parent, knownIDs: Set(ids))
+            }
+            await qaAfterWakeRelease?(parent)
         }
     }
+
+    /// `CONTINUUM_LEGACY_JOURNAL_SNAPSHOT=1`: trust the closing snapshot without re-reading
+    /// each row at release (the RED arm of `--helper-release-revalidate-check`).
+    private static var legacyJournalSnapshot: Bool {
+        ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_JOURNAL_SNAPSHOT"] == "1"
+    }
+    /// Witness seams: the leads whose wakes the closing loop released, and a hook after each.
+    private(set) var qaWakeReleaseLeads: [AgentID] = []
+    var qaAfterWakeRelease: (@MainActor (AgentID) async -> Void)?
 
     func qaForgetHelperCompletionBatches() { helperCompletionBatches = [:] }
     /// Replay driver: a lead's run is over only once no helper result is still

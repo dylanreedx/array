@@ -2651,6 +2651,15 @@ enum ContinuumApp {
             CFRunLoopRun()
             return
         }
+        if CommandLine.arguments.contains("--helper-release-revalidate-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do { try await HelperReleaseRevalidateChecks.run(); Foundation.exit(0) }
+                catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+            }
+            CFRunLoopRun()
+            return
+        }
         if CommandLine.arguments.contains("--launch-trace-guard-check") {
             _ = NSApplication.shared
             do { try LaunchTraceGuardChecks.run(); Foundation.exit(0) }
