@@ -4,6 +4,17 @@ import ContinuumRevivedSync
 import CoreGraphics
 import Darwin
 import Foundation
+// Before anything that could start a process: a live leg needs its opt-in.
+LiveCheckGate.enforce(legs: LiveCheckGate.coreChecksLegs)
+if CommandLine.arguments.contains("--live-check-guard-check") {
+    do {
+        let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        let failures = try LiveCheckGate.witness(executable: executable, legs: LiveCheckGate.coreChecksLegs)
+        guard failures.isEmpty else { print("FAIL live check guard: \(failures.joined(separator: "; "))"); exit(1) }
+        print("MATRIX-NOTE: CoreChecks --live-check-guard-check passed: \(LiveCheckGate.coreChecksLegs.count) live legs refused without their opt-in, no agent CLI started.")
+        exit(0)
+    } catch { print("FAIL live check guard: \(error)"); exit(1) }
+}
 if CommandLine.arguments.contains("--sidebar-history-scope-check") {
     if let flag = CommandLine.arguments.firstIndex(of: "--records-copy"),
        CommandLine.arguments.indices.contains(flag + 1) {

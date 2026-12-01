@@ -811,6 +811,12 @@ enum ContinuumApp {
     @_optimize(none)
     @MainActor
     static func main() {
+        // Before anything that could start a process: a live leg needs its opt-in.
+        LiveCheckGate.enforce(legs: LiveCheckGate.appLegs)
+        if CommandLine.arguments.contains("--live-check-guard-check") {
+            do { try LiveCheckGuardChecks.run(); Foundation.exit(0) }
+            catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+        }
         // Plan 110: the character-set validator agents call. First, so it never
         // touches the app's state, a window or a lock; prints JSON and exits.
         if let index = CommandLine.arguments.firstIndex(of: AgentCharacterValidator.flag) {
@@ -8599,7 +8605,7 @@ enum ContinuumApp {
         // re-check) so the picker offers whatever providers the user has
         // authed in pi. QA never enables this and keeps the frozen fallback,
         // and neither does a multiplayer preview, whose CLIs are the fakes.
-        if !previewRunsFakes {
+        if !previewRunsFakes, LiveCheckGate.allowsLiveProviders(arguments: CommandLine.arguments) {
             AgentModelCatalog.shared.enableLiveRefresh()
             AgentHookSurfaceCatalog.shared.startRefresh()
             // Session titles: each harness titles with its own CLI. Same opt-in rule
