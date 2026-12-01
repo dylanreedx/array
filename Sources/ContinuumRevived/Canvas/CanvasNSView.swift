@@ -3649,7 +3649,7 @@ final class CanvasNSView: NSView, TokenThemed {
         let zones = Set(before.tiles.filter { ids.contains($0.id) }.compactMap(\.zoneId))
         for id in zones { expandZoneToContainMembers(id) }
         let scene = autoLayoutScene()
-        let frames = Dictionary(uniqueKeysWithValues: scene.tiles.filter { ids.contains($0.id) }.map { ($0.id, $0.frame) })
+        let frames = Dictionary(scene.tiles.filter { ids.contains($0.id) }.map { ($0.id, $0.frame) }, uniquingKeysWith: { first, _ in first })
         let transaction = TileSelectionPlacement.solve(
             scene: scene, frames: frames,
             gap: TileGapResolver.resolvedGap(defaults: autoLayoutDefaults),

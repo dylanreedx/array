@@ -11,6 +11,12 @@ public struct Registry: Codable, Equatable, Sendable {
     public var settings: RegistrySettings
     public var pairedDevices: [PairedDeviceEntry]
 
+    /// Projects by id. A hand-edited or copied registry can list one id twice;
+    /// the first entry wins, as every `first(where:)` lookup already does.
+    public var projectsByID: [UUID: ProjectEntry] {
+        Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
     public init(
         schemaVersion: Int = Registry.currentSchemaVersion,
         lastActiveWorkspaceId: UUID?,

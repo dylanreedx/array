@@ -191,6 +191,16 @@ func runUntrustedInputChecks(only: String? = nil) async throws {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("untrusted-root", isDirectory: true)
             expect(SharedArtifactSource.resolve(tile: tile, projectRoot: root) == nil, "a tile outside the project is not shared")
         }),
+        ("duplicate-project", {
+            let id = UUID()
+            func entry(_ name: String) -> ProjectEntry {
+                ProjectEntry(id: id, name: name, rootPath: "/tmp/\(name)", workspaceId: nil, lastOpenedAt: Date(timeIntervalSince1970: 0), pinned: false)
+            }
+            var registry = Registry.empty()
+            registry.projects = [entry("first"), entry("second")]
+            expect(registry.projectsByID.count == 1 && registry.projectsByID[id]?.name == "first",
+                   "a project id listed twice resolves to its first entry")
+        }),
         ("hostile-text", {
             let root = try scratch()
             defer { try? FileManager.default.removeItem(at: root) }

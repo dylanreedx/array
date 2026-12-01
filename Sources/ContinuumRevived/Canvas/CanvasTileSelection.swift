@@ -312,7 +312,7 @@ final class CanvasTileSelection {
         guard let canvas else { return }
         let hovering = worldFrames.count > 1 && gesture?.moved != true
         let presented = hover.apply(canvas: canvas, frames: worldFrames, enabled: hovering)
-        presentationFrames = hovering ? Dictionary(uniqueKeysWithValues: presented.map { ($0.id, $0.frame) }) : [:]
+        presentationFrames = hovering ? Dictionary(presented.map { ($0.id, $0.frame) }, uniquingKeysWith: { first, _ in first }) : [:]
         // Resolve all outline owners together, even after clearing selection:
         // the focus/attention overlays must recover their ordinary clearance.
         let resolved = canvas.resolveTileOutlineGeometry(selected: presented.count > 1 ? presented : [])

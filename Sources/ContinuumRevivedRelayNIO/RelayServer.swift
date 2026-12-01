@@ -312,7 +312,7 @@ private final class RelayHTTPHandler: ChannelInboundHandler, RemovableChannelHan
         return .error(.notFound, "notFound")
     }
 
-    private static func formFields(_ form: String) -> [String:String] { Dictionary(uniqueKeysWithValues: form.split(separator: "&").compactMap { pair -> (String,String)? in let parts = pair.split(separator: "=", maxSplits: 1).map(String.init); guard parts.count == 2 else { return nil }; return (parts[0], parts[1].removingPercentEncoding ?? parts[1]) }) }
+    static func formFields(_ form: String) -> [String:String] { Dictionary(form.split(separator: "&").compactMap { pair -> (String,String)? in let parts = pair.split(separator: "=", maxSplits: 1).map(String.init); guard parts.count == 2 else { return nil }; return (parts[0], parts[1].removingPercentEncoding ?? parts[1]) }, uniquingKeysWith: { first, _ in first }) }
     private static func validCSRF(_ head: HTTPRequestHead, _ fields: [String:String]) -> Bool { let cookie = head.headers["cookie"].first?.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }.first(where: { $0.hasPrefix("relay_csrf=") })?.split(separator: "=", maxSplits: 1).last.map(String.init); return fields["csrf"] == cookie }
     private static func escape(_ value: String) -> String { value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;") }
 

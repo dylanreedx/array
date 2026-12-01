@@ -36,7 +36,7 @@ enum AgentContextGravityCanvasAdapter {
         newAgentCheckoutRootsByProjectId: [UUID: URL] = [:],
         workspaceDefaultProjectId: UUID? = nil
     ) -> AgentContextGravityInput {
-        let projectEntries = Dictionary(uniqueKeysWithValues: registry.projects.map { ($0.id, $0) })
+        let projectEntries = registry.projectsByID
         let safeCheckoutRoots = projectEntries.mapValues { project in
             newAgentCheckoutRootsByProjectId[project.id] ?? URL(fileURLWithPath: project.rootPath, isDirectory: true)
         }

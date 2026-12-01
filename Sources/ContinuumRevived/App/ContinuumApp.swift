@@ -16017,7 +16017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         var items: [ShareTarget.Item] = []
         // Reading order on the canvas: the popover lists the tiles, and the
         // first one names the link.
-        let world = Dictionary(uniqueKeysWithValues: canvasView.allTilesInWorldFrames().map { ($0.id, $0.frame) })
+        let world = Dictionary(canvasView.allTilesInWorldFrames().map { ($0.id, $0.frame) }, uniquingKeysWith: { first, _ in first })
         let ordered = tileIds.sorted {
             let a = world[$0], b = world[$1]
             return (a?.y ?? 0, a?.x ?? 0, $0.uuidString) < (b?.y ?? 0, b?.x ?? 0, $1.uuidString)
@@ -17985,9 +17985,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         let currentWorkspace = registry.workspaces.first { $0.id == onScreen }
         sidebar.setInboxCurrentWorkspace(id: currentWorkspace?.id, name: currentWorkspace?.name)
         sidebar.agentInbox.setProjectIconSources(Dictionary(
-            uniqueKeysWithValues: registry.projects.filter { !$0.missing }.map {
+            registry.projects.filter { !$0.missing }.map {
                 ($0.id, URL(fileURLWithPath: $0.rootPath, isDirectory: true))
-            }))
+            }, uniquingKeysWith: { first, _ in first }))
         // P3.16: BEFORE the rows too, so the empty state this push may show already
         // knows why it is empty.
         sidebar.setInboxExcludedTerminalAgentCount(inboxExcludedTerminalAgentCount())

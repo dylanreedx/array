@@ -21,6 +21,8 @@ do { try await runCompanionReplyDeliveryChecks() }
 catch { fputs("FAIL: companion reply delivery: \(error)\n", stderr); exit(1) }
 do { try await runCompanionMessageJournalChecks() }
 catch { fputs("FAIL: companion message journal: \(error)\n", stderr); exit(1) }
+do { try runRelayFormFieldChecks() }
+catch { fputs("FAIL: relay form fields: \(error)\n", stderr); exit(1) }
 do { try runPhoneMessageDraftChecks() }
 catch { fputs("FAIL: phone message draft: \(error)\n", stderr); exit(1) }
 
