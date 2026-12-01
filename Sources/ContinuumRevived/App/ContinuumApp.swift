@@ -2646,6 +2646,20 @@ enum ContinuumApp {
             CFRunLoopRun()
             return
         }
+        if CommandLine.arguments.contains("--unloaded-file-reuse-check") {
+            do {
+                _ = NSApplication.shared
+                print(try UnloadedFileReuseChecks.run())
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+        if CommandLine.arguments.contains("--visible-tile-delete-check") {
+            _ = NSApplication.shared
+            Foundation.exit(VisibleTileDeleteChecks.run())
+        }
         if CommandLine.arguments.contains("--workspace-scene-owner-check") {
             do {
                 _ = NSApplication.shared
@@ -11750,8 +11764,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // the context menu, the inbox and a group zone's delete all reach here
         // without arming the tile's zone first. A project tile with no live owner
         // is refused, never torn down through another project.
-        let owner = controller(owningTile: id)
-        if owner == nil, isProjectZoneTile(id) {
+        let bareNoteProjectId = tile.kind == .note ? canvasView.projectId(ofBareTile: id) : nil
+        let owner: ZoneRuntimeController?
+        if let bareNoteProjectId {
+            owner = workspaceRuntime?.controller(for: bareNoteProjectId)
+        } else {
+            owner = controller(owningTile: id)
+        }
+        if owner == nil, bareNoteProjectId != nil || isProjectZoneTile(id) {
             fputs("deleteTile refused: tile \(id.uuidString) has no live project controller\n", stderr)
             NSSound.beep()
             return
@@ -11855,14 +11875,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         case .iosPreview:
             owner?.releaseRuntimes(tileId: id)
         case .note:
-            if let noteId = tile.metadata.noteId {
-                owner?.noteViews.removeValue(forKey: noteId)
-                if let projectStore = ownerStore {
-                    if var noteState = try? projectStore.tryLoadNoteState() {
-                        noteState.tiles.removeAll { $0.id == noteId || $0.tileId == id }
-                        try? projectStore.saveNoteState(noteState)
+            if let noteId = tile.metadata.noteId, let projectStore = ownerStore {
+                do {
+                    // The last edit may still be waiting for the note-save timer.
+                    if let note = canvasView.tileView(for: id) as? NoteTileNSView, note.saveState != .saved {
+                        try projectStore.saveNoteBody(id: noteId, text: note.textView.string)
                     }
-                    try? projectStore.deleteNoteBody(id: noteId)
+                    try projectStore.deleteNoteBody(id: noteId)
+                } catch {
+                    deleteOutcome = "kept-open-note-recovery-failed"
+                    setWorkspaceManagementMessage("Couldn't move the note to Deleted Notes. The note is still open. \(error.localizedDescription)", kind: .error)
+                    return
+                }
+                owner?.noteViews.removeValue(forKey: noteId)
+                if var noteState = try? projectStore.tryLoadNoteState() {
+                    noteState.tiles.removeAll { $0.id == noteId || $0.tileId == id }
+                    try? projectStore.saveNoteState(noteState)
                 }
             }
         case .file:
@@ -13855,14 +13883,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // that is not one of the four, so nothing else is shadowed either.
         if handleManagedAgentPageZoom(event) { return true }
 
-        // Cmd-Backspace (key code 51): delete the active tile. Only fires when
-        // the canvas itself is first responder so a Cmd-Backspace inside an
-        // NSTextView, terminal, or WKWebView form field still gets its native
-        // semantics. The × close button covers the case where the user is
-        // focused inside a tile's content.
+        // Canvas keyboard deletion targets one visible tile. Editors and
+        // terminals still receive their own Cmd-Backspace when they hold focus.
         if mods == [.command], event.keyCode == 51 {
-            guard window?.firstResponder === canvasView else { return false }
-            guard let id = canvasView?.canvasState.lastActiveTileId else { return false }
+            guard let window, let canvas = canvasView, event.window === window,
+                  window.firstResponder === canvas, case let .tile(id) = focusBroker.activeSurface,
+                  canvas.tileSelection.ids.isEmpty || canvas.tileSelection.ids == [id],
+                  canvas.isTileVisibleInViewport(id) else { return false }
             deleteTile(id: id)
             return true
         }
@@ -14229,7 +14256,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             return
         }
 
-        if navKeymap.keyMatches(rawKey, navKeymap.deleteTile), let selectedTileId = canvasView?.canvasState.lastActiveTileId {
+        if navKeymap.keyMatches(rawKey, navKeymap.deleteTile), let canvas = canvasView,
+           event.window === canvas.window, let selectedTileId = canvas.navModeSelectedTileId,
+           canvas.isTileVisibleInViewport(selectedTileId) {
             closeNavMode()
             deleteTile(id: selectedTileId)
         }
@@ -15089,7 +15118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     }
 
     private func makeProfilePalette() -> LaunchProfilePalette {
-        let palette = LaunchProfilePalette()
+        let palette = LaunchProfilePalette(defaults: settingsDefaults)
         palette.onSelectProfile = { [weak self] profileId in
             self?.spawnTerminalFromProfile(profileId, trigger: "palette:\(profileId)") ?? false
         }
@@ -25919,23 +25948,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                                      projectId: source?.metadata.documentLocation?.projectId)
             }
             let location = DocumentLocationResolver.resolve(fileURL: url, explicitRoot: explicitRoot)
-            if let existing = self.canvasView?.allWorkspaceTiles().first(where: {
-                $0.kind == .file && ($0.metadata.documentLocation?.path ?? $0.metadata.filePath) == location.path
-            }) {
-                view.restoreCurrentFileSelection()
-                self.focusSpawnedTile(existing.id)
-                return
-            }
             if disposition == .replaceCurrent {
+                do {
+                    let matches = try runtime.existingDocumentTiles(at: location.path, includesBrowserPreviews: false)
+                    if let existing = matches.first {
+                        try runtime.prepareExistingDocumentTile(existing)
+                        view.restoreCurrentFileSelection()
+                        self.focusSpawnedTile(existing.tile.id)
+                        return
+                    }
+                } catch {
+                    view.restoreCurrentFileSelection()
+                    self.presentFileOpenFailure("Couldn't check for an open tile: \(error.localizedDescription)")
+                    return
+                }
                 let workspaceId = runtime.workspaceId
                 view.switchDocument(to: location, beforeCommit: { [weak self, weak runtime] in
                     guard let runtime, runtime.workspaceId == workspaceId,
                           self?.canvasView?.tileView(for: sourceTileId) === view else {
                         throw NSError(domain: "ArrayEditor", code: 1, userInfo: [NSLocalizedDescriptionKey: "The workspace changed before the file could be opened."])
                     }
-                    if self?.canvasView?.allWorkspaceTiles().contains(where: {
-                        $0.id != sourceTileId && $0.kind == .file && ($0.metadata.documentLocation?.path ?? $0.metadata.filePath) == location.path
-                    }) == true {
+                    let matches = try runtime.existingDocumentTiles(at: location.path, includesBrowserPreviews: false)
+                    if matches.contains(where: { $0.tile.id != sourceTileId }) {
                         throw NSError(domain: "ArrayEditor", code: 2, userInfo: [NSLocalizedDescriptionKey: "This file was opened in another tile. Select it again to reveal that tile."])
                     }
                     try runtime.removeDocumentLinks(tileId: sourceTileId)
@@ -25945,7 +25979,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             let outcome = runtime.openDocument(.init(location: location,
                 placement: .beside(tileId: sourceTileId), sourceTileId: sourceTileId))
             switch outcome {
-            case let .opened(tileId), let .revealed(tileId): self.focusSpawnedTile(tileId)
+            case let .opened(tileId): self.focusSpawnedTile(tileId)
+            case let .revealed(tileId):
+                view.restoreCurrentFileSelection()
+                self.focusSpawnedTile(tileId)
             case let .failure(message): self.presentFileOpenFailure(message)
             }
         }
@@ -35379,6 +35416,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         navDefaults.set(false, forKey: CanvasAutoLayoutConfig.enabledKey)
         overlayCanvas.autoLayoutDefaults = navDefaults
         overlayCanvas.frame = CGRect(x: 0, y: 0, width: 900, height: 520)
+        for tile in overlayCanvas.canvasState.tiles {
+            overlayCanvas.install(tileView: TileNSView(tile: tile), for: tile)
+        }
         overlayCanvas.setNavModeOverlayVisible(true)
         let openOverlay = overlayCanvas.navModeOverlayQASnapshot()
         try expect(openOverlay.isInstalled, "nav mode overlay should install when nav mode opens")

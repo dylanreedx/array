@@ -1854,6 +1854,10 @@ final class WorkspaceRuntime {
             browserProfiles: currentBrowserProfiles(),
             managedSessionStore: controller.managedSessionStore
         )
+        spawner.existingDocumentTilesProvider = { [weak self] path, includesBrowserPreviews in
+            guard let self else { throw TileSpawner.SpawnError.canvasUnavailable }
+            return try self.existingDocumentTiles(at: path, includesBrowserPreviews: includesBrowserPreviews)
+        }
         // T4 (`.plans/47`): a tile's managed-agent memos outlive the spawner that
         // recorded them, when a controller moves to a new canvas.
         if let previous, previous !== spawner { spawner.adoptManagedAgentMemos(from: previous) }
@@ -1899,6 +1903,85 @@ final class WorkspaceRuntime {
         }
     }
 
+    /// Read live models where the canvas owns them and saved models where a
+    /// project's zone or bare layer has yet to hydrate. Resolve legacy stamps
+    /// the same way as hydration, without repairing them during an open lookup.
+    func existingDocumentTiles(
+        at canonicalPath: String,
+        includesColdMatchesWhenLive: Bool = false,
+        includesBrowserPreviews: Bool = true
+    ) throws -> [TileSpawner.ExistingDocumentTile] {
+        guard let canvasView else { throw TileSpawner.SpawnError.canvasUnavailable }
+        let liveTiles = canvasView.allWorkspaceTiles()
+        var matches = TileSpawner.matchingDocumentTiles(
+            in: liveTiles, canonicalPath: canonicalPath, includesBrowserPreviews: includesBrowserPreviews
+        ).map { TileSpawner.ExistingDocumentTile(tile: $0, zoneToHydrate: nil) }
+        // User navigation can immediately reuse a known live tile. Explicit
+        // opens continue through disk coverage to reject duplicate occurrences.
+        if !matches.isEmpty && !includesColdMatchesWhenLive { return matches }
+        let installedZoneIds = Set(canvasView.installedZoneLayerIds)
+        if canvasView.isFlatCompatibilitySceneActive && installedZoneIds.isEmpty { return matches }
+
+        let liveTileIds = Set(liveTiles.map(\.id))
+        let zoneIds = Set(document.zones.map(\.zoneId))
+        let zones = document.zones.filter { !foreignZoneIds.contains($0.zoneId) }
+        var checkedProjects = Set<UUID>()
+        var appRegistry: Registry?
+        for zone in zones {
+            guard let projectId = zone.projectId, checkedProjects.insert(projectId).inserted else { continue }
+            let projectZones = zones.filter { $0.projectId == projectId }
+            let coldZones = projectZones.filter { !installedZoneIds.contains($0.zoneId) }
+            let hasBareLayer = canvasView.hasResolvedBareLayer(forProjectId: projectId)
+            if coldZones.isEmpty && hasBareLayer { continue }
+
+            let store: any ProjectStoring
+            if let controller = registry.controller(for: projectId) {
+                store = controller.projectStore
+            } else {
+                if appRegistry == nil { appRegistry = try registryStore.loadOrEmpty() }
+                guard let entry = appRegistry?.projects.first(where: { $0.id == projectId && !$0.missing }) else { continue }
+                store = ProjectStore(projectRoot: URL(fileURLWithPath: entry.rootPath, isDirectory: true))
+            }
+            guard let persisted = try store.tryLoadCanvas() else { continue }
+            let candidates = TileSpawner.matchingDocumentTiles(
+                in: persisted.tiles, canonicalPath: canonicalPath, includesBrowserPreviews: includesBrowserPreviews
+            ).filter { !liveTileIds.contains($0.id) }
+            let membership = CanvasEngine.resolveZoneMembership(
+                tiles: candidates, projectZones: projectZones, documentZoneIds: zoneIds,
+                homeZoneId: document.lastActiveZoneId ?? zone.zoneId, keepsBare: true)
+            for coldZone in coldZones {
+                for tile in membership.byZone[coldZone.zoneId] ?? [] {
+                    matches.append(.init(tile: tile, zoneToHydrate: coldZone.zoneId))
+                }
+            }
+            if !hasBareLayer, let hydrationZone = coldZones.first {
+                // Installing the project's first zone also builds its bare layer.
+                for tile in membership.bare {
+                    matches.append(.init(tile: tile, zoneToHydrate: hydrationZone.zoneId))
+                }
+            }
+        }
+        return matches
+    }
+
+    /// User opens may acquire and hydrate the existing tile's project. The API
+    /// preflights the same identity but does not request this presentation work.
+    func prepareExistingDocumentTile(_ match: TileSpawner.ExistingDocumentTile) throws {
+        guard let canvasView else { throw TileSpawner.SpawnError.canvasUnavailable }
+        if let zoneId = match.zoneToHydrate {
+            guard let projectId = document.zones.first(where: { $0.zoneId == zoneId })?.projectId else {
+                throw TileSpawner.SpawnError.canvasUnavailable
+            }
+            _ = try ensureSpawner(forProjectId: projectId)
+            ensureZoneLayer(forZone: zoneId)
+        }
+        guard canvasView.tileView(for: match.tile.id) != nil else { throw TileSpawner.SpawnError.canvasUnavailable }
+        if let zoneId = canvasView.zoneId(containing: match.tile.id),
+           canvasView.zonePlacement(for: zoneId)?.collapsed == true {
+            canvasView.setZoneCollapsed(false, zoneId: zoneId)
+        }
+    }
+
     @discardableResult
     func openDocument(_ request: DocumentOpenRequest) -> FileOpenOutcome {
         let title = URL(fileURLWithPath: request.location.path).lastPathComponent
@@ -1914,7 +1997,7 @@ final class WorkspaceRuntime {
         // Resolve the owning project from the source tile / durable document
         // location and make that zone the active creation target first.
         if let projectId = sourceProjectId,
-           !document.zones.contains(where: { $0.projectId == projectId }),
+           !document.zones.contains(where: { $0.projectId == projectId && !foreignZoneIds.contains($0.zoneId) }),
            let projectWorkspaceId = (try? registryStore.loadOrEmpty())?.projects
             .first(where: { $0.id == projectId && !$0.missing })?.workspaceId,
            projectWorkspaceId != workspaceId {
@@ -1931,18 +2014,26 @@ final class WorkspaceRuntime {
 
         if let projectId = sourceProjectId,
            let projectZoneId = sourceZoneId
-            ?? document.zones.first(where: { $0.projectId == projectId })?.zoneId,
-           registry.controller(for: projectId)?.tileSpawner == nil,
-           let canvasView {
-            document.lastActiveZoneId = projectZoneId
-            canvasView.setActiveProjectZone(projectZoneId)
-            attachActiveControllerUI(canvasView: canvasView)
-            try? persistWorkspaceDocument()
+            ?? document.zones.first(where: { $0.projectId == projectId && !foreignZoneIds.contains($0.zoneId) })?.zoneId,
+           !foreignZoneIds.contains(projectZoneId),
+           registry.controller(for: projectId)?.tileSpawner == nil {
+            guard setActiveZone(projectZoneId, reason: .explicit) else {
+                return .failure("Couldn't open \(title) in that zone.")
+            }
+            do {
+                _ = try ensureSpawner(forProjectId: projectId)
+            } catch {
+                return .failure("Couldn't open \(title): \(error.localizedDescription)")
+            }
             sourceZoneId = projectZoneId
         }
 
-        let spawner = sourceProjectId.flatMap { registry.controller(for: $0)?.tileSpawner }
-            ?? activeController?.tileSpawner
+        let spawner = sourceProjectId.flatMap { projectId -> TileSpawner? in
+            guard document.zones.contains(where: { $0.projectId == projectId && !foreignZoneIds.contains($0.zoneId) }) else {
+                return nil
+            }
+            return registry.controller(for: projectId)?.tileSpawner
+        } ?? activeController?.tileSpawner
         guard let spawner else {
             return .failure("No project is open, so there is nowhere to put the file.")
         }
@@ -1964,7 +2055,8 @@ final class WorkspaceRuntime {
             zoneId: sourceZoneId,
             anchorTileId: anchor,
             worldPoint: worldPoint,
-            linkTo: request.sourceAgentId
+            linkTo: request.sourceAgentId,
+            preparesExistingTile: true
         )
         let mapped: FileOpenOutcome
         switch execution.document {
@@ -2087,22 +2179,29 @@ final class WorkspaceRuntime {
         anchorTileId: UUID?
     ) -> ExplicitOpenPreflight {
         guard let canvasView else { return .unsupported("no_canvas") }
-        let projectZones = document.zonesInZOrder.filter { $0.projectId == projectId }
+        let projectZones = document.zonesInZOrder.filter {
+            $0.projectId == projectId && !foreignZoneIds.contains($0.zoneId)
+        }
 
         let canonicalPath = URL(fileURLWithPath: location.path).standardizedFileURL.resolvingSymlinksInPath().path
-        let matches = canvasView.allWorkspaceTiles().filter {
-            $0.kind == .file && ($0.metadata.documentLocation?.path ?? $0.metadata.filePath) == canonicalPath
+        guard let matches = try? existingDocumentTiles(at: canonicalPath, includesColdMatchesWhenLive: true) else {
+            return .unsupported("canvas_unavailable")
         }
         // §6.1: the tile UUID is the only occurrence identity Phase 1 supports.
         // Two tiles for one document, or one tile id mounted in two layers, cannot
         // be targeted precisely — refuse rather than pick.
         if matches.count > 1 { return .unsupported("duplicate_occurrence") }
-        if let existing = matches.first {
+        if let match = matches.first {
+            guard match.zoneToHydrate == nil else { return .unsupported("zone_unhydrated") }
+            let existing = match.tile
             if canvasView.installedZoneIds(containing: existing.id).count > 1 {
                 return .unsupported("duplicate_occurrence")
             }
             guard let existingZone = canvasView.zoneId(containing: existing.id) else {
                 return .unsupported("duplicate_occurrence")
+            }
+            guard projectZones.contains(where: { $0.zoneId == existingZone }) else {
+                return .unsupported("zone_not_in_project")
             }
             return .ready(ExplicitOpenPlan(
                 location: location, projectId: projectId, zoneId: existingZone,
@@ -2187,9 +2286,9 @@ final class WorkspaceRuntime {
     }
 
     /// Spawn or reveal through `TileSpawner.spawnFile(targetZoneId:)`, then persist
-    /// the agent relationship. NO focus, NO camera, NO arming: presentation is the
-    /// caller's policy decision. The two steps report separately (§9.2): a tile
-    /// that exists while its link failed to save is a partial success, not a
+    /// the agent relationship. A user open can prepare a cold tile for focus.
+    /// Camera, focus and arming remain with the caller. The steps report
+    /// separately (§9.2): a tile whose link failed to save is a partial success, not a
     /// failure — the click path folds that into its alert text, the API returns it.
     func executeOpen(
         location: DocumentLocation,
@@ -2198,7 +2297,8 @@ final class WorkspaceRuntime {
         zoneId: UUID?,
         anchorTileId: UUID?,
         worldPoint: CGPoint?,
-        linkTo agentId: AgentID?
+        linkTo agentId: AgentID?,
+        preparesExistingTile: Bool = false
     ) -> DocumentOpenExecution {
         let title = title ?? URL(fileURLWithPath: location.path).lastPathComponent
         let outcome = spawner.spawnFile(
@@ -2211,7 +2311,22 @@ final class WorkspaceRuntime {
         let document: DocumentOpenExecution.Document
         switch outcome {
         case let .spawned(tileId): document = .opened(tileId)
-        case let .alreadyOpen(tileId): document = .existing(tileId)
+        case let .alreadyOpen(existing):
+            if preparesExistingTile {
+                do {
+                    try prepareExistingDocumentTile(existing)
+                    document = .existing(existing.tile.id)
+                } catch {
+                    document = .failed("Couldn't reveal \(title): \(error.localizedDescription)")
+                }
+            } else if existing.zoneToHydrate != nil {
+                document = .failed("The open tile for \(title) is in an unloaded zone.")
+            } else if let existingZone = canvasView?.zoneId(containing: existing.tile.id),
+                      canvasView?.projectId(forZone: existingZone) == spawner.spawnerProjectId {
+                document = .existing(existing.tile.id)
+            } else {
+                document = .failed("The open tile for \(title) is outside the target project zone.")
+            }
         case .invalidPath: document = .failed("Couldn't open \(title): that path isn't a file Array can show.")
         case let .failure(error): document = .failed("Couldn't open \(title): \(error.localizedDescription)")
         }

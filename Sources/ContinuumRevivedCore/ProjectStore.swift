@@ -230,8 +230,16 @@ public struct ProjectStore: Sendable {
 
     public func deleteNoteBody(id: UUID) throws {
         let url = layout.noteFile(id: id)
-        if FileManager.default.fileExists(atPath: url.path) {
-            try gatedRemove(url)
+        let files = FileManager.default
+        guard files.fileExists(atPath: url.path) else { return }
+        let directory = layout.stateRoot.appendingPathComponent("deleted-notes", isDirectory: true)
+        try StoreFileWriter.perform(.remove, at: url) {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            let originalName = directory.appendingPathComponent(url.lastPathComponent)
+            let destination = files.fileExists(atPath: originalName.path)
+                ? directory.appendingPathComponent("\(id.uuidString)-\(UUID().uuidString).md")
+                : originalName
+            try files.moveItem(at: url, to: destination)
         }
     }
 

@@ -9,9 +9,8 @@ import Foundation
 ///     defaults write dev.arrayapp.macos continuum.deleteConfirmPolicy always
 ///
 /// Default `.runtimes` confirms only `.terminal` and `.browser` tiles, where a
-/// running PTY or WKWebView session may be lost. Notes/files/file-tree tiles
-/// delete instantly because their state is on disk and recoverable from
-/// version control.
+/// running PTY or WKWebView session may be lost. Deleted note bodies are
+/// retained in the project's .array/deleted-notes folder.
 public enum DeleteConfirmPolicy: String, Sendable {
     case never
     case runtimes
@@ -73,6 +72,8 @@ public enum DeleteConfirmPolicy: String, Sendable {
             informative = "The browser process and any unsaved page state will be lost."
         case .browserInspector:
             informative = "The linked inspector view will be closed."
+        case .note:
+            informative = "The note text will be moved to this project’s .array/deleted-notes folder."
         default:
             informative = "This action cannot be undone."
         }

@@ -2811,6 +2811,12 @@ final class CanvasNSView: NSView, TokenThemed {
         return lentTile(tileId)?.tile.view
     }
 
+    func isTileVisibleInViewport(_ tileId: UUID) -> Bool {
+        guard let view = tileView(for: tileId), view.isDescendant(of: self),
+              !view.isHiddenOrHasHiddenAncestor else { return false }
+        return !bounds.intersection(view.convert(view.bounds, to: self)).isEmpty
+    }
+
     /// Shows one contextual direct edge. Convenience for the common single-edge
     /// caller; routes through `showContextualAgentLineage(edges:)`.
     func showContextualAgentLineage(parentTileID: UUID, childTileID: UUID) {
@@ -6792,6 +6798,8 @@ final class CanvasNSView: NSView, TokenThemed {
         var hitTestPassesThrough: Bool
         var hintLine: String
     }
+
+    var navModeSelectedTileId: UUID? { navModeOverlayView?.selectedTileId }
 
     func setNavModeOverlayVisible(_ visible: Bool) {
         if visible {

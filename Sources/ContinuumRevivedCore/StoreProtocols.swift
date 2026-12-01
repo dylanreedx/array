@@ -42,7 +42,8 @@ public protocol ProjectStoring: Sendable {
     func saveNoteBody(id: UUID, text: String) throws
     func loadNoteBody(id: UUID) throws -> String
     func tryLoadNoteBody(id: UUID) -> String?
-    func deleteNoteBody(id: UUID) throws           // NEW — replaces layout.noteFile removal
+    /// Remove the note from active storage while retaining its body for recovery.
+    func deleteNoteBody(id: UUID) throws
 
     // Boards (KB-01)
     func saveBoardState(_ state: BoardState) throws
