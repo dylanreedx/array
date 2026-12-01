@@ -30,6 +30,30 @@ import Foundation
 final class DescriptorTileNSView: TileNSView {
     private let bodyLabel: NSTextField
     private let body: NSView
+    private var loadingEpoch: UInt64?
+    private var startedLoading = false
+
+    var isLoading: Bool { loadingEpoch != nil }
+
+    func queueHydration(for epoch: UInt64) -> Bool {
+        guard loadingEpoch != epoch else { return false }
+        loadingEpoch = epoch
+        startedLoading = false
+        bodyLabel.stringValue = "Loading…"
+        return true
+    }
+
+    func beginHydration(for epoch: UInt64) -> Bool {
+        guard loadingEpoch == epoch, !startedLoading else { return false }
+        startedLoading = true
+        return true
+    }
+
+    func finishHydration(for epoch: UInt64) {
+        guard loadingEpoch == epoch else { return }
+        loadingEpoch = nil
+        bodyLabel.stringValue = tile.title
+    }
 
     override init(tile: Tile) {
         let container = NSView(frame: .zero)

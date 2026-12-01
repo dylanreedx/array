@@ -481,8 +481,10 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         providerSettings: AgentModelConfig.Resolution? = nil,
         statusRowPlacement: AgentStatusRowPlacement = .aboveComposer,
         monotonicNow: @escaping @Sendable () -> TimeInterval = { AgentTranscriptClock.monotonic() },
-        toolDetailStore: AgentToolDetailStore = AgentToolDetailStore()
+        toolDetailStore: AgentToolDetailStore = AgentToolDetailStore(),
+        usesIncrementalHydration: Bool = false
     ) {
+        self.usesIncrementalHydration = usesIncrementalHydration
         self.toolDetailStore = toolDetailStore
         let fileIndex = AgentFileIndex()
         // No fixtures. The filter here used to drop `fixture.files` and
@@ -635,12 +637,16 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         v2Composer?.onEditorFocusChange = { [weak self] focused in
             if !focused { self?.scheduleChromeRest() }
         }
+        // Resting the chrome runs Auto Layout immediately. Give that first
+        // solve the persisted tile size so the composer is never laid out in
+        // a zero-height body while the canvas is still installing the view.
+        super.setFrameSize(NSSize(width: tile.frame.width, height: tile.frame.height))
         setContentView(makeV2ContentView())
         applyHeader(status: self.descriptor.status)
         applyUnknownCompactStatus()
         refreshTranscriptThinkingIndicator()
         synchronizeV2Transcript(final: true)
-        restChromeIfIdle()
+        if !usesIncrementalHydration { restChromeIfIdle() }
     }
 
     func acceptCurrentSendIntent() {
@@ -808,6 +814,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         supervisor: AgentSupervisor,
         projectName: String? = nil
     ) {
+        let preparedHistory = preparedHydrationHistory
+        preparedHydrationHistory = nil
         farParkedFollow = nil
         if attachedAgentID == agentID, eventSubscription != nil {
             // Assign unconditionally (including nil), matching the full-attach
@@ -1032,7 +1040,9 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             }
             self.synchronizeV2Transcript(final: true)
         }
-        let attachment = supervisor.transcriptAttachment(for: agentID, reboundTo: threadId)
+        let attachment = ZoneHydrationStageClock.measure("transcript.attach") {
+            supervisor.transcriptAttachment(for: agentID, reboundTo: threadId)
+        }
         if attachment.reload != nil {
             // Keep listening after a failed read. A later write can retry it;
             // once that succeeds, install a fresh snapshot and tail together.
@@ -1050,7 +1060,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             }
         }
         if let snapshot = attachment.snapshot {
-            installTranscriptSnapshot(snapshot)
+            ZoneHydrationStageClock.measure("transcript.present") { installTranscriptSnapshot(snapshot) }
             // The agent's transcript starts from its restore: it is drawn.
             if supervisor.rehydratedTranscript(for: agentID) != nil { hasRenderedRehydratedSession = true }
         }
@@ -1080,7 +1090,11 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         // renderRehydratedPreviousSession) so any tile attaching to the agent —
         // including a re-attach after a detach — shows the restored history.
         if attachment.snapshot == nil, let rehydrated = supervisor.rehydratedTranscript(for: agentID) {
-            renderRehydratedPreviousSession(rehydrated)
+            if let preparedHistory, preparedHistory.source == rehydrated {
+                ZoneHydrationStageClock.measure("transcript.present") { installPreparedHydrationHistory(preparedHistory) }
+            } else {
+                ZoneHydrationStageClock.measure("transcript.replay") { renderRehydratedPreviousSession(rehydrated) }
+            }
         }
         refreshTranscriptThinkingIndicator()
         refreshFaceSwitch()
@@ -2865,6 +2879,88 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         replayRehydratedSteps(transcript)
     }
 
+    /// Data-only projection for a tile whose zone is coming live. The tool
+    /// observations and binding IDs are applied to the real view in order.
+    let usesIncrementalHydration: Bool
+    var preparedHydrationHistory: PreparedHydrationHistory?
+
+    struct PreparedHydrationHistory: Sendable {
+        let source: RehydratedTranscript
+        let projection: ManagedAgentTranscriptModel
+        let toolEntries: [Int: AgentNodeID]
+    }
+
+    // Serialize data preparation for one zone's many transcripts. Several
+    // simultaneous parsers compete with the main thread and AppKit's workers.
+    actor HydrationHistoryPreparer {
+        func prepare(_ source: RehydratedTranscript) -> PreparedHydrationHistory {
+            ManagedAgentTileNSView.prepareHydrationHistory(source)
+        }
+    }
+
+    nonisolated static let hydrationHistoryPreparer = HydrationHistoryPreparer()
+
+    private nonisolated static func prepareHydrationHistory(_ source: RehydratedTranscript) -> PreparedHydrationHistory {
+        let thread = "thread-main"
+        var projection = ManagedAgentTranscriptModel(threadId: thread)
+        var toolEntries: [Int: AgentNodeID] = [:]
+        projection.appendNotice(id: "notice-previous-session", title: "previous session", text: source.boundaryNoticeText)
+        for (index, step) in source.steps.enumerated() {
+            let timestamp = source.stepTimestamps.indices.contains(index) ? source.stepTimestamps[index] : nil
+            AgentTranscriptClock.withWallClock(timestamp) {
+                switch step {
+                case let .userPrompt(text):
+                    projection.appendUserPrompt(text)
+                case let .event(event):
+                    let bound = event.withThreadId(thread)
+                    if case let .itemStarted(_, itemID, kind, _) = bound, AgentToolDetailPolicy.carriesHostLocalDetail(kind) {
+                        let before = Set(projection.document.entries.map(\.id))
+                        projection.ingest(bound)
+                        let added = projection.document.entries.filter { entry in
+                            guard !before.contains(entry.id), case let .providerItem(provider, id) = entry.provenance else { return false }
+                            return provider == "runtime" && id == itemID
+                        }
+                        if added.count == 1 { toolEntries[index] = added[0].id }
+                    } else {
+                        projection.ingest(bound)
+                    }
+                case .observation:
+                    break
+                }
+            }
+        }
+        return PreparedHydrationHistory(source: source, projection: projection, toolEntries: toolEntries)
+    }
+
+    func installPreparedHydrationHistory(_ history: PreparedHydrationHistory) {
+        guard !hasRenderedRehydratedSession else { return }
+        // The provider file can finish reading after the view has shown other
+        // entries. Preserve their ordering and identity through the merge path.
+        guard model.document.entries.isEmpty else {
+            renderRehydratedPreviousSession(history.source)
+            return
+        }
+        hasRenderedRehydratedSession = true
+        for (index, step) in history.source.steps.enumerated() {
+            let timestamps = history.source.stepTimestamps
+            AgentTranscriptClock.withWallClock(timestamps.indices.contains(index) ? timestamps[index] : nil) {
+                switch step {
+                case let .event(event):
+                    if let identity = transcriptCollectionFixture?.captureRuntimeEvent(event.withThreadId(threadId)),
+                       let entry = history.toolEntries[index] {
+                        _ = transcriptCollectionFixture?.bindToolDetailIdentity(identity, to: entry)
+                    }
+                case let .observation(observation):
+                    transcriptCollectionFixture?.captureRuntimeObservation(observation)
+                case .userPrompt:
+                    break
+                }
+            }
+        }
+        model = history.projection.rebound(to: threadId)
+        finishRehydratedReplay()
+    }
+
     /// The replay half of a restore, callable again: flipping back from the
     /// Terminal face appends the turns taken there through this same loop, so
     /// they render exactly as a full restore of the session would render them
@@ -2892,10 +2988,10 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                     // that it knew nothing. This is the same three-step dance the
                     // live path performs: capture, ingest, bind the entry the event
                     // just created.
-                    let priorEntryIDs = Set(model.document.entries.map(\.id))
                     let capturedIdentity = transcriptCollectionFixture?.captureRuntimeEvent(bound)
+                    let priorEntryIDs = capturedIdentity.map { _ in Set(model.document.entries.map(\.id)) }
                     model.ingest(bound)
-                    if let identity = capturedIdentity,
+                    if let identity = capturedIdentity, let priorEntryIDs,
                        case let .itemStarted(_, itemID, _, _) = bound {
                         let candidates = model.document.entries.filter { entry in
                             guard !priorEntryIDs.contains(entry.id),
@@ -2914,6 +3010,10 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                 }
             }
         }
+        finishRehydratedReplay()
+    }
+
+    private func finishRehydratedReplay() {
         // A restored agent is idle until prompted — set directly, the way
         // showPreviousSessionNotice does, not by ingesting a synthetic session
         // event (which would reach the syncable activity timeline).
@@ -5966,7 +6066,7 @@ extension ManagedAgentTileNSView {
         }
         if titleBarActionsMenuIsPresented || Self.presentsChoices(contentBackdrop) { return false }
         if forCameraMotion { qaChromeMotionRestCount += 1 }
-        chromeCanvas.rest()
+        ZoneHydrationStageClock.measure("agent.chrome.rest") { chromeCanvas.rest() }
         setUnderBarAccessoryResting(true)
         setTitleBarControlsDrawn(true) { [weak self] event in
             self?.redeliverRestingPress(event) ?? false

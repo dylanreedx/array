@@ -13365,6 +13365,13 @@ final class AgentSupervisor {
         notifyTurnCapabilitiesChanged(id)
     }
 
+    /// The provider transcript a new tile would replay if there is no semantic
+    /// projection yet. Inspecting this state must not flush any live chunks.
+    func providerHistoryForInitialProjection(for id: AgentID) -> RehydratedTranscript? {
+        guard transcriptProjections[id] == nil, releasedTranscripts[id] == nil else { return nil }
+        return rehydratedTranscripts[id]
+    }
+
     /// The supervisor-owned semantic document, the one every tile installs on
     /// attach: what a published agent sends a teammate (`SharedAgentTranscriptPublisher`).
     ///

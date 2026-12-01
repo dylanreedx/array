@@ -64,7 +64,7 @@ enum SidebarRowRevealChecks {
         }
         defer { settings.removePersistentDomain(forName: settings.suiteDomainName) }
 
-        let f = try WorkspaceAPIChecks.makeFixture(settings: settings)
+        let f = try WorkspaceAPIChecks.makeFixture(settings: settings, hiddenBKind: .managedAgent)
         defer { f.tearDown() }
         if multiWorkspaceScope {
             settings.set("workspaces:include:\(f.workspaceWA.uuidString.lowercased()),\(f.workspaceWB.uuidString.lowercased())",
@@ -85,6 +85,13 @@ enum SidebarRowRevealChecks {
             projectId: f.projectPa, projectRoot: f.paRoot, tileId: armedTile)
         _ = supervisor.rename(agentID: armedAgent, to: "Armed zone agent")
         _ = supervisor.rename(agentID: f.agentId, to: "Other zone agent")
+        // An agent whose tile sits in zoneB2: far from the camera, below the live
+        // hydration tier, so no layer holds its tile when the row is clicked.
+        let dormantAgent = supervisor.spawn(
+            role: nil, prompt: nil, cwd: f.pbRoot, harness: .pi,
+            model: WorkspaceAgentReportChecks.model, thinking: "high",
+            projectId: f.projectPb, projectRoot: f.pbRoot, tileId: f.hiddenB)
+        _ = supervisor.rename(agentID: dormantAgent, to: "Unhydrated zone agent")
 
         try delegate.reconciledManagedSessionSource.reconcile(
             registry: delegate.registryStore!.loadOrEmpty(), reason: .continuumRestarted, now: Date())
@@ -153,6 +160,40 @@ enum SidebarRowRevealChecks {
             }
         }
 
+        // 0.7.64 report: the row of an agent in an unhydrated zone did nothing.
+        // The click must hydrate the zone, then reveal and focus the tile.
+        do {
+            let label = "tile in an unhydrated zone"
+            f.canvas.navigationFlightOverrideForQA = false
+            f.canvas.setViewport(away)
+            _ = delegate.qaFocusBroker.enterScope(.canvas, reason: .userClick)
+            spin(0.2)
+            if f.canvas.installedZonePlacement(for: f.zoneB2) != nil {
+                failures.append("[\(label)] precondition: zoneB2 already has a layer")
+            } else {
+                do {
+                    try click(row: dormantAgent.rawValue, in: sidebar, window: window)
+                    spin(0.3)
+                    let hydrated = f.canvas.installedZonePlacement(for: f.zoneB2) != nil
+                    let target = f.canvas.framedViewportForTileJump(f.hiddenB)
+                    let camera = f.canvas.viewport
+                    let landed = target.map {
+                        abs(camera.x - $0.x) < 1 && abs(camera.y - $0.y) < 1 && abs(camera.zoom - $0.zoom) < 0.001
+                    } ?? false
+                    // Focus must survive replacing the loading placeholder.
+                    spin(1.0)
+                    let focused = delegate.qaFocusBroker.activeSurface == .tile(f.hiddenB)
+                    let real = (f.canvas.tileView(for: f.hiddenB) as? ManagedAgentTileNSView)?.isAttachedToAgent == true
+                    if hydrated, landed, focused, real {
+                        report.append("  \(label): zone hydrated, camera on the tile, tile focused, real view built")
+                    } else {
+                        failures.append("[\(label)] zone hydrated \(hydrated), camera \(camera) (target \(String(describing: target))), focus \(String(describing: delegate.qaFocusBroker.activeSurface)), real view \(real)")
+                    }
+                } catch {
+                    failures.append("[\(label)] \(error)")
+                }
+            }
+        }
         variant("tile in the armed zone", agent: armedAgent, tile: armedTile)
         variant("tile in another zone", agent: f.agentId, tile: f.agentTileB)
         variant("after an app switch away and back", agent: armedAgent, tile: armedTile) {

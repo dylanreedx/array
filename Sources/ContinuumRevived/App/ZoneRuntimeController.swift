@@ -667,7 +667,10 @@ final class ZoneRuntimeController {
             ? canvasView.canvasState.tiles
             : canvasView.tiles(forProjectId: project.id)
         let browserTileIds = ownedTiles
-            .filter { $0.kind == .browser && $0.runtimeRef == nil }
+            .filter {
+                $0.kind == .browser && $0.runtimeRef == nil
+                    && (canvasView.tileView(for: $0.id) as? DescriptorTileNSView)?.isLoading != true
+            }
             .map(\.id)
 
         for tileId in browserTileIds {

@@ -35,16 +35,25 @@ public enum ZoneHydrationOrchestrator {
     ///   the lowest-priority overflow zones demote to `.snapshot`. `<= 0` is clamped to
     ///   1 (at least the highest-priority zone stays live).
     /// - snapshotMargin: forwarded to `CanvasEngine.hydrationTier` (default matches it).
+    /// - prewarmMargin: extra world points eligible for live hydration if there
+    ///   is room after pinned, focused and on-screen zones.
     public static func plan(
         zones: [ZonePlacement],
         viewport: CanvasViewport,
         visibleSize: CGSize,
         focusedTileZone: UUID?,
         maxLiveZones: Int,
-        snapshotMargin: Double = CanvasEngine.defaultHydrationSnapshotMargin
+        snapshotMargin: Double = CanvasEngine.defaultHydrationSnapshotMargin,
+        prewarmMargin: Double = 0
     ) -> ZoneHydrationPlan {
+        let visibleWorldWidth = Double(visibleSize.width) / viewport.zoom
+        let visibleWorldHeight = Double(visibleSize.height) / viewport.zoom
+        let margin = max(0, prewarmMargin)
+        let approach = CGRect(x: viewport.x - margin, y: viewport.y - margin,
+                              width: visibleWorldWidth + 2 * margin, height: visibleWorldHeight + 2 * margin)
+
         // Step 1: compute base verdict for every zone.
-        let bases: [(ZonePlacement, Int, HydrationTier)] = zones.enumerated().map { (index, zone) in
+        let bases: [(zone: ZonePlacement, index: Int, tier: HydrationTier, prewarming: Bool)] = zones.enumerated().map { (index, zone) in
             let tier = CanvasEngine.hydrationTier(
                 zone: zone,
                 viewport: viewport,
@@ -52,15 +61,18 @@ public enum ZoneHydrationOrchestrator {
                 focusedTileZone: focusedTileZone,
                 snapshotMargin: snapshotMargin
             )
-            return (zone, index, tier)
+            let frame = CanvasEngine.zoneWorldFrame(zone)
+            let prewarming = margin > 0 && !zone.collapsed && tier != .live
+                && approach.intersects(CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height))
+            return (zone, index, prewarming ? .live : tier, prewarming)
         }
 
         // Step 2: partition live zones into hard-pinned vs. budget-eligible.
         // Hard-pinned: pinnedLive policy OR is the focusedTileZone.
-        let hardPinnedLive = bases.filter { (zone, _, tier) in
+        let hardPinnedLive = bases.filter { (zone, _, tier, _) in
             tier == .live && (zone.hydrationPolicy == .pinnedLive || zone.zoneId == focusedTileZone)
         }
-        let budgetEligibleLive = bases.filter { (zone, _, tier) in
+        let budgetEligibleLive = bases.filter { (zone, _, tier, _) in
             tier == .live && zone.hydrationPolicy != .pinnedLive && zone.zoneId != focusedTileZone
         }
 
@@ -70,14 +82,13 @@ public enum ZoneHydrationOrchestrator {
         let keep = max(0, B - P)
 
         // Step 4: sort eligible-live by proximity asc, then input index asc.
-        let visibleWorldWidth = Double(visibleSize.width) / viewport.zoom
-        let visibleWorldHeight = Double(visibleSize.height) / viewport.zoom
         let centerX = viewport.x + visibleWorldWidth / 2
         let centerY = viewport.y + visibleWorldHeight / 2
 
         let sortedEligible = budgetEligibleLive.sorted { lhs, rhs in
-            let (lhsZone, lhsIndex, _) = lhs
-            let (rhsZone, rhsIndex, _) = rhs
+            if lhs.prewarming != rhs.prewarming { return !lhs.prewarming }
+            let (lhsZone, lhsIndex, _, _) = lhs
+            let (rhsZone, rhsIndex, _, _) = rhs
             let lhsCx = lhsZone.origin.x + lhsZone.size.width / 2
             let lhsCy = lhsZone.origin.y + lhsZone.size.height / 2
             let rhsCx = rhsZone.origin.x + rhsZone.size.width / 2
@@ -93,7 +104,7 @@ public enum ZoneHydrationOrchestrator {
 
         // Step 6: assemble tiers, iterating input order (not dictionary).
         var tiers: [UUID: HydrationTier] = [:]
-        for (zone, _, baseTier) in bases {
+        for (zone, _, baseTier, _) in bases {
             if baseTier == .live {
                 if zone.hydrationPolicy == .pinnedLive || zone.zoneId == focusedTileZone {
                     tiers[zone.zoneId] = .live

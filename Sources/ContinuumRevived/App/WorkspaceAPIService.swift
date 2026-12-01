@@ -1092,7 +1092,8 @@ final class WorkspaceAPIService {
 
     func present(
         tileId: UUID, policy: WorkspacePresentationPolicy, generationAtDispatch: UInt64,
-        runtime: WorkspaceRuntime, canvas: CanvasNSView
+        runtime: WorkspaceRuntime, canvas: CanvasNSView,
+        prepareTile: (() -> Void)? = nil
     ) -> (ArtifactOpenResult.Presentation, WorkspacePresentationEffects) {
         canvas.trackAgentResult(tileId)
         var effects = WorkspacePresentationEffects.allPreserved
@@ -1107,6 +1108,10 @@ final class WorkspaceAPIService {
             if policy.camera != .preserve { effects.camera = .deferred }
             if policy.keyboardFocus != .preserve { effects.keyboardFocus = .deferred }
             return (.deferred, effects)
+        }
+
+        if let prepareTile, policy.camera == .revealResult || policy.keyboardFocus == .enterResult {
+            prepareTile()
         }
 
         // Phase 1 never switches workspaces or re-arms on a caller's behalf.

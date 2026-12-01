@@ -90,7 +90,9 @@ enum WorkspaceAPIChecks {
         ghostty: GhosttyRuntimeContext? = nil,
         configureRuntime: ((WorkspaceRuntime) -> Void)? = nil,
         configureDelegate: ((AppDelegate) -> Void)? = nil,
-        beforeMount: ((_ delegate: AppDelegate, _ tempRoot: URL) throws -> Void)? = nil
+        beforeMount: ((_ delegate: AppDelegate, _ tempRoot: URL) throws -> Void)? = nil,
+        zoneB2Size: ZoneSize = ZoneSize(width: 900, height: 700),
+        hiddenBKind: TileKind = .note
     ) throws -> Fixture {
         let fileManager = FileManager.default
         let now = Date(timeIntervalSince1970: 1_900_000_000)
@@ -180,7 +182,11 @@ enum WorkspaceAPIChecks {
                 fileTile(fileTileB, zone: zoneB, root: pbRoot, projectId: projectPb, relative: "notes.md", x: 3300, y: 500),
                 fileTile(dupTile1, zone: zoneB, root: pbRoot, projectId: projectPb, relative: "dup.md", x: 3040, y: 900),
                 fileTile(dupTile2, zone: zoneB, root: pbRoot, projectId: projectPb, relative: "dup.md", x: 3600, y: 900),
-                note(hiddenB, zone: zoneB2, x: 9040, y: 9040),
+                {
+                    var tile = note(hiddenB, zone: zoneB2, x: 9040, y: 9040)
+                    tile.kind = hiddenBKind
+                    return tile
+                }(),
             ], groups: [], lastActiveTileId: agentTileB))
         try storePc.saveProject(projectPcObj)
         try storePc.saveCanvas(CanvasState(
@@ -197,7 +203,7 @@ enum WorkspaceAPIChecks {
             viewport: CanvasViewport(x: 0, y: 0, zoom: 1),
             zones: [placement(zoneA, project: projectPa, x: 600, y: 200, w: 900, h: 700, color: "blue", policy: .automatic),
                     placement(zoneB, project: projectPb, x: 3000, y: 400, w: 1400, h: 1000, color: "red", policy: .pinnedLive),
-                    placement(zoneB2, project: projectPb, x: 9000, y: 9000, w: 900, h: 700, color: "green", policy: .automatic)],
+                    placement(zoneB2, project: projectPb, x: 9000, y: 9000, w: zoneB2Size.width, h: zoneB2Size.height, color: "green", policy: .automatic)],
             zoneZOrder: [zoneA, zoneB, zoneB2],
             lastActiveZoneId: zoneA)
         let docB = WorkspaceDocument(
