@@ -1126,6 +1126,19 @@ enum ContinuumApp {
                 }
             }
         }
+        if CommandLine.arguments.contains("--agent-bulk-delete-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    print(try await AgentBulkDeleteChecks.run())
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            RunLoop.main.run()
+        }
         if CommandLine.arguments.contains("--sidebar-bulk-hide-check") {
             _ = NSApplication.shared
             MainActor.assumeIsolated {
@@ -9047,7 +9060,7 @@ enum ContinuumApp {
 /// returning nil does not decline — it falls through to `runModal()` and wedges a
 /// headless run — so the checks here always answer, and a cancelled action is the
 /// probe that proves the confirmation is load-bearing.
-private struct AgentDeleteConfirmationRequest: Equatable {
+struct AgentDeleteConfirmationRequest: Equatable {
     /// `Delete` or `Archive` — the two verbs do the same cleanup (one
     /// `AgentSupervisor.archive`) and differ only in what the person is told.
     let verb: String
@@ -9058,6 +9071,10 @@ private struct AgentDeleteConfirmationRequest: Equatable {
     /// list, and its wording rule too: unmerged work is KEPT, not "these branches are
     /// kept", because a row cannot know what is merged.
     let branchesAtStake: [String]
+    /// Agents being removed that lead subagents, with how many.
+    let leadHelperCounts: [String: Int]
+    /// Leads left out because the selection also holds subagents.
+    let keptLeadNames: [String]
 }
 
 struct WorkspaceDeleteConfirmationRequest: Equatable {
@@ -9209,7 +9226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     private var workspaceDeleteConfirmationProvider: ((WorkspaceDeleteConfirmationRequest) -> Bool)?
     private var projectWorkspaceConflictSwitchProvider: ((ProjectWorkspaceConflictRequest) -> Bool)?
     /// P3.15: the same seam for deleting an agent.
-    private var agentDeleteConfirmationProvider: ((AgentDeleteConfirmationRequest) -> Bool)?
+    var agentDeleteConfirmationProvider: ((AgentDeleteConfirmationRequest) -> Bool)?
     private var workspaceManagementMessage: String?
     /// A quit or close was refused over a failed save; the next one proceeds.
     private var refusedCloseOverUnsavedChanges = false
@@ -15007,7 +15024,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                     statusLabel: state?.label,
                     attentionReason: state?.attention)
             }
-        palette.show(near: host, profiles: rows.profiles, projects: rows.projects, workspaces: rows.workspaces, contextualActions: contextualActions, harnessRoles: harnessRolesForActiveProject(), jumpTiles: jumpTiles, jumpZones: jumpZones, tilelessAgents: tilelessAgents, initialQuery: initialQuery, filesystemCreationPreview: creationScopePreviewText())
+        // Deleted agents are restorable from here, long after the Undo notice.
+        let deletedAgents = agentSupervisor.deletedAgents().map { record in
+            TilelessAgentPaletteRow(
+                agentId: record.id.rawValue, displayName: record.displayName,
+                detail: AgentModelCatalog.shared.displayName(for: record.model) ?? record.model,
+                isClosed: true, isDeleted: true)
+        }
+        palette.show(near: host, profiles: rows.profiles, projects: rows.projects, workspaces: rows.workspaces, contextualActions: contextualActions, harnessRoles: harnessRolesForActiveProject(), jumpTiles: jumpTiles, jumpZones: jumpZones, tilelessAgents: tilelessAgents + deletedAgents, initialQuery: initialQuery, filesystemCreationPreview: creationScopePreviewText())
     }
 
     private func creationScopePreviewText() -> String? {
@@ -15104,7 +15128,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // none), reveals it, clears the unread mark and arms focus — in that order,
         // for reasons documented at that call site.
         palette.onOpenTilelessAgent = { [weak self] agentId in
-            self?.revealAgentFromInbox(agentId) ?? false
+            guard let self else { return false }
+            guard self.agentSupervisor.isRestorableDeleted(AgentID(rawValue: agentId)) else {
+                return self.revealAgentFromInbox(agentId)
+            }
+            Task { @MainActor [weak self] in
+                guard await self?.restoreDeletedAgents([agentId]) == 1 else { return }
+                _ = self?.revealAgentFromInbox(agentId)
+            }
+            return true
         }
         palette.onClose = { [weak self] in
             self?.focusBroker.closeModal(.palette)
@@ -17627,6 +17659,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         sidebar.agentInbox.onUndoLifecycle = { [weak self] restoring in
             self?.undoInboxLifecycle(restoring)
         }
+        sidebar.agentInbox.deleteUndoOffer = { [weak self] rowIds in
+            self?.deleteUndoOffer(for: rowIds)
+        }
+        sidebar.agentInbox.onUndoDelete = { [weak self] rowIds in
+            Task { @MainActor [weak self] in await self?.restoreDeletedAgents(rowIds) }
+        }
         // P6.3: timer expiry is only a render signal. Rebuild from the current
         // records and real clock so an expired snooze changes lifecycle/variant;
         // reloading the view's already-derived rows would leave a stale shelf row.
@@ -18430,20 +18468,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// auto-layout zone so the members behind it close the gap
     /// (`CanvasNSView.closeTile`), and the Undo opens that gap again.
     private func closeTileOfSettledAgent(_ agentId: AgentID) {
-        guard let canvasView, let tileId = agentSupervisor.records[agentId]?.tileId,
-              let zoneId = canvasView.zoneId(containing: tileId),
+        guard let tileId = agentSupervisor.records[agentId]?.tileId, let memo = tileMemo(tileId) else { return }
+        deleteTile(id: tileId, parksAgent: false)
+        guard canvasView?.tileView(for: tileId) == nil else { return }
+        settledAgentTiles[agentId] = memo
+        rememberSiblingsAfterClose(of: agentId, in: &settledAgentTiles)
+    }
+
+    /// An agent tile as it stands, taken before it closes.
+    private func tileMemo(_ tileId: UUID) -> SettledAgentTile? {
+        guard let canvasView, let zoneId = canvasView.zoneId(containing: tileId),
               let members = canvasView.tilesInWorldFrames(forZoneId: zoneId),
               let tile = members.first(where: { $0.id == tileId })
-        else { return }
+        else { return nil }
         let session = try? controller(owningTile: tileId)?.managedSessionStore.load(tileId: tileId)
-        deleteTile(id: tileId, parksAgent: false)
-        guard canvasView.tileView(for: tileId) == nil else { return }
         settledAgentTileSequence += 1
-        settledAgentTiles[agentId] = SettledAgentTile(
+        return SettledAgentTile(
             worldTile: tile, zoneId: zoneId, session: session ?? nil,
-            siblingsBefore: members.filter { $0.id != tileId },
-            siblingsAfter: canvasView.tilesInWorldFrames(forZoneId: zoneId) ?? [],
+            siblingsBefore: members.filter { $0.id != tileId }, siblingsAfter: [],
             sequence: settledAgentTileSequence)
+    }
+
+    private func rememberSiblingsAfterClose(of agentId: AgentID, in memos: inout [AgentID: SettledAgentTile]) {
+        guard let memo = memos[agentId] else { return }
+        memos[agentId]?.siblingsAfter = canvasView?.tilesInWorldFrames(forZoneId: memo.zoneId) ?? []
     }
 
     /// A settled agent's tile, as it stood before Settle closed it.
@@ -18455,7 +18503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         /// The zone's other members (WORLD frames) before the close, and as the
         /// close's gap-closing settle left them.
         let siblingsBefore: [Tile]
-        let siblingsAfter: [Tile]
+        var siblingsAfter: [Tile]
         /// Close order: a bulk Undo reopens the gaps last-closed first, so each
         /// one finds the zone exactly as its own close left it.
         let sequence: Int
@@ -18653,8 +18701,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// working is the over-claim `ArchiveReport` exists to stop.
     @discardableResult
     private func parkAgentsFromInbox(_ rowIds: [UUID]) -> Bool {
-        let targets = managedAgents(for: rowIds)
-        let ignored = rowIds.count - targets.count
+        let selected = managedAgents(for: rowIds)
+        let ignored = rowIds.count - selected.count
+        let (targets, keptLeads) = sparingLeads(selected)
         guard !targets.isEmpty else {
             setWorkspaceManagementMessage("Archive ignored: no managed agent was selected.")
             return false
@@ -18685,14 +18734,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             }
         }
         if ignored > 0 { sentence += " \(ignored) selected row(s) had no agent to archive." }
-        setWorkspaceManagementMessage(sentence, kind: refused.isEmpty && ignored == 0 ? .success : .warning)
+        if !keptLeads.isEmpty { sentence += " " + keptLeadSentence(keptLeads, verb: "Archive") }
+        setWorkspaceManagementMessage(sentence, kind: refused.isEmpty && ignored == 0 && keptLeads.isEmpty ? .success : .warning)
         refreshAgentSurfaces(notify: false)
         return !parked.isEmpty
     }
 
-    /// THE DELETION PATH. `AgentSupervisor.archive` does the whole job in an order
-    /// its own comments call load-bearing (stop, then the durable delete, then the
-    /// worktree, keeping anything unmerged).
+    /// A LEAD LEAVES ONLY WHEN IT IS CHOSEN WITHOUT SUBAGENTS. The row you were
+    /// reading stays selected while you ⌘- or ⇧-click others, so a cleanup of
+    /// subagent rows takes their lead along unasked (2026-11-30: a lead with 223
+    /// subagents was deleted that way). A selection holding any subagent
+    /// therefore leaves every lead in it alone; deleting a lead means selecting
+    /// it by itself or with other agents that are not subagents. Not a dialog:
+    /// the old one asked, and it was confirmed.
+    private func sparingLeads(_ selected: [AgentRecord]) -> (targets: [AgentRecord], keptLeads: [AgentRecord]) {
+        guard selected.contains(where: { $0.parentAgentID != nil }) else { return (selected, []) }
+        let parents = Set(agentSupervisor.records.values.compactMap(\.parentAgentID))
+        // A top-level agent with subagents, or any agent above another selected one.
+        let selectedParents = Set(selected.compactMap(\.parentAgentID))
+        let kept = selected.filter {
+            selectedParents.contains($0.id) || ($0.parentAgentID == nil && parents.contains($0.id))
+        }
+        let keptIDs = Set(kept.map(\.id))
+        return (selected.filter { !keptIDs.contains($0.id) }, kept)
+    }
+
+    private func keptLeadSentence(_ leads: [AgentRecord], verb: String) -> String {
+        "Kept \(leads.count == 1 ? "lead" : "leads") \(agentNameList(leads)): "
+            + "\(verb) a lead without any subagents selected."
+    }
+
+    /// What the last Delete's Undo notice says and which agents it restores.
+    private var lastDeleteUndo: (ids: [UUID], message: String)?
+
+    private func deleteUndoOffer(for rowIds: [UUID]) -> (ids: [UUID], message: String)? {
+        guard let offer = lastDeleteUndo, !Set(offer.ids).isDisjoint(with: rowIds) else { return nil }
+        lastDeleteUndo = nil
+        return offer
+    }
+
+    /// Tiles Delete closed this session, for putting each back where it was.
+    private var deletedAgentTiles: [AgentID: SettledAgentTile] = [:]
+
+    /// Undo, and the command center's restore: the agent returns with its
+    /// transcript, and with its tile where that is still remembered.
+    @discardableResult
+    func restoreDeletedAgents(_ rowIds: [UUID]) async -> Int {
+        var restored: [AgentRecord] = []
+        // Last-closed first: see `SettledAgentTile.sequence`.
+        let ordered = rowIds.map(AgentID.init(rawValue:)).sorted {
+            (deletedAgentTiles[$0]?.sequence ?? 0) > (deletedAgentTiles[$1]?.sequence ?? 0)
+        }
+        for id in ordered {
+            guard let record = await agentSupervisor.restoreDeleted(id) else { continue }
+            restored.append(record)
+            if let tileId = record.tileId { agentSupervisor.allowAgentRespawn(forTile: tileId) }
+            if let memo = deletedAgentTiles.removeValue(forKey: id) {
+                settledAgentTiles[id] = memo
+                restoreTileOfSettledAgent(id)
+            }
+        }
+        if restored.isEmpty {
+            setWorkspaceManagementMessage("Nothing was restored.")
+        } else {
+            setWorkspaceManagementMessage(
+                "Restored \(countedAgents(restored.count)): \(agentNameList(restored)).", kind: .success)
+        }
+        refreshAgentSurfaces(notify: false)
+        return restored.count
+    }
+
+    /// THE DELETION PATH. `AgentSupervisor.delete` stops the agent and moves its
+    /// record and transcript aside; nothing is erased.
     ///
     /// ONE VERB REACHES HERE NOW. Delete and Archive used to be the same call and
     /// differed only in what the person was told; .plans/05-close-to-history.md
@@ -18701,13 +18814,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// confirmation sheet and the report sentence are worded from it.
     @discardableResult
     private func archiveAgentsFromInbox(_ rowIds: [UUID], verb: String) -> Bool {
-        let targets = managedAgents(for: rowIds)
+        let selected = managedAgents(for: rowIds)
         // A terminal-session row is keyed by its TILE and has no record (the split
         // `revealAgentFromInbox` documents), so there is no agent there to delete. Those
         // rows are COUNTED rather than quietly dropped: a selection that half-performed
         // and said "deleted" would be the same over-claim `ArchiveReport` exists to stop.
         // (Raised in cross-review.)
-        let ignored = rowIds.count - targets.count
+        let ignored = rowIds.count - selected.count
+        let (targets, keptLeads) = sparingLeads(selected)
+        lastDeleteUndo = nil
         guard !targets.isEmpty else {
             setWorkspaceManagementMessage("\(verb) ignored: no managed agent was selected.")
             return false
@@ -18716,28 +18831,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             verb: verb,
             agentNames: targets.map(\.displayName),
             runningCount: targets.filter { agentSupervisor.isRunning($0.id) }.count,
-            branchesAtStake: targets.compactMap(\.worktreeBranch))
+            branchesAtStake: targets.compactMap(\.worktreeBranch),
+            leadHelperCounts: Dictionary(targets.compactMap { record in
+                let count = agentSupervisor.children(of: record.id).count
+                return count > 0 ? (record.displayName, count) : nil
+            }, uniquingKeysWith: +),
+            keptLeadNames: keptLeads.map(\.displayName))
         guard agentDeleteConfirmationProvider?(request) ?? confirmDeleteAgents(request) else {
             setWorkspaceManagementMessage(
                 "\(verb) canceled; \(countedAgents(targets.count)) kept.")
             return false
         }
-        // Delete is the destructive pair operation: unlike closing/detaching or
-        // reversible Archive, it removes both the durable agent and its canvas
-        // view binding. Documents the agent referenced remain; only the workspace
+        // Delete is the pair operation: unlike closing/detaching or Archive, it
+        // takes both the agent and its canvas view binding out of the workspace. Documents the agent referenced remain; only the workspace
         // relationship edges are removed.
         var reports: [AgentSupervisor.ArchiveReport] = []
         for record in targets {
             if let tileId = record.tileId { agentSupervisor.suppressAgentRespawn(forTile: tileId) }
-            let report = agentSupervisor.archive(record.id)
+            let report = agentSupervisor.delete(record.id)
             reports.append(report)
             guard report.recordDeleted else { continue }
             try? workspaceRuntime?.removeDocumentLinks(agentId: record.id)
-            if let tileId = record.tileId { deleteTile(id: tileId) }
+            if let tileId = record.tileId {
+                if let memo = tileMemo(tileId) { deletedAgentTiles[record.id] = memo }
+                deleteTile(id: tileId)
+                rememberSiblingsAfterClose(of: record.id, in: &deletedAgentTiles)
+            }
+        }
+        let removed = zip(targets, reports).filter { $0.1.recordDeleted }.map(\.0)
+        var sentence = agentArchiveMessage(verb: verb, targets: targets, reports: reports, ignored: ignored)
+        if !keptLeads.isEmpty { sentence += " " + keptLeadSentence(keptLeads, verb: verb) }
+        if !removed.isEmpty {
+            var words = removed.count == 1 ? "Deleted \(removed[0].displayName)" : "Deleted \(removed.count)"
+            if !keptLeads.isEmpty {
+                words += " \(InboxUndoToast.separator) kept \(keptLeads.count == 1 ? "lead \(keptLeads[0].displayName)" : "\(keptLeads.count) leads")"
+            }
+            lastDeleteUndo = (removed.map(\.id.rawValue), words)
         }
         setWorkspaceManagementMessage(
-            agentArchiveMessage(verb: verb, targets: targets, reports: reports, ignored: ignored),
-            kind: ignored == 0 && reports.allSatisfy { $0.recordDeleted && $0.branchRetained == nil && $0.worktreeRetained == nil } ? .success : .warning)
+            sentence,
+            kind: ignored == 0 && keptLeads.isEmpty && reports.allSatisfy { $0.recordDeleted && $0.branchRetained == nil && $0.worktreeRetained == nil } ? .success : .warning)
         refreshAgentSurfaces(notify: false)
         return true
     }
@@ -18803,17 +18936,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         alert.messageText = request.agentNames.count == 1
             ? "\(request.verb) “\(request.agentNames[0])”?"
             : "\(request.verb) \(request.agentNames.count) agents?"
-        var informative = "The agent's record is removed from this Mac. Its tile stays on the canvas and starts a new agent the next time you send a prompt from it."
+        alert.informativeText = Self.deleteConfirmationText(request)
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: request.verb)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    /// The dialog's body. Static so the check reads the words a person reads.
+    static func deleteConfirmationText(_ request: AgentDeleteConfirmationRequest) -> String {
+        let listed = request.agentNames.prefix(12).map { name in
+            request.leadHelperCounts[name].map { "\(name) (leads \($0) \($0 == 1 ? "subagent" : "subagents"))" } ?? name
+        }
+        var informative = listed.map { "• \($0)" }.joined(separator: "\n")
+        if request.agentNames.count > listed.count { informative += "\n• and \(request.agentNames.count - listed.count) more" }
+        if !request.keptLeadNames.isEmpty {
+            informative += "\n\nKept, because subagents are selected: \(request.keptLeadNames.joined(separator: ", "))."
+        }
+        informative += "\n\nTheir tiles close. Nothing is erased: Undo brings them back, and so does searching their name in the command center (⌘K) later."
         if request.runningCount > 0 {
             informative += "\n\n\(request.runningCount == 1 ? "One agent has" : "\(request.runningCount) agents have") a prompt in flight and will be stopped first."
         }
         if !request.branchesAtStake.isEmpty {
-            informative += "\n\nUnmerged work is kept: \(request.branchesAtStake.map { "⎇ \($0)" }.joined(separator: ", "))."
+            informative += "\n\nBranches and checkouts are kept: \(request.branchesAtStake.map { "⎇ \($0)" }.joined(separator: ", "))."
         }
-        alert.informativeText = informative
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: request.verb)
-        return alert.runModal() == .alertSecondButtonReturn
+        return informative
     }
 
     /// Frame and focus a tile, switching workspaces first when it lives in another

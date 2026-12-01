@@ -4,6 +4,7 @@ check --agent-account-manage-check
 check --agent-account-usage-check
 check --agent-awareness-check
 check --agent-browser-spawn-check
+check --agent-bulk-delete-check
 check --agent-compaction-ui-check
 check --agent-completion-semantic-check
 check --agent-composer-draft-store-check
@@ -605,6 +606,7 @@ leg run_app_check .build/debug/Array --agent-account-manage-check
 leg run_app_check .build/debug/Array --agent-account-usage-check
 leg run_app_check .build/debug/Array --agent-awareness-check
 leg run_app_check .build/debug/Array --agent-browser-spawn-check
+leg run_app_check .build/debug/Array --agent-bulk-delete-check
 leg run_app_check .build/debug/Array --agent-compaction-ui-check
 leg run_app_check .build/debug/Array --agent-completion-semantic-check
 leg run_app_check .build/debug/Array --agent-context-live-compaction-check

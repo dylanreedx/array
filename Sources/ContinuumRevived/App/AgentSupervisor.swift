@@ -8940,6 +8940,52 @@ final class AgentSupervisor {
     /// archive/delete action performs.
     @discardableResult
     func archive(_ id: AgentID) -> ArchiveReport {
+        remove(id, recoverably: false)
+    }
+
+    /// A person's Delete. The same teardown as `archive`, except that nothing is
+    /// destroyed: the record moves aside, and its checkout, branch, helper result
+    /// rows and transcript stay, so `restoreDeleted` can bring the agent back.
+    @discardableResult
+    func delete(_ id: AgentID) -> ArchiveReport {
+        remove(id, recoverably: true)
+    }
+
+    /// Agents a person deleted that can still be restored, newest first.
+    func deletedAgents() -> [AgentRecord] {
+        store.deletedRecords().filter { records[$0.id] == nil }
+    }
+
+    func isRestorableDeleted(_ id: AgentID) -> Bool {
+        records[id] == nil && FileManager.default.fileExists(atPath: store.layout.deletedAgentFile(id: id).path)
+    }
+
+    /// Brings a deleted agent back: transcript, then record. Its tile is gone,
+    /// so it returns unbound and the caller gives it one. Returns the record as
+    /// it was when deleted (old `tileId` included), nil when nothing came back.
+    func restoreDeleted(_ id: AgentID) async -> AgentRecord? {
+        guard isRestorableDeleted(id) else { return nil }
+        // The move aside runs detached; never race it.
+        await transcriptQuarantines.removeValue(forKey: id)?.value
+        await transcriptStore?.restoreQuarantinedTranscript(agentID: id)
+        let deleted: AgentRecord
+        do {
+            guard let record = try withAgentStoreLock({ try store.restoreDeleted(id: id) }) else { return nil }
+            deleted = record
+        } catch {
+            warn("AgentSupervisor.restoreDeleted: could not restore agent \(id.rawValue.uuidString): \(error)")
+            return nil
+        }
+        var record = deleted
+        record.tileId = nil
+        do { try store.upsert(record) } catch {
+            warn("AgentSupervisor.restoreDeleted: restored \(id.rawValue.uuidString) but could not unbind its old tile: \(error)")
+        }
+        adoptUnarchived(record)
+        return deleted
+    }
+
+    private func remove(_ id: AgentID, recoverably: Bool) -> ArchiveReport {
         var report = ArchiveReport()
         guard let record = records[id] else {
             warn("AgentSupervisor.archive: no agent \(id.rawValue.uuidString)")
@@ -8969,18 +9015,27 @@ final class AgentSupervisor {
         // next launch restores an agent whose checkout is gone. If the store refuses,
         // nothing is cleaned up and the agent stays exactly where it was.
         do {
-            try store.delete(id: id)
+            if recoverably {
+                try store.moveToDeleted(records[id] ?? record)
+            } else {
+                try store.delete(id: id)
+            }
             report.recordDeleted = true
         } catch {
             warn("AgentSupervisor.archive: could not delete agent \(id.rawValue.uuidString), so nothing was cleaned up: \(error)")
             return report
         }
-        cleanUpWorktree(of: record, into: &report)
+        if !recoverably {
+            cleanUpWorktree(of: record, into: &report)
+        } else if let branch = record.worktreeBranch {
+            report.worktreeRetained = (URL(fileURLWithPath: record.checkoutRoot), "kept so the agent can be restored")
+            report.branchRetained = (branch, "kept so the agent can be restored")
+        }
         // A spawned child's result file goes with the child. Archiving the
         // PARENT deliberately leaves its `spawn-results/` directory alone —
         // `.array/` is project-local scratch and the parent's cwd may already
         // be gone with its worktree.
-        if let handle = record.spawnResultHandle,
+        if !recoverably, let handle = record.spawnResultHandle,
            let parentID = record.parentAgentID,
            let parent = records[parentID] {
             try? FileManager.default.removeItem(
@@ -8988,7 +9043,7 @@ final class AgentSupervisor {
         }
         // Delivered rows naming this agent, as lead or as helper, go with it:
         // in its own cwd and its parent's, the journals it can appear in.
-        for cwd in Set([record.cwd] + [record.parentAgentID.flatMap { records[$0]?.cwd }].compactMap { $0 }) {
+        for cwd in Set([record.cwd] + [record.parentAgentID.flatMap { records[$0]?.cwd }].compactMap { $0 }) where !recoverably {
             SpawnResultFile.pruneDeliveredRows(parentCwd: cwd, helper: id.rawValue, recipient: id.rawValue)
         }
         helperCompletionBatches[id] = nil
@@ -9032,6 +9087,17 @@ final class AgentSupervisor {
         // their work (the same rule the C3 migration follows) — quarantined,
         // never `rm`'d, so a deleted agent's history is still on disk if
         // someone goes looking for it.
+        // A recoverable delete keeps what a pending debounce has not written.
+        let unsaved: (document: AgentDocument, proof: (version: UInt64, generation: UUID)?)? = {
+            guard recoverably, canonicalTranscriptReady.contains(id), !transcriptPersistenceBlocked.contains(id),
+                  var projection = canonicalTranscriptSeparate.contains(id)
+                    ? canonicalTranscriptProjections[id] : transcriptProjections[id] else { return nil }
+            _ = projection.flushPendingStreamingMarkup()
+            guard projection.document.version != savedTranscriptVersions[id] else { return nil }
+            return (projection.document, transcriptSaveProofs[id])
+        }()
+        let archiveProof = canonicalTranscriptArchiveProofs[id]
+        let protectedPrefix = canonicalTranscriptProtectedPrefix[id]
         transcriptPersistDebounce[id]?.cancel()
         transcriptPersistDebounce.removeValue(forKey: id)
         transcriptPersistDeadline.removeValue(forKey: id)
@@ -9087,12 +9153,21 @@ final class AgentSupervisor {
         if let transcriptStore {
             let quarantineStarted = qaQuarantineStarted
             let quarantineFinished = qaQuarantineFinished
-            Task.detached {
+            transcriptQuarantines[id] = Task.detached {
                 quarantineStarted?()
                 // Cancellation does not cancel a detached file write already
                 // in progress. Await its owner before moving the archive so a
                 // late write cannot recreate the source after quarantine.
                 await pendingTranscriptSave?.value
+                if let unsaved {
+                    // Refused when the cancelled save already wrote a newer
+                    // generation, which is then the one to keep.
+                    _ = try? await transcriptStore.saveGuardedSnapshot(
+                        agentID: id, sessionID: AgentTranscriptStore.canonicalSessionID(for: id),
+                        document: unsaved.document, expectedVersion: unsaved.proof?.version,
+                        expectedGeneration: unsaved.proof?.generation, expectedArchiveProof: archiveProof,
+                        protectedPrefixCount: protectedPrefix)
+                }
                 _ = await transcriptStore.quarantineTranscript(agentID: id)
                 quarantineFinished?()
             }
@@ -9104,6 +9179,9 @@ final class AgentSupervisor {
         if focusedAgentID == id { focusedAgentID = nil }
         return report
     }
+
+    /// The transcript moves still running, so a restore can wait for its own.
+    private var transcriptQuarantines: [AgentID: Task<Void, Never>] = [:]
 
     // Ticket: docs/38-tickets/90-agent-ux/P3.15-wire-destructive-row-actions.md
     //
@@ -9270,7 +9348,9 @@ final class AgentSupervisor {
                 "\(quarantined.count) quarantined archive file(s) in \(quarantine.path) could not be read or are not named for an agent, so an agent could be mistaken for an orphan"
             )
         }
-        return Set(records.values.map(\.cwd)).union(stored.map(\.cwd)).union(try store.loadArchived().map(\.cwd))
+        // So does a deleted one: it can be restored into that checkout.
+        let setAside = try store.loadArchived() + store.loadDeleted()
+        return Set(records.values.map(\.cwd)).union(stored.map(\.cwd)).union(setAside.map(\.cwd))
     }
 
     // MARK: - View binding (P2A.5)
@@ -14490,6 +14570,14 @@ final class AgentSupervisor {
     func qaWaitForTranscriptPersistence(for id: AgentID) async {
         await canonicalTranscriptPreflights[id]?.value
         await transcriptPersistenceTasks[id]?.value
+    }
+
+    /// True when the SAVED archive (what a restore would load), not the live projection, holds `text`.
+    func qaSavedTranscriptContains(_ text: String, for id: AgentID) async -> Bool {
+        guard let transcriptStore,
+              let document = try? await transcriptStore.load(agentID: id, sessionID: AgentTranscriptStore.canonicalSessionID(for: id)),
+              let data = try? JSONEncoder().encode(document) else { return false }
+        return data.range(of: Data(text.utf8)) != nil
     }
 
     func qaTranscriptPersistenceIsBlocked(_ id: AgentID) -> Bool { transcriptPersistenceBlocked.contains(id) }

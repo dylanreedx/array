@@ -542,6 +542,18 @@ public actor AgentTranscriptStore {
         return (try? manager.moveItem(at: source, to: destination)) != nil
     }
 
+    /// The other direction, for an undone Delete. A transcript written under
+    /// the agent since then is never overwritten.
+    @discardableResult
+    public func restoreQuarantinedTranscript(agentID: AgentID) -> Bool {
+        let manager = FileManager.default
+        let source = root.appendingPathComponent(
+            "quarantine-\(agentID.rawValue.uuidString)", isDirectory: true)
+        guard manager.fileExists(atPath: source.path) else { return false }
+        let destination = root.appendingPathComponent(agentID.rawValue.uuidString, isDirectory: true)
+        return (try? manager.moveItem(at: source, to: destination)) != nil
+    }
+
     private static func sessionKey(_ value: String) -> String {
         // FNV-1a keeps provider session text out of filesystem paths while
         // remaining deterministic across launches.
