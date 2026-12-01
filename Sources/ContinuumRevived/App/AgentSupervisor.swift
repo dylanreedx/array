@@ -3537,7 +3537,11 @@ final class AgentSupervisor {
             if !forceSend(prompt, to: id) { refused.append(records[id]?.humanDisplayName ?? "An agent") }
         }
         if !refused.isEmpty {
-            accountSwitchNotes[harness] = "\(refused.joined(separator: ", ")) can't be moved yet and stays on its current account until its turn ends."
+            // Quoted: an agent's name is often its first prompt, which starts lowercase mid-sentence.
+            let names = refused.map { "\u{201C}\($0)\u{201D}" }.joined(separator: ", ")
+            accountSwitchNotes[harness] = refused.count == 1
+                ? "\(names) can't be moved yet and stays on its current account until its turn ends."
+                : "\(names) can't be moved yet and stay on their current account until their turns end."
         }
         reconcileAccountSwitches()
     }

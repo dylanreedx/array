@@ -737,7 +737,7 @@ private struct SettingsAccountRows: View {
                                 title: row.title,
                                 status: status(row),
                                 symbol: symbol(row),
-                                tone: row.sameLoginAs != nil || row.signedOut ? .warning : (row.isActive ? .good : .neutral),
+                                tone: row.sameLoginAs != nil || row.signedOut ? .warning : (row.isActive && !row.switchStalled ? .good : .neutral),
                                 detail: row.switchingDetail ?? row.detail,
                                 actionTitle: actionTitle(row),
                                 action: { action(row) })
@@ -803,14 +803,14 @@ private struct SettingsAccountRows: View {
 
     private func status(_ row: SettingsAccountRow) -> String {
         if let other = row.sameLoginAs { return "Same login as \(other)" }
-        if row.switchingDetail != nil { return "Switching…" }
+        if row.switchingDetail != nil { return row.switchStalled ? "Waiting" : "Switching…" }
         if row.isActive { return "In use" }
         return row.signedOut ? "Not signed in" : "Saved"
     }
 
     private func symbol(_ row: SettingsAccountRow) -> String {
         if row.sameLoginAs != nil { return "exclamationmark.triangle" }
-        if row.switchingDetail != nil { return "arrow.triangle.2.circlepath" }
+        if row.switchingDetail != nil { return row.switchStalled ? "clock" : "arrow.triangle.2.circlepath" }
         if row.isActive { return "checkmark.circle.fill" }
         return row.signedOut ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle"
     }

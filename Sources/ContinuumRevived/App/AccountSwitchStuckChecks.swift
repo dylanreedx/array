@@ -384,6 +384,72 @@ func runAccountSwitchStuckChecks() async throws {
         try require(b.row(b.work)?.switchingDetail?.contains("can't be moved") == true, "the row says why: \(b.state())")
     }
 
+    // Review stills: the real Settings pane (Agents, Accounts) in light and dark,
+    // for each state the switch can show. Only when asked for.
+    if let capture = ProcessInfo.processInfo.environment["CONTINUUM_ACCOUNT_SWITCH_CAPTURE_DIR"], !capture.isEmpty {
+        await run("capture review stills", deadline: 600) { b in
+            let directory = URL(fileURLWithPath: capture, isDirectory: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            for (account, email, org, plan) in [(b.personal, "personal@example.com", "Personal", "max"),
+                                                (b.work, "me@example.com", "Team", "team")] {
+                b.supervisor.applyAccountUsageReading(
+                    .init(identity: AgentAccountIdentity(harness: .claudeCode, email: email, organizationName: org,
+                                                         organizationId: "org-\(account.id)", plan: plan, observedAt: Date()),
+                          quota: nil),
+                    accountId: account.id)
+            }
+            let agent = b.spawn()
+            b.script.set(agent, Deaf([.turnStarted(threadId: "t", turnId: "long")]))
+            try require(b.supervisor.send("a long build", to: agent), "send refused")
+            try await waitFor("the turn runs") { b.supervisor.turnPresence(for: agent)?.isLive == true }
+
+            @MainActor func still(_ name: String) throws {
+                for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                    let fixture = SettingsFixtureWindow(model: b.settings, size: NSSize(width: 1_000, height: 900),
+                                                        appearance: NSAppearance(named: appearance))
+                    defer { fixture.tearDown() }
+                    fixture.show(paneID: "agents")
+                    fixture.settle(0.3)
+                    fixture.settle(0.3)
+                    // The pane is taller than the window: one still per page, top to bottom.
+                    let scroll = fixture.descendants(NSScrollView.self).max {
+                        ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }
+                    let total = scroll?.documentView?.frame.height ?? 0
+                    let viewport = scroll?.contentView.bounds.height ?? 0
+                    let page = max(200, viewport - 80)
+                    var offset: CGFloat = 0
+                    var index = 1
+                    while true {
+                        if let scroll, let document = scroll.documentView {
+                            let y = document.isFlipped ? offset : max(0, total - viewport - offset)
+                            scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                            scroll.reflectScrolledClipView(scroll.contentView)
+                        }
+                        fixture.settle(0.3)
+                        if let rep = fixture.snapshot() {
+                            try rep.representation(using: .png, properties: [:])?.write(
+                                to: directory.appendingPathComponent(
+                                    "\(name)-\(appearance == .darkAqua ? "dark" : "light")-\(index).png"))
+                        }
+                        if scroll == nil || offset + viewport >= total { break }
+                        offset += page
+                        index += 1
+                    }
+                }
+            }
+
+            b.press(b.work)
+            try still("1-switching")
+            b.supervisor.accountSwitchDeadline = 0.01
+            try await waitFor("stalled: \(b.state())", timeout: 4) { b.row(b.work)?.primaryAction == .moveNow }
+            try still("2-stalled-move-now")
+            b.supervisor.installSharedAgentControlGate(for: agent, scope: "witness", gate: .init(
+                validate: { _ in true }, rememberQueued: { _, _ in }, queuedCommand: { _ in nil }))
+            b.press(b.work)
+            try still("3-cannot-move")
+        }
+    }
+
     guard failures.isEmpty else {
         throw Failure(description: "\(failures.count) of \(caseNumber) cases failed:\n  " + failures.joined(separator: "\n  "))
     }
