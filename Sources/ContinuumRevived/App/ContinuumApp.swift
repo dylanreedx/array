@@ -812,6 +812,20 @@ enum ContinuumApp {
     @_optimize(none)
     @MainActor
     static func main() {
+        OrphanedAgentReaperChecks.runAsSleeperIfAsked()
+        // Before anything that could start a process: a live leg needs its opt-in.
+        LiveCheckGate.enforce(legs: LiveCheckGate.appLegs)
+        if CommandLine.arguments.contains("--live-check-guard-check") {
+            do { try LiveCheckGuardChecks.run(); Foundation.exit(0) }
+            catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+        }
+        // Before any leg or launch: AppKit reads it when the app first runs.
+        WindowRestoration.registerDefaults()
+        // A traced launch measures a copy of a store; it never runs on a real one.
+        if let refusal = LaunchTimeline.traceRefusal() {
+            fputs("ARRAY_LAUNCH_TRACE refused: \(refusal)\n", stderr)
+            Foundation.exit(2)
+        }
         // Plan 110: the character-set validator agents call. First, so it never
         // touches the app's state, a window or a lock; prints JSON and exits.
         if let index = CommandLine.arguments.firstIndex(of: AgentCharacterValidator.flag) {
@@ -2667,6 +2681,48 @@ enum ContinuumApp {
             _ = NSApplication.shared
             Task { @MainActor in
                 do { _ = try await StartupBranchWarmChecks.run(); Foundation.exit(0) }
+                catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+            }
+            CFRunLoopRun()
+            return
+        }
+        if CommandLine.arguments.contains("--restore-adopt-batch-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do { try await RestoreAdoptBatchChecks.run(); Foundation.exit(0) }
+                catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+            }
+            CFRunLoopRun()
+            return
+        }
+        if CommandLine.arguments.contains("--helper-release-revalidate-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do { try await HelperReleaseRevalidateChecks.run(); Foundation.exit(0) }
+                catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+            }
+            CFRunLoopRun()
+            return
+        }
+        if CommandLine.arguments.contains("--launch-trace-guard-check") {
+            _ = NSApplication.shared
+            do { try LaunchTraceGuardChecks.run(); Foundation.exit(0) }
+            catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+        }
+        if CommandLine.arguments.contains("--orphan-reaper-check") {
+            _ = NSApplication.shared
+            do { try OrphanedAgentReaperChecks.run(); Foundation.exit(0) }
+            catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+        }
+        if CommandLine.arguments.contains("--window-restoration-check") {
+            _ = NSApplication.shared
+            do { try WindowRestorationChecks.run(); Foundation.exit(0) }
+            catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+        }
+        if CommandLine.arguments.contains("--boot-read-budget-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do { try await BootReadBudgetChecks.run(); Foundation.exit(0) }
                 catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
             }
             CFRunLoopRun()
@@ -8817,7 +8873,7 @@ enum ContinuumApp {
         // re-check) so the picker offers whatever providers the user has
         // authed in pi. QA never enables this and keeps the frozen fallback,
         // and neither does a multiplayer preview, whose CLIs are the fakes.
-        if !previewRunsFakes {
+        if !previewRunsFakes, LiveCheckGate.allowsLiveProviders(arguments: CommandLine.arguments) {
             AgentModelCatalog.shared.enableLiveRefresh()
             AgentHookSurfaceCatalog.shared.startRefresh()
             // Session titles: each harness titles with its own CLI. Same opt-in rule
@@ -9552,6 +9608,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     #else
     lazy var agentSupervisor = AgentSupervisor(
         store: AgentStore(smokeTest: smokeTestEnabled),
+        // A traced launch runs on a copy of a real store: it must never start
+        // a CLI, or the copy resumes the original's sessions beside it.
+        makeRunner: LaunchTimeline.runner(for:),
+        nameTitlerCommand: LaunchTimeline.nameTitlerCommand,
         attachmentStore: agentComposerAttachmentStore,
         submissionRecoveryStore: agentComposerDraftStore,
         transcriptStore: agentTranscriptStore,
@@ -9968,6 +10028,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Names whatever blocks the main run loop for 50 ms or more (one log line,
         // `continuum.canvas` / `stall`). Idle, it never runs.
+        LaunchTimeline.shared.mark("didFinishLaunching")
+        // On every way out, including a project-free boot that returns early.
+        defer { LaunchTimeline.shared.startProbe() }
         MainThreadStallWatchdog.install()
         // Continuum's canvas is a dark surface: every tile/card fill is a dark
         // literal. The text, however, used dynamic system colors, which resolve
@@ -10031,7 +10094,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         #endif
         // A multiplayer preview likewise leaves ~/.pi alone and never takes focus.
         let isMultiplayerPreview = MultiplayerPreview.current != nil
-        if !isFilmRun, !isMultiplayerPreview { Task.detached {
+        if !isFilmRun, !isMultiplayerPreview, LaunchTimeline.tracePath == nil { Task.detached {
             let result = PiExtensionInstaller.install()
             if case .leftUserModifiedCopy = result {
                 FileHandle.standardError.write(Data(
@@ -10073,6 +10136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             try Self.recordProjectInRegistry(project: project, in: registryStore, preferredWorkspaceId: ProjectLaunchCoordinator.consumePendingWorkspaceSelection())
             let updatedRegistry = try registryStore.loadOrEmpty()
 
+            LaunchTimeline.shared.mark("projectOpened")
             // P3.1/P3.2: a record on disk proves something happened, never that
             // something is happening. Sweep every root the registry knows about
             // BEFORE anything can read one — `attachUI`, `agentSupervisor.restore()`,
@@ -10095,6 +10159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 fputs("managed-session reconcile: terminalized \(launchSweep.terminalized) of \(launchSweep.scanned) persisted record(s) that still claimed liveness, across \(launchSweep.sweptRoots) project root(s)\n", stderr)
             }
 
+            LaunchTimeline.shared.mark("managedSweep")
             let activeWorkspace = try Self.loadActiveWorkspaceDocument(from: registryStore)
             let zoneRenderModels = Self.zoneRenderModels(from: activeWorkspace?.document, registry: updatedRegistry)
             let activeZone = zoneRenderModels.first(where: { $0.placement.projectId == project.id })?.placement
@@ -10104,12 +10169,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 registry: updatedRegistry
             )
 
+            LaunchTimeline.shared.mark("workspaceRead")
             let ghostty = try GhosttyRuntimeContext()
             let browserEngine = BrowserEngineContext()
             let seededSmokeTiles = smokeTestEnabled
                 ? try Self.seedSmokeTestTiles(in: projectStore, projectRoot: projectRoot)
                 : []
 
+            LaunchTimeline.shared.mark("ghosttyReady")
             var canvasState: CanvasState
             // An unreadable (or newer-format) boot canvas is not fatal: the flat
             // boot state is only a snapshot, the store refuses to write over the
@@ -10278,15 +10345,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             spawner.browserProfileDeleteHandler = { [weak self] tileId, profileId in
                 self?.deleteBrowserProfile(tileId: tileId, profileId: profileId)
             }
+            LaunchTimeline.shared.mark("canvasBuilt")
+            // A previous run of this install that died uncleanly left its agent CLIs
+            // running. They stop before restore resumes their sessions.
+            OrphanedAgentReaper.reap()
+            LaunchTimeline.shared.mark("orphansReaped")
             try mountWorkspaceSceneAtBoot(
                 canvasView: canvasView,
                 spawner: spawner,
                 projectStore: projectStore,
                 canvasState: canvasState)
+            LaunchTimeline.shared.mark("sceneMounted")
             refreshAgentSurfaces(notify: false)
             agentProcessTracker.start()
             externalSessionMonitor.start()
 
+            LaunchTimeline.shared.mark("agentSurfaces")
             let window = makeWorkspaceWindow(
                 canvasView: canvasView,
                 title: Self.mainWindowTitle(for: project, registry: updatedRegistry))
@@ -10298,16 +10372,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             // A driven multiplayer journey is never seen: transparent here,
             // parked off every display once it is ordered in.
             if MultiplayerPreview.current?.driver != nil { window.alphaValue = 0 }
-            window.makeKeyAndOrderFront(nil)
+            LaunchTimeline.shared.mark("windowBuilt")
+            // A traced launch is measured, not used: it stays off every display.
+            if LaunchTimeline.tracePath != nil {
+                window.orderFrontOffscreenForChecks()
+            } else {
+                window.makeKeyAndOrderFront(nil)
+            }
             window.makeFirstResponder(canvasView)
             self.window = window
+            WindowRestoration.reenterFullScreen(window)
+            LaunchTimeline.shared.mark("windowShown")
 
             // Activate after runtimes are wired up: NSApp.activate can fire
             // applicationDidBecomeActive synchronously, and the focus path needs
             // a non-nil ghostty to forward set_focus into the surface.
             // A film run (film build only) works behind the user's windows and
             // never takes focus.
-            if !isFilmRun, !isMultiplayerPreview { NSApp.activate(ignoringOtherApps: true) }
+            if !isFilmRun, !isMultiplayerPreview, LaunchTimeline.tracePath == nil { NSApp.activate(ignoringOtherApps: true) }
 
             // P5.5 boot regression probe (display-dependent; belongs to the
             // supervised surface legs, never the headless matrix). Offscreen
@@ -10372,6 +10454,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         } catch {
             presentFatalError(error)
         }
+        LaunchTimeline.shared.mark("didFinishLaunchingEnd")
+        LaunchTimeline.shared.startProbe()
     }
 
     /// Queue 91 P3 supervised gate: run one real Pi turn through the production
@@ -17941,8 +18025,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // and the dock preview read. It is just no longer DRAWN — see
         // `applyMergedTitlebarChrome`.
         window.title = title
+        WindowRestoration.optOut(window)
         Self.applyMergedTitlebarChrome(to: window)
         window.center()
+        WindowRestoration.restorePlacement(of: window)
         let contentFrame = window.contentRect(forFrameRect: window.frame)
         window.contentView = makeWorkspaceContentView(canvasView: canvasView, frame: NSRect(origin: .zero, size: contentFrame.size))
         window.delegate = self
@@ -27340,7 +27426,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // spawns a brand-new agent over the top of a record that survived, and
         // the old one's identity, model and role are lost. No provider process is
         // started here — see `AgentSupervisor.restore`.
+        LaunchTimeline.shared.mark("restoreBegin")
         let agentRestore = agentSupervisor.restore()
+        LaunchTimeline.shared.mark("restoreEnd")
         if !agentRestore.restored.isEmpty || !agentRestore.stale.isEmpty {
             fputs("AgentSupervisor: restored \(agentRestore.restored.count) agent(s) idle from the previous launch, skipped \(agentRestore.stale.count) whose project root is gone\n", stderr)
         }
@@ -27357,6 +27445,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         if let runtime = workspaceRuntime, let appRegistry = persistedWorkspaceRegistry {
             canvasView.retireFlatCompatibilityScene()
             try runtime.install(into: canvasView, appRegistry: appRegistry)
+            LaunchTimeline.shared.mark("zonesInstalled")
             runtime.lifecycleObserver?(.firstHydrationPhase)
             runtime.lifecycleSnapshotObserver?(.firstHydrationPhase, canvasView)
             configureActiveControllerRuntimeCallbacks()
@@ -27907,6 +27996,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// `materializeProjectTile`: a hydration is not a spawn, and it moves nothing.
     /// (Until `.plans/67` ARC-4a they ended in `installProjectTile`, which
     /// re-settled the whole zone, so this block had to suppress auto-layout.)
+    /// `CONTINUUM_LEGACY_SYNC_TMUX_RESTORE=1` restores the old blocking boot, for the RED arm.
+    private static var defersBootTmuxRestores: Bool {
+        ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_SYNC_TMUX_RESTORE"] != "1"
+    }
+
     private func hydrateRuntimeBackedTiles(
         in layer: CanvasNSView.ZoneLayer,
         controller: ZoneRuntimeController,
@@ -27928,7 +28022,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             guard let descriptor = canvas.tileView(for: tile.id) as? DescriptorTileNSView,
                   !descriptor.isLoading else { continue }
             hydrateRuntimeBackedTile(tile, controller: controller, canvas: canvas,
-                                     deferTmux: workspaceRuntime?.isSwitching == true,
+                                     deferTmux: workspaceRuntime?.isSwitching == true || Self.defersBootTmuxRestores,
                                      stillWanted: { [weak self] in self?.workspaceRuntime?.mountEpoch == epoch })
         }
         workspaceRuntime?.enforceBrowserRuntimeBudget()
@@ -28283,15 +28377,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
 
     /// Full screen moves the traffic lights into the auto-hiding overlay, so the
     /// clearance the bar reserves for them becomes a 62pt hole at the leading edge.
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window, let window else { return }
+        WindowRestoration.willEnterFullScreen(window)
+    }
+
     func windowDidEnterFullScreen(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+        guard (notification.object as? NSWindow) === window, let window else { return }
         workspaceTopBarView?.trafficLightInset = 0
+        WindowRestoration.didChangeFullScreen(window, isFullScreen: true)
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+        guard (notification.object as? NSWindow) === window, let window else { return }
         workspaceTopBarView?.trafficLightInset = Self.workspaceTrafficLightInset
+        WindowRestoration.didChangeFullScreen(window, isFullScreen: false)
     }
+
+    /// A check's stand-in for the window launch keeps.
+    func adoptWindowForChecks(_ window: NSWindow) { self.window = window }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === window else { return true }

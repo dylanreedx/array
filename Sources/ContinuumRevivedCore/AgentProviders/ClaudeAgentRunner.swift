@@ -997,8 +997,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
                     workspaceMCP: config.workspaceMCP, processOwner: config.processOwner,
                     configDirectory: config.configDirectory, disableAutoMemory: config.disableAutoMemory),
                 currentDirectory: config.cwd,
-                standardInput: .pipe
-            )
+                standardInput: .pipe,
+                recordsAgentLaunch: true)
         } catch {
             throw RunError.launchFailed(String(describing: error))
         }

@@ -93,8 +93,18 @@ public struct AgentStoreLayout: Sendable {
     }
 }
 
+private final class BatchWriteFailures: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [(AgentID, Error)] = []
+    func append(_ id: AgentID, _ error: Error) { lock.withLock { storage.append((id, error)) } }
+    var all: [(AgentID, Error)] { lock.withLock { storage } }
+}
+
 public final class AgentStore: @unchecked Sendable {
     public let layout: AgentStoreLayout
+    private let recordWrites = QACounter()
+    /// Record files this store has written, for `--restore-adopt-batch-check`.
+    public var recordWritesForQA: Int { recordWrites.value }
     private let retainedBackups: Int
     private let warn: (String) -> Void
 
@@ -263,7 +273,26 @@ public final class AgentStore: @unchecked Sendable {
     }
 
     public func upsert(_ record: AgentRecord) throws {
+        recordWrites.add(1)
         try writer(for: record.id).write(record, to: layout.agentFile(id: record.id), retentionTimestamp: { $0.lastActivityAt })
+    }
+
+    /// Writes distinct records side by side, at most `width` at a time: each file is
+    /// its own atomic, durable write, so a batch costs the slowest few rather than
+    /// the sum. Returns the failures. Records must have distinct ids.
+    public func upsert(batch records: [AgentRecord], width: Int = 8) -> [(AgentID, Error)] {
+        let failures = BatchWriteFailures()
+        let lanes = max(1, min(width, records.count))
+        guard !records.isEmpty else { return [] }
+        DispatchQueue.concurrentPerform(iterations: lanes) { lane in
+            for index in stride(from: lane, to: records.count, by: lanes) {
+                autoreleasepool {
+                    do { try upsert(records[index]) }
+                    catch { failures.append(records[index].id, error) }
+                }
+            }
+        }
+        return failures.all
     }
 
     /// Destructive cleanup must distinguish absence from inaccessible storage.

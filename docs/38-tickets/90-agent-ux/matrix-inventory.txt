@@ -75,6 +75,7 @@ check --board-model-check
 check --board-task-workflow-check
 check --board-tile-lifecycle-check
 check --board-upkeep-check
+check --boot-read-budget-check
 check --border-census-check
 check --bring-to-front-focus-check
 check --browser-action-queue-check
@@ -224,6 +225,7 @@ check --helper-message-result-check
 check --helper-names-check
 check --helper-protected-paths-check
 check --helper-provider-retry-check
+check --helper-release-revalidate-check
 check --helper-retry-check
 check --helper-retry-session-check
 check --helper-tile-auto-fold-check
@@ -250,6 +252,7 @@ check --ios-preview-tile-check
 check --jelly-auto-layout-check
 check --keybind-edit-check
 check --language-server-release-check
+check --launch-trace-guard-check
 check --layout-commit-scope-check
 check --layout-commit-truth-check
 check --lead-character-check
@@ -269,6 +272,7 @@ check --leader-snap-check
 check --leader-zone-jump-check
 check --ledger-batch-check
 check --ledger-recover-check
+check --live-check-guard-check
 check --live-compaction-replay-check
 check --location-action-surface-check
 check --long-session-memory-check
@@ -307,6 +311,7 @@ check --onboarding-panel-check
 check --orchestration-plan-check
 check --orchestration-request-lifecycle-check
 check --orchestration-request-policy-check
+check --orphan-reaper-check
 check --outbox-drain-cost-check
 check --palette-agent-harness-check
 check --palette-browser-spawn-check
@@ -356,6 +361,7 @@ check --resize-corner-cursor-check
 check --resize-dimensions-hud-check
 check --resize-snap-check
 check --resource-bundle-layout-check
+check --restore-adopt-batch-check
 check --restore-delivery-scaling-check
 check --restore-scaling-check
 check --restored-bash-title-check
@@ -533,6 +539,7 @@ check --viewport-sanitize-check
 check --visible-tile-delete-check
 check --web-link-open-check
 check --window-chrome-check
+check --window-restoration-check
 check --workspace-agent-report-check
 check --workspace-api-agent-camera-check
 check --workspace-api-agent-character-check
@@ -712,6 +719,7 @@ leg run_app_check .build/debug/Array --board-library-check
 leg run_app_check .build/debug/Array --board-task-workflow-check
 leg run_app_check .build/debug/Array --board-tile-lifecycle-check
 leg run_app_check .build/debug/Array --board-upkeep-check
+leg run_app_check .build/debug/Array --boot-read-budget-check
 leg run_app_check .build/debug/Array --border-census-check
 leg run_app_check .build/debug/Array --bring-to-front-focus-check
 leg run_app_check .build/debug/Array --browser-action-queue-check
@@ -849,6 +857,7 @@ leg run_app_check .build/debug/Array --helper-message-result-check
 leg run_app_check .build/debug/Array --helper-names-check
 leg run_app_check .build/debug/Array --helper-protected-paths-check
 leg run_app_check .build/debug/Array --helper-provider-retry-check
+leg run_app_check .build/debug/Array --helper-release-revalidate-check
 leg run_app_check .build/debug/Array --helper-retry-check
 leg run_app_check .build/debug/Array --helper-retry-session-check
 leg run_app_check .build/debug/Array --helper-tile-auto-fold-check
@@ -874,6 +883,7 @@ leg run_app_check .build/debug/Array --ios-preview-tile-check
 leg run_app_check .build/debug/Array --jelly-auto-layout-check
 leg run_app_check .build/debug/Array --keybind-edit-check
 leg run_app_check .build/debug/Array --language-server-release-check
+leg run_app_check .build/debug/Array --launch-trace-guard-check
 leg run_app_check .build/debug/Array --layout-commit-scope-check
 leg run_app_check .build/debug/Array --layout-commit-truth-check
 leg run_app_check .build/debug/Array --lead-character-check
@@ -893,6 +903,7 @@ leg run_app_check .build/debug/Array --leader-snap-check
 leg run_app_check .build/debug/Array --leader-zone-jump-check
 leg run_app_check .build/debug/Array --ledger-batch-check
 leg run_app_check .build/debug/Array --ledger-recover-check
+leg run_app_check .build/debug/Array --live-check-guard-check
 leg run_app_check .build/debug/Array --live-compaction-replay-check
 leg run_app_check .build/debug/Array --location-action-surface-check
 leg run_app_check .build/debug/Array --long-session-memory-check
@@ -929,6 +940,7 @@ leg run_app_check .build/debug/Array --onboarding-panel-check
 leg run_app_check .build/debug/Array --orchestration-plan-check
 leg run_app_check .build/debug/Array --orchestration-request-lifecycle-check
 leg run_app_check .build/debug/Array --orchestration-request-policy-check
+leg run_app_check .build/debug/Array --orphan-reaper-check
 leg run_app_check .build/debug/Array --outbox-drain-cost-check
 leg run_app_check .build/debug/Array --palette-agent-harness-check
 leg run_app_check .build/debug/Array --palette-browser-spawn-check
@@ -971,6 +983,7 @@ leg run_app_check .build/debug/Array --reserved-dispatch-check
 leg run_app_check .build/debug/Array --resize-corner-cursor-check
 leg run_app_check .build/debug/Array --resize-dimensions-hud-check
 leg run_app_check .build/debug/Array --resize-snap-check
+leg run_app_check .build/debug/Array --restore-adopt-batch-check
 leg run_app_check .build/debug/Array --restore-delivery-scaling-check
 leg run_app_check .build/debug/Array --restore-scaling-check
 leg run_app_check .build/debug/Array --retired-flat-write-check
@@ -1141,6 +1154,7 @@ leg run_app_check .build/debug/Array --viewport-sanitize-check
 leg run_app_check .build/debug/Array --visible-tile-delete-check
 leg run_app_check .build/debug/Array --web-link-open-check
 leg run_app_check .build/debug/Array --window-chrome-check
+leg run_app_check .build/debug/Array --window-restoration-check
 leg run_app_check .build/debug/Array --workspace-agent-report-check
 leg run_app_check .build/debug/Array --workspace-api-agent-camera-check
 leg run_app_check .build/debug/Array --workspace-api-agent-character-check
@@ -1247,6 +1261,7 @@ leg run_leg .build/debug/ContinuumRevivedCoreChecks --companion-task-ledger-chec
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --context-meter-contract-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --dictation-vocabulary-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --jelly-trajectory-probe
+leg run_leg .build/debug/ContinuumRevivedCoreChecks --live-check-guard-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --managed-duckherd-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --managed-duckherd-live-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --project-standards-index-check

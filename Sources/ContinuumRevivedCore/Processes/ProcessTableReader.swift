@@ -12,7 +12,7 @@ import Foundation
 /// Not thread-safe: one reader per queue.
 public final class ProcessTableReader {
     private struct Key: Hashable { let pid: Int32; let start: UInt64 }
-    private struct Identity { let path: String; let arguments: [String]; let ownerTag: String?; let ownerFace: String? }
+    private struct Identity { let path: String; let arguments: [String]; let ownerTag: String?; let ownerFace: String?; let installTag: String?; let hosted: Bool }
     private var identities: [Key: Identity] = [:]
     private var keysByPid: [Int32: Key] = [:]
     private var retainedOwners: [Key: String] = [:]
@@ -43,7 +43,7 @@ public final class ProcessTableReader {
                 let read = Self.argumentsAndOwner(pid)
                 identity = Identity(
                     path: read?.path ?? "", arguments: read?.arguments ?? [], ownerTag: read?.ownerTag,
-                    ownerFace: read?.ownerFace)
+                    ownerFace: read?.ownerFace, installTag: read?.installTag, hosted: read?.hosted ?? false)
                 // A short-lived permission/exec race must not permanently
                 // hide the process's command or its own owner tag.
                 if read != nil { identities[key] = identity }
@@ -55,7 +55,9 @@ public final class ProcessTableReader {
                 executablePath: identity.path,
                 arguments: identity.arguments,
                 ownerTag: identity.ownerTag,
-                ownerFace: identity.ownerFace))
+                ownerFace: identity.ownerFace,
+                installTag: identity.installTag,
+                hosted: identity.hosted))
         }
         identities = identities.filter { seen.contains($0.key) }
         retainedOwners = retainedOwners.filter { seen.contains($0.key) }
@@ -105,7 +107,7 @@ public final class ProcessTableReader {
 
     /// `KERN_PROCARGS2`: argc, the exec path, then argv and envp as NUL-
     /// separated strings. Only the owner tag and face are kept from the environment.
-    static func argumentsAndOwner(_ pid: Int32) -> (path: String, arguments: [String], ownerTag: String?, ownerFace: String?)? {
+    static func argumentsAndOwner(_ pid: Int32) -> (path: String, arguments: [String], ownerTag: String?, ownerFace: String?, installTag: String?, hosted: Bool)? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
@@ -121,6 +123,10 @@ public final class ProcessTableReader {
         var arguments: [String] = []
         var ownerTag: String?
         var ownerFace: String?
+        var installTag: String?
+        var hosted = false
+        let installPrefix = Array((AgentInstallIdentity.environmentKey + "=").utf8)
+        let hostedEntry = Array((PiAgentRunner.arrayHostedEnvironmentKey + "=1").utf8)
         let prefix = Array((AgentProcessAttribution.ownerEnvironmentKey + "=").utf8)
         let facePrefix = Array((AgentProcessAttribution.faceEnvironmentKey + "=").utf8)
         var start = index
@@ -138,7 +144,11 @@ public final class ProcessTableReader {
                     strings += 1
                 } else {
                     let length = index - start
-                    if length > prefix.count, buffer[start..<(start + prefix.count)].elementsEqual(prefix) {
+                    if length > installPrefix.count, buffer[start..<(start + installPrefix.count)].elementsEqual(installPrefix) {
+                        installTag = String(decoding: buffer[(start + installPrefix.count)..<index], as: UTF8.self)
+                    } else if buffer[start..<index].elementsEqual(hostedEntry) {
+                        hosted = true
+                    } else if length > prefix.count, buffer[start..<(start + prefix.count)].elementsEqual(prefix) {
                         ownerTag = String(decoding: buffer[(start + prefix.count)..<index], as: UTF8.self)
                     } else if length > facePrefix.count,
                               buffer[start..<(start + facePrefix.count)].elementsEqual(facePrefix) {
@@ -150,7 +160,7 @@ public final class ProcessTableReader {
             }
             index += 1
         }
-        return (path, arguments, ownerTag, ownerFace)
+        return (path, arguments, ownerTag, ownerFace, installTag, hosted)
     }
 }
 #endif

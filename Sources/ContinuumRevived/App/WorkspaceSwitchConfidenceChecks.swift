@@ -120,20 +120,35 @@ enum WorkspaceSwitchConfidenceChecks {
     /// Serialises the in-memory control: restores may run off the main thread.
     actor SerialTmuxControl: TmuxControl {
         let inner = InMemoryTmuxControl()
+        /// Like real tmux: a session name is created once, and a window needs its session.
+        struct Refused: Error { let message: String }
+        private var created: Set<String> = []
+        /// The in-memory control is not thread-safe: one call at a time reaches it.
+        private var tail: Task<Void, Never>?
+        private func exclusive<T: Sendable>(_ operation: @escaping @Sendable (InMemoryTmuxControl) async throws -> T) async throws -> T {
+            let previous = tail
+            let inner = inner
+            let call = Task { await previous?.value; return try await operation(inner) }
+            tail = Task { _ = try? await call.value }
+            return try await call.value
+        }
         func newSession(name: String, cwd: String, innerCommand: [String]?) async throws -> String {
-            try await inner.newSession(name: name, cwd: cwd, innerCommand: innerCommand)
+            guard created.insert(name).inserted else { throw Refused(message: "duplicate session: \(name)") }
+            return try await exclusive { try await $0.newSession(name: name, cwd: cwd, innerCommand: innerCommand) }
         }
         func newWindow(inSession: String, cwd: String, innerCommand: [String]?) async throws -> String {
-            try await inner.newWindow(inSession: inSession, cwd: cwd, innerCommand: innerCommand)
+            let exists = try await exclusive { try await $0.sessionExists(name: inSession) }
+            guard exists else { throw Refused(message: "no session: \(inSession)") }
+            return try await exclusive { try await $0.newWindow(inSession: inSession, cwd: cwd, innerCommand: innerCommand) }
         }
-        func killWindow(target: String) async throws { try await inner.killWindow(target: target) }
-        func killSession(name: String) async throws { try await inner.killSession(name: name) }
-        func detachSession(name: String) async throws { try await inner.detachSession(name: name) }
-        func sessionExists(name: String) async throws -> Bool { try await inner.sessionExists(name: name) }
-        func isAlive(paneTarget: String) async throws -> Bool { try await inner.isAlive(paneTarget: paneTarget) }
-        func paneCurrentPath(paneTarget: String) async throws -> String { try await inner.paneCurrentPath(paneTarget: paneTarget) }
-        func paneCurrentCommand(paneTarget: String) async throws -> String { try await inner.paneCurrentCommand(paneTarget: paneTarget) }
-        func listSessions() async throws -> [TmuxSessionInfo] { try await inner.listSessions() }
+        func killWindow(target: String) async throws { try await exclusive { try await $0.killWindow(target: target) } }
+        func killSession(name: String) async throws { try await exclusive { try await $0.killSession(name: name) } }
+        func detachSession(name: String) async throws { try await exclusive { try await $0.detachSession(name: name) } }
+        func sessionExists(name: String) async throws -> Bool { try await exclusive { try await $0.sessionExists(name: name) } }
+        func isAlive(paneTarget: String) async throws -> Bool { try await exclusive { try await $0.isAlive(paneTarget: paneTarget) } }
+        func paneCurrentPath(paneTarget: String) async throws -> String { try await exclusive { try await $0.paneCurrentPath(paneTarget: paneTarget) } }
+        func paneCurrentCommand(paneTarget: String) async throws -> String { try await exclusive { try await $0.paneCurrentCommand(paneTarget: paneTarget) } }
+        func listSessions() async throws -> [TmuxSessionInfo] { try await exclusive { try await $0.listSessions() } }
     }
 
     /// Host the canvas in a real, off-display window: Ghostty starts a
@@ -201,6 +216,7 @@ enum WorkspaceSwitchConfidenceChecks {
         var manifest: [String: Any] = [:]
         var failures: [String] = []
         let scenarios: [(String, (Fixture, Findings) throws -> Void)] = [
+            ("cold-mount-defers-tmux", coldMountDefersTmux),
             ("warm-round-trip", warmRoundTrip),
             ("warm-browser-global-budget", warmBrowserBudget),
             ("warm-runtime-exits", warmRuntimeExits),
@@ -267,6 +283,9 @@ enum WorkspaceSwitchConfidenceChecks {
         let window = try attachWindow(fixture)
         defer { window.close() }
         let m = try fixture.requireMounted("parked exit mount")
+        guard pump(until: 5, { m.canvas.tileView(for: terminalA1) is TerminalTileNSView }) else {
+            throw Failure(message: "precondition: A1's terminal did not restore at mount")
+        }
         let a1 = try requireController(fixture, Fixture.projectA1, "parked terminal owner")
         let a2 = try requireController(fixture, Fixture.projectA2, "parked browser owner")
         guard let terminal = a1.runtimes.first(where: { $0.tileId == terminalA1 }),
@@ -322,6 +341,9 @@ enum WorkspaceSwitchConfidenceChecks {
         defer { window.close() }
         let m = try fixture.requireMounted("browser budget mount")
         let a1 = try requireController(fixture, Fixture.projectA1, "browser budget")
+        guard pump(until: 5, { m.canvas.tileView(for: terminalA1) is TerminalTileNSView }) else {
+            throw Failure(message: "precondition: A1's terminal did not restore at mount")
+        }
         let a2 = try requireController(fixture, Fixture.projectA2, "browser budget")
         guard let oldBrowser = a2.browserRuntimes.first else { throw Failure(message: "browser budget: A browser not restored") }
         let oldIdentity = ObjectIdentifier(oldBrowser)
@@ -357,6 +379,45 @@ enum WorkspaceSwitchConfidenceChecks {
         findings.expect(a2.browserRuntimes.first.map(ObjectIdentifier.init) != oldIdentity,
                         "remount must hydrate a fresh browser after eviction")
         findings.expect(a1.runtimes.map(\.id) == terminals, "remount must keep A terminal identity")
+    }
+
+    /// A launch must not wait on tmux: the boot mount makes no synchronous round
+    /// trip on the main thread, and every terminal still comes live afterwards.
+    private static func coldMountDefersTmux(_ fixture: Fixture, _ findings: Findings) throws {
+        // A second terminal in the same project, whose tmux session does not exist yet.
+        let second = UUID(uuidString: "00000000-0000-0000-0000-00000C0A1702")!
+        let store = ProjectStore(projectRoot: fixture.projectRoots[Fixture.projectA1]!)
+        guard var saved = try store.tryLoadCanvas(),
+              var copy = saved.tiles.first(where: { $0.id == terminalA1 }) else { throw Failure(message: "cold mount: no seeded terminal") }
+        copy = Tile(id: second, kind: .terminal, title: "second", frame: TileFrame(x: 920, y: 660, width: 260, height: 200),
+                    zPosition: .fromLegacyRank(23), runtimeRef: nil, metadata: copy.metadata)
+        copy.zoneId = Fixture.zoneA1
+        saved.tiles.append(copy)
+        try store.saveCanvas(saved)
+
+        let before = WorkspaceSwitchCounters.snapshot()
+        try fixture.mount()
+        let cost = WorkspaceSwitchCounters.snapshot() - before
+        findings.expect(cost.syncTmuxOperationsOnMain == 0,
+                        "boot mount: \(cost.syncTmuxOperationsOnMain) synchronous tmux round trip(s) blocked the main thread")
+        let window = try attachWindow(fixture)
+        defer { window.close() }
+        let m = try fixture.requireMounted("cold mount")
+        // Nothing deferred has run yet: this thread has not returned to the run loop.
+        if let waiting = m.canvas.tileView(for: terminalA1) as? DescriptorTileNSView {
+            findings.expect(waiting.qaBodyText.contains("reconnecting"),
+                            "boot mount: a waiting terminal reads \"\(waiting.qaBodyText)\", not that it is reconnecting")
+            _ = m.delegate.qaFocusBroker.requestFocus(.tile(terminalA1), reason: .appActivated)
+        } else {
+            findings.failures.append("boot mount: the terminal was restored before the mount returned")
+        }
+        for tileId in [terminalA1, second] {
+            findings.expect(pump(until: 5, { m.canvas.tileView(for: tileId) is TerminalTileNSView }),
+                            "boot mount: deferred terminal \(tileId) never came live")
+        }
+        findings.expect(m.delegate.qaFocusBroker.activeSurface == .tile(terminalA1),
+                        "boot mount: the focused terminal lost focus when it came live (\(String(describing: m.delegate.qaFocusBroker.activeSurface)))")
+        findings.facts["bootMountSyncTmux"] = cost.syncTmuxOperationsOnMain
     }
 
     private static func warmRoundTrip(_ fixture: Fixture, _ findings: Findings) throws {

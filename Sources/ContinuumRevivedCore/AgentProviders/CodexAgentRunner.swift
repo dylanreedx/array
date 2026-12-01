@@ -455,7 +455,8 @@ public final class CodexAgentRunner: @unchecked Sendable {
                 arguments: arguments,
                 environment: childEnvironment(),
                 currentDirectory: config.cwd,
-                standardInput: .pipe)
+                standardInput: .pipe,
+                recordsAgentLaunch: true)
         } catch {
             throw RunError.launchFailed(String(describing: error))
         }
@@ -684,7 +685,8 @@ public final class CodexAgentRunner: @unchecked Sendable {
                 arguments: arguments,
                 environment: environment,
                 currentDirectory: config.cwd,
-                standardInput: .pipe)
+                standardInput: .pipe,
+                recordsAgentLaunch: true)
         } catch {
             throw RunError.launchFailed(String(describing: error))
         }
@@ -1152,8 +1154,8 @@ public final class CodexAgentRunner: @unchecked Sendable {
                 // Live turns printed "Reading additional input from stdin…" even with a
                 // positional prompt; a null stdin removes any chance of a block. This
                 // is the one runner that must NOT inherit the app's stdin.
-                standardInput: .nullDevice
-            )
+                standardInput: .nullDevice,
+                recordsAgentLaunch: true)
         } catch {
             throw RunError.launchFailed(String(describing: error))
         }

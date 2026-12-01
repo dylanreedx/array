@@ -15,12 +15,21 @@ public struct ProcessSample: Equatable, Sendable {
     /// `AgentProcessAttribution.faceEnvironmentKey` from the same environment:
     /// `terminal` for a claude Array runs in an agent tile's Terminal face.
     public var ownerFace: String?
+    /// `AgentInstallIdentity.environmentKey` from the same environment: which
+    /// install started this process.
+    public var installTag: String?
+    /// `PiAgentRunner.arrayHostedEnvironmentKey` was `1`: a managed agent CLI or
+    /// one of its descendants.
+    public var hosted: Bool
     public var listeningPorts: [UInt16]
 
     public init(
         pid: Int32, parentPid: Int32, startedAt: Date, executablePath: String,
-        arguments: [String], ownerTag: String?, ownerFace: String? = nil, listeningPorts: [UInt16] = []
+        arguments: [String], ownerTag: String?, ownerFace: String? = nil, listeningPorts: [UInt16] = [],
+        installTag: String? = nil, hosted: Bool = false
     ) {
+        self.installTag = installTag
+        self.hosted = hosted
         self.pid = pid
         self.parentPid = parentPid
         self.startedAt = startedAt

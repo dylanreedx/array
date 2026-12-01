@@ -269,6 +269,7 @@ public final class PiAgentRunner: @unchecked Sendable {
             basePath: environment["PATH"] ?? "",
             extraDirs: extraDirs ?? liveExtraDirs())
         environment[arrayHostedEnvironmentKey] = "1"
+        environment[AgentInstallIdentity.environmentKey] = AgentInstallIdentity.current
         environment[AgentProcessAttribution.ownerEnvironmentKey] = processOwner
         // Set from this agent's checkout alone, never inherited from Array's own
         // environment (an agent shell that launched Array would carry it).
@@ -324,8 +325,8 @@ public final class PiAgentRunner: @unchecked Sendable {
                 environment: Self.childEnvironment(processOwner: config.processOwner, projectStandards: config.projectStandards),
                 currentDirectory: config.cwd,
                 // pi inherits the app's stdin, exactly as it did under `Process`.
-                standardInput: .inherit
-            )
+                standardInput: .inherit,
+                recordsAgentLaunch: true)
         } catch {
             throw RunError.launchFailed(String(describing: error))
         }

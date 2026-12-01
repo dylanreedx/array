@@ -98,7 +98,7 @@ public enum CodexRolloutTelemetry {
                                                          options: [.skipsHiddenFiles]) else { continue }
                 for case let url as URL in files {
                     guard url.pathExtension == "jsonl",
-                          threadIds.contains(where: { url.lastPathComponent.hasSuffix("-\($0).jsonl") }),
+                          Self.names(url.lastPathComponent, oneOf: threadIds),
                           let id = sessionId(in: url), !id.isEmpty, threadIds.contains(id),
                           url.lastPathComponent.hasSuffix("-\(id).jsonl") else { continue }
                     if paths[id] != nil { ambiguous.insert(id) }
@@ -106,6 +106,18 @@ public enum CodexRolloutTelemetry {
                 }
             }
             for id in ambiguous { paths.removeValue(forKey: id) }
+        }
+        /// Whether the file name ends in `-<id>.jsonl` for one of `threadIds`.
+        /// Each dash suffix is looked up in the set: asking every id about
+        /// every file cost a launch 6 s (1,000 agents, 3,000 rollouts).
+        private static func names(_ file: String, oneOf threadIds: Set<String>) -> Bool {
+            let stem = file.dropLast(".jsonl".count)
+            var rest = stem[...]
+            while let dash = rest.firstIndex(of: "-") {
+                rest = rest[rest.index(after: dash)...]
+                if threadIds.contains(String(rest)) { return true }
+            }
+            return false
         }
         public func rolloutURL(threadId: String) -> URL? { paths[threadId] }
         public static var enumerationsForQA: Int { rolloutEnumerations.value }
@@ -132,32 +144,64 @@ public enum CodexRolloutTelemetry {
         else { return nil }
         defer { try? handle.close() }
 
-        let boundedStart = size > maximumBytes ? size - maximumBytes : 0
-        let start = max(offset, boundedStart)
-        var discardFirst = false
-        do {
-            if start > 0 {
-                try handle.seek(toOffset: start - 1)
-                discardFirst = handle.readData(ofLength: 1).first != 0x0A
-            }
-            try handle.seek(toOffset: start)
-        } catch { return nil }
-        let data = handle.readDataToEndOfFile()
-        guard !data.isEmpty else { return nil }
+        let floor = max(offset, size > maximumBytes ? size - maximumBytes : 0)
+        // The newest reading is almost always in the last few kilobytes, so read
+        // a small tail and widen only when it holds none. Boot asks this once
+        // per Codex agent: reading the whole bound every time was gigabytes.
+        var window: UInt64 = legacyFullSplit ? maximumBytes : initialTailBytes
+        // Windows never overlap: each reads only bytes no earlier window read, so the
+        // whole scan costs at most `maximumBytes`. A line a window boundary cuts in
+        // two is carried (its tail, up to the first newline) into the next, older one.
+        var end = size
+        var carry = Data()
+        while true {
+            let start = max(floor, end > window ? end - window : 0)
+            var discardFirst = false
+            var chunk = Data()
+            do {
+                if start > 0 {
+                    try handle.seek(toOffset: start - 1)
+                    discardFirst = handle.readData(ofLength: 1).first != 0x0A
+                }
+                try handle.seek(toOffset: start)
+                chunk = handle.readData(ofLength: Int(end - start))
+            } catch { return nil }
+            guard !chunk.isEmpty else { return nil }
+            tailBytes.add(chunk.count)
+            if Thread.isMainThread { mainTailBytes.add(chunk.count) }
+            var data = chunk
+            data.append(carry)
 
-        if legacyFullSplit {
-            var lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
-            if discardFirst, !lines.isEmpty { lines.removeFirst() }
-            if data.last != 0x0A, !lines.isEmpty { lines.removeLast() }
-            linesExamined.add(lines.count)
-            for bytes in lines.reversed() {
-                guard let line = String(data: Data(bytes), encoding: .utf8) else { continue }
-                if let result = snapshot(from: line, freshness: freshness) { return result }
+            if legacyFullSplit {
+                var lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
+                if discardFirst, !lines.isEmpty { lines.removeFirst() }
+                if data.last != 0x0A, !lines.isEmpty { lines.removeLast() }
+                linesExamined.add(lines.count)
+                for bytes in lines.reversed() {
+                    guard let line = String(data: Data(bytes), encoding: .utf8) else { continue }
+                    if let result = snapshot(from: line, freshness: freshness) { return result }
+                }
+                return nil
             }
-            return nil
+            if let result = newestSnapshot(in: data, discardFirst: discardFirst, freshness: freshness) { return result }
+            guard start > floor else { return nil }
+            if discardFirst {
+                carry = data.firstIndex(of: 0x0A).map { Data(data[data.startIndex...$0]) } ?? data
+            } else {
+                carry = Data()
+            }
+            end = start
+            window *= 8
         }
-        return newestSnapshot(in: data, discardFirst: discardFirst, freshness: freshness)
     }
+
+    static let initialTailBytes: UInt64 = 64 * 1024
+    private static let tailBytes = QACounter()
+    private static let mainTailBytes = QACounter()
+    /// The part of those bytes read on the main thread.
+    public static var mainThreadTailBytesReadForQA: Int { mainTailBytes.value }
+    /// Bytes read from rollout tails, for the boot read budget.
+    public static var tailBytesReadForQA: Int { tailBytes.value }
 
     /// `CONTINUUM_LEGACY_ROLLOUT_SCAN=1` restores the old scan, which split the
     /// whole read (up to 8 MB, byte by byte through `Data`) into lines before
@@ -261,7 +305,12 @@ public enum CodexRolloutTelemetry {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         let data = handle.readData(ofLength: 64 * 1024)
-        for bytes in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+        // The meta line comes first: split lazily so the rest is never walked.
+        var rest = data[...]
+        while !rest.isEmpty {
+            let end = rest.firstIndex(of: 0x0A) ?? rest.endIndex
+            let bytes = rest[rest.startIndex..<end]
+            rest = end == rest.endIndex ? rest[end...] : rest[rest.index(after: end)...]
             guard let object = try? JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
                   object["type"] as? String == "session_meta",
                   let payload = object["payload"] as? [String: Any]
