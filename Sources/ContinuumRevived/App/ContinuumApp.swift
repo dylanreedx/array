@@ -4871,6 +4871,20 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--helper-retry-retire-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runHelperRetryRetireChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         // Automatic account fallback and the lead's truthful usage notice.
         if CommandLine.arguments.contains("--usage-account-fallback-check") {
             _ = NSApplication.shared
@@ -27649,6 +27663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// M1.4: the detach-sweep leg needs a real agent record bound to a tile, and
     /// then needs to read the supervisor's observer counts back.
     var qaAgentSupervisor: AgentSupervisor { agentSupervisor }
+    var qaAgentComposerDraftStore: AgentComposerDraftStore { agentComposerDraftStore }
     /// QA: ⌘K through the production opener, so the palette carries the app's own wiring.
     func qaProfilePaletteAfterOpening() -> LaunchProfilePalette? { openProfilePalette(); return profilePalette }
     var qaShownProfilePalette: LaunchProfilePalette? { profilePalette }

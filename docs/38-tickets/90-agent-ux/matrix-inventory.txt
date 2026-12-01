@@ -234,6 +234,7 @@ check --helper-protected-paths-check
 check --helper-provider-retry-check
 check --helper-release-revalidate-check
 check --helper-retry-check
+check --helper-retry-retire-check
 check --helper-retry-session-check
 check --helper-tile-auto-fold-check
 check --helper-tile-cap-check
@@ -880,6 +881,7 @@ leg run_app_check .build/debug/Array --helper-protected-paths-check
 leg run_app_check .build/debug/Array --helper-provider-retry-check
 leg run_app_check .build/debug/Array --helper-release-revalidate-check
 leg run_app_check .build/debug/Array --helper-retry-check
+leg run_app_check .build/debug/Array --helper-retry-retire-check
 leg run_app_check .build/debug/Array --helper-retry-session-check
 leg run_app_check .build/debug/Array --helper-tile-auto-fold-check
 leg run_app_check .build/debug/Array --helper-tile-cap-check

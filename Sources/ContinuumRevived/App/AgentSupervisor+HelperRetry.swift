@@ -1,11 +1,22 @@
 import ContinuumRevivedCore
 
 extension AgentSupervisor {
+    /// Why `retryOf` may not name `childId`. A replaced helper names the one
+    /// to retry instead.
+    func retryRefusal(_ childId: AgentID, from parentId: AgentID) -> String {
+        if records[childId]?.parentAgentID == parentId, let new = records[childId]?.supersededBy {
+            let name = records[new]?.humanDisplayName ?? "its replacement"
+            return "retryOf names a helper already replaced by \(name) (\(new.rawValue.uuidString)). Retry that one instead."
+        }
+        return "retryOf must name your failed, stopped or errored child, with no active turn."
+    }
+
     /// Current activity wins over an older terminal failure. Native mirrored
     /// children cannot be independently retried through the managed spawn path.
     func mayRetry(_ childId: AgentID, from parentId: AgentID) -> Bool {
         guard let child = records[childId], child.parentAgentID == parentId,
-              child.capabilities != .observedReadOnly, !isRunning(childId) else { return false }
+              child.capabilities != .observedReadOnly, child.supersededBy == nil,
+              !isRunning(childId) else { return false }
         // Stop closes presence synchronously; some CLIs never emit a closing
         // turn event after being killed. Prefer that current fact to an older
         // successful/failed turn, falling back to the durable event on restore.

@@ -64,6 +64,8 @@ import Foundation
 // the way claude 2.1.32x ends a turn on a used-up window: a rejected
 // `rate_limit_event`, the synthetic error-tagged assistant line, an is_error
 // result (`limit-line.txt` / `limit-reset.txt` replace the line and its epoch).
+// Touching `wake-<session id>` beside the claude fake makes that live session
+// start a turn nobody sent, and appends the id to `woke.log`.
 // `argv-log.jsonl` records every spawn's arguments and account folder.
 // `reject-resume` beside the fake makes claude fail `--resume` the way the real
 // CLI does for a conversation that does not exist yet. `clear-queue-delay`
@@ -442,6 +444,19 @@ def run_turn(msg):
             time.sleep(0.02)
     say("ok")
     result()
+
+# A turn the CLI starts by itself (its own scheduled wakeup): touching
+# `wake-<session id>` beside the fake queues one, as long as this process lives.
+def wake_watch():
+    path = os.path.join(HERE, "wake-" + SID)
+    while True:
+        if os.path.exists(path):
+            os.remove(path)
+            with open(os.path.join(HERE, "woke.log"), "a") as f:
+                f.write(SID + "\n")
+            inbox.put({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "PLAIN scheduled wakeup"}]}})
+        time.sleep(0.05)
+threading.Thread(target=wake_watch, daemon=True).start()
 
 while True:
     msg = inbox.get()
