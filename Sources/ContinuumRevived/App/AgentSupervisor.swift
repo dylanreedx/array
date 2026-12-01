@@ -9078,16 +9078,8 @@ final class AgentSupervisor {
             return report
         }
         cleanUpWorktree(of: record, into: &report)
-        // A spawned child's result file goes with the child. Archiving the
-        // PARENT deliberately leaves its `spawn-results/` directory alone —
-        // `.array/` is project-local scratch and the parent's cwd may already
-        // be gone with its worktree.
-        if let handle = record.spawnResultHandle,
-           let parentID = record.parentAgentID,
-           let parent = records[parentID] {
-            try? FileManager.default.removeItem(
-                at: SpawnResultFile.url(parentCwd: parent.cwd, handle: handle))
-        }
+        // A spawned child's result file stays in its parent's `spawn-results/`:
+        // it is the lead's copy of the work, read or not.
         // Delivered rows naming this agent, as lead or as helper, go with it:
         // in its own cwd and its parent's, the journals it can appear in.
         for cwd in Set([record.cwd] + [record.parentAgentID.flatMap { records[$0]?.cwd }].compactMap { $0 }) {
