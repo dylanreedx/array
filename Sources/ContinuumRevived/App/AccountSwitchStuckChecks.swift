@@ -5,10 +5,14 @@ import Foundation
 /// 0.7.64: Dylan switched accounts with both subscriptions nearly spent.
 /// Settings said "Switching…" until Array was restarted.
 ///
-/// Drives the production supervisor's `switchAccount` and reads what Settings
-/// reads (`settingsAccountRows`, redrawn only on the account notification),
-/// with the production Claude runner over a fake `claude`, plus runners that
-/// never report their exit. Every case runs; all failures are reported.
+/// Drives the production supervisor and the real Settings wiring
+/// (`SettingsModel.bindAccountSwitching`, `performAccountAction`: what the
+/// button runs), with the production Claude runner over a fake `claude`, plus
+/// runners that never exit. Every case runs; all failures are reported.
+///
+/// The rule under test: a switch never kills a turn that is making progress.
+/// It waits; after a deadline Settings says what is left and offers Move now,
+/// and the old account stays switchable.
 @MainActor
 func runAccountSwitchStuckChecks() async throws {
     struct Failure: Error, CustomStringConvertible { let description: String }
@@ -32,8 +36,13 @@ func runAccountSwitchStuckChecks() async throws {
         func observeRuntimeObservations(_ handler: @escaping @Sendable (AgentRuntimeObservation) -> Void) {}
         var commandCapabilities: AgentSessionCommandCapabilities { .init(interpretsLeadingSlash: false, canDelegateCommands: false) }
     }
+    /// The replacement launch: records every prompt it is given, answers it.
     final class Answers: AgentRunning, @unchecked Sendable {
+        private let lock = NSLock()
+        private var seen: [AgentPrompt] = []
+        var prompts: [AgentPrompt] { lock.withLock { seen } }
         func run(prompt: AgentPrompt, onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) throws {
+            lock.withLock { seen.append(prompt) }
             onEvent(.turnStarted(threadId: "t", turnId: "next"))
             onEvent(.turnCompleted(threadId: "t", turnId: "next", outcome: .completed, errorMessage: nil))
         }
@@ -42,20 +51,26 @@ func runAccountSwitchStuckChecks() async throws {
         func observeRuntimeObservations(_ handler: @escaping @Sendable (AgentRuntimeObservation) -> Void) {}
         var commandCapabilities: AgentSessionCommandCapabilities { .init(interpretsLeadingSlash: false, canDelegateCommands: false) }
     }
-    /// Per agent: the deaf runner its first launch gets, and every launch's folder.
+    /// Per agent: the deaf runner its first launch gets, the answering runner
+    /// every later launch gets, and every launch's folder.
     final class Script: @unchecked Sendable {
         private let lock = NSLock()
         private var deaf: [AgentID: Deaf] = [:]
+        private var answers: [AgentID: Answers] = [:]
         private var used: Set<AgentID> = []
         private var folders: [AgentID: [String]] = [:]
         func set(_ id: AgentID, _ runner: Deaf) { lock.withLock { deaf[id] = runner } }
         func folders(_ id: AgentID) -> [String] { lock.withLock { folders[id] ?? [] } }
+        func answered(_ id: AgentID) -> [AgentPrompt] { lock.withLock { answers[id] }?.prompts ?? [] }
         func make(_ launch: AgentRunnerLaunch) -> AgentRunning {
             lock.withLock {
                 let id = launch.record.id
                 folders[id, default: []].append(launch.accountConfigDirectory ?? "<default>")
                 guard let runner = deaf[id] else { return AgentSupervisor.productionRunner(for: launch) }
-                return used.insert(id).inserted ? runner : Answers()
+                if used.insert(id).inserted { return runner }
+                let next = Answers()
+                answers[id] = next
+                return next
             }
         }
     }
@@ -75,6 +90,7 @@ func runAccountSwitchStuckChecks() async throws {
     /// One case on its own supervisor, so a stuck switch never leaks into the next.
     struct Bench {
         let supervisor: AgentSupervisor
+        let settings: SettingsModel
         let script: Script
         let personal: AgentAccount
         let work: AgentAccount
@@ -84,11 +100,23 @@ func runAccountSwitchStuckChecks() async throws {
                              model: "anthropic/claude-haiku-4-5-20251001", thinking: "low")
         }
         func folder(_ a: AgentAccount) -> String { a.configDirectory ?? "<default>" }
-        @MainActor func rows() -> [SettingsAccountRow] { supervisor.settingsAccountRows().filter { $0.harness == .claudeCode } }
+        /// The rows Settings draws, through the model's own binding.
+        @MainActor func rows() -> [SettingsAccountRow] { (settings.accountRows?() ?? []).filter { $0.harness == .claudeCode } }
+        @MainActor func row(_ a: AgentAccount) -> SettingsAccountRow? { rows().first { $0.id == a.id } }
         @MainActor func switching() -> Bool { rows().contains { $0.switchingDetail != nil } }
+        /// Press an account's button, exactly as the view does.
+        @MainActor func press(_ a: AgentAccount) { if let row = row(a) { settings.performAccountAction(row) } }
         @MainActor func state() -> String {
-            rows().map { "\($0.title) active=\($0.isActive) canSwitch=\($0.canSwitch) stalled=\($0.switchStalled) [\($0.switchingDetail ?? "-")]" }.joined(separator: " | ")
+            rows().map { "\($0.title) active=\($0.isActive) action=\(String(describing: $0.primaryAction)) stalled=\($0.switchStalled) [\($0.switchingDetail ?? "-")]" }.joined(separator: " | ")
         }
+        /// Prompt texts the fake claude received, in order.
+        func received() -> [String] {
+            AgentSteeringQAFakes.receivedFrames(in: claudeBinURL).compactMap { frame in
+                ((frame["message"] as? [String: Any])?["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined()
+                    ?? (frame["message"] as? [String: Any])?["content"] as? String
+            }
+        }
+        let claudeBinURL: URL
     }
     func waitFor(_ message: @autoclosure () -> String, timeout: TimeInterval = 8, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
@@ -98,7 +126,7 @@ func runAccountSwitchStuckChecks() async throws {
         }
         throw Failure(description: message())
     }
-    func run(_ name: String, _ body: (Bench) async throws -> Void) async {
+    func run(_ name: String, deadline: TimeInterval = 1, _ body: (Bench) async throws -> Void) async {
         caseNumber += 1
         do {
             let dir = root.appendingPathComponent("case-\(caseNumber)", isDirectory: true)
@@ -107,6 +135,7 @@ func runAccountSwitchStuckChecks() async throws {
             let cwd = dir.appendingPathComponent("project", isDirectory: true)
             try fm.createDirectory(at: cwd, withIntermediateDirectories: true)
             try? fm.removeItem(at: claudeBin.appendingPathComponent("exhausted.txt"))
+            try? fm.removeItem(at: claudeBin.appendingPathComponent("stdin.jsonl"))
             let script = Script()
             let supervisor = AgentSupervisor(
                 store: AgentStore(applicationSupportDirectory: dir.appendingPathComponent("support", isDirectory: true)),
@@ -116,10 +145,15 @@ func runAccountSwitchStuckChecks() async throws {
             supervisor.personalCodexDirectory = dir.appendingPathComponent("personal-codex", isDirectory: true)
             supervisor.accountUsageReader = { _ in nil }
             supervisor.accountFallbackPreference = false
+            supervisor.accountSwitchDeadline = deadline
             defer { supervisor.stopAll() }
+            let defaults = UserDefaults(suiteName: "account-switch-stuck-\(UUID().uuidString)")!
+            let settings = SettingsModel(defaults: defaults, navKeymap: .default)
+            settings.bindAccountSwitching(to: supervisor) { reason in fputs("switch refused: \(reason)\n", stderr) }
             let work = try supervisor.addAccount(harness: .claudeCode, label: "Work")
-            try await body(Bench(supervisor: supervisor, script: script,
-                                 personal: AgentAccount.defaultAccount(for: .claudeCode), work: work, cwd: cwd))
+            try await body(Bench(supervisor: supervisor, settings: settings, script: script,
+                                 personal: AgentAccount.defaultAccount(for: .claudeCode), work: work, cwd: cwd,
+                                 claudeBinURL: claudeBin))
             print("account-switch-stuck-check: \(name): PASS")
         } catch {
             failures.append("\(name): \(error)")
@@ -129,117 +163,140 @@ func runAccountSwitchStuckChecks() async throws {
     func require(_ condition: Bool, _ message: @autoclosure () -> String) throws {
         guard condition else { throw Failure(description: message()) }
     }
+    let continuation = AgentSupervisor.usageContinuationPrompt
 
-    // 1. Settings redraws when the last old-account turn ends.
-    await run("1 the switch's end redraws Settings") { b in
+    // 1. The real Settings wiring: pressing Switch draws Switching…, the turn's
+    //    end redraws it, with no reopening of Settings.
+    await run("1 the switch's end redraws Settings", deadline: 60) { b in
         let agent = b.spawn()
         try require(b.supervisor.send("PLAIN first", to: agent), "send refused")
         try await waitFor("the turn runs") { b.supervisor.isRunning(agent) && b.script.folders(agent).count == 1 }
-        final class Seen: @unchecked Sendable { var drawn = false }
-        let seen = Seen()
-        let supervisor = b.supervisor
-        // What Settings draws: the rows as of the last account notification.
-        let token = NotificationCenter.default.addObserver(
-            forName: AgentSupervisor.accountUsageDidChangeNotification, object: supervisor, queue: nil
-        ) { [weak supervisor] _ in
-            MainActor.assumeIsolated {
-                seen.drawn = supervisor?.settingsAccountRows().contains { $0.switchingDetail != nil } == true
-            }
-        }
-        defer { NotificationCenter.default.removeObserver(token) }
-        _ = b.supervisor.switchAccount(to: b.work.id)
-        try require(seen.drawn, "the switch must first draw as switching: \(b.state())")
+        let before = b.settings.revision
+        try require(b.row(b.work)?.primaryAction == .switchTo, "Work offers Switch: \(b.state())")
+        b.press(b.work)
+        try await waitFor("pressing Switch must redraw Settings: \(b.state())") { b.settings.revision > before }
+        try require(b.switching() && b.row(b.personal)?.primaryAction == .switchTo, "Switching…, with the way back offered: \(b.state())")
+        let drawn = b.settings.revision
         try await waitFor("the turn finishes") { !b.supervisor.isRunning(agent) }
-        try await waitFor("Settings was never redrawn after the turn ended: it still shows Switching…", timeout: 3) { !seen.drawn }
+        try await waitFor("Settings was not redrawn after the turn ended: \(b.state())") { b.settings.revision > drawn && !b.switching() }
+        try require(b.row(b.work)?.isActive == true && b.row(b.personal)?.isActive == false, "Work is now the one in use: \(b.state())")
     }
 
-    // 2. A turn the provider is retrying is at a boundary: it moves at once.
-    await run("2 a retrying turn moves at once") { b in
+    // 2. A retry that recovers is still a turn making progress: it is not
+    //    stopped, it finishes on the old account, and only then does the
+    //    account move.
+    await run("2 a recoverable retry is left to finish", deadline: 60) { b in
+        let agent = b.spawn()
+        try require(b.supervisor.send("RETRY then recover", to: agent), "send refused")
+        try await waitFor("the turn is retrying") { b.supervisor.turnPresence(for: agent)?.retry != nil }
+        b.press(b.work)
+        try require(b.switching(), "a retrying turn is still finishing: \(b.state())")
+        try await waitFor("it finishes") { !b.supervisor.isRunning(agent) && b.supervisor.records[agent]?.latestTerminalEvent != nil }
+        try require(b.script.folders(agent) == [b.folder(b.personal)] && b.supervisor.records[agent]?.latestTerminalEvent?.outcome == .succeeded,
+                    "the turn was neither stopped nor relaunched: \(b.script.folders(agent)) \(String(describing: b.supervisor.records[agent]?.latestTerminalEvent?.outcome))")
+        try await waitFor("the switch ends with the turn: \(b.state())") { !b.switching() }
+        try require(b.supervisor.send("PLAIN next", to: agent), "next send refused")
+        try await waitFor("the next turn runs on Work") { b.script.folders(agent).last == b.folder(b.work) }
+    }
+
+    // 3. A turn that cannot recover (retrying for ten minutes): the row says so
+    //    after its deadline; the button moves it, and the SAME session continues
+    //    on Work with the continuation prompt.
+    await run("3 a stuck retry is moved by Move now") { b in
         let agent = b.spawn()
         try require(b.supervisor.send("RETRYSTUCK work", to: agent), "send refused")
         try await waitFor("the turn is retrying") { b.supervisor.turnPresence(for: agent)?.retry != nil }
-        _ = b.supervisor.switchAccount(to: b.work.id)
-        try await waitFor("still switching: \(b.state())") { !b.switching() }
-        try await waitFor("the moved turn continues on Work and finishes, got folders \(b.script.folders(agent))") {
+        b.press(b.work)
+        try require(b.row(b.work)?.primaryAction != .moveNow, "before the deadline there is no Move now")
+        try await waitFor("past its deadline the row must offer Move now: \(b.state())", timeout: 4) { b.row(b.work)?.primaryAction == .moveNow }
+        try require(b.supervisor.isRunning(agent), "the deadline alone stops nothing")
+        b.press(b.work)
+        try await waitFor("the turn continues on Work, got \(b.script.folders(agent))") {
             b.script.folders(agent).last == b.folder(b.work) && !b.supervisor.isRunning(agent)
-                && b.supervisor.records[agent]?.latestTerminalEvent?.outcome == .succeeded
         }
+        try require(!b.switching(), "the switch is over: \(b.state())")
         let session = AgentSupervisor.claudeSessionId(for: agent)
         let last = AgentSteeringQAFakes.argvLog(in: claudeBin).last { $0.argv.contains(session) }
         try require(last?.argv.contains("--resume") == true && last?.configDir == b.folder(b.work),
                     "the same session resumes on Work, got \(String(describing: last))")
+        try require(b.received().contains { $0.contains(continuation) }, "the new process was told to continue: \(b.received())")
     }
 
-    // 3. A turn that began to retry AFTER the switch moves too.
-    await run("3 a turn that starts retrying mid-switch moves") { b in
+    // 4. Reversal, through to the turn's end: switching back keeps the running
+    //    process; completing the turn does not retire it.
+    await run("4 a switch reversed before the turn ends keeps the session", deadline: 60) { b in
         let agent = b.spawn()
-        try require(b.supervisor.send("DELAYSTART RETRYSTUCK work", to: agent), "send refused")
-        try await waitFor("the turn runs") { b.supervisor.isRunning(agent) }
-        _ = b.supervisor.switchAccount(to: b.work.id)
-        try await waitFor("still switching: \(b.state())") { !b.switching() }
-        try await waitFor("the turn continues on Work") { b.script.folders(agent).last == b.folder(b.work) }
-    }
-
-    // 4. A turn that never ends: bounded, says so, and can be switched back or finished.
-    await run("4 a turn that never ends can be finished or switched back") { b in
-        b.supervisor.accountSwitchDeadline = 1
-        let agent = b.spawn()
-        try require(b.supervisor.send("STUCK work", to: agent), "send refused")
+        let spawnsBefore = AgentSteeringQAFakes.spawnCount(in: claudeBin)
+        try require(b.supervisor.send("PLAIN reverse", to: agent), "send refused")
         try await waitFor("the turn runs") { b.supervisor.isRunning(agent) && b.script.folders(agent).count == 1 }
-        try require(b.supervisor.switchAccount(to: b.work.id) == .switched(finishingTurns: 1), "switch to Work")
-        try require(b.rows().contains { $0.id == b.personal.id && $0.canSwitch },
-                    "a switch in progress must offer the way back: \(b.state())")
-        try await waitFor("past its deadline the switch still only says Switching…: \(b.state())", timeout: 4) {
-            b.rows().contains { $0.id == b.work.id && $0.switchStalled }
-        }
-        try require(b.supervisor.isRunning(agent), "a healthy turn is not stopped by the deadline")
-        try require(b.supervisor.switchAccount(to: b.personal.id) == .switched(finishingTurns: 0), "switch back")
-        try require(!b.switching() && b.supervisor.isRunning(agent),
-                    "switching back ends the switch and leaves the turn running: \(b.state())")
-        try require(b.supervisor.switchAccount(to: b.work.id) == .switched(finishingTurns: 1), "re-issue")
-        try require(b.switching() && !b.rows().contains { $0.switchStalled }, "a re-issued switch starts fresh: \(b.state())")
-        b.supervisor.finishAccountSwitch(.claudeCode)
-        try require(!b.switching(), "Move now ends the switch at once: \(b.state())")
-        try await waitFor("the turn continues on Work, got \(b.script.folders(agent))") {
-            b.script.folders(agent).last == b.folder(b.work) && !b.supervisor.isRunning(agent)
-        }
+        b.press(b.work)
+        try require(b.switching(), "switching: \(b.state())")
+        b.press(b.personal)
+        try require(!b.switching(), "switching back ends the switch: \(b.state())")
+        try await waitFor("the turn finishes") { !b.supervisor.isRunning(agent) }
+        try require(b.supervisor.qaHasIdleSession(agent), "the restored session must stay pooled, not be retired by the first switch")
+        try require(AgentSteeringQAFakes.spawnCount(in: claudeBin) == spawnsBefore + 1, "no relaunch happened")
     }
 
-    // 5. The retired process never reports its exit.
-    await run("5 a process that never exits does not hold the switch") { b in
+    // 5. A process that never exits cannot hold Move now: the old runner is
+    //    stopped the way Stop stops it, and the same prompt context continues.
+    await run("5 a process that never exits does not hold Move now") { b in
         let agent = b.spawn()
         let deaf = Deaf([.turnStarted(threadId: "t", turnId: "stuck")])
         b.script.set(agent, deaf)
         try require(b.supervisor.send("work", to: agent), "send refused")
-        try await waitFor("the turn runs") { b.supervisor.isRunning(agent) }
-        _ = b.supervisor.switchAccount(to: b.work.id)
-        b.supervisor.finishAccountSwitch(.claudeCode)
-        try require(!b.switching() && deaf.stopCount > 0, "Move now must not wait for the exit: \(b.state())")
-        try await waitFor("the next turn runs on Work") {
+        try await waitFor("the turn runs") { b.supervisor.isRunning(agent) && b.supervisor.turnPresence(for: agent)?.isLive == true }
+        b.press(b.work)
+        try await waitFor("Move now is offered: \(b.state())", timeout: 4) { b.row(b.work)?.primaryAction == .moveNow }
+        b.press(b.work)
+        try await waitFor("the next turn runs on Work: \(b.state())") {
             b.script.folders(agent).last == b.folder(b.work) && !b.supervisor.isRunning(agent)
         }
+        try require(deaf.stopCount > 0 && !b.switching(), "the old process was stopped and the switch ended: \(b.state())")
+        try require(b.script.answered(agent).first?.text == continuation, "it continues, it does not restart: \(b.script.answered(agent).map(\.text))")
     }
 
-    // 6. A usage-paused agent whose old process is still bound.
-    await run("6 a usage-paused agent is at a boundary") { b in
+    // 5b. A first launch the provider never accepted starts again as ITSELF:
+    //     its prompt and its attachments, not the generic continuation.
+    await run("5b a first launch moves with its own prompt and attachments") { b in
         let agent = b.spawn()
-        let deaf = Deaf([
-            .turnStarted(threadId: "t", turnId: "spent"),
-            .turnCompleted(threadId: "t", turnId: "spent", outcome: .failed,
-                           errorMessage: "You've hit your 5-hour limit · resets 1:40am (America/Toronto)"),
-        ])
+        let deaf = Deaf([])
         b.script.set(agent, deaf)
-        try require(b.supervisor.send("work", to: agent), "send refused")
-        try await waitFor("the agent pauses for usage") { b.supervisor.usagePause(for: agent) != nil }
-        _ = b.supervisor.switchAccount(to: b.work.id)
-        try await waitFor("still switching on a paused agent: \(b.state())") { !b.switching() && deaf.stopCount > 0 }
+        let file = b.cwd.appendingPathComponent("brief.txt")
+        try "brief".write(to: file, atomically: true, encoding: .utf8)
+        let reference = AgentPromptFileReference(displayName: "brief.txt", contentType: "public.plain-text", fileURL: file)
+        let prompt = AgentPrompt(text: "ORIGINAL TASK", imageAttachments: [], fileReferences: [reference])
+        try require(b.supervisor.send(prompt, to: agent), "send refused")
+        try await waitFor("the launch is waiting on the provider") { b.supervisor.isRunning(agent) }
+        b.press(b.work)
+        try await waitFor("Move now is offered: \(b.state())", timeout: 4) { b.row(b.work)?.primaryAction == .moveNow }
+        b.press(b.work)
+        try await waitFor("the launch runs again on Work") { b.script.answered(agent).count == 1 }
+        let again = b.script.answered(agent)[0]
+        try require(again.text == "ORIGINAL TASK" && again.fileReferences == [reference],
+                    "the original prompt and attachments, got \(again)")
+        try require(b.script.folders(agent).last == b.folder(b.work), "on Work")
+    }
+
+    // 6. A usage-paused agent never holds the switch, and resumes on Work.
+    await run("6 a usage-paused agent resumes on the new account", deadline: 60) { b in
+        let agent = b.spawn()
+        try (b.folder(b.personal) + "\n").write(to: claudeBin.appendingPathComponent("exhausted.txt"), atomically: true, encoding: .utf8)
+        try "You've hit your 5-hour limit · resets 1:40am (America/Toronto)"
+            .write(to: claudeBin.appendingPathComponent("limit-line.txt"), atomically: true, encoding: .utf8)
+        try require(b.supervisor.send("PLAIN spend", to: agent), "send refused")
+        try await waitFor("the agent pauses for usage") { b.supervisor.usagePause(for: agent) != nil && !b.supervisor.isRunning(agent) }
+        b.press(b.work)
+        try require(!b.switching(), "a paused agent holds nothing up: \(b.state())")
         try await waitFor("the pause resumes on Work, got \(b.script.folders(agent))") {
             b.supervisor.usagePause(for: agent) == nil && b.script.folders(agent).last == b.folder(b.work)
         }
+        try await waitFor("the continuation reaches the CLI") { b.received().contains { $0.contains(continuation) } }
     }
 
-    // 7. A turn waiting on a person does not hold the switch, and is not stopped.
-    await run("7 a turn waiting on a person does not hold the switch") { b in
+    // 7. A turn waiting on a person: not counted, not stopped. Once the person
+    //    answers it is finishing again, and the deadline covers that state too.
+    await run("7 a question holds nothing, and its answer re-arms the deadline") { b in
         let agent = b.spawn()
         let deaf = Deaf([
             .turnStarted(threadId: "t", turnId: "ask"),
@@ -248,14 +305,25 @@ func runAccountSwitchStuckChecks() async throws {
         b.script.set(agent, deaf)
         try require(b.supervisor.send("work", to: agent), "send refused")
         try await waitFor("the request is open") { b.supervisor.turnSnapshot(for: agent).map { "\($0.state)".contains("needsAction") } == true }
-        _ = b.supervisor.switchAccount(to: b.work.id)
-        try await waitFor("a pending request holds the switch: \(b.state())", timeout: 2) { !b.switching() }
-        try require(deaf.stopCount == 0, "the question stays open")
+        b.press(b.work)
+        try require(!b.switching() && deaf.stopCount == 0, "a question holds nothing and is not stopped: \(b.state())")
+        deaf.send(.requestResolved(threadId: "t", requestId: "r1", decision: "accept"))
+        try await waitFor("answered, it is finishing: \(b.state())") { b.switching() }
+        try await waitFor("and Switching… has a deadline: \(b.state())", timeout: 4) { b.row(b.work)?.switchStalled == true }
     }
 
-    // 8. Automatic fallback is not a switch: no "Switching…" on the account in use.
-    await run("8 a fallback move is not a switch in progress") { b in
-        _ = b.supervisor.switchAccount(to: b.work.id)
+    // 8. A fallback move on a still-bound runner is automatic: Settings never
+    //    draws it as a switch (so it cannot show a Switching… nobody started).
+    await run("8 a fallback move on a bound runner is not drawn as a switch") { b in
+        let agent = b.spawn()
+        try require(b.supervisor.send("STUCK work", to: agent), "send refused")
+        try await waitFor("the turn runs") { b.supervisor.isRunning(agent) && b.script.folders(agent).count == 1 }
+        b.supervisor.qaSetAccountOverride(b.work.id, for: agent)
+        try await Task.sleep(for: .milliseconds(1500))
+        try require(!b.switching() && b.row(b.work)?.primaryAction == .switchTo, "no switch is shown: \(b.state())")
+    }
+    await run("8b an automatic fallback is not left as a switch") { b in
+        b.press(b.work)
         b.supervisor.accountFallbackPreference = true
         try (b.folder(b.work) + "\n").write(to: claudeBin.appendingPathComponent("exhausted.txt"), atomically: true, encoding: .utf8)
         let agent = b.spawn()
@@ -264,36 +332,56 @@ func runAccountSwitchStuckChecks() async throws {
             b.script.folders(agent).last == b.folder(b.personal) && !b.supervisor.isRunning(agent)
                 && b.supervisor.records[agent]?.latestTerminalEvent?.outcome == .succeeded
         }
-        try require(!b.switching(), "Settings shows a switch nobody started: \(b.state())")
-        try require(b.rows().contains { $0.id == b.personal.id && $0.canSwitch }, "Personal stays switchable: \(b.state())")
+        try await waitFor("nothing is left switching: \(b.state())") { !b.switching() }
+        try require(b.row(b.personal)?.primaryAction == .switchTo, "Personal stays switchable: \(b.state())")
     }
 
-    // 9. Both subscriptions spent (what was reported): the switch still ends,
-    //    nothing bounces between them, and switching back is immediate.
-    await run("9 both accounts spent") { b in
+    // 9. Both subscriptions spent: the switch ends, nothing is looped on, not
+    //    even by a relaunch the 20 s stagger would delay.
+    await run("9 both accounts spent", deadline: 60) { b in
+        var now = Date()
+        b.supervisor.usagePauseNow = { now }
+        b.supervisor.usageResumeStagger = 20
         b.supervisor.accountFallbackPreference = true
-        b.supervisor.accountSwitchDeadline = 1
-        let paused = b.spawn(), retrying = b.spawn()
-        // One turn is mid-retry when both accounts run out.
-        try require(b.supervisor.send("RETRYSTUCK spend", to: retrying), "send refused")
-        try await waitFor("the first turn is retrying") { b.supervisor.turnPresence(for: retrying)?.retry != nil }
         try (b.folder(b.personal) + "\n" + b.folder(b.work) + "\n")
             .write(to: claudeBin.appendingPathComponent("exhausted.txt"), atomically: true, encoding: .utf8)
-        // Reset times far ahead, so no pause comes due while the case runs.
         try "You've hit your 5-hour limit · resets 1:40am (America/Toronto)"
             .write(to: claudeBin.appendingPathComponent("limit-line.txt"), atomically: true, encoding: .utf8)
-        try require(b.supervisor.send("PLAIN spend", to: paused), "send refused")
-        try await waitFor("the agent pauses for usage") { b.supervisor.usagePause(for: paused) != nil }
-        _ = b.supervisor.switchAccount(to: b.work.id)
-        try await waitFor("switching to a spent account never ends: \(b.state())") { !b.switching() }
-        try await waitFor("both agents settle") { !b.supervisor.isRunning(paused) && !b.supervisor.isRunning(retrying) }
-        let launches = b.script.folders(paused).count + b.script.folders(retrying).count
-        try await Task.sleep(for: .seconds(2))
-        try require(b.script.folders(paused).count + b.script.folders(retrying).count == launches && launches <= 8,
-                    "spent accounts must not be looped on: \(launches) launches, then more")
-        try require(!b.switching() && b.rows().contains { $0.id == b.personal.id && $0.canSwitch }, "Personal stays switchable: \(b.state())")
-        _ = b.supervisor.switchAccount(to: b.personal.id)
-        try await waitFor("switching back never ends: \(b.state())") { !b.switching() }
+        let one = b.spawn(), two = b.spawn()
+        try require(b.supervisor.send("PLAIN spend", to: one), "send refused")
+        try require(b.supervisor.send("PLAIN spend", to: two), "send refused")
+        try await waitFor("both pause for usage") { b.supervisor.usagePause(for: one) != nil && b.supervisor.usagePause(for: two) != nil }
+        b.press(b.work)
+        try await waitFor("the switch ends: \(b.state())") { !b.switching() }
+        func launches() -> Int { b.script.folders(one).count + b.script.folders(two).count }
+        try await Task.sleep(for: .seconds(1))
+        let settled = launches()
+        for _ in 0..<3 {
+            now.addTimeInterval(25)
+            b.supervisor.runUsageResumeTick()
+            try await Task.sleep(for: .milliseconds(400))
+        }
+        try require(launches() == settled, "spent accounts were relaunched after the stagger: \(settled) -> \(launches())")
+        try require(!b.switching() && b.row(b.personal)?.primaryAction == .switchTo, "Personal stays switchable: \(b.state())")
+        b.press(b.personal)
+        try await waitFor("switching back ends: \(b.state())") { !b.switching() }
+    }
+
+    // 10. A shared agent cannot be admitted a replacement turn: Move now stops
+    //     NOTHING, the agent stays on its account, and the row says why.
+    await run("10 a shared agent is not stopped without an admitted replacement") { b in
+        let agent = b.spawn()
+        let deaf = Deaf([.turnStarted(threadId: "t", turnId: "shared")])
+        b.script.set(agent, deaf)
+        try require(b.supervisor.send("work", to: agent), "send refused")
+        try await waitFor("the turn runs") { b.supervisor.isRunning(agent) && b.supervisor.turnPresence(for: agent)?.isLive == true }
+        b.supervisor.installSharedAgentControlGate(for: agent, scope: "witness", gate: .init(
+            validate: { _ in true }, rememberQueued: { _, _ in }, queuedCommand: { _ in nil }))
+        b.press(b.work)
+        try await waitFor("Move now is offered: \(b.state())", timeout: 4) { b.row(b.work)?.primaryAction == .moveNow }
+        b.press(b.work)
+        try require(deaf.stopCount == 0 && b.supervisor.isRunning(agent), "nothing was stopped")
+        try require(b.row(b.work)?.switchingDetail?.contains("can't be moved") == true, "the row says why: \(b.state())")
     }
 
     guard failures.isEmpty else {

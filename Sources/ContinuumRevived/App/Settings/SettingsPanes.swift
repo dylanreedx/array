@@ -704,6 +704,14 @@ struct SettingsAccountRow: Equatable {
     /// Offer the CLI's own sign-in for this account.
     var canSignIn: Bool { signedOut || sameLoginAs != nil }
     var canSwitch: Bool { !canSignIn && (!isActive || leaving) && switchingDetail == nil }
+
+    /// The one button a row offers: what its title says and what pressing runs.
+    enum PrimaryAction: Equatable { case signIn, moveNow, switchTo }
+    var primaryAction: PrimaryAction? {
+        if canSignIn { return .signIn }
+        if switchStalled { return .moveNow }
+        return canSwitch ? .switchTo : nil
+    }
 }
 
 /// Settings ▸ Agents ▸ Accounts: per CLI, the account in use first, then the
@@ -808,16 +816,16 @@ private struct SettingsAccountRows: View {
     }
 
     private func actionTitle(_ row: SettingsAccountRow) -> String? {
-        if row.canSignIn { return model.onSignInAccount != nil ? "Sign In…" : nil }
-        if row.switchStalled { return model.onFinishAccountSwitch != nil ? "Move now" : nil }
-        guard row.canSwitch, model.onSwitchAccount != nil else { return nil }
-        return "Switch to \(row.title)"
+        switch row.primaryAction {
+        case .signIn?: return model.onSignInAccount != nil ? "Sign In…" : nil
+        case .moveNow?: return model.onFinishAccountSwitch != nil ? "Move now" : nil
+        case .switchTo?: return model.onSwitchAccount != nil ? "Switch to \(row.title)" : nil
+        case nil: return nil
+        }
     }
 
     private func action(_ row: SettingsAccountRow) {
-        if row.canSignIn { model.onSignInAccount?(row.id) }
-        else if row.switchStalled { model.onFinishAccountSwitch?(row.harness) }
-        else { model.onSwitchAccount?(row.id) }
+        model.performAccountAction(row)
     }
 }
 

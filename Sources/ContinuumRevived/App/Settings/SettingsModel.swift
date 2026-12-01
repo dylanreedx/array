@@ -32,6 +32,27 @@ final class SettingsModel {
     @ObservationIgnored var accountRows: (() -> [SettingsAccountRow])?
     @ObservationIgnored var onSwitchAccount: ((String) -> Void)?
     @ObservationIgnored var onFinishAccountSwitch: ((AgentHarness) -> Void)?
+
+    /// What an account row's button runs.
+    func performAccountAction(_ row: SettingsAccountRow) {
+        switch row.primaryAction {
+        case .signIn?: onSignInAccount?(row.id)
+        case .moveNow?: onFinishAccountSwitch?(row.harness)
+        case .switchTo?: onSwitchAccount?(row.id)
+        case nil: break
+        }
+    }
+
+    /// The rows and the switch actions, wired to the supervisor. The app and
+    /// its witness both bind through here.
+    func bindAccountSwitching(to supervisor: AgentSupervisor, onRefused: @escaping (String) -> Void) {
+        accountRows = { [weak supervisor] in supervisor?.settingsAccountRows() ?? [] }
+        onSwitchAccount = { [weak supervisor] accountId in
+            guard let supervisor, case let .refused(reason) = supervisor.switchAccount(to: accountId) else { return }
+            onRefused(reason)
+        }
+        onFinishAccountSwitch = { [weak supervisor] harness in supervisor?.finishAccountSwitch(harness) }
+    }
     /// "Move to another account when one runs out": read, and set.
     @ObservationIgnored var accountFallbackEnabled: (() -> Bool)?
     @ObservationIgnored private var onSetAccountFallbackRaw: ((Bool) -> Void)?

@@ -17112,12 +17112,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             self?.signInToAgentCLI(harness)
         }
         // .plans/101: one login per CLI for the whole app.
-        model.accountRows = { [weak self] in self?.agentSupervisor.settingsAccountRows() ?? [] }
-        model.onSwitchAccount = { [weak self] accountId in
-            guard let self, case let .refused(reason) = self.agentSupervisor.switchAccount(to: accountId) else { return }
-            self.setWorkspaceManagementMessage(reason, kind: .error)
+        model.bindAccountSwitching(to: agentSupervisor) { [weak self] reason in
+            self?.setWorkspaceManagementMessage(reason, kind: .error)
         }
-        model.onFinishAccountSwitch = { [weak self] harness in self?.agentSupervisor.finishAccountSwitch(harness) }
         model.accountFallbackEnabled = { [weak self] in self?.agentSupervisor.accountFallbackOn ?? true }
         model.onSetAccountFallback = { [weak self] on in self?.agentSupervisor.setAccountFallback(on) }
         model.onAddAccount = { [weak self] harness in self?.addAccountAndSignIn(harness) }

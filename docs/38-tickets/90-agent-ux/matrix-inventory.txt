@@ -1,3 +1,4 @@
+check --account-switch-stuck-check
 check --activity-snapshot-scaling-check
 check --add-zone-check
 check --agent-account-manage-check
@@ -600,6 +601,7 @@ leg run swift build --product Array -j 2
 leg run swift build --product array-workspace-mcp -j 2
 leg run swift build --product ContinuumRevivedCoreChecks
 leg run swift build --product ContinuumRevivedCoreChecks -j 2
+leg run_app_check .build/debug/Array --account-switch-stuck-check
 leg run_app_check .build/debug/Array --add-zone-check
 leg run_app_check .build/debug/Array --agent-account-manage-check
 leg run_app_check .build/debug/Array --agent-account-usage-check
