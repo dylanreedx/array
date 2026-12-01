@@ -439,7 +439,8 @@ func runAgentQueueRailChecks() async throws {
         }
         // Hold the rail before direct fixture insertion: the prior completion
         // can still have an asynchronous drain awaiting its store hop.
-        supervisor.stop(id)
+        // Only a person's Stop holds a queue; the programmatic stop is teardown.
+        supervisor.stop(id, byUser: true)
         try expect(supervisor.isQueuePaused(for: id), "\(kind): stale Edit fixture must use a paused queue")
         // Async Edit must return A's exact item to A's durable queue if the
         // composer binds B during either the take or attachment-load boundary.

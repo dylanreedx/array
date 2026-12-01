@@ -40591,6 +40591,11 @@ extension AppDelegate {
     let bystanderBeforeEvent = app.agentActivity.snapshot.byAgent[terminalAgentTile]
     try fm.removeItem(at: tempRoot)
     let sequenceBeforeEvent = app.agentActivity.snapshot.snapshotSequence
+    // The dock badge counts live human asks read from the supervisor's own turn
+    // facts (8001bd6dc), so the request must reach the supervisor as it does from
+    // a runner, not only the activity snapshot.
+    app.agentSupervisor.qaDeliver(
+        .requestOpened(threadId: "thread-1", requestId: "req-1", kind: .commandExecutionApproval), to: agentOne)
     app.recordManagedActivity(
         agentId: agentOne,
         tileId: nil,
