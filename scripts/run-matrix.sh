@@ -2628,6 +2628,12 @@ run_app_check .build/debug/Array --workspace-api-cross-harness-delegation-check
 # grace period; failed, looked-at, typed-into, resized and user-started agents,
 # and every agent with the setting off, keep their tiles.
 run_app_check .build/debug/Array --helper-tile-tidy-check
+# A lead opens and closes its own helpers' tiles over the production workspace
+# API (agent.open_tile / agent.close_tile): the tile lands in the lead's zone,
+# opening twice returns one tile, a close leaves the agent, session and
+# transcript running, non-descendants and a tile the user is using are refused,
+# and the closed state survives a reload.
+run_app_check .build/debug/Array --workspace-api-helper-tile-check
 # .plans/79: a parent delegates and messages a child over the real API and pi
 # bridge. The child draws both as cards from the parent (name, colour, a reveal
 # that works), never as user prompts; the parent's row reads "Messaged …"; a

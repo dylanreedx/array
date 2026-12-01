@@ -53,6 +53,8 @@ public enum ArrayWorkspaceTool: String, CaseIterable, Sendable {
     case status = "array_status"
     case schedule = "array_schedule_agent"
     case stopAgent = "array_stop_agent"
+    case openAgentTile = "array_open_agent_tile"
+    case closeAgentTile = "array_close_agent_tile"
     case standards = "array_standards"
 
     public var isBrowser: Bool { rawValue.hasPrefix("array_browser_") }
@@ -71,7 +73,7 @@ public enum ArrayWorkspaceTool: String, CaseIterable, Sendable {
     public var kind: AgentToolKind {
         switch self {
         case .workspaceContext, .openDocument, .canvasQuery, .inspectAgent, .getOperation, .boardQuery, .deviceList, .deviceObserve, .standards: return .read
-        case .canvasApply, .boardApply, .boardManage, .updateAgent, .deviceOpen, .deviceAct, .deviceClose, .deviceBuildRun, .report, .status, .plan, .schedule, .stopAgent: return .edit
+        case .canvasApply, .boardApply, .boardManage, .updateAgent, .deviceOpen, .deviceAct, .deviceClose, .deviceBuildRun, .report, .status, .plan, .schedule, .stopAgent, .openAgentTile, .closeAgentTile: return .edit
         case .findAgent: return .search
         case .delegate: return .delegate
         case .revealAgent, .messageAgent, .browserOpen, .browserNavigate, .browserSnapshot,
@@ -102,6 +104,8 @@ public enum ArrayWorkspaceTool: String, CaseIterable, Sendable {
         case .status: return "text.bubble"
         case .schedule: return "clock"
         case .stopAgent: return "stop.circle"
+        case .openAgentTile: return "rectangle.badge.plus"
+        case .closeAgentTile: return "rectangle.badge.minus"
         case .standards: return "book"
         }
     }
@@ -152,6 +156,8 @@ public enum ArrayWorkspaceTool: String, CaseIterable, Sendable {
         case .report: return "Filed a report"
         case .schedule: return "Updated its schedule"
         case .stopAgent: return "Stopped helpers"
+        case .openAgentTile: return "Opened a helper’s tile"
+        case .closeAgentTile: return "Closed a helper’s tile"
         case .plan: return "Chose how to do the task"
         case .status: return "Posted its status"
         case .standards: return "Read the project standards"

@@ -488,7 +488,7 @@ extension WorkspaceAPIService {
         }
     }
 
-    private enum Attachment {
+    enum Attachment {
         case attached(tileId: UUID, zoneId: UUID)
         case failed(String)
     }
@@ -498,9 +498,14 @@ extension WorkspaceAPIService {
     /// workspace, otherwise the project's installed zone. One `zoneId` for framing
     /// (`makeProjectTilePlacement`), siblings, z-order and `installProjectTile`
     /// (`.plans/47`). No arming, no camera, no focus.
-    private func attachTile(
+    ///
+    /// `requireLeadZone` (`agent.open_tile`): the lead's OWN zone or nothing. The
+    /// delegation route falls back to another installed zone of the project when
+    /// the parent has none, which is right for a brand-new child and wrong for a
+    /// lead that asked for its helper beside itself.
+    func attachTile(
         for childId: AgentID, parent: AgentRecord, placement: AgentDelegateRequest.Placement?,
-        runtime: WorkspaceRuntime, canvas: CanvasNSView
+        requireLeadZone: Bool = false, runtime: WorkspaceRuntime, canvas: CanvasNSView
     ) -> Attachment {
         let parentZone = parent.tileId.flatMap { canvas.zoneId(containing: $0) }
         guard let projectId = parent.projectId
@@ -512,7 +517,21 @@ extension WorkspaceAPIService {
             return .failed("project_not_in_workspace: the parent's project has no zone in this workspace; the child is in the inbox.")
         }
         let targetZoneId: UUID
-        if let parentZone, projectZones.contains(where: { $0.zoneId == parentZone }) {
+        if requireLeadZone {
+            guard let leadTile = parent.tileId else {
+                return .failed("lead_has_no_tile: the lead has no tile, so it has no zone to open the helper in; nothing was opened.")
+            }
+            guard canvas.tileRecord(for: leadTile) != nil else {
+                return .failed("zone_unhydrated: the lead's zone is not loaded in this workspace right now, so the helper's tile was not opened.")
+            }
+            guard let parentZone else {
+                return .failed("lead_has_no_zone: the lead's tile is not in a zone, so there is no zone to open the helper in; nothing was opened.")
+            }
+            guard projectZones.contains(where: { $0.zoneId == parentZone }) else {
+                return .failed("zone_unavailable: the lead's tile sits in a zone of another project, so the helper's tile was not opened.")
+            }
+            targetZoneId = parentZone
+        } else if let parentZone, projectZones.contains(where: { $0.zoneId == parentZone }) {
             targetZoneId = parentZone
         } else if let installed = projectZones.last(where: { canvas.installedZonePlacement(for: $0.zoneId) != nil }) {
             targetZoneId = installed.zoneId
@@ -575,7 +594,18 @@ extension WorkspaceAPIService {
         case let .spawned(tileId):
             // The durable record binding first (P2A.5's one site is the wiring,
             // which repeats it idempotently), then the view binding.
-            supervisor.attach(agentID: childId, to: tileId)
+            guard supervisor.attach(agentID: childId, to: tileId) else {
+                // The tile exists but the store could not record that the agent is
+                // on it: reported as opened, it would be a tile nothing owns after
+                // a relaunch. Take it back out (canvas, saved canvas, session) and
+                // leave the agent exactly as it was.
+                supervisor.detachView(agentID: childId)
+                var removed = true
+                do { try supervisor.removeHelperTile?(childId, tileId) } catch { removed = false }
+                return .failed(removed
+                    ? "durability_failed: the agent store could not save the tile binding, so the tile was removed again. Nothing was opened; try again."
+                    : "durability_failed: the agent store could not save the tile binding and the new tile could not be removed; it is still on the canvas. Close it and try again.")
+            }
             tileWiring?(tileId, childId)
             runtime.noteStructuralCommit()
             return .attached(tileId: tileId, zoneId: canvas.zoneId(containing: tileId) ?? targetZoneId)

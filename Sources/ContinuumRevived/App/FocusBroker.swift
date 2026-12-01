@@ -18,7 +18,21 @@ final class FocusBroker {
     private var tileSpawnedDuringModal = false
 
     var navKeymap: NavKeymap = .default
-    private(set) var activeSurface: FocusSurfaceID?
+    private(set) var activeSurface: FocusSurfaceID? {
+        didSet { noteSurfaceChange(from: oldValue, to: activeSurface) }
+    }
+    /// When each tile last had keyboard focus: stamped as it takes focus AND as
+    /// it lets go, so a tile read for ten minutes and then left (to another tile,
+    /// the canvas, a modal such as Focus Mode) was in use a moment ago. Every
+    /// assignment of `activeSurface` passes through here, so no path misses it.
+    private(set) var tileFocusedAt: [UUID: Date] = [:]
+    var focusClock: () -> Date = { Date() }
+    private func noteSurfaceChange(from previous: FocusSurfaceID?, to next: FocusSurfaceID?) {
+        guard previous != next else { return }
+        let now = focusClock()
+        if case let .tile(id)? = previous { tileFocusedAt[id] = now }
+        if case let .tile(id)? = next { tileFocusedAt[id] = now }
+    }
     var onAcceptedTileFocus: ((UUID) -> Void)?
     /// Reason-aware mirror for app-level history. The canvas lockstep hook stays
     /// reason-agnostic; history must be able to ignore modal restores/recovery.

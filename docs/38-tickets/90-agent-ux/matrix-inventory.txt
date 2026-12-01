@@ -527,6 +527,7 @@ check --workspace-api-device-check
 check --workspace-api-exposure-check
 check --workspace-api-free-permissions-check
 check --workspace-api-grants-check
+check --workspace-api-helper-tile-check
 check --workspace-api-open-check
 check --workspace-api-pi-bridge-check
 check --workspace-api-session-permissions-check
@@ -1105,6 +1106,7 @@ leg run_app_check .build/debug/Array --workspace-api-delegation-check
 leg run_app_check .build/debug/Array --workspace-api-device-check
 leg run_app_check .build/debug/Array --workspace-api-free-permissions-check
 leg run_app_check .build/debug/Array --workspace-api-grants-check
+leg run_app_check .build/debug/Array --workspace-api-helper-tile-check
 leg run_app_check .build/debug/Array --workspace-api-open-check
 leg run_app_check .build/debug/Array --workspace-api-pi-bridge-check
 leg run_app_check .build/debug/Array --workspace-api-session-permissions-check
@@ -1292,7 +1294,7 @@ count ContinuumRevivedAgentContentChecks 25
 count ContinuumRevivedAgentUIChecks 24
 count ContinuumRevivedCollaborationChecks 25
 count ContinuumRevivedCollaborationServiceChecks 29
-count ContinuumRevivedCoreChecks 221
+count ContinuumRevivedCoreChecks 223
 count ContinuumRevivedFileTreeChecks 0
 count ContinuumRevivedPaletteChecks 0
 count ContinuumRevivedPerfChecks 0
