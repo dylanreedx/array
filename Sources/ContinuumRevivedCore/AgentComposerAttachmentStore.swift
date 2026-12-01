@@ -122,6 +122,9 @@ public struct AgentComposerAttachmentStoreLayout: Sendable {
 public struct AgentComposerAttachmentOwnership: Codable, Equatable, Sendable {
     public enum State: String, Codable, Sendable {
         case draft
+        /// Owned by a queued follow-up. Draft cleanup never touches it: the
+        /// composer's reference set cannot know what the queue still holds.
+        case queued
         case sent
     }
 
@@ -139,6 +142,10 @@ public struct AgentComposerAttachmentOwnership: Codable, Equatable, Sendable {
 
     public static func draft(agentID: AgentID, at date: Date) -> Self {
         Self(state: .draft, agentID: agentID, updatedAt: date, sentAt: nil)
+    }
+
+    public static func queued(agentID: AgentID, at date: Date) -> Self {
+        Self(state: .queued, agentID: agentID, updatedAt: date, sentAt: nil)
     }
 
     public static func sent(agentID: AgentID, at date: Date) -> Self {
@@ -356,6 +363,60 @@ public actor AgentComposerAttachmentStore {
             .map { AgentComposerStoredAttachment(manifest: $0.manifest, fileURL: $0.fileURL).promptAttachment }
     }
 
+    /// A message entering the queue takes ownership of its attachments. From
+    /// here draft cleanup cannot delete them; they leave this state only when
+    /// the message is delivered (`markQueuedAttachmentsDelivered`) or the
+    /// person removes it (`releaseQueuedAttachments`).
+    public func claimDraftAttachmentsForQueue(
+        for agentID: AgentID,
+        draftAttachments: [AgentComposerDraftImageAttachment]
+    ) throws {
+        try recoverPendingOwnershipTransfers()
+        let prepared = try preparedDraftManifests(for: agentID, draftAttachments: draftAttachments, allowing: [.draft, .queued])
+        try transferPreparedDraftManifestsToSent(
+            prepared.map(\.manifest).filter { $0.ownership.state == .draft },
+            sentAt: clock.now(), to: .queued)
+    }
+
+    /// Queue-drain preparation. Accepts every state a queued message's image
+    /// can legitimately be in (claimed, still-draft from before the claim
+    /// existed, or already handed over and being retried).
+    public func prepareQueuedPromptAttachments(
+        for agentID: AgentID,
+        draftAttachments: [AgentComposerDraftImageAttachment]
+    ) throws -> [AgentPromptImageAttachment] {
+        try preparedDraftManifests(for: agentID, draftAttachments: draftAttachments, allowing: [.draft, .queued, .sent])
+            .map { AgentComposerStoredAttachment(manifest: $0.manifest, fileURL: $0.fileURL).promptAttachment }
+    }
+
+    /// The queued message reached the runner: its images become sent, like any
+    /// other delivered prompt's, and are kept for the transcript.
+    public func markQueuedAttachmentsDelivered(
+        for agentID: AgentID,
+        draftAttachments: [AgentComposerDraftImageAttachment]
+    ) throws {
+        try recoverPendingOwnershipTransfers()
+        let prepared = try preparedDraftManifests(for: agentID, draftAttachments: draftAttachments, allowing: [.draft, .queued, .sent])
+        try transferPreparedDraftManifestsToSent(
+            prepared.map(\.manifest).filter { $0.ownership.state != .sent }, sentAt: clock.now())
+    }
+
+    /// The person removed the message (or pulled it back to edit): its images
+    /// go back to draft rules. Missing ones are skipped; nothing throws for a
+    /// file that is already gone.
+    public func releaseQueuedAttachments(
+        for agentID: AgentID,
+        draftAttachments: [AgentComposerDraftImageAttachment]
+    ) throws {
+        try recoverPendingOwnershipTransfers()
+        var held: [AgentComposerAttachmentManifest] = []
+        for attachment in draftAttachments {
+            if let manifest = try loadManifest(for: attachment.attachmentID),
+               manifest.ownership.state == .queued, manifest.ownership.agentID == agentID { held.append(manifest) }
+        }
+        try transferPreparedDraftManifestsToSent(held, sentAt: clock.now(), to: .draft)
+    }
+
     public func manifest(for id: AgentImageAttachmentID) throws -> AgentComposerAttachmentManifest? {
         try loadManifest(for: id)
     }
@@ -458,7 +519,8 @@ public actor AgentComposerAttachmentStore {
 
     private func preparedDraftManifests(
         for agentID: AgentID,
-        draftAttachments: [AgentComposerDraftImageAttachment]
+        draftAttachments: [AgentComposerDraftImageAttachment],
+        allowing states: Set<AgentComposerAttachmentOwnership.State> = [.draft]
     ) throws -> [PreparedDraftManifest] {
         var prepared: [PreparedDraftManifest] = []
         prepared.reserveCapacity(draftAttachments.count)
@@ -470,7 +532,7 @@ public actor AgentComposerAttachmentStore {
             guard manifest.draftAttachment == draftAttachment else {
                 throw AgentComposerAttachmentStoreError.draftMetadataMismatch(id: id)
             }
-            guard manifest.ownership.state == .draft, manifest.ownership.agentID == agentID else {
+            guard states.contains(manifest.ownership.state), manifest.ownership.agentID == agentID else {
                 throw AgentComposerAttachmentStoreError.ownershipMismatch(
                     id: id,
                     expected: agentID,
@@ -548,11 +610,18 @@ public actor AgentComposerAttachmentStore {
         }
     }
 
-    private func transferPreparedDraftManifestsToSent(_ manifests: [AgentComposerAttachmentManifest], sentAt: Date) throws {
+    private func transferPreparedDraftManifestsToSent(
+        _ manifests: [AgentComposerAttachmentManifest], sentAt: Date,
+        to target: AgentComposerAttachmentOwnership.State = .sent
+    ) throws {
         guard !manifests.isEmpty else { return }
         let sentManifests = manifests.map { original -> AgentComposerAttachmentManifest in
             var manifest = original
-            manifest.ownership = .sent(agentID: original.ownership.agentID, at: sentAt)
+            switch target {
+            case .draft: manifest.ownership = .draft(agentID: original.ownership.agentID, at: sentAt)
+            case .queued: manifest.ownership = .queued(agentID: original.ownership.agentID, at: sentAt)
+            case .sent: manifest.ownership = .sent(agentID: original.ownership.agentID, at: sentAt)
+            }
             manifest.updatedAt = sentAt
             return manifest
         }

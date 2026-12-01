@@ -13124,6 +13124,13 @@ final class AgentSupervisor {
                 do { try route.rememberQueued(companionItemID, sharedAdmission.command) }
                 catch { return .refused(.sharedAgentControlRequired) }
             }
+            // The queued message owns its images from here: draft cleanup in the
+            // composer can no longer delete them out from under the queue.
+            do { try await attachmentStore.claimDraftAttachmentsForQueue(for: agentID, draftAttachments: draftImageAttachments) }
+            catch {
+                warn("AgentSupervisor.accept: queued message could not take ownership of its attachments, agent \(agentID.rawValue.uuidString)")
+                return .refused(.invalidAttachment)
+            }
             _ = await store.enqueueMessage(
                 id: companionItemID,
                 text: prompt.text,
@@ -13165,6 +13172,8 @@ final class AgentSupervisor {
                 return .refused(.invalidAttachment)
             }
             guard await permitsSharedAgentInput(agentID, admission: sharedAdmission) else { return .refused(.sharedAgentControlRequired) }
+            do { try await attachmentStore.claimDraftAttachmentsForQueue(for: agentID, draftAttachments: draftImageAttachments) }
+            catch { return .refused(.invalidAttachment) }
             _ = await store.enqueueSteer(
                 id: companionItemID,
                 text: prompt.text,
@@ -15607,7 +15616,10 @@ final class AgentSupervisor {
     func cancelQueuedMessage(_ messageID: UUID, for id: AgentID, reason: String? = nil) {
         guard let store = submissionRecoveryStore else { return }
         if let item = queuedWorkItemsCache[id]?.first(where: { $0.id == messageID }),
-           case .prompt(let message) = item, !cancelAgentMessage(message, for: id, reason: reason) { return }
+           case .prompt(let message) = item {
+            guard cancelAgentMessage(message, for: id, reason: reason) else { return }
+            releaseQueuedAttachments(of: [message], for: id)
+        }
         updateCompanionTasks { try $0.cancelQueued(messageID) }
         pendingQueueRemovals[id, default: []].insert(messageID)
         queuedWorkItemsCache[id]?.removeAll { $0.id == messageID }
@@ -15636,6 +15648,10 @@ final class AgentSupervisor {
             if case .prompt(let message) = item { return cancelAgentMessage(message, for: id) }
             return true
         }.map(\.id)
+        releaseQueuedAttachments(of: (queuedWorkItemsCache[id] ?? []).compactMap {
+            if case .prompt(let message) = $0, followUps.contains(message.id) { return message }
+            return nil
+        }, for: id)
         updateCompanionTasks { ledger in for itemID in followUps { try ledger.cancelQueued(itemID) } }
         pendingQueueRemovals[id, default: []].formUnion(followUps)
         queuedWorkItemsCache[id]?.removeAll { followUps.contains($0.id) }
@@ -16244,6 +16260,7 @@ final class AgentSupervisor {
         queuedWorkItemsCache[id] = await store.queuedWorkItems(for: id)
         notifyTurnCapabilitiesChanged(id)
         guard case .prompt(let message) = item else { return nil }
+        releaseQueuedAttachments(of: [message], for: id)
         return message
     }
 
@@ -16258,6 +16275,7 @@ final class AgentSupervisor {
                 }
             } catch { warn("Queue edit recovery could not be persisted."); return }
         }
+        try? await attachmentStore.claimDraftAttachmentsForQueue(for: id, draftAttachments: message.imageAttachments)
         await store.requeueWorkItemAtFront(.prompt(message), for: id)
         queuedWorkItemsCache[id] = await store.queuedWorkItems(for: id)
         notifyTurnCapabilitiesChanged(id)
@@ -16746,30 +16764,58 @@ final class AgentSupervisor {
     }
 
     /// A queued message's prompt, its managed attachments re-validated. A
-    /// message whose attachment is gone is not sent and not silently dropped:
-    /// the transcript says so.
+    /// message is never dropped for a missing file: the text and every image
+    /// that survives still go, and the transcript names each thing that did
+    /// not make it. Only a message with nothing left to send is not sent, and
+    /// its row says which file went.
     private func preparedQueuedPrompt(_ message: AgentComposerQueuedMessage, for id: AgentID) async -> AgentPrompt? {
-        do {
-            let prepared = try await attachmentStore.preparePromptAttachments(
-                for: id, draftAttachments: message.imageAttachments)
-            let fileReferences = message.fileReferences.map {
-                AgentPromptFileReference(
-                    displayName: $0.displayName, contentType: $0.contentType,
-                    fileURL: URL(fileURLWithPath: $0.path))
+        var prepared: [AgentPromptImageAttachment] = []
+        var missingImages: [String] = []
+        for draft in message.imageAttachments {
+            do {
+                prepared += try await attachmentStore.prepareQueuedPromptAttachments(for: id, draftAttachments: [draft])
+            } catch {
+                missingImages.append(draft.metadata.displayName ?? "image")
             }
-            return AgentPrompt(text: message.text, imageAttachments: prepared, fileReferences: fileReferences, agentReferences: message.agentReferences, boardReferences: message.boardReferences)
-        } catch {
-            warn("AgentSupervisor: not sending queued message for agent \(id.rawValue.uuidString): attachment no longer valid")
+        }
+        let fileReferences = message.fileReferences.map {
+            AgentPromptFileReference(
+                displayName: $0.displayName, contentType: $0.contentType,
+                fileURL: URL(fileURLWithPath: $0.path))
+        }
+        let missingFiles = fileReferences.filter { !FileManager.default.fileExists(atPath: $0.fileURL.path) }.map(\.displayName)
+        let hasText = !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let nothingLeft = !hasText && prepared.isEmpty && fileReferences.isEmpty
+            && message.agentReferences.isEmpty && message.boardReferences.isEmpty
+        if !missingImages.isEmpty || !missingFiles.isEmpty {
+            warn("AgentSupervisor: queued message for agent \(id.rawValue.uuidString) lost \(missingImages.count) image(s) and \(missingFiles.count) file reference(s)")
             let threadId = Self.threadId(for: id)
             let itemID = "queued-attachment-invalid:\(message.id.uuidString)"
-            let preview = String(message.text.prefix(60))
+            let names = (missingImages + missingFiles).map { "\u{201C}\($0)\u{201D}" }.joined(separator: ", ")
+            let what = missingImages.isEmpty ? "a file it refers to was moved or deleted" : "an attachment is no longer available"
+            let outcome = nothingLeft ? "so it was not sent" : "the rest of it was sent"
             deliver(.itemStarted(
                 threadId: threadId, itemId: itemID, kind: .error,
-                title: "A queued message was not sent because its attachment is no longer available: \u{201C}\(preview)\u{201D}"
+                title: "A queued message had \(what): \(names) — \(outcome)"
             ), to: id)
             deliver(.itemCompleted(threadId: threadId, itemId: itemID, kind: .error, status: .failed), to: id)
-            return nil
         }
+        if nothingLeft { return nil }
+        if !prepared.isEmpty {
+            // Handed to the runner: the images are the transcript's now.
+            try? await attachmentStore.markQueuedAttachmentsDelivered(
+                for: id, draftAttachments: prepared.map { AgentComposerDraftImageAttachment(metadata: $0.metadata) })
+        }
+        return AgentPrompt(text: message.text, imageAttachments: prepared, fileReferences: fileReferences, agentReferences: message.agentReferences, boardReferences: message.boardReferences)
+    }
+
+    /// The person removed these messages or pulled them back to edit: their
+    /// images return to draft rules, where cleanup may reap them.
+    private func releaseQueuedAttachments(of messages: [AgentComposerQueuedMessage], for id: AgentID) {
+        let drafts = messages.flatMap(\.imageAttachments)
+        guard !drafts.isEmpty else { return }
+        let store = attachmentStore
+        Task { try? await store.releaseQueuedAttachments(for: id, draftAttachments: drafts) }
     }
 
     private enum SubmissionRecoveryAction {

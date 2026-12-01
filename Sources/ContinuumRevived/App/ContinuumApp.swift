@@ -4296,6 +4296,22 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        // A queued message owns durable copies of its images; draft cleanup and
+        // a restart cannot lose them, and a missing one never drops the message.
+        if CommandLine.arguments.contains("--queued-attachment-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runQueuedAttachmentChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         // Stale leads: a paused queue must say why, and nothing but a person's
         // own typing may leave an agent message stranded in it.
         if CommandLine.arguments.contains("--agent-queue-drain-check") {
