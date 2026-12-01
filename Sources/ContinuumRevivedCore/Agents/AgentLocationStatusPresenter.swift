@@ -21,6 +21,8 @@ public struct AgentLocationStatusPresentation: Equatable, Sendable {
 public enum AgentLocationStatusPresenter {
     private static let maximumCompactTextLength = 240
     private static let maximumDetailComponentLength = 4_096
+    private static let labelWhitespace = CharacterSet.whitespacesAndNewlines
+    private static let labelControls = CharacterSet.controlCharacters
 
     public static func present(
         _ snapshot: AgentLocationSnapshot,
@@ -302,10 +304,11 @@ public enum AgentLocationStatusPresenter {
         fallback: String,
         maximumLength: Int
     ) -> String {
-        let source = candidate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = candidate?.trimmingCharacters(in: labelWhitespace)
         let chosen = source?.isEmpty == false ? source! : fallback
+        let controls = labelControls
         let flattened = chosen.unicodeScalars.map { scalar -> Character in
-            CharacterSet.controlCharacters.contains(scalar) ? " " : Character(String(scalar))
+            controls.contains(scalar) ? " " : Character(String(scalar))
         }
         let normalized = String(flattened).split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")

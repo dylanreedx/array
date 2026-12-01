@@ -25,70 +25,70 @@ public enum ManagedAgentActivityBridge {
         for event: AgentRuntimeEvent,
         agentId: UUID,
         tileId: UUID?,
-        status: AgentStatus,
-        now: Date
+        status: @autoclosure () -> AgentStatus,
+        now: @autoclosure () -> Date
     ) -> AgentActivityEventDraft? {
         switch event {
         case .turnStarted:
-            return make(agentId, tileId, .info, "turn.started", status, "Turn started", now)
+            return make(agentId, tileId, .info, "turn.started", status(), "Turn started", now())
         case .turnCompleted(_, _, let outcome, let errorMessage):
             switch outcome {
             case .completed:
-                return make(agentId, tileId, .info, "turn.completed", status, "Turn complete", now,
+                return make(agentId, tileId, .info, "turn.completed", status(), "Turn complete", now(),
                             terminalOutcome: .succeeded)
             case .failed:
                 // I5: NEVER forward the raw error text — it carries the
                 // provider's stderr (file paths, cwd, secrets). Truncation is
                 // not sanitization. The local tile shows the detail; the synced
                 // summary stays generic.
-                return make(agentId, tileId, .error, "turn.failed", status, "Turn failed", now,
+                return make(agentId, tileId, .error, "turn.failed", status(), "Turn failed", now(),
                             terminalOutcome: .failed)
             case .interrupted, .cancelled:
                 let terminal: AgentTerminalOutcome = outcome == .interrupted ? .interrupted : .cancelled
-                return make(agentId, tileId, .info, "turn.\(outcome.rawValue)", status,
-                            "Turn \(outcome.rawValue)", now, terminalOutcome: terminal)
+                return make(agentId, tileId, .info, "turn.\(outcome.rawValue)", status(),
+                            "Turn \(outcome.rawValue)", now(), terminalOutcome: terminal)
             }
         case .itemStarted(_, _, let kind, let title):
             // I5 defense-in-depth: the title is a tool NAME by the Pi adapter's
             // construction, but the bridge is provider-agnostic — sanitize to a
             // conservative token so no upstream can smuggle a path/arg through.
             let name = safeToolToken(title ?? kind.rawValue)
-            return make(agentId, tileId, tone(for: kind), "tool.\(name)", status, "Started \(name)", now)
+            return make(agentId, tileId, tone(for: kind), "tool.\(name)", status(), "Started \(name)", now())
         case .itemCompleted(_, _, let kind, let itemStatus):
             let tone: ActivityEventTone = (itemStatus == .failed) ? .error : .tool
-            return make(agentId, tileId, tone, "tool.\(itemStatus.rawValue)", status, "\(kind.rawValue) \(itemStatus.rawValue)", now)
+            return make(agentId, tileId, tone, "tool.\(itemStatus.rawValue)", status(), "\(kind.rawValue) \(itemStatus.rawValue)", now())
         case .requestOpened(_, let requestId, let kind):
-            return make(agentId, tileId, .approval, "approval.\(kind.rawValue)", status, "Needs approval", now, approvalRequestId: requestId)
+            return make(agentId, tileId, .approval, "approval.\(kind.rawValue)", status(), "Needs approval", now(), approvalRequestId: requestId)
         case .requestResolved(_, let requestId, let decision):
-            return make(agentId, tileId, .approval, "approval.resolved", status, "Approval \(decision)", now, approvalRequestId: requestId)
+            return make(agentId, tileId, .approval, "approval.resolved", status(), "Approval \(decision)", now(), approvalRequestId: requestId)
         case .runtimeError:
             // I5: drop the raw message (provider stderr → paths/secrets). Local
             // tile keeps the detail; the phone gets only that an error occurred.
-            return make(agentId, tileId, .error, "error", status, "Runtime error", now,
+            return make(agentId, tileId, .error, "error", status(), "Runtime error", now(),
                         terminalOutcome: .runtimeError)
         case .semanticSignal(_, _, let kind):
             switch kind {
             case .gitPushSucceeded:
-                return make(agentId, tileId, .tool, "git.push", status, "Pushed changes", now)
+                return make(agentId, tileId, .tool, "git.push", status(), "Pushed changes", now())
             case .gitMergeSucceeded:
-                return make(agentId, tileId, .tool, "git.merge", status, "Merged changes", now)
+                return make(agentId, tileId, .tool, "git.merge", status(), "Merged changes", now())
             }
         case .childAgentSpawned:
             // Identity details travel only in the encrypted transcript channel;
             // the legacy activity projection receives a generic safe milestone.
-            return make(agentId, tileId, .info, "agent.spawned", status, "Subagent started", now)
+            return make(agentId, tileId, .info, "agent.spawned", status(), "Subagent started", now())
         case .compactionChanged(_, let event):
             switch event.phase {
             case .requested, .running:
                 return nil
             case .succeeded:
-                return make(agentId, tileId, .info, "context.compacted", status, "Context compacted", now)
+                return make(agentId, tileId, .info, "context.compacted", status(), "Context compacted", now())
             case .failed:
-                return make(agentId, tileId, .error, "context.compaction.failed", status, "Context compaction failed", now)
+                return make(agentId, tileId, .error, "context.compaction.failed", status(), "Context compaction failed", now())
             case .cancelled:
-                return make(agentId, tileId, .info, "context.compaction.cancelled", status, "Context compaction cancelled", now)
+                return make(agentId, tileId, .info, "context.compaction.cancelled", status(), "Context compaction cancelled", now())
             case .indeterminate:
-                return make(agentId, tileId, .info, "context.compaction.unknown", status, "Context compaction outcome unknown", now)
+                return make(agentId, tileId, .info, "context.compaction.unknown", status(), "Context compaction outcome unknown", now())
             }
         case .sessionStateChanged, .contentDelta, .userInputRequested, .userInputResolved,
              .tokenUsageUpdated, .contextWindowUpdated:
@@ -105,6 +105,8 @@ public enum ManagedAgentActivityBridge {
         }
     }
 
+    private static let toolTokenCharacters = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")
+
     /// A tool label must be a bare identifier-ish token (a tool NAME). If it
     /// contains anything else — a path separator, whitespace, arguments — we do
     /// NOT try to salvage it (salvaging concatenates surviving path components
@@ -112,8 +114,7 @@ public enum ManagedAgentActivityBridge {
     /// Belt-and-suspenders for I5 — the current Pi adapter already passes only a
     /// tool name.
     private static func safeToolToken(_ s: String) -> String {
-        let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")
-        if s.isEmpty || s.contains(where: { !allowed.contains($0) }) { return "tool" }
+        if s.isEmpty || s.contains(where: { !toolTokenCharacters.contains($0) }) { return "tool" }
         return String(s.prefix(40))
     }
 

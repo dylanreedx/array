@@ -89,6 +89,7 @@ CROSS_HARNESS_DELEGATION_ONLY=0
 SIDEBAR_REFINEMENTS_ONLY=0
 SIDEBAR_FOLD_BAND_ONLY=0
 SIDEBAR_TRUTHFUL_ROWS_ONLY=0
+SIDEBAR_STREAMING_BUDGET_ONLY=0
 FAST=0
 CODEX_PERMISSIONS_ONLY=0
 TILE_SELECTION_ONLY=0
@@ -166,6 +167,7 @@ if [[ $# -gt 0 ]]; then
       ;;
     --sidebar-fold-band) SIDEBAR_FOLD_BAND_ONLY=1; shift ;;
     --sidebar-truthful-rows) SIDEBAR_TRUTHFUL_ROWS_ONLY=1; shift ;;
+    --sidebar-streaming-budget) SIDEBAR_STREAMING_BUDGET_ONLY=1; shift ;;
     --workspace-selector)
       WORKSPACE_SELECTOR_ONLY=1
       shift
@@ -284,6 +286,7 @@ development gate; full release verification remains required.
 --sidebar-refinements rebuilds the app and reports sidebar rendering, alignment,
 filter recovery and row-action checks. Full release verification remains required.
 --sidebar-truthful-rows rebuilds the app and reports the sidebar state truth table and managed attention badge.
+--sidebar-streaming-budget runs the streaming row budget and its sidebar cost neighbors serially against the existing Debug app executable.
 --workspace-selector rebuilds the app and reports dropdown, titlebar, workspace
 management, shared choice geometry and appearance gates. Full release verification
 remains required.
@@ -972,6 +975,19 @@ if [[ "$SIDEBAR_TRUTHFUL_ROWS_ONLY" -eq 1 ]]; then
   run_app_check .build/debug/Array --sidebar-truthful-rows-check
   run_app_check .build/debug/Array --agent-inventory-wiring-check
   matrix_report 'Truthful sidebar rows matrix (targeted)'
+  exit $?
+fi
+
+if [[ "$SIDEBAR_STREAMING_BUDGET_ONLY" -eq 1 ]]; then
+  run_app_check .build/debug/Array --sidebar-streaming-budget-check
+  run_app_check .build/debug/Array --sidebar-event-cost-check
+  run_app_check .build/debug/Array --sidebar-stream-cost-check
+  run_app_check .build/debug/Array --sidebar-liveness-check
+  run_app_check .build/debug/Array --sidebar-sort-check
+  run_app_check .build/debug/Array --sidebar-realtime-check
+  run_app_check .build/debug/Array --sidebar-lead-tally-live-check
+  run_app_check .build/debug/Array --compact-status-row-skip-check
+  matrix_report 'Sidebar streaming budget matrix (targeted; already built)'
   exit $?
 fi
 
@@ -2043,6 +2059,9 @@ run_app_check .build/debug/Array --sidebar-event-cost-check
 # 2,000+ agents streaming: a long list derives off main, a camera gesture holds
 # the swap, and a focus change mid-push carries the pending rows, never drops them.
 run_app_check .build/debug/Array --sidebar-stream-cost-check
+# Twelve offscreen agents emit assistant deltas through their scripted runners.
+# Unchanged rows stay untouched, and completing one turn updates only that row.
+run_app_check .build/debug/Array --sidebar-streaming-budget-check
 # 0.7.59 hotfix: pushes faster than one off-main build threw every finished build
 # away, so a delete never reached the table and an unfold redrew the deleted row.
 run_app_check .build/debug/Array --sidebar-realtime-check

@@ -3306,6 +3306,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                 location: snapshot,
                 projectName: locationProjectName ?? branchContext?.projectName,
                 activity: input,
+                locationDetail: locationPresentation,
                 now: now,
                 contextWindow: compactContextWindow,
                 accountQuota: currentAccountQuota(),

@@ -870,6 +870,21 @@ enum ContinuumApp {
             NSApp.run()
             return
         }
+        if CommandLine.arguments.contains("--sidebar-streaming-budget-check") {
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                do {
+                    try await SidebarStreamingBudgetChecks.run()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+            return
+        }
         // Headless per-step zoom cost: an off-screen window, never the screen.
         if CommandLine.arguments.contains("--canvas-zoom-step-cost-check") {
             _ = NSApplication.shared
@@ -9543,7 +9558,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// The inbox rows the last full build produced, with chatter patches applied
     /// since, and the uptime of that build. Every writer of the inbox goes through
     /// `sidebarInboxRows`, so this is what the sidebar holds.
-    private var lastInboxRows: (rows: [AgentInboxRow], builtAt: TimeInterval)?
+    private final class InboxRowCache {
+        let builtAt = ProcessInfo.processInfo.systemUptime
+        private let order: [UUID]
+        var byID: [UUID: AgentInboxRow]
+
+        init(rows: [AgentInboxRow]) {
+            order = rows.map(\.id)
+            byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+
+        var rows: [AgentInboxRow] { order.compactMap { byID[$0] } }
+    }
+
+    private var lastInboxRows: InboxRowCache?
     /// What the last external-session push read (`pushExternalSessionRowsIfTheyMoved`).
     private var lastExternalRowInputs: ExternalRowInputs?
     /// How long patches may stand in for a full build. A time-driven field
@@ -9566,6 +9594,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// Per-agent row patches (`stateChangePatchedInboxRows`), which build rows for
     /// the agents that moved and no others.
     private(set) var qaInboxRowPatchBuildCount = 0
+    /// Values emitted by the builders and existing rows copied while patching
+    /// a raw snapshot still in use by a display build.
+    private(set) var qaInboxRowValuesBuilt = 0
+    private(set) var qaInboxRowValuesCopied = 0
     private var pendingStateAgents: Set<UUID> = []
     /// The state-changed agents of the push now running; `chatterPatchedInboxRows`
     /// rebuilds those rows (and only those) instead of refreshing their chatter.
@@ -9591,6 +9623,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// A snapshot, rather than a merged change-set, because merge algebra for
     /// added-then-removed is a second definition of what changed and this is exact.
     private var agentActivityChangeBase = ActivityLogSnapshot.empty
+    /// A structural rebuild invalidates the set; individual events contribute
+    /// exactly the agent whose snapshot they append to.
+    private var changedAgentActivityIDs: Set<UUID>?
     private var profilePalette: LaunchProfilePalette?
     private var paletteContextTileId: UUID?
     private let paletteFileIndex = AgentFileIndex(includesAllFiles: true)
@@ -12589,6 +12624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     ///   2. the live canvas tile view, for a tile that is rendering;
     ///   3. `observedAgentStatuses`, the runtime observer's map.
     private func rebuildAgentActivitySnapshot(now: Date = Date()) {
+        changedAgentActivityIDs = nil
         WorkspaceSwitchCounters.activitySnapshotRebuilds += 1
         // THE ONE DISK READ of the sidebar's inputs (confidence pass, R5): a
         // structural rebuild refreshes them, and every push between two rebuilds
@@ -12802,11 +12838,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// else, so their rows are patched instead of every row being built.
     private func pushAgentSurfaces(notify: Bool = true, reloadsTopBar: Bool = false, chatterOnly: Set<UUID>? = nil) {
         agentActivity.lastChange = AgentsBoardProjection.changeSet(
-            from: agentActivityChangeBase, to: agentActivity.snapshot
+            from: agentActivityChangeBase, to: agentActivity.snapshot, candidates: changedAgentActivityIDs
         )
         agentActivityChangeBase = agentActivity.snapshot
+        changedAgentActivityIDs = []
         applyAgentStatusesToCanvas()
-        reloadWorkspaceSidebar(rebuildAgentActivity: false, reloadsTopBar: reloadsTopBar, chatterOnly: chatterOnly)
+        if let chatterOnly, let sidebar = workspaceSidebarView, agentActivity.isReconciled,
+           let cache = lastInboxRows,
+           let patch = chatterPatchedInboxRows(for: chatterOnly, cache: cache),
+           let copied = sidebar.agentInbox.applyRowPatches(
+                patch.rows, changed: agentActivity.lastChange, activityOnly: patch.activityOnly) {
+            qaInboxRowValuesCopied += copied
+            for (id, row) in patch.rows { cache.byID[id] = row }
+            // These patches affect only the clock and character of an existing
+            // working turn. The asks, including all ancestors' asks, are identical.
+            if patch.activityOnly, agentActivity.lastChange.added.isEmpty,
+               agentActivity.lastChange.removed.isEmpty,
+               agentActivity.lastChange.updated.isSubset(of: chatterOnly) { return }
+        } else {
+            reloadWorkspaceSidebar(rebuildAgentActivity: false, reloadsTopBar: reloadsTopBar)
+        }
         updateAgentAttentionSurface(notify: notify)
     }
 
@@ -12820,7 +12871,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // A state change on one agent patches that agent's row (the build for just
         // the agents that moved) when it can; anything else owed is a full build.
         let stateAgents = pendingStateAgents
-        pendingStateAgents = []
         if !stateAgents.isEmpty, Self.qaLegacySidebarPush { pendingPushBuildsRows = true }
         let patchable = pendingChatterAgents.union(stateAgents)
         let chatter = pendingPushBuildsRows || patchable.isEmpty ? nil : patchable
@@ -12838,86 +12888,120 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             lastFullAgentPushAt = uptime
         }
         pendingChatterAgents = []
+        pendingStateAgents = []
         pendingPushBuildsRows = false
         pushAgentSurfaces(chatterOnly: chatter)
     }
 
-    /// The cached rows with each chattering agent's row re-derived
-    /// (`AgentInboxRowBuilder.refreshingChatter`), or nil when a full build is
-    /// owed: no cache, a cache older than `chatterPatchMaxAge`, or a row whose
-    /// chatter could have moved more than those fields.
-    /// Returns the rows and every agent whose row it rebuilt or refreshed: a state
-    /// change rebuilds a whole family, so the view's reuse hint must name them all.
-    private func chatterPatchedInboxRows(for agents: Set<UUID>) -> (rows: [AgentInboxRow], patched: Set<UUID>)? {
+    /// Compute replacements before modifying either cache. A missing agent or
+    /// a changed row structure still takes the full reconciliation path.
+    private func chatterPatchedInboxRows(
+        for agents: Set<UUID>, cache: InboxRowCache
+    ) -> (rows: [UUID: AgentInboxRow], activityOnly: Bool)? {
         let now = AgentElapsedClock.now()
-        guard let cache = lastInboxRows,
-              ProcessInfo.processInfo.systemUptime - cache.builtAt < Self.chatterPatchMaxAge,
-              inboxRowsTimeDerivedDeadline.map({ now < $0 }) ?? true else { qaPatchMisses[lastInboxRows == nil ? "no-cache" : (inboxRowsTimeDerivedDeadline.map({ now >= $0 }) == true ? "time-deadline" : "cache-age"), default: 0] += 1; return nil }
-        var rows = cache.rows
-        var patched = agents
-        var rebuiltFamilies: Set<UUID> = []
-        for agent in agents where !rebuiltFamilies.contains(agent) {
-            let id = AgentID(rawValue: agent)
-            guard let index = rows.firstIndex(where: { $0.id == agent }) else { qaPatchMisses["agent-not-in-rows", default: 0] += 1; return nil }
-            if statePatchAgents.contains(agent) {
-                // Family moves other rows (children follow a parent's lifecycle, a
-                // child holds its parent open), so the agent's whole family, root
-                // and every descendant, is rebuilt together. Only a lone agent used
-                // to be patched; in Dylan's app 90% of 1,700 agents are helpers, so
-                // nearly every turn start or end rebuilt every row (~25% of main).
-                guard Self.qaLegacySidebarFamilyPush == false || (rows[index].parentId == nil
-                        && agentSupervisor.records[id]?.parentAgentID == nil
-                        && !rows.contains(where: { $0.parentId == agent })),
-                      let family = inboxFamily(of: id) else { qaPatchMisses["family-cycle", default: 0] += 1; return nil }
-                let positions = rows.indices.filter { family.contains(rows[$0].id) }
-                guard positions.allSatisfy({ rows[$0].externalSession == nil && rows[$0].sharedAgent == nil }) else { qaPatchMisses["family-external-or-shared", default: 0] += 1; return nil }
-                let built = markedForExternalSessions(buildAgentInboxRows(now: now, only: family))
-                guard built.count == positions.count else { qaPatchMisses["family-count-mismatch", default: 0] += 1; return nil }
-                let byId = Dictionary(built.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                for position in positions {
-                    guard let row = byId[rows[position].id] else { qaPatchMisses["family-row-missing", default: 0] += 1; return nil }
-                    rows[position] = row
+        guard ProcessInfo.processInfo.systemUptime - cache.builtAt < Self.chatterPatchMaxAge,
+              inboxRowsTimeDerivedDeadline.map({ now < $0 }) ?? true else {
+            let reason = inboxRowsTimeDerivedDeadline.map({ now >= $0 }) == true ? "time-deadline" : "cache-age"
+            qaPatchMisses[reason, default: 0] += 1
+            return nil
+        }
+        let stateAgents = agents.intersection(statePatchAgents)
+        var replacements: [UUID: AgentInboxRow] = [:]
+        var activityOnly = stateAgents.isEmpty
+        var stateFamily: Set<UUID> = []
+        if !stateAgents.isEmpty {
+            guard stateAgents.allSatisfy({ cache.byID[$0] != nil }) else {
+                qaPatchMisses["agent-not-in-rows", default: 0] += 1
+                return nil
+            }
+            guard let family = inboxFamilies(of: stateAgents, cache: cache) else {
+                qaPatchMisses["family-cycle", default: 0] += 1
+                return nil
+            }
+            stateFamily = family
+            let previousFamily = family.compactMap { cache.byID[$0] }
+            guard previousFamily.allSatisfy({ $0.externalSession == nil && $0.sharedAgent == nil }) else {
+                qaPatchMisses["family-external-or-shared", default: 0] += 1
+                return nil
+            }
+            let built = markedForExternalSessions(buildAgentInboxRows(now: now, only: family))
+            guard built.count == previousFamily.count else {
+                qaPatchMisses["family-count-mismatch", default: 0] += 1
+                return nil
+            }
+            for row in built {
+                guard cache.byID[row.id] != nil else {
+                    qaPatchMisses["family-row-missing", default: 0] += 1
+                    return nil
                 }
-                qaFamilyPatchRows += family.count
-                rebuiltFamilies.formUnion(family)
-                patched.formUnion(family)
-                continue
+                replacements[row.id] = row
+            }
+            qaFamilyPatchRows += family.count
+        }
+        for agent in agents where !stateFamily.contains(agent) {
+            let id = AgentID(rawValue: agent)
+            guard let previous = cache.byID[agent] else {
+                qaPatchMisses["agent-not-in-rows", default: 0] += 1
+                return nil
             }
             guard let record = agentSupervisor.records[id],
                   let snapshot = agentSupervisor.sidebarTurnSnapshot(for: id),
                   let updatedAt = agentActivity.snapshot.byAgent[agent]?.updatedAt,
-                  let patched = AgentInboxRowBuilder.refreshingChatter(
-                    rows[index], turnSnapshot: snapshot, record: record, boardUpdatedAt: updatedAt,
-                    lastActivity: agentSupervisor.lastActivity(for: id), now: now)
-            else { qaPatchMisses["chatter-row-not-patchable", default: 0] += 1; return nil }
-            rows[index] = patched
+                  let activity = AgentInboxRowBuilder.chatterActivity(
+                    previous, turnSnapshot: snapshot, record: record, boardUpdatedAt: updatedAt,
+                    lastActivity: agentSupervisor.lastActivity(for: id))
+            else {
+                qaPatchMisses["chatter-row-not-patchable", default: 0] += 1
+                return nil
+            }
+            guard previous.lastActiveAt != activity.lastActiveAt ||
+                previous.characterActivity != activity.characterActivity else { continue }
+            // A live sort uses the turn start. For other rows last activity
+            // can change ordering, History dates, fan-out or a clear mark.
+            if previous.state != .working || previous.lifecycle != .active || previous.elapsedStartedAt == nil {
+                activityOnly = false
+            }
+            qaInboxRowValuesBuilt += 1
+            replacements[agent] = previous.refreshingActivity(
+                lastActiveAt: activity.lastActiveAt, characterActivity: activity.characterActivity,
+                elapsed: previous.elapsedStartedAt.map { max(0, now.timeIntervalSince($0)) })
         }
-        lastInboxRows = (rows, cache.builtAt)
-        return (rows, patched)
+        return (replacements, activityOnly)
     }
 
     /// QA seam: `CONTINUUM_QA_SIDEBAR_LEGACY_FAMILY_PUSH=1` patches lone agents
     /// only, as before family patches, so one binary shows the before and after.
     static let qaLegacySidebarFamilyPush = ProcessInfo.processInfo.environment["CONTINUUM_QA_SIDEBAR_LEGACY_FAMILY_PUSH"] == "1"
 
-    /// The agent's family: its root ancestor and every descendant of that root.
-    /// nil on a parent cycle, which only a full build resolves.
-    private func inboxFamily(of agent: AgentID) -> Set<UUID>? {
+    /// A state change can move both the parent and its children. Find the
+    /// affected roots, then visit each family once for the whole push.
+    private func inboxFamilies(of agents: Set<UUID>, cache: InboxRowCache) -> Set<UUID>? {
         let records = agentSupervisor.records
-        var root = agent
-        var seen: Set<AgentID> = [agent]
-        while let parent = records[root]?.parentAgentID, records[parent] != nil {
-            guard seen.insert(parent).inserted else { return nil }
-            root = parent
-        }
         var childrenOf: [AgentID: [AgentID]] = [:]
         for (id, record) in records {
             if let parent = record.parentAgentID { childrenOf[parent, default: []].append(id) }
         }
-        var family: Set<UUID> = [root.rawValue]
-        var queue = [root]
+        var roots: Set<AgentID> = []
+        for rawID in agents {
+            let id = AgentID(rawValue: rawID)
+            if Self.qaLegacySidebarFamilyPush,
+               cache.byID[rawID]?.parentId != nil || records[id]?.parentAgentID != nil || childrenOf[id] != nil {
+                return nil
+            }
+            var root = id
+            var seen: Set<AgentID> = [id]
+            while let parent = records[root]?.parentAgentID, records[parent] != nil {
+                guard seen.insert(parent).inserted else { return nil }
+                root = parent
+            }
+            roots.insert(root)
+        }
+        var family = Set(roots.map(\.rawValue))
+        var queue = Array(roots)
         while let next = queue.popLast() {
-            for child in childrenOf[next] ?? [] where family.insert(child.rawValue).inserted { queue.append(child) }
+            for child in childrenOf[next] ?? [] where family.insert(child.rawValue).inserted {
+                queue.append(child)
+            }
         }
         return family
     }
@@ -12933,6 +13017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// any structural rebuild has listed it would otherwise be filtered out of every
     /// surface until something unrelated moved.
     private func ingestAgentActivityIncrementally(draft: AgentActivityEventDraft) {
+        changedAgentActivityIDs?.insert(draft.agentId)
         AgentsBoardProjection.appendLocal(
             draft, into: &agentActivity.snapshot, replicaId: Self.agentActivityReplicaId
         )
@@ -17960,7 +18045,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // confidence modifier here preserves Core's pure join and keeps the
         // supervisor's turn snapshot as the sole state owner.
         var boardSnapshot = agentActivity.snapshot
-        if let only { boardSnapshot.byAgent = boardSnapshot.byAgent.filter { only.contains($0.key) } }
+        if let only {
+            boardSnapshot.byAgent = Dictionary(uniqueKeysWithValues: only.compactMap { id in
+                agentActivity.snapshot.byAgent[id].map { (id, $0) }
+            })
+        }
         let builtRows = AgentInboxRowBuilder.rows(
             from: boardSnapshot, context: context, attention: attention,
             turnSnapshots: turnSnapshots, records: Dictionary(uniqueKeysWithValues: records.map { ($0.id.rawValue, $0) }),
@@ -17971,6 +18060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             now: now
         )
         .filter { agentActivity.managedAgentIdentities.contains($0.id) }
+        qaInboxRowValuesBuilt += builtRows.count
         // A live supervisor turn, typed request or current lead declaration
         // confirms its own sidebar state even when a headless agent has no
         // mounted view or bound runner for the inventory observer to count.
@@ -18030,7 +18120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     }
 
     private func reloadWorkspaceSidebar(
-        rebuildAgentActivity: Bool = true, reloadsTopBar: Bool? = nil, chatterOnly: Set<UUID>? = nil
+        rebuildAgentActivity: Bool = true, reloadsTopBar: Bool? = nil
     ) {
         if rebuildAgentActivity {
             WorkspaceSwitchCounters.sidebarReloads += 1
@@ -18070,11 +18160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // and is populated only after readiness". `applyInbox([])` here would be the
         // "no agents" lie with a rendered empty state behind it.
         if agentActivity.isReconciled {
-            if let chatterOnly, let patch = chatterPatchedInboxRows(for: chatterOnly) {
-                sidebar.applyInbox(rows: patch.rows, changed: agentActivity.lastChange, chatterPatchedAgentIDs: patch.patched)
-            } else {
-                sidebar.applyInbox(rows: sidebarInboxRows(inputs: inputs), changed: agentActivity.lastChange)
-            }
+            sidebar.applyInbox(rows: sidebarInboxRows(inputs: inputs), changed: agentActivity.lastChange)
         }
         // The workspace tree is never shown (`isWorkspaceTreeVisibleForQA`) and an
         // agent event cannot change its shape — only a structural reload rebuilds it.
@@ -19276,7 +19362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         let inputs = inputs ?? currentSidebarModelInputs()
         let settle = autoSettle
         let rows = buildAgentInboxRows(now: now, inputs: inputs) + sharedAgentSidebarRows(inputs: inputs, now: now)
-        lastInboxRows = (rows, ProcessInfo.processInfo.systemUptime)
+        lastInboxRows = InboxRowCache(rows: rows)
         inboxRowsAutoSettle = settle
         inboxRowsTimeDerivedDeadline = Self.inboxTimeDerivedDeadline(
             records: agentSupervisor.records.values, autoSettleAfter: settle.window, now: now)
@@ -19312,15 +19398,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         guard let sidebar = workspaceSidebarView, let cache = lastInboxRows else { return }
         let sessions = externalSessionMonitor.snapshot.sessions
         let byKey = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var rows = cache.rows
-        for index in rows.indices {
-            guard let key = rows[index].externalSession?.sessionKey, let session = byKey[key],
-                  let marker = ExternalSessionRows.ageLabelMarker(for: session, now: now) else { continue }
-            rows[index].whereMarker = marker
+        for (id, row) in cache.byID {
+            guard let key = row.externalSession?.sessionKey, let session = byKey[key],
+                  let marker = ExternalSessionRows.ageLabelMarker(for: session, now: now),
+                  row.whereMarker != marker else { continue }
+            cache.byID[id]?.whereMarker = marker
         }
-        lastInboxRows = (rows, cache.builtAt)
         inboxExternalLabelDeadline = Self.externalAgeLabelDeadline(externalSessions: sessions, now: now)
-        sidebar.applyInbox(rows: rows, changed: .empty)
+        sidebar.applyInbox(rows: cache.rows, changed: .empty)
     }
 
     /// The earliest moment an agent row built at `now` would come out differently
@@ -23727,17 +23812,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         }
         // Streamed deltas make no draft; the status (a fold over the agent's
         // buffered stream) is derived only for the events that do.
-        guard ManagedAgentActivityBridge.draft(
-            for: event, agentId: agentId.rawValue, tileId: tileId, status: .idle, now: .distantPast
-        ) != nil, let draft = ManagedAgentActivityBridge.draft(
-            for: event, agentId: agentId.rawValue, tileId: tileId, status: status(), now: AgentElapsedClock.now()
+        let id = agentId.rawValue
+        guard let draft = ManagedAgentActivityBridge.draft(
+            for: event, agentId: id, tileId: tileId, status: status(), now: AgentElapsedClock.now()
         ) else { return }
-        var buffer = managedAgentActivityByAgent[agentId.rawValue] ?? []
-        buffer.append(draft)
-        if buffer.count > ManagedAgentActivityBridge.recentCap {
-            buffer.removeFirst(buffer.count - ManagedAgentActivityBridge.recentCap)
+        managedAgentActivityByAgent[id, default: []].append(draft)
+        if let count = managedAgentActivityByAgent[id]?.count, count > ManagedAgentActivityBridge.recentCap {
+            managedAgentActivityByAgent[id]?.removeFirst(count - ManagedAgentActivityBridge.recentCap)
         }
-        managedAgentActivityByAgent[agentId.rawValue] = buffer
         scheduleCompanionSyncPublish(reason: .statusChanged, diagnosticsReason: "managed-agent-activity", debounce: 0.5)
         // P2B.4: and the DESKTOP surfaces, which this path used to reach not at all —
         // a managed agent raising its hand moved the phone and left the dock badge and
@@ -26466,6 +26548,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// QA (M1.11): `openProfilePalette` needs a host window. Borderless and never
     /// ordered front, so a check cannot take the screen.
     func qaAttachWindowForOfflineCheck(_ window: NSWindow) { self.window = window }
+    func qaVisibleWorkspaceInboxForStreamingBudget() -> AgentInboxView? {
+        applyWorkspaceSidebarVisibility(true)
+        return workspaceSidebarView?.inboxForQA
+    }
     func qaAdoptCollaborationAccount(_ model: CollaborationAccountController) { collaborationAccount = model }
     var qaCollaborationHub: CollaborationHubWindowController? { collaborationHub }
 
@@ -48569,7 +48655,18 @@ extension AppDelegate {
             return !shown.matchesIgnoringLiveElapsed(fresh)
         }
         if familyBuilds > 1 { failures.append("\(familySteps) helper turn changes in one family built every sidebar row \(familyBuilds) times (limit 1)") }
-        if !familyStale.isEmpty { failures.append("family: \(familyStale.count) lead/helper rows differ from a full build") }
+        if !familyStale.isEmpty {
+            let mismatches = familyStale.map { id in
+                let shown = inbox.pushedRowForQA(id: id.rawValue)
+                let fresh = familyFull.first { $0.id == id.rawValue }
+                guard let shown, let fresh else { return "\(id.rawValue): missing row" }
+                let before = Mirror(reflecting: shown).children.map { ($0.label, String(reflecting: $0.value)) }
+                let after = Mirror(reflecting: fresh).children.map { String(reflecting: $0.value) }
+                let fields = zip(before, after).compactMap { old, new in old.1 == new ? nil : old.0 }
+                return "\(shown.title): \(fields.joined(separator: ", "))"
+            }
+            failures.append("family: lead/helper rows differ from a full build (\(mismatches.joined(separator: "; ")))")
+        }
 
         // The session monitor's pass (every 3 s): Array's own agents' sessions
         // move on every pass while they work, and never make a row of their own.

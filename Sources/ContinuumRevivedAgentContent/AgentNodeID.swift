@@ -3,12 +3,14 @@ import Foundation
 /// Stable semantic identity. The projection/reconciliation layers choose the
 /// stable scope and key; views, source offsets, and current array positions do not.
 public struct AgentNodeID: RawRepresentable, Codable, Equatable, Hashable, Sendable {
+    private static let controlCharacters = CharacterSet.controlCharacters
+
     public let rawValue: String
 
     public init?(rawValue: String) {
         guard !rawValue.isEmpty,
               rawValue.utf8.count <= 512,
-              !rawValue.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+              !rawValue.unicodeScalars.contains(where: AgentNodeID.controlCharacters.contains)
         else { return nil }
         self.rawValue = rawValue
     }
@@ -40,7 +42,7 @@ public struct AgentNodeID: RawRepresentable, Codable, Equatable, Hashable, Senda
         guard rawValue.utf8.count <= Self.maxDerivedScopeBytes,
               !stableKey.isEmpty,
               stableKey.utf8.count <= Self.maxStableKeyBytes,
-              !stableKey.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+              !stableKey.unicodeScalars.contains(where: AgentNodeID.controlCharacters.contains)
         else { return nil }
         return Self(rawValue: "\(rawValue)/child-key:\(Self.encodedKey(stableKey))")
     }
@@ -75,7 +77,7 @@ public struct AgentNodeID: RawRepresentable, Codable, Equatable, Hashable, Senda
             else {
                 throw DecodingError.dataCorruptedError(forKey: .ordinals, in: container, debugDescription: "child allocator ordinals must be unique and below nextOrdinal")
             }
-            guard ordinals.keys.allSatisfy({ !$0.isEmpty && $0.utf8.count <= AgentNodeID.maxStableKeyBytes && !$0.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) }) else {
+            guard ordinals.keys.allSatisfy({ !$0.isEmpty && $0.utf8.count <= AgentNodeID.maxStableKeyBytes && !$0.unicodeScalars.contains(where: AgentNodeID.controlCharacters.contains) }) else {
                 throw DecodingError.dataCorruptedError(forKey: .ordinals, in: container, debugDescription: "child allocator keys must be stable bounded strings")
             }
             self = bounded
@@ -95,7 +97,7 @@ public struct AgentNodeID: RawRepresentable, Codable, Equatable, Hashable, Senda
         public mutating func id(for stableKey: String) -> AgentNodeID? {
             guard !stableKey.isEmpty,
                   stableKey.utf8.count <= AgentNodeID.maxStableKeyBytes,
-                  !stableKey.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+                  !stableKey.unicodeScalars.contains(where: AgentNodeID.controlCharacters.contains)
             else { return nil }
             if let ordinal = ordinals[stableKey] {
                 return Self.makeID(scope: scope, ordinal: ordinal)

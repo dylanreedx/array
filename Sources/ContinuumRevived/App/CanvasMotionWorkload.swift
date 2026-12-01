@@ -451,6 +451,23 @@ final class CanvasMotionWorkload {
     var qaSourceTicks: Int { (emitter.snapshot()["ticks"] as? Int) ?? 0 }
     var qaAgentCount: Int { agentIDs.count }
 
+    var qaSidebarStreamHost: AppDelegate { appDelegate }
+    var qaSidebarStreamAgentIDs: [AgentID] { agentIDs }
+
+    /// Use the same provider cadence as scripts/canvas-motion/run-arm.sh, with
+    /// turn boundaries and tool activity disabled for the pure text budget.
+    func qaConfigureSidebarStream(tools: Bool, turnBoundaries: Bool) {
+        emitter.deltaIntervalMs = 50
+        emitter.toolEvery = tools ? 8 : 0
+        emitter.turnDeltas = turnBoundaries ? 40 : 0
+    }
+
+    func qaFinishSidebarStream(of id: AgentID) -> Bool { emitter.finishTurn(of: id) }
+
+    var qaSidebarStreamProgress: (finished: Bool, byAgent: [AgentID: (deltas: Int, bytes: Int)]) {
+        emitter.sidebarStreamProgress
+    }
+
     /// Call only outside measured motion, after stopStreaming(). This reads the
     /// real semantic projections; it does not flush their pending event queues.
     var hasDeliveredStreamingSource: Bool {
@@ -843,8 +860,25 @@ private final class CanvasMotionEmitter: @unchecked Sendable {
     var streamingCount: Int? { lock.withLock { streaming?.count } }
     var streamingIDs: Set<AgentID>? { lock.withLock { streaming } }
 
+    func finishTurn(of id: AgentID) -> Bool {
+        lock.withLock {
+            guard sourceFinished, !finalized, var entry = entries[id], entry.started,
+                  entry.runner.emit(.turnCompleted(threadId: entry.thread, turnId: entry.turn,
+                                                  outcome: .completed, errorMessage: nil)) else { return false }
+            entry.started = false
+            entries[id] = entry
+            return true
+        }
+    }
+
     func deliveryProgress() -> [AgentID: (deltas: Int, finalMarker: Int?)] {
         lock.withLock { entries.mapValues { (deltas: $0.deltas, finalMarker: $0.finalMarker) } }
+    }
+
+    var sidebarStreamProgress: (finished: Bool, byAgent: [AgentID: (deltas: Int, bytes: Int)]) {
+        lock.withLock {
+            (finished: sourceFinished, byAgent: entries.mapValues { (deltas: $0.deltas, bytes: $0.bytes) })
+        }
     }
 
     private func tick() {

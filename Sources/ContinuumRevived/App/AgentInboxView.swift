@@ -767,9 +767,21 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// the ones that survived the current scope, which would make every scope but
     /// `.all` a one-way door.
     private var allRows: [AgentInboxRow] = []
+    private var allRowPositions: [UUID: Int] = [:]
+
+    private func replaceAllRows(_ incoming: [AgentInboxRow]) {
+        allRows = incoming
+        allRowPositions = Self.rowPositions(in: incoming)
+    }
+
+    private static func rowPositions(in rows: [AgentInboxRow]) -> [UUID: Int] {
+        Dictionary(rows.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+    }
     /// One agent's row as last handed over, whatever the scope or search hides —
     /// for a surface that has to say what the row says (the ⌥ jump badges).
-    func row(forAgentId id: UUID) -> AgentInboxRow? { allRows.first { $0.id == id } }
+    func row(forAgentId id: UUID) -> AgentInboxRow? {
+        allRowPositions[id].map { allRows[$0] }
+    }
     /// The entries in the popup, parallel to the menu items' tags.
     // Plan: .plans/86-workspace-filter/README.md
     /// The checklist as last built — what each row is, what its box shows, and what
@@ -929,6 +941,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// one per changed row.
     private var rowIndexByTableRow: [Int?] = []
     private var tableRowByRowIndex: [Int] = []
+    private var drawnRowPositions: [UUID: Int] = [:]
     // Ticket: docs/38-tickets/90-agent-ux/P3.10-jump-shortcuts.md
     /// Whether the ⌘-hold hint pills are showing. VIEW-LOCAL and transient, like
     /// hover: it is a fact about the modifier you are holding right now.
@@ -2339,7 +2352,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         // advance is validated against the selection the person had when this push
         // arrived, and by the time `render` returns nobody can tell what that was.
         let selectionOnEntry = selectedRows.map(\.id)
-        allRows = newRows
+        replaceAllRows(newRows)
         externalSessionHiding?.noteDiscovered(Set(newRows.compactMap(\.externalSession?.sessionKey)))
         updateScopeMenu()
         render(display(from: newRows))
@@ -2500,6 +2513,64 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         }
         cancelOffMainApply()
         applyNow(rows: newRows, changed: changed, chatterPatchedAgentIDs: chatterPatchedAgentIDs, model: nil)
+    }
+
+    /// Update the raw rows by id. An in-flight projection still owns its
+    /// snapshot, so a later patch starts from its latest input and submits a
+    /// fresh generation. Return the number of rows copied in that case.
+    func applyRowPatches(
+        _ replacements: [UUID: AgentInboxRow], changed: AgentsBoardChangeSet, activityOnly: Bool
+    ) -> Int? {
+        guard !replacements.isEmpty else { return 0 }
+        let patchedIDs = Set(replacements.keys)
+        if let pending = pendingOffMain {
+            var source = pending.rows
+            let positions = Self.rowPositions(in: source)
+            guard patchedIDs.allSatisfy({ positions[$0] != nil }) else { return nil }
+            for (id, row) in replacements { if let index = positions[id] { source[index] = row } }
+            enqueueOffMainApply(rows: source, changed: changed, chatterPatchedAgentIDs: patchedIDs)
+            return source.count
+        }
+        guard patchedIDs.allSatisfy({ allRowPositions[$0] != nil }) else { return nil }
+        #if DEBUG
+        let storageBefore = allRows.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+        #endif
+        for (id, row) in replacements { if let index = allRowPositions[id] { allRows[index] = row } }
+        #if DEBUG
+        let storageAfter = allRows.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+        let copiedRows = storageBefore == storageAfter ? 0 : allRows.count
+        #else
+        let copiedRows = 0
+        #endif
+
+        // Within a confirmed, anchored working turn, these two fields only
+        // change the character and the activity timestamp in the hover card.
+        // An ask dismissal also keys on activity, so it needs a projection.
+        let needsProjection = !activityOnly || replacements.values.contains { row in
+            if !dismissedIncidents.isEmpty, SidebarTruth.ownQuestion(row) != nil { return true }
+            guard let index = drawnRowPositions[row.id] else { return false }
+            return rows[index].isCleared || rows[index].lifecycle != .active
+        }
+        if needsProjection {
+            apply(rows: allRows, changed: changed, chatterPatchedAgentIDs: patchedIDs)
+        } else {
+            let now = clock()
+            for (id, raw) in replacements {
+                guard let index = drawnRowPositions[id], let tableRow = tableRow(forRowIndex: index) else { continue }
+                let row = rows[index].refreshingActivity(
+                    lastActiveAt: raw.lastActiveAt, characterActivity: raw.characterActivity, elapsed: raw.elapsed)
+                rows[index] = row
+                items[tableRow] = .agent(row)
+                if let cell = tableView.view(atColumn: 0, row: tableRow, makeIfNecessary: false) {
+                    if let card = cell as? AgentInbox96CellView, card.patchWorkingActivity(row, now: now) {
+                        if recentCellModels[id] != nil { recentCellModels[id] = row }
+                    } else {
+                        refreshRows(IndexSet(integer: tableRow)) { _ in }
+                    }
+                }
+            }
+        }
+        return copiedRows
     }
 
     // MARK: - Off-main display (a long list's push)
@@ -2705,7 +2776,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         // has not changed this list at all. `allRows` and the popup's menu are
         // updated either way, so a new project appears in the dropdown on the push
         // that first mentions it.
-        allRows = newRows
+        replaceAllRows(newRows)
         externalSessionHiding?.noteDiscovered(Set(newRows.compactMap(\.externalSession?.sessionKey)))
         updateScopeMenu(derived: model?.scopeMenu)
         scheduleWakeRerender()
@@ -2718,7 +2789,6 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         let previousRollups = rollupsByParent
         let previousTallies = sidebarTallies
         let previousAsks = ownershipAskByLead
-        let previousByID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         // The nudge is list-wide (any blocked row withdraws it), so a push that
         // changes one row can move it on another: both rows are repainted below.
         let previousNudge = settleNudgeTargetID(now: clock())
@@ -2754,6 +2824,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         // changed the count in it (or brought the header into existence at all) has
         // changed the list even when every agent row is where it was.
         guard next.map(\.identity) == items.map(\.identity) else {
+            let previousByID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             // Incident/head changes keep the same agents in the same order.
             // Insert/remove their chrome in place, preserving every unrelated
             // agent cell, rather than rebuilding the list for one new ask.
@@ -2868,7 +2939,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             }
         }
         let indexes = IndexSet(rows.indices.filter {
-            changed.touched.contains(rows[$0].id) || !rows[$0].matchesIgnoringLiveElapsed(previous[$0])
+            changed.touched.contains(rows[$0].id) || valueChanged.contains(rows[$0].id)
                 || disclosureMoved.contains(rows[$0].id)
                 || previousRollups[rows[$0].id] != rollupsByParent[rows[$0].id]
                 || previousTallies[rows[$0].id] != sidebarTallies[rows[$0].id]
@@ -3240,6 +3311,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         if !next.contains(where: { if case .historyHeader = $0 { return true }; return false }) { historyHeaderCell = nil }
         if !next.contains(where: { if case .shelfHeader = $0 { return true }; return false }) { shelfHeaderCell = nil }
         rows = next.compactMap(\.agentRow)
+        drawnRowPositions = Self.rowPositions(in: rows)
         if drawnKeys.count > 256 { let live = Set(rows.map(\.id)); drawnKeys = drawnKeys.filter { live.contains($0.key) } }
         if !historyEntryCells.isEmpty { historyEntryCells = historyEntryCells.filter { historyEntryHelpers[$0.key] != nil } }
         if updatingFold { foldRenderNudge = settleNudgeTargetID(now: clock()) }
@@ -7425,7 +7497,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// The table row an agent occupies, or nil for an agent that is not on
     /// screen. Nil-in, nil-out, so a caller can hand it a `nil` id.
     private func tableRow(forAgentId id: UUID?) -> Int? {
-        guard let id, let index = rows.firstIndex(where: { $0.id == id }) else { return nil }
+        guard let id, let index = drawnRowPositions[id] else { return nil }
         return tableRow(forRowIndex: index)
     }
 

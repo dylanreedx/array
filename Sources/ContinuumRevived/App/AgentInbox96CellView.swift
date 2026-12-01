@@ -1358,6 +1358,16 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
 
     // MARK: Character (plan 110)
 
+    /// Keep the materialized card on the new activity without reapplying
+    /// its title, status, accessibility or geometry.
+    func patchWorkingActivity(_ row: AgentInboxRow, now: Date) -> Bool {
+        guard shown?.row.id == row.id else { return false }
+        let characterChanged = shown?.row.characterActivity != row.characterActivity
+        shown?.row = row
+        if characterChanged { applyCharacter(now: now) }
+        return true
+    }
+
     /// Show this row's character for its state now. Cheap to repeat: the sprite
     /// installs an animation only when the plan changes. Never lays out, except
     /// when the slot appears or goes away.
