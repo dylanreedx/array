@@ -4939,7 +4939,7 @@ enum ContinuumApp {
             NSApp.run()
         }
 
-        // A silent live turn reads as stalled, with Stop and Retry; never auto-stopped.
+        // A silent Codex sub-agent releases its parent; a writing one is left alone.
         if CommandLine.arguments.contains("--codex-silent-child-check") {
             _ = NSApplication.shared
             Task { @MainActor in
@@ -4964,6 +4964,7 @@ enum ContinuumApp {
             }
         }
 
+        // A silent live turn reads as stalled, with Stop and Retry; never auto-stopped.
         if CommandLine.arguments.contains("--turn-stall-check") {
             _ = NSApplication.shared
             Task { @MainActor in

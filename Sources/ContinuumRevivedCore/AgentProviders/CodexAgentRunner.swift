@@ -723,6 +723,12 @@ public final class CodexAgentRunner: @unchecked Sendable {
                     for case let .tokenUsageUpdated(_, snapshot) in events { self.trailingUsageHandler?(snapshot) }
                     return
                 }
+                // Any frame from a child is a sign of life, also the ones that
+                // translate to no event (command output, reasoning deltas).
+                if let providerThreadID, let primary = self.appServerPrimaryThreadID, providerThreadID != primary {
+                    self.appServerChildHeardAt[providerThreadID] = Self.uptime()
+                }
+                let openBefore = (self.appServerTurnOutcome != nil, self.appServerLiveChildThreads, self.appServerChildTurns)
                 if let id = self.steerReceipts.applied(line: line) {
                     self.steerDispositionHandler?(id, .consumed)
                 }
@@ -744,7 +750,6 @@ public final class CodexAgentRunner: @unchecked Sendable {
                     if let providerThreadID,
                        let primary = self.appServerPrimaryThreadID,
                        providerThreadID != primary {
-                        self.appServerChildHeardAt[providerThreadID] = Self.uptime()
                         switch event {
                         case let .turnStarted(_, childTurnId):
                             self.appServerChildTurns[providerThreadID] = childTurnId
@@ -774,9 +779,11 @@ public final class CodexAgentRunner: @unchecked Sendable {
                 }
                 self.outputClock.awaitsChildThreads = self.appServerTurnOutcome != nil
                     && !self.appServerLiveChildThreads.isEmpty
+                // The turn's end, and any later change in which children are
+                // open, wake the waiter to look again.
                 if let expected = self.appServerTurnCompletion,
                    self.appServerTurnOutcome != nil,
-                   self.appServerLiveChildThreads.isEmpty {
+                   openBefore != (true, self.appServerLiveChildThreads, self.appServerChildTurns) {
                     expected.semaphore.signal()
                 }
             }
@@ -935,15 +942,22 @@ public final class CodexAgentRunner: @unchecked Sendable {
         // and exits on its own once that later kill actually happens — an
         // extra harmless `semaphore.signal()` after `wait()` has already
         // returned is a no-op.
+        let exited = ProcessExit()
         let exitWatcher = Thread {
             _ = spawned.wait()
+            exited.mark()
             semaphore.signal()
         }
         exitWatcher.start()
         let bounds = Self.silentChildBounds
-        let tick = min(1, bounds.unstarted / 4)
-        while semaphore.wait(timeout: .now() + tick) == .timedOut {
-            if queue.sync(execute: { openChildrenAreSilent(bounds) }) { break }
+        // Event driven: it sleeps until the transport or the exit watcher says
+        // something changed, and sets a timer only while the finished turn is
+        // waiting on children, for the moment the last of them falls silent.
+        while !exited.happened {
+            let remaining = queue.sync { childSilenceRemaining(bounds) }
+            if let remaining, remaining <= 0 { break }
+            _ = semaphore.wait(timeout: remaining.map { .now() + $0 } ?? .distantFuture)
+            Self.childWaitWakesForQA.add()
         }
         try throwStoppedIfRequested(stderr: "")
         let outcome = queue.sync { self.appServerTurnOutcome }
@@ -960,15 +974,33 @@ public final class CodexAgentRunner: @unchecked Sendable {
 
     private static func uptime() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    /// Queue-confined. True once the primary turn is over and each child thread
-    /// still open has been silent past its bound.
-    private func openChildrenAreSilent(_ bounds: (unstarted: TimeInterval, started: TimeInterval)) -> Bool {
-        guard appServerTurnOutcome != nil, let ended = appServerParentEndedAt else { return false }
+    private final class ProcessExit: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var happened: Bool { lock.withLock { value } }
+        func mark() { lock.withLock { value = true } }
+    }
+
+    /// QA: how often any turn's wait has woken.
+    public final class WakeCount: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        public var count: Int { lock.withLock { value } }
+        func add() { lock.withLock { value += 1 } }
+    }
+    public static let childWaitWakesForQA = WakeCount()
+
+    /// Queue-confined. Nil while the primary turn runs; then how long until
+    /// every child thread still open has been silent past its bound (zero or
+    /// less: stop waiting, including when none is open).
+    private func childSilenceRemaining(_ bounds: (unstarted: TimeInterval, started: TimeInterval)) -> TimeInterval? {
+        guard appServerTurnOutcome != nil else { return nil }
         let now = Self.uptime()
-        return appServerLiveChildThreads.allSatisfy { child in
+        let ended = appServerParentEndedAt ?? now
+        return appServerLiveChildThreads.map { child in
             let bound = appServerChildTurns[child] == nil ? bounds.unstarted : bounds.started
-            return now - max(ended, appServerChildHeardAt[child] ?? ended) >= bound
-        }
+            return max(ended, appServerChildHeardAt[child] ?? ended) + bound - now
+        }.max() ?? 0
     }
 
     /// The finished turn's app-server: stdin is closed, which makes it exit,

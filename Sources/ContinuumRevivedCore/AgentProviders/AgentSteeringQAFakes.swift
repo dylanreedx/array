@@ -57,6 +57,7 @@ import Foundation
 //   MUTECHILD   (codex) the same, with a sub-agent that starts and says no more
 //   BUSYCHILD   (codex) the same, with a sub-agent that keeps writing ~3 s past
 //               the parent's turn and then completes
+//   DELTACHILD  (codex) BUSYCHILD, writing only command output deltas
 //   anything else: a short text reply
 // `exhausted.txt` beside the claude fake lists account folders (one
 // `CLAUDE_CONFIG_DIR` per line, `<default>` for none) whose every turn ends
@@ -207,7 +208,7 @@ def delay_start(text):
         time.sleep(1.2)
 
 def shape(text):
-    for word in ("TOOLFAIL", "TOOL", "SLOW", "HOLD", "BACKGROUND", "PLAIN", "CRASH", "LONG", "APIERROR", "VANISH", "RETRYSTUCK", "STUCK", "RETRY", "EXITIDLE", "REPLAY", "QUIET", "ARGS", "ORPHAN", "BUSYCHILD", "MUTECHILD"):
+    for word in ("TOOLFAIL", "TOOL", "SLOW", "HOLD", "BACKGROUND", "PLAIN", "CRASH", "LONG", "APIERROR", "VANISH", "RETRYSTUCK", "STUCK", "RETRY", "EXITIDLE", "REPLAY", "QUIET", "ARGS", "ORPHAN", "BUSYCHILD", "MUTECHILD", "DELTACHILD"):
         if word in text:
             return word
     return "TEXT"
@@ -526,7 +527,7 @@ def run_turn(turn_id, text):
             while not steered.empty():
                 out({"method": "item/agentMessage/delta", "params": {"threadId": THREAD, "turnId": turn_id, "itemId": "msg-steer", "delta": "steered: " + take_steer(turn_id)}})
     child = "codex-fake-child-" + turn_id
-    if kind in ("ORPHAN", "BUSYCHILD", "MUTECHILD"):
+    if kind in ("ORPHAN", "BUSYCHILD", "MUTECHILD", "DELTACHILD"):
         out({"method": "item/started", "params": {"threadId": THREAD, "turnId": turn_id, "item": {"id": "call-" + child,
              "type": "subAgentActivity", "kind": "started", "agentPath": "/root/helper", "agentThreadId": child}}})
         if kind != "ORPHAN":
@@ -551,10 +552,12 @@ def run_turn(turn_id, text):
     with lock:
         state["turn"] = None
     out({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": turn_id, "status": status}}})
-    if kind == "BUSYCHILD":
+    if kind in ("BUSYCHILD", "DELTACHILD"):
+        # DELTACHILD writes only command output, which Array turns into no event.
+        method = "item/agentMessage/delta" if kind == "BUSYCHILD" else "item/commandExecution/outputDelta"
         for _ in range(12):
             time.sleep(0.25)
-            out({"method": "item/agentMessage/delta", "params": {"threadId": child, "turnId": "child-" + turn_id, "itemId": "msg-child", "delta": "."}})
+            out({"method": method, "params": {"threadId": child, "turnId": "child-" + turn_id, "itemId": "msg-child", "delta": "."}})
         out({"method": "turn/completed", "params": {"threadId": child, "turn": {"id": "child-" + turn_id, "status": "completed"}}})
 
 for line in sys.stdin:

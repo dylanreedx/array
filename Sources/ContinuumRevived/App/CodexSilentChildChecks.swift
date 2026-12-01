@@ -143,6 +143,39 @@ func runCodexSilentChildChecks() async throws {
         try await waitFor("the sub-agent is still working") {
             supervisor.children(of: id).allSatisfy { supervisor.turnPresence(for: $0)?.isLive != true }
         }
+        // Stop settles the child, and the stopped session's own teardown would
+        // settle it again: it must end exactly once.
+        try await Task.sleep(for: .seconds(1))
+        let ends = supervisor.children(of: id).map { supervisor.records[$0]?.latestTerminalEvent?.sequence ?? 0 }
+        try require(ends == [1], "the sub-agent was settled \(ends) times")
+    }
+
+    await run("5 a sub-agent writing only command output is never cut") {
+        CodexAgentRunner.silentChildBounds = (0.8, 1.5)
+        let turn = try await delegate("DELTACHILD", next: "PLAIN after delta")
+        try await stillWaiting(turn.parent, until: 2.5, since: turn.began, next: "PLAIN after delta")
+        try await released(turn.parent, "PLAIN after delta")
+        try await waitFor("the sub-agent settled as \(String(describing: supervisor.turnPresence(for: turn.child)?.phase))") {
+            supervisor.turnPresence(for: turn.child)?.settleCause == .completed
+        }
+    }
+
+    await run("6 a turn with no sub-agent does not wake while it waits") {
+        CodexAgentRunner.silentChildBounds = shippedBounds
+        let release = bin.appendingPathComponent("quiet-release")
+        try? fileManager.removeItem(at: release)
+        let id = supervisor.spawn(role: nil, prompt: nil, cwd: root, harness: .codex, model: model,
+                                  thinking: AgentModelConfig.resolvedFromDefaults(harness: .codex).thinking)
+        try require(supervisor.send("QUIET alone", to: id), "send refused")
+        try await waitFor("the turn never reached the CLI") { received("QUIET alone") }
+        try await Task.sleep(for: .milliseconds(300))
+        let before = CodexAgentRunner.childWaitWakesForQA.count
+        try await Task.sleep(for: .milliseconds(2600))
+        let woke = CodexAgentRunner.childWaitWakesForQA.count - before
+        fileManager.createFile(atPath: release.path, contents: nil)
+        try await waitFor("the turn did not finish") { !supervisor.isRunning(id) }
+        try? fileManager.removeItem(at: release)
+        try require(woke == 0, "the idle turn woke \(woke) times in 2.6 s")
     }
 
     try require(failures.isEmpty, "codex-silent-child-check failed:\n" + failures.joined(separator: "\n"))
