@@ -380,10 +380,30 @@ extension ManagedLeadPlanChecks {
             plane.applyCamera(viewportSize: view, worldOrigin: CGPoint(x: lineWorld.midX - view.width / (2 * z), y: lineWorld.midY - view.height / (2 * z)), zoom: z)
             plane.layoutSubtreeIfNeeded()
         }
+        // A real pointer over the line is a pointer inside its tile, and the tile
+        // keeps its chrome live while it is (a resting tile detaches the line from
+        // its window, and the card with it). A check cannot move the real cursor,
+        // so the stand-in reports where the events it sends put the pointer.
+        var pointerInWindow: NSPoint?
+        let priorPointer = ManagedAgentTileNSView.qaPointerInside
+        ManagedAgentTileNSView.qaPointerInside = { tile in
+            guard let point = pointerInWindow else { return false }
+            return tile.bounds.contains(tile.convert(point, from: nil))
+        }
+        defer { ManagedAgentTileNSView.qaPointerInside = priorPointer }
         func pointer(at p: NSPoint) {
-            if let e = NSEvent.mouseEvent(with: .mouseMoved, location: line.convert(p, to: nil), modifierFlags: [],
+            let inWindow = line.convert(p, to: nil)
+            pointerInWindow = inWindow
+            if let e = NSEvent.mouseEvent(with: .mouseMoved, location: inWindow, modifierFlags: [],
                                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                                          context: nil, eventNumber: 0, clickCount: 0, pressure: 0) { line.mouseMoved(with: e) }
+                                          context: nil, eventNumber: 0, clickCount: 0, pressure: 0) {
+                let before = line.qaMoves
+                NSApp.sendEvent(e)
+                // The window hands a move to the view under the pointer through its
+                // tracking area; where that does not run offscreen, deliver it to the
+                // line as the area would.
+                if line.qaMoves == before { line.mouseMoved(with: e) }
+            }
         }
         var measured: [(Double, CGFloat, NSSize)] = []
         for z in [1.0, 0.6, 1.5] {
