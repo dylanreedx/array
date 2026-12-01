@@ -127,6 +127,11 @@ func runHelperRetryRetireChecks() async throws {
     try require(supervisor.qaHasIdleSession(old), "the paused helper's CLI session must still be alive, as it was")
     _ = try await dispatch("agent.message", ["agentId": old.rawValue.uuidString, "text": "HELD-FOR-THE-OLD-HELPER"])
     try await waitFor("the message waits behind the pause") { !supervisor.queuedMessages(for: old).isEmpty }
+    // What a person typed and a helper's result, waiting in the same queue.
+    let drafts = delegate.qaAgentComposerDraftStore
+    _ = await drafts.enqueueMessage(text: "TYPED-FOR-THE-OLD", for: old)
+    try await drafts.enqueueScheduledMessage(
+        id: UUID(), text: supervisor.agentMessageText("CHILD-RESULT-FOR-THE-OLD", from: lead), for: old, asHelperSteer: true)
     try await waitFor("the helper may be retried") { supervisor.mayRetry(old, from: lead) }
 
     // An Array schedule of its own, due after the retry.
@@ -153,6 +158,25 @@ func runHelperRetryRetireChecks() async throws {
     report(rows.contains(new.rawValue) && !rows.contains(old.rawValue), "the sidebar shows the replacement in the original's place")
 
     step("scheduled wakeup")
+    // The lead, still its parent, asks to retry the original again.
+    let records = supervisor.records.count
+    let again = try await dispatch("agent.delegate", ["task": "PLAIN a second replacement", "harness": "Codex",
+                                                  "retryOf": old.rawValue.uuidString, "presentation": ["camera": "preserve"]])
+    var refusal = ""
+    if case let .error(error) = again { refusal = error.message }
+    report(refusal.contains(new.rawValue.uuidString) && supervisor.records.count == records,
+           "a second retry is refused naming the replacement, and adds no helper (got \(again))")
+
+    for text in ["TYPED-FOR-THE-OLD", "CHILD-RESULT-FOR-THE-OLD"] {
+        let arrived = (try? await waitFor("\(text) reaches the replacement") { received(text) > 0 }) != nil
+        report(arrived && AgentSteeringQAFakes.receivedFrames(in: bin).contains {
+            let frame = String(describing: $0)
+            return frame.contains(text) && frame.contains("Forwarded from")
+        }, "\(text) is forwarded to the replacement with a note")
+    }
+    let left = await drafts.queuedWorkItems(for: old)
+    report(left.isEmpty && !supervisor.qaQueueIsPaused(old), "the original's queue is empty and closed (\(left.count) left)")
+
     // The original's own scheduled wakeup comes due.
     let session = AgentSupervisor.claudeSessionId(for: old)
     try Data().write(to: bin.appendingPathComponent("wake-\(session)"))
@@ -190,6 +214,20 @@ func runHelperRetryRetireChecks() async throws {
     report(!supervisor.mayRetry(old, from: lead), "it cannot be retried again; the replacement is the one to retry")
 
     step("relaunch")
+    // A helper of the original that finishes now reports to the replacement.
+    // An agent that can have helpers holds workspace tools; so does its heir.
+    _ = supervisor.setWorkspaceToolsEnabled(agentID: new, true)
+    _ = supervisor.spawn(role: nil, prompt: "PLAIN late work", cwd: f.pbRoot, harness: .claudeCode, model: model,
+                         thinking: "low", parentAgentID: old, displayName: "GRANDCHILD-LATE")
+    let late = (try? await waitFor("the late result reaches the replacement", timeout: 40) {
+        AgentSteeringQAFakes.receivedFrames(in: bin).contains {
+            let frame = String(describing: $0)
+            return frame.contains("GRANDCHILD-LATE") && frame.contains("Forwarded from")
+        }
+    }) != nil
+    let after = await drafts.queuedWorkItems(for: old)
+    report(late && after.isEmpty, "a result arriving later goes to the replacement, not the closed queue")
+
     // After a relaunch it is still retired.
     let relaunched = AgentSupervisor(store: AgentStore(smokeTest: false), makeRunner: AgentSupervisor.productionRunner)
     relaunched.personalClaudeDirectory = personal

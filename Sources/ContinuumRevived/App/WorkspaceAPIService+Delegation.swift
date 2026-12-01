@@ -101,7 +101,7 @@ extension WorkspaceAPIService {
         }
 
         if let retryOf = request.retryOf, !supervisor.mayRetry(retryOf, from: agentId) {
-            return completion(fail(.invalidRequest, "retryOf must name your failed, stopped or errored child, with no active turn."))
+            return completion(fail(.invalidRequest, supervisor.retryRefusal(retryOf, from: agentId)))
         }
 
         // Resolve exclusively against the selected CLI's live catalogue.
@@ -250,7 +250,7 @@ extension WorkspaceAPIService {
         var retryContract: AgentDelegationContract?
         if let retryOf = request.retryOf {
             guard supervisor.mayRetry(retryOf, from: agentId), let old = supervisor.records[retryOf] else {
-                return completion(fail(.invalidRequest, "retryOf must name your failed, stopped or errored child, with no active turn."))
+                return completion(fail(.invalidRequest, supervisor.retryRefusal(retryOf, from: agentId)))
             }
             retryEffort = old.thinking
             retryContract = old.delegationContext?.contract

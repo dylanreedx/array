@@ -6186,7 +6186,7 @@ final class AgentSupervisor {
     /// acknowledgement or FYI to a parent or peer goes this way, so it cannot
     /// spend a turn on the recipient.
     func deliverAgentNote(_ text: String, from senderID: AgentID, to id: AgentID) -> Bool {
-        guard let store = submissionRecoveryStore, records[id] != nil else { return false }
+        guard let store = submissionRecoveryStore, records[id] != nil, records[id]?.supersededBy == nil else { return false }
         let body = agentMessageText("Note (it did not start a turn; act on it only if it changes your work): " + text, from: senderID)
         let noteID = UUID()
         let previous = queueOpTasks[id]
@@ -11129,9 +11129,10 @@ final class AgentSupervisor {
     }
 
     /// `old` was replaced by `new`: it will not run again. Its usage pause is
-    /// dropped, its CLI session is ended, every queued message is cancelled
-    /// with a note to its sender, and the record names its replacement, which
-    /// every way of starting a turn refuses and surfaces fold.
+    /// dropped, its CLI session is ended and the record names its replacement,
+    /// which every way of starting a turn refuses and surfaces fold. Its queue
+    /// is emptied: another agent's message is cancelled with a note to its
+    /// sender; what a person typed and its helpers' results go to `new`.
     func supersede(_ old: AgentID, by new: AgentID) {
         guard old != new, var record = records[old], record.supersededBy == nil else { return }
         record.supersededBy = new
@@ -11149,10 +11150,88 @@ final class AgentSupervisor {
         let name = records[new]?.humanDisplayName ?? "its replacement"
         let note = "Superseded: this helper was replaced by \(name) (\(new.rawValue.uuidString)), so the message was cancelled instead of running. Message the replacement."
         for item in queuedWorkItemsCache[old] ?? [] {
-            if case .prompt(let message) = item { cancelQueuedMessage(message.id, for: old, reason: note) }
+            if case .prompt(let message) = item, message.agentMessageContext != nil {
+                cancelQueuedMessage(message.id, for: old, reason: note)
+            }
         }
-        releaseUsageQueueHold(old)
-        appendAgentDiagnostics("superseded by \(new.rawValue.uuidString); queue cancelled", agentID: old)
+        // After the writes already queued, which return steers still in flight.
+        runQueueOp(for: old) { [weak self] in await self?.handOverQueue(from: old, to: new, note: note) }
+        appendAgentDiagnostics("superseded by \(new.rawValue.uuidString); queue handed over", agentID: old)
+    }
+
+    /// Empties a replaced helper's queue. Nothing a person typed and no helper
+    /// result is dropped: each leaves only once `new` has stored it.
+    private func handOverQueue(from old: AgentID, to new: AgentID, note: String) async {
+        guard let store = submissionRecoveryStore else { return }
+        let name = records[old]?.humanDisplayName ?? "the replaced helper"
+        let ownSchedules = Set((wakeupScheduler?.store.entries ?? []).filter { $0.agent == old }
+            .flatMap { [$0.pendingDelivery, $0.lastEnqueued].compactMap { $0 } })
+        for item in await store.queuedWorkItems(for: old) {
+            if case .prompt(let message) = item, !ownSchedules.contains(message.id) {
+                if message.agentMessageContext != nil {
+                    guard cancelAgentMessage(message, for: old, reason: note) else { continue }
+                } else if message.helperCompletion {
+                    var forwarded = message
+                    forwarded.text = Self.forwardedHelperText(message.text, from: name)
+                    forwarded.steerInFlight = false
+                    forwarded.steerUncertain = false
+                    do { try await store.enqueueAgentMessage(forwarded, for: new) }
+                    catch { warn("A replaced helper's result could not be forwarded; it stays queued."); continue }
+                } else {
+                    var text = "Forwarded from \(name), which you replaced:\n\n" + message.text
+                    var images: [AgentComposerDraftImageAttachment] = []
+                    for image in message.imageAttachments {
+                        // Attachments belong to one agent, so the new one gets its own copy.
+                        do {
+                            guard let stored = try await attachmentStore.storedAttachment(for: image.attachmentID),
+                                  let contentType = stored.manifest.metadata.contentType,
+                                  let byteCount = stored.manifest.metadata.byteCount else {
+                                throw AgentComposerAttachmentStoreError.missingAttachment(image.attachmentID)
+                            }
+                            let validation = try AgentComposerImageValidation(validatedContentType: contentType, byteCount: byteCount)
+                            images.append(try await attachmentStore.importValidatedLocalImageFile(
+                                stored.fileURL, displayName: stored.manifest.metadata.displayName,
+                                validation: validation, forDraftOf: new).manifest.draftAttachment)
+                        } catch { text += "\n\n(An attached image could not be forwarded.)" }
+                    }
+                    _ = await store.enqueueMessage(
+                        id: message.id, text: text, imageAttachments: images,
+                        fileReferences: message.fileReferences, agentReferences: message.agentReferences,
+                        boardReferences: message.boardReferences, for: new, queuedAt: message.queuedAt)
+                }
+            }
+            updateCompanionTasks { try $0.cancelQueued(item.id) }
+            _ = await store.removeQueuedMessage(id: item.id, for: old)
+        }
+        pausedQueues.remove(old)
+        queuePauseReasons[old] = nil
+        queuedWorkItemsCache[new] = agentMessageQueueCache(await store.queuedWorkItems(for: new), for: new)
+        notifyTurnCapabilitiesChanged(new)
+        if runners[new] != nil { handOverHeldSteers(for: new) }
+        else if !pausedQueues.contains(new) { drainQueue(for: new) }
+    }
+
+    /// A helper result or note as the replacement reads it, still attributed
+    /// to the helper that sent it.
+    private static func forwardedHelperText(_ text: String, from name: String) -> String {
+        let note = "(Forwarded from \(name), which you replaced.)\n"
+        let payloads: [AgentMessagePayload]
+        switch AgentMessageEnvelope.classify(text) {
+        case .agentMessage(let payload): payloads = [payload]
+        case .agentMessages(let batch): payloads = batch
+        default: return note + text
+        }
+        let members = payloads.compactMap { payload in
+            payload.senderAgentID.map { (text: note + payload.text, senderID: $0, senderName: payload.senderName) }
+        }
+        return members.count == payloads.count ? AgentMessageEnvelope.wrapBatch(members) : note + text
+    }
+
+    /// The agent that now stands where `id` did.
+    private func replacement(of id: AgentID) -> AgentID {
+        var current = id, seen: Set<AgentID> = []
+        while seen.insert(current).inserted, let next = records[current]?.supersededBy, records[next] != nil { current = next }
+        return current
     }
 
     /// Sleeps until the earliest of: a due pause (respecting the stagger), a
@@ -11678,6 +11757,8 @@ final class AgentSupervisor {
         var retryAfter: Date? = nil
         /// A blocked or asking helper: delivered at once, never held for siblings.
         var urgent = false
+        /// By turn: the replaced lead a result was first meant for.
+        var forwardedFrom: [String: String] = [:]
     }
     var qaBeforeHelperWakeAdmission: (() throws -> Void)?
     var qaAfterHelperWakeStage: (() throws -> Void)?
@@ -11878,6 +11959,19 @@ final class AgentSupervisor {
         recoverHelperCompletionBatches(for: recovering)
         qaSaveTimingEnd(recoveryStart, phase: .helperCompletionRecovery, id: nil)
         for parent in Array(helperCompletionBatches.keys) {
+            // A replaced lead's results are its replacement's.
+            let heir = replacement(of: parent)
+            if heir != parent, var moved = helperCompletionBatches.removeValue(forKey: parent) {
+                let name = records[parent]?.humanDisplayName ?? "the replaced helper"
+                for update in moved.updates { moved.forwardedFrom[update.2] = name }
+                if var waiting = helperCompletionBatches[heir] {
+                    waiting.updates += moved.updates
+                    waiting.forwardedFrom.merge(moved.forwardedFrom) { first, _ in first }
+                    waiting.urgent = waiting.urgent || moved.urgent
+                    helperCompletionBatches[heir] = waiting
+                } else { helperCompletionBatches[heir] = moved }
+                continue
+            }
             // A deleted lead, or one Array can no longer push into: nothing will
             // ever take this batch, and keeping it re-armed the timer every
             // 0.1 s. Its rows stay on disk for a lookup or a relaunch.
@@ -11941,7 +12035,8 @@ final class AgentSupervisor {
                         let group = states.filter { $0.wakeID == queueID }
                         guard !group.isEmpty else { continue }
                         let text = AgentMessageEnvelope.wrapBatch(group.compactMap { state in
-                            state.text.map { ($0, senderID: state.helper,
+                            let note = batch.forwardedFrom[state.turn].map { "\n(Forwarded from \($0), which you replaced.)" } ?? ""
+                            return state.text.map { ($0 + note, senderID: state.helper,
                                 senderName: records[AgentID(rawValue: state.helper)]?.humanDisplayName ?? "Agent") }
                         })
                         helperWakeSenders[queueID] = group.map(\.helper)
@@ -13758,6 +13853,7 @@ final class AgentSupervisor {
     /// Waits for `id`'s serialized queue writes, so a reader counts what is stored.
     /// The drain `clearRunner` starts after every finished turn.
     func qaDrainQueueForChecks(_ id: AgentID) { drainQueue(for: id) }
+    func qaQueueIsPaused(_ id: AgentID) -> Bool { pausedQueues.contains(id) }
 
     func qaQueueWritesSettled(for id: AgentID) async {
         await queueOpTasks[id]?.value
