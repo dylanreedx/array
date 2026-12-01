@@ -1124,7 +1124,11 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
 
     // MARK: - queue-confined line handling
 
+    private let outputClock = AgentOutputClock()
+    public var lastProviderOutputAt: Date? { outputClock.lastOutputAt }
+
     private func consume(_ chunk: Data) {
+        outputClock.mark()
         buffer.append(chunk)
         while let newline = buffer.firstIndex(of: 0x0A) {
             let lineData = buffer[buffer.startIndex..<newline]

@@ -4883,6 +4883,60 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        // A switch always ends: switched, or "not finished" with a way out.
+        if CommandLine.arguments.contains("--account-switch-stuck-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runAccountSwitchStuckChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
+        // A silent live turn reads as stalled, with Stop and Retry; never auto-stopped.
+        if CommandLine.arguments.contains("--codex-silent-child-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runCodexSilentChildChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
+        if CommandLine.arguments.contains("--cli-probe-hang-check") {
+            do {
+                try runCLIProbeHangChecks()
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+
+        if CommandLine.arguments.contains("--turn-stall-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runTurnStallChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--helper-retry-check") {
             _ = NSApplication.shared
             Task { @MainActor in
@@ -17697,10 +17751,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             self?.signInToAgentCLI(harness)
         }
         // .plans/101: one login per CLI for the whole app.
-        model.accountRows = { [weak self] in self?.agentSupervisor.settingsAccountRows() ?? [] }
-        model.onSwitchAccount = { [weak self] accountId in
-            guard let self, case let .refused(reason) = self.agentSupervisor.switchAccount(to: accountId) else { return }
-            self.setWorkspaceManagementMessage(reason, kind: .error)
+        model.bindAccountSwitching(to: agentSupervisor) { [weak self] reason in
+            self?.setWorkspaceManagementMessage(reason, kind: .error)
         }
         model.accountFallbackEnabled = { [weak self] in self?.agentSupervisor.accountFallbackOn ?? true }
         model.onSetAccountFallback = { [weak self] on in self?.agentSupervisor.setAccountFallback(on) }

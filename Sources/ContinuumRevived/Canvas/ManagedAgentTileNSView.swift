@@ -922,6 +922,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
                 Task { @MainActor in _ = await adapter.accept(.compact(AgentCompactionRequest()), for: agentID) }
             }
             composer.onDismissCompactOffer = { [weak supervisor] in supervisor?.dismissContextCompactionOffer(for: agentID) }
+            composer.onRetryStalledTurn = { [weak supervisor] in _ = supervisor?.retryStalledTurn(agentID) }
             composer.onCompletionAction = { [weak adapter] payload in
                 guard case let .command(invocation) = payload else { return false }
                 guard invocation.surface != .cli else { return false }
@@ -3648,6 +3649,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         _ presence: AgentTurnPresence, now: Date
     ) -> (text: String, clearsWithOutput: Bool)? {
         guard presence.isLive else { return nil }
+        if let stall = v2TurnSnapshot?.stall { return "\(stall.message) · stalled" }
         if let retry = presence.retry {
             var text = "Retrying"
             if let maximum = retry.maxAttempts {
@@ -4086,8 +4088,11 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         if let agentID = attachedAgentID,
            let snapshot = agentSource?.turnSnapshot(for: agentID) {
             let couldRespond = v2TurnSnapshot?.capabilities.canRespondToRequests ?? false
+            let stall = v2TurnSnapshot?.stall
             v2TurnSnapshot = snapshot
             v2Composer?.updateTurnSnapshot(snapshot)
+            // The tail says "stalled" the moment the composer does.
+            if snapshot.stall != stall { refreshCompactStatus() }
             // TR-06: request choices are drawn only while the runner can answer,
             // and the runner slot being taken or freed moves that with no runtime
             // event. Without this the transcript keeps the context from before
@@ -5889,6 +5894,9 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     var qaCompactOfferShown: Bool { v2Composer?.qaCompactOfferShown ?? false }
     @discardableResult
     func qaPressCompactOffer(_ title: String) -> Bool { v2Composer?.qaPressCompactOffer(title) ?? false }
+    var qaStallNotice: [String] { v2Composer?.qaStallNotice ?? [] }
+    func qaPressStallNotice(_ title: String) -> Bool { v2Composer?.qaPressStallNotice(title) ?? false }
+    var qaPresenceTailOverride: String? { presenceTailOverride(now: Date()) }
     /// Runs the same refresh production runs on a turn-capability change.
     func qaRefreshTurnSnapshotForChecks() { refreshV2TurnSnapshot() }
     @discardableResult

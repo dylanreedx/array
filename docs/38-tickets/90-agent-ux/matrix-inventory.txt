@@ -1,3 +1,4 @@
+check --account-switch-stuck-check
 check --activity-snapshot-scaling-check
 check --add-zone-check
 check --agent-account-manage-check
@@ -143,10 +144,12 @@ check --choice-geometry-check
 check --claude-adopted-turn-check
 check --claude-hook-bridge-check
 check --cli-install-owner-check
+check --cli-probe-hang-check
 check --cli-update-settings-check
 check --codex-agent-backend-check
 check --codex-appserver-runner-check
 check --codex-hook-bridge-check
+check --codex-silent-child-check
 check --cold-file-callback-reveal-check
 check --collaboration-cursor-motion-check
 check --collaboration-full-access-check
@@ -518,6 +521,7 @@ check --transcript-rhythm-check
 check --transcript-save-perf-check
 check --transcript-turn-cards-check
 check --transcript-viewport-clipping-check
+check --turn-stall-check
 check --ui-contrast-check
 check --ui-geometry-check
 check --ui-pixel-check
@@ -650,6 +654,7 @@ leg run swift build --product Array -j 2
 leg run swift build --product array-workspace-mcp -j 2
 leg run swift build --product ContinuumRevivedCoreChecks
 leg run swift build --product ContinuumRevivedCoreChecks -j 2
+leg run_app_check .build/debug/Array --account-switch-stuck-check
 leg run_app_check .build/debug/Array --add-zone-check
 leg run_app_check .build/debug/Array --agent-account-manage-check
 leg run_app_check .build/debug/Array --agent-account-usage-check
@@ -785,7 +790,9 @@ leg run_app_check .build/debug/Array --checks-never-take-focus-check
 leg run_app_check .build/debug/Array --child-crash-isolation-check
 leg run_app_check .build/debug/Array --choice-geometry-check
 leg run_app_check .build/debug/Array --claude-adopted-turn-check
+leg run_app_check .build/debug/Array --cli-probe-hang-check
 leg run_app_check .build/debug/Array --cli-update-settings-check
+leg run_app_check .build/debug/Array --codex-silent-child-check
 leg run_app_check .build/debug/Array --cold-file-callback-reveal-check
 leg run_app_check .build/debug/Array --collaboration-cursor-motion-check
 leg run_app_check .build/debug/Array --collaboration-full-access-check
@@ -1135,6 +1142,7 @@ leg run_app_check .build/debug/Array --transcript-rhythm-check
 leg run_app_check .build/debug/Array --transcript-save-perf-check
 leg run_app_check .build/debug/Array --transcript-turn-cards-check
 leg run_app_check .build/debug/Array --transcript-viewport-clipping-check
+leg run_app_check .build/debug/Array --turn-stall-check
 leg run_app_check .build/debug/Array --ui-contrast-check
 leg run_app_check .build/debug/Array --ui-geometry-check
 leg run_app_check .build/debug/Array --ui-pixel-check

@@ -191,6 +191,9 @@ public struct AgentTileTurnSnapshot: Equatable, Sendable {
     /// without a supervisor.
     public var presence: AgentTurnPresence?
 
+    /// Set while this live turn has been silent past its stall window.
+    public var stall: AgentTurnStall?
+
     public init(
         state: AgentTileOperationalState,
         capabilities: AgentTurnCapabilities,

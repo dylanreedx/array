@@ -697,9 +697,21 @@ struct SettingsAccountRow: Equatable {
     /// Another saved account of this CLI holds the SAME login (organisation):
     /// its label. A switch between the two would change nothing.
     var sameLoginAs: String? = nil
+    /// The switch has waited past its deadline: offer "Move now".
+    var switchStalled = false
+    /// The account being left while turns finish on it: switching back is allowed.
+    var leaving = false
     /// Offer the CLI's own sign-in for this account.
     var canSignIn: Bool { signedOut || sameLoginAs != nil }
-    var canSwitch: Bool { !canSignIn && !isActive && switchingDetail == nil }
+    var canSwitch: Bool { !canSignIn && (!isActive || leaving) && switchingDetail == nil }
+
+    /// The one button a row offers: what its title says and what pressing runs.
+    enum PrimaryAction: Equatable { case signIn, moveNow, switchTo }
+    var primaryAction: PrimaryAction? {
+        if canSignIn { return .signIn }
+        if switchStalled { return .moveNow }
+        return canSwitch ? .switchTo : nil
+    }
 }
 
 /// Settings ▸ Agents ▸ Accounts: per CLI, the account in use first, then the
@@ -725,7 +737,7 @@ private struct SettingsAccountRows: View {
                                 title: row.title,
                                 status: status(row),
                                 symbol: symbol(row),
-                                tone: row.sameLoginAs != nil || row.signedOut ? .warning : (row.isActive ? .good : .neutral),
+                                tone: row.sameLoginAs != nil || row.signedOut ? .warning : (row.isActive && !row.switchStalled ? .good : .neutral),
                                 detail: row.switchingDetail ?? row.detail,
                                 actionTitle: actionTitle(row),
                                 action: { action(row) })
@@ -791,26 +803,29 @@ private struct SettingsAccountRows: View {
 
     private func status(_ row: SettingsAccountRow) -> String {
         if let other = row.sameLoginAs { return "Same login as \(other)" }
-        if row.switchingDetail != nil { return "Switching…" }
+        if row.switchingDetail != nil { return row.switchStalled ? "Waiting" : "Switching…" }
         if row.isActive { return "In use" }
         return row.signedOut ? "Not signed in" : "Saved"
     }
 
     private func symbol(_ row: SettingsAccountRow) -> String {
         if row.sameLoginAs != nil { return "exclamationmark.triangle" }
-        if row.switchingDetail != nil { return "arrow.triangle.2.circlepath" }
+        if row.switchingDetail != nil { return row.switchStalled ? "clock" : "arrow.triangle.2.circlepath" }
         if row.isActive { return "checkmark.circle.fill" }
         return row.signedOut ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle"
     }
 
     private func actionTitle(_ row: SettingsAccountRow) -> String? {
-        if row.canSignIn { return model.onSignInAccount != nil ? "Sign In…" : nil }
-        guard row.canSwitch, model.onSwitchAccount != nil else { return nil }
-        return "Switch to \(row.title)"
+        switch row.primaryAction {
+        case .signIn?: return model.onSignInAccount != nil ? "Sign In…" : nil
+        case .moveNow?: return model.onFinishAccountSwitch != nil ? "Move now" : nil
+        case .switchTo?: return model.onSwitchAccount != nil ? "Switch to \(row.title)" : nil
+        case nil: return nil
+        }
     }
 
     private func action(_ row: SettingsAccountRow) {
-        if row.canSignIn { model.onSignInAccount?(row.id) } else { model.onSwitchAccount?(row.id) }
+        model.performAccountAction(row)
     }
 }
 

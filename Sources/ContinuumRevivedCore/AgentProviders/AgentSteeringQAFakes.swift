@@ -52,6 +52,11 @@ import Foundation
 //               line up to its first `result` as this turn, then, 0.3 s later
 //               and unprompted, the rest — the way claude carries on by itself
 //               when a background child it launched reports back
+//   ORPHAN      (codex) announces a sub-agent that never starts, then ends
+//               the parent's turn
+//   MUTECHILD   (codex) the same, with a sub-agent that starts and says no more
+//   BUSYCHILD   (codex) the same, with a sub-agent that keeps writing ~3 s past
+//               the parent's turn and then completes
 //   anything else: a short text reply
 // `exhausted.txt` beside the claude fake lists account folders (one
 // `CLAUDE_CONFIG_DIR` per line, `<default>` for none) whose every turn ends
@@ -202,7 +207,7 @@ def delay_start(text):
         time.sleep(1.2)
 
 def shape(text):
-    for word in ("TOOLFAIL", "TOOL", "SLOW", "HOLD", "BACKGROUND", "PLAIN", "CRASH", "LONG", "APIERROR", "VANISH", "RETRY", "EXITIDLE", "REPLAY"):
+    for word in ("TOOLFAIL", "TOOL", "SLOW", "HOLD", "BACKGROUND", "PLAIN", "CRASH", "LONG", "APIERROR", "VANISH", "RETRYSTUCK", "STUCK", "RETRY", "EXITIDLE", "REPLAY", "QUIET", "ARGS", "ORPHAN", "BUSYCHILD", "MUTECHILD"):
         if word in text:
             return word
     return "TEXT"
@@ -348,6 +353,26 @@ def run_turn(msg):
         out({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_fail", "name": "Bash", "input": {"command": "false"}}]}, "parent_tool_use_id": None, "session_id": SID})
         out({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_fail", "is_error": True, "content": "exit 1"}]}, "parent_tool_use_id": None, "session_id": SID})
         time.sleep(1.5)
+    if kind in ("STUCK", "RETRYSTUCK"):
+        # A turn that never ends and takes no interrupt: only a kill ends it.
+        if kind == "RETRYSTUCK":
+            out({"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 10, "retry_delay_ms": 600000,
+                 "error_status": 429, "error": "rate_limit_error", "session_id": SID})
+        while True:
+            time.sleep(0.05)
+    if kind in ("QUIET", "ARGS"):
+        # QUIET writes nothing until `quiet-release` appears beside the fake;
+        # ARGS streams tool arguments (frames Array turns into no event).
+        # Neither takes an interrupt while it waits.
+        out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "working "}}, "parent_tool_use_id": None, "session_id": SID})
+        release = os.path.join(HERE, "quiet-release")
+        while not os.path.exists(release):
+            if kind == "ARGS":
+                out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "x"}}, "parent_tool_use_id": None, "session_id": SID})
+            time.sleep(0.2)
+        say("back")
+        result()
+        return
     if kind == "RETRY":
         out({"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 5, "retry_delay_ms": 3000,
              "error_status": 529, "error": "overloaded_error", "session_id": SID})
@@ -500,6 +525,20 @@ def run_turn(turn_id, text):
         else:
             while not steered.empty():
                 out({"method": "item/agentMessage/delta", "params": {"threadId": THREAD, "turnId": turn_id, "itemId": "msg-steer", "delta": "steered: " + take_steer(turn_id)}})
+    child = "codex-fake-child-" + turn_id
+    if kind in ("ORPHAN", "BUSYCHILD", "MUTECHILD"):
+        out({"method": "item/started", "params": {"threadId": THREAD, "turnId": turn_id, "item": {"id": "call-" + child,
+             "type": "subAgentActivity", "kind": "started", "agentPath": "/root/helper", "agentThreadId": child}}})
+        if kind != "ORPHAN":
+            out({"method": "turn/started", "params": {"threadId": child, "turn": {"id": "child-" + turn_id}}})
+    if kind in ("QUIET", "ARGS"):
+        # QUIET writes nothing until `quiet-release` appears beside the fake;
+        # ARGS writes notifications Array turns into no event.
+        deadline = time.time() + 30
+        while time.time() < deadline and not os.path.exists(os.path.join(HERE, "quiet-release")):
+            if kind == "ARGS":
+                out({"method": "codex/fake/heartbeat", "params": {"threadId": THREAD}})
+            time.sleep(0.2)
     if kind == "PLAIN":
         time.sleep(0.6)
     if kind == "LONG":
@@ -512,6 +551,11 @@ def run_turn(turn_id, text):
     with lock:
         state["turn"] = None
     out({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": turn_id, "status": status}}})
+    if kind == "BUSYCHILD":
+        for _ in range(12):
+            time.sleep(0.25)
+            out({"method": "item/agentMessage/delta", "params": {"threadId": child, "turnId": "child-" + turn_id, "itemId": "msg-child", "delta": "."}})
+        out({"method": "turn/completed", "params": {"threadId": child, "turn": {"id": "child-" + turn_id, "status": "completed"}}})
 
 for line in sys.stdin:
     if not line.strip():

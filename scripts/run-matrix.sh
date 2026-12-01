@@ -2037,6 +2037,18 @@ run_app_check .build/debug/Array --agent-queue-drain-check
 # A usage pause ends when the account in use becomes one with room; retryOf
 # continues the same session and a spawned replacement supersedes its helper.
 run_app_check .build/debug/Array --usage-pause-account-switch-check
+# An account switch always ends: it redraws, moves blocked turns, says what is
+# left after its deadline, and can be finished or switched back (0.7.64 stuck).
+run_app_check .build/debug/Array --account-switch-stuck-check
+# A live turn that goes silent reads "No output for N min" with Stop and Retry,
+# clears when output resumes, and is never stopped by Array.
+run_app_check .build/debug/Array --turn-stall-check
+# A Codex sub-agent that never reports finishing releases its parent; one still
+# writing is left to finish.
+run_app_check .build/debug/Array --codex-silent-child-check
+# A CLI that ignores SIGTERM, or leaves a helper holding its output, still lets
+# readiness settle, and the next probe runs.
+run_app_check .build/debug/Array --cli-probe-hang-check
 run_app_check .build/debug/Array --usage-account-fallback-check
 run_app_check .build/debug/Array --delegation-account-check
 run_app_check .build/debug/Array --helper-retry-session-check

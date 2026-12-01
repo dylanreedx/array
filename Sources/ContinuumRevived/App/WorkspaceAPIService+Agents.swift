@@ -186,6 +186,12 @@ extension WorkspaceAPIService {
             observedAt: now)
         response.liveness = supervisor.helperLiveness[target.id]
         if let waiting = supervisor.idleWaitingFact(for: target.id, now: now) { response.liveness = waiting }
+        if let stall = supervisor.turnStalls[target.id] {
+            response.liveness = HelperLivenessFact(state: .stalled, since: stall.quietSince, lastProgressAt: stall.quietSince,
+                                                   liveChildren: response.liveness?.liveChildren ?? 0,
+                                                   openToolCalls: response.liveness?.openToolCalls ?? 0,
+                                                   subHelpers: response.liveness?.subHelpers ?? 0, detail: stall.message)
+        }
         response.contextDiet = HelperContextDiet.status(for: target)
         response.headlessCalls = supervisor.processTracker.flatMap { AgentProcessAttribution.headlessCallsLabel($0.headlessCallCount(for: target.id)) }
         if let document {

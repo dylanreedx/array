@@ -93,6 +93,10 @@ protocol AgentRunning: AnyObject, Sendable {
     /// Rechecked at the reuse boundary so a child that exited while idle is
     /// discarded instead of failing the user's next prompt.
     var canAcceptAnotherTurn: Bool { get }
+    /// When the provider process last wrote to stdout, if the runner knows.
+    var lastProviderOutputAt: Date? { get }
+    /// The turn has completed but `run` still waits on sub-agent threads.
+    var isAwaitingChildThreads: Bool { get }
 }
 
 extension AgentRunning {
@@ -103,6 +107,8 @@ extension AgentRunning {
 
     var keepsSessionAliveBetweenTurns: Bool { false }
     var canAcceptAnotherTurn: Bool { false }
+    var lastProviderOutputAt: Date? { nil }
+    var isAwaitingChildThreads: Bool { false }
 }
 
 /// B2.2 — a REFINEMENT, deliberately not a wider `AgentRunning`.
@@ -2813,6 +2819,7 @@ final class AgentSupervisor {
         self.maximumActiveManagedChildren = maximumActiveManagedChildren
         self.codexRestoredContextSnapshot = codexRestoredContextSnapshot
         startHelperWatchdog()
+        startTurnStallTimer()
         startHelperTileSweep()
         if submissionRecoveryStore != nil {
             do {
@@ -3488,10 +3495,95 @@ final class AgentSupervisor {
     /// Agents of `harness` still on another account than the one in use: their
     /// running turn finishes there, then their next turn moves.
     func agentsFinishingOnPreviousAccount(_ harness: AgentHarness) -> [AgentID] {
-        let active = activeAccount(for: harness)
-        return runners.keys.filter { id in
-            records[id]?.harness == harness && runnerAccounts[id].map { $0.id != active.id } == true
+        records.keys.filter { id in
+            records[id]?.harness == harness && hasLiveRunner(id)
+                && runnerAccounts[id].map { $0.id != activeAccount(for: harness).id } == true
+                && !waitsOnPerson(id) && turnPresence(for: id)?.isLive == true
         }
+    }
+
+    /// How long a switch may wait on a turn before Settings says it is stuck
+    /// and offers "Move now" (a healthy long turn is never killed by this).
+    var accountSwitchDeadline: TimeInterval = 90
+    /// When each CLI's switch began waiting on turns to finish; nil = none.
+    private var accountSwitchStartedAt: [AgentHarness: Date] = [:]
+
+    /// A turn that waits on a person's answer is not "finishing": it holds
+    /// nothing up and must not be stopped.
+    private func waitsOnPerson(_ id: AgentID) -> Bool {
+        if case .needsAction? = turnSnapshot(for: id)?.state { return true }
+        return false
+    }
+
+    /// Why a Move now left an agent where it was; shown in the switching row.
+    private var accountSwitchNotes: [AgentHarness: String] = [:]
+    /// Agents whose process retirement was set BY a switch, so a switch back
+    /// can take it away again (a CLI update's own flag is never touched).
+    private var switchRetired: Set<AgentID> = []
+    /// The prompt each live turn was started with, attachments included, so a
+    /// turn the provider never accepted can be started again as itself.
+    private var liveTurnPrompts: [AgentID: PreparedAgentPrompt] = [:]
+
+    /// Gives every Switching state a deadline: set the first time one is seen.
+    private func armSwitchDeadline(_ harness: AgentHarness) {
+        guard accountSwitchStartedAt[harness] == nil else { return }
+        accountSwitchStartedAt[harness] = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + accountSwitchDeadline + 0.05) { [weak self] in
+            guard let self, self.accountSwitchStartedAt[harness] != nil else { return }
+            NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
+        }
+    }
+
+    /// Settings' "Move now": each turn still running on the previous account
+    /// is stopped the way a person's Stop stops it, then continued on this
+    /// account. The replacement is admitted BEFORE anything is stopped
+    /// (`forceSend` refuses first); an agent that cannot be admitted stays
+    /// where it is, and the row says so. A turn that never got the provider's
+    /// attention starts again as itself, prompt and attachments. A turn that
+    /// has completed (a child still holds the process) is never touched, and
+    /// neither is one already being stopped.
+    func finishAccountSwitch(_ harness: AgentHarness) {
+        accountSwitchNotes[harness] = nil
+        var refused: [String] = []
+        for id in agentsFinishingOnPreviousAccount(harness) {
+            guard !stopRequestedAgents.contains(id), !interruptingAgents.contains(id),
+                  pendingForceSends[id] == nil else { continue }
+            let prompt = replacementPrompt(for: id, continuation: Self.usageContinuationPrompt)
+            if !forceSend(prompt, to: id) { refused.append(records[id]?.humanDisplayName ?? "An agent") }
+        }
+        if !refused.isEmpty {
+            // Quoted: an agent's name is often its first prompt, which starts lowercase mid-sentence.
+            let names = refused.map { "\u{201C}\($0)\u{201D}" }.joined(separator: ", ")
+            accountSwitchNotes[harness] = refused.count == 1
+                ? "\(names) can't be moved yet and stays on its current account until its turn ends."
+                : "\(names) can't be moved yet and stay on their current account until their turns end."
+        }
+        reconcileAccountSwitches()
+    }
+
+    /// Called whenever a turn's state may have changed: ends a switch nothing
+    /// waits on, and tells Settings either way.
+    private func reconcileAccountSwitches() {
+        for harness in [AgentHarness.claudeCode, .codex] where accountSwitchStartedAt[harness] != nil {
+            if agentsFinishingOnPreviousAccount(harness).isEmpty {
+                accountSwitchStartedAt[harness] = nil
+                accountSwitchNotes[harness] = nil
+            }
+        }
+        NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
+    }
+
+    /// What each agent's account chip and Settings were last told: its account,
+    /// and whether a process of it holds that account.
+    private var announcedAccounts: [AgentID: String] = [:]
+    /// Tells Settings and tiles when an agent has moved account, or its process
+    /// started or ended, whatever caused it.
+    private func announceAccountPlacement(_ id: AgentID) {
+        guard let harness = records[id]?.harness, harness != .pi else { return }
+        let placement = "\(account(forAgent: id)?.id ?? "") \(hasLiveRunner(id))"
+        guard announcedAccounts[id] != placement else { return }
+        announcedAccounts[id] = placement
+        NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
     }
 
     enum AccountSwitchOutcome: Equatable {
@@ -3535,13 +3627,22 @@ final class AgentSupervisor {
         var finishing = 0
         for (id, record) in records where record.harness == harness {
             if runners[id] != nil {
-                retireSessionAfterTurn.insert(id)
-                finishing += 1
+                // A turn already on this account (a switch back) keeps its
+                // process: the retirement an earlier switch set is withdrawn.
+                if runnerAccounts[id]?.id == account.id {
+                    if switchRetired.remove(id) != nil { retireSessionAfterTurn.remove(id) }
+                    continue
+                }
+                if retireSessionAfterTurn.insert(id).inserted { switchRetired.insert(id) }
             } else if let idle = idleSessionRunners.removeValue(forKey: id) {
                 idleReapTokens[id] = nil
                 idle.stop()
             }
         }
+        accountSwitchStartedAt[harness] = nil
+        accountSwitchNotes[harness] = nil
+        finishing = agentsFinishingOnPreviousAccount(harness).count
+        if finishing > 0 { armSwitchDeadline(harness) }
         NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
         refreshAccountUsage(account: account, minimumInterval: 30)
         // Recheck pauses against the new choice.
@@ -3708,16 +3809,24 @@ final class AgentSupervisor {
                 let signedOut = signedOutAccounts.contains(account.id)
                 let detail = identity.map(\.summary) ?? (signedOut ? "Not signed in" : "Checking…")
                 let from = previousLabel ?? "the previous account"
+                if account.id == active.id, !finishing.isEmpty { armSwitchDeadline(harness) }
+                let stalled = account.id == active.id && !finishing.isEmpty
+                    && accountSwitchStartedAt[harness].map { Date().timeIntervalSince($0) >= accountSwitchDeadline } == true
                 let switching: String? = account.id == active.id && !finishing.isEmpty
-                    ? (finishing.count == 1
-                        ? "1 agent finishes its turn on \(from), then moves here"
-                        : "\(finishing.count) agents finish their turn on \(from), then move here")
+                    ? (stalled
+                        ? "\(finishing.count) turn\(finishing.count == 1 ? " is" : "s are") still running on \(from). Move \(finishing.count == 1 ? "it" : "them") here now, or switch back to \(from)."
+                        : finishing.count == 1
+                            ? "1 agent finishes its turn on \(from), then moves here"
+                            : "\(finishing.count) agents finish their turn on \(from), then move here")
                     : nil
+                let note = accountSwitchNotes[harness]
                 return SettingsAccountRow(
                     id: account.id, harness: harness, title: account.label, detail: detail,
                     isActive: account.id == active.id || finishingOn.contains(account.id),
-                    switchingDetail: switching, signedOut: signedOut,
-                    sameLoginAs: sameLogin(as: account)?.label)
+                    switchingDetail: switching.map { $0 + (note.map { " " + $0 } ?? "") }, signedOut: signedOut,
+                    sameLoginAs: sameLogin(as: account)?.label,
+                    switchStalled: stalled,
+                    leaving: account.id != active.id && finishingOn.contains(account.id))
             }
         }
     }
@@ -5458,6 +5567,7 @@ final class AgentSupervisor {
         // the turn it began. Every send of every origin passes here once.
         publishPrompt(prompt, author: author, sharedText: sharedInputPermit?.requester == nil ? nil : sharedInputPermit?.namingText, for: id)
         chooserChildStarting(id)
+        liveTurnPrompts[id] = prepared
         // A rename somebody else made rides this turn as one context line.
         let runPrompt = takeTitleChangeLine(into: prompt, for: id)
         startTurn(on: runner, for: id) { onEvent in try runner.run(prompt: runPrompt, onEvent: onEvent) }
@@ -6441,6 +6551,8 @@ final class AgentSupervisor {
         if cancelCompactionOperation(id) { return }
         runners[id]?.stop()
         runners[id] = nil
+        liveTurnPrompts[id] = nil
+        switchRetired.remove(id)
         if let run = runnerGenerationTokens[id] { settleHelperReceipts(lead: id, run: run, stopped: true) }
         chooserChildFinished(id)
         if let task = chooserRequests[id] {
@@ -6456,6 +6568,9 @@ final class AgentSupervisor {
         // directories afterwards would poll files nothing will ever write again.
         stopObservedRuns(for: id)
         interruptWorkingClaudeMirroredChildren(of: id)
+        // Codex sub-agents live in the app-server just stopped, whose own
+        // settlement of them arrives after the runner is retired.
+        interruptWorkingCodexDescendants(of: id)
         notifyTurnCapabilitiesChanged(id)
         deliver(.sessionStateChanged(.stopped), to: id)
         if hadRunner {
@@ -8361,6 +8476,100 @@ final class AgentSupervisor {
         }
     }
 
+    // MARK: - Stalled turns
+
+    /// Live turns that have been silent past their window. In memory.
+    private(set) var turnStalls: [AgentID: AgentTurnStall] = [:]
+    var turnStallWindows = AgentStallWindows()
+    var turnStallSweepInterval: TimeInterval = 15 { didSet { startTurnStallTimer() } }
+    private var turnStallTimer: Timer?
+    /// Time the Mac is awake. Silence is measured in it: a turn is not silent
+    /// for the hour the Mac slept through.
+    var turnStallUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private var turnStallClock: (wall: Date, awake: TimeInterval)?
+    /// Recent sleeps, found as wall time that passed with no awake time.
+    private var turnStallSleeps: [(from: Date, length: TimeInterval)] = []
+
+    private func startTurnStallTimer() {
+        turnStallTimer?.invalidate()
+        turnStallClock = (Date(), turnStallUptime())
+        turnStallTimer = Timer.scheduledTimer(withTimeInterval: turnStallSweepInterval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.sweepTurnStalls() }
+        }
+    }
+
+    /// Marks and unmarks. It never stops, interrupts or messages anything.
+    func sweepTurnStalls(now: Date = Date()) {
+        let awake = turnStallUptime()
+        if let last = turnStallClock {
+            let slept = now.timeIntervalSince(last.wall) - (awake - last.awake)
+            if slept > 5 { turnStallSleeps = turnStallSleeps.suffix(31) + [(last.wall, slept)] }
+        }
+        turnStallClock = (now, awake)
+        for id in Set(runners.keys).union(turnStalls.keys) {
+            let stall = turnStall(for: id, now: now)
+            guard turnStalls[id] != stall else { continue }
+            turnStalls[id] = stall
+            notifyTurnCapabilitiesChanged(id)
+        }
+    }
+
+    private func turnStall(for id: AgentID, now: Date) -> AgentTurnStall? {
+        guard let runner = runners[id], let record = records[id], record.capabilities.locallyManaged,
+              let facts = turnFacts[id],
+              // Waiting on a person is not silence, and a Stop under way ends it.
+              facts.pendingRequests.isEmpty,
+              !stopRequestedAgents.contains(id), !interruptingAgents.contains(id) else { return nil }
+        let presence = facts.presence
+        // A completed turn whose process is held for silent sub-agents is as
+        // stuck as a live one: the queue waits on it.
+        let draining = !presence.isLive && runner.isAwaitingChildThreads
+        guard presence.isLive || draining else { return nil }
+        guard var since = presence.lastProviderActivityAt ?? presence.turnStartedAt ?? presence.submittedAt
+                ?? runner.lastProviderOutputAt else { return nil }
+        if let output = runner.lastProviderOutputAt { since = max(since, output) }
+        // An announced retry is silent on purpose until its delay is up.
+        if let retry = presence.retry { since = max(since, retry.observedAt.addingTimeInterval(retry.delay ?? 0)) }
+        let turnStart = presence.startedAt
+        let jobs = (processTracker?.jobs(for: id) ?? []).contains { job in
+            turnStart.map { job.startedAt >= $0.addingTimeInterval(-1) } ?? true
+        }
+        var toolPhase = false
+        if case .tool = presence.phase { toolPhase = true }
+        let openWork = !draining
+            && (toolPhase || jobs || compactingAgents.contains(id) || !(openToolItems[id] ?? []).isEmpty)
+        let slept = turnStallSleeps.reduce(0) { $0 + max(0, $1.length - max(0, since.timeIntervalSince($1.from))) }
+        let quiet = now.timeIntervalSince(since) - slept
+        // A launch hung: the CLI has not written anything at all.
+        let launching = presence.phase == .starting && runner.lastProviderOutputAt == nil
+            && presence.lastProviderActivityAt == nil
+        guard quiet >= turnStallWindows.window(launching: launching, openWork: openWork) else { return nil }
+        // What `forceSend` refuses, so Retry is not offered where it cannot
+        // act; a completed turn has nothing to send again.
+        let canRetry = !draining && sharedAgentControlGates[id]?.isEmpty != false
+            && !activeCompactionOperations.contains(id)
+        return AgentTurnStall(quietSince: since, minutes: max(1, Int(quiet / 60)), openWork: openWork, canRetry: canRetry)
+    }
+
+    /// Retry for a stalled turn: the user's interrupt-then-send, through the
+    /// same admission. Refused (false) once the turn is no longer stalled.
+    @discardableResult
+    func retryStalledTurn(_ id: AgentID) -> Bool {
+        guard turnStalls[id] != nil, turnStall(for: id, now: Date())?.canRetry == true,
+              pendingForceSends[id] == nil else { return false }
+        return forceSend(replacementPrompt(for: id, continuation: Self.stalledContinuationPrompt), to: id)
+    }
+
+    static let stalledContinuationPrompt = "Continue the task. The last turn stopped producing output and was restarted. Check what already happened before repeating any step."
+
+    /// What replaces a turn that is about to be interrupted: the original
+    /// message if the provider never started on it, else a continuation.
+    private func replacementPrompt(for id: AgentID, continuation: String) -> PreparedAgentPrompt {
+        if turnPresence(for: id)?.phase == .starting, let original = liveTurnPrompts[id] { return original }
+        return PreparedAgentPrompt(prompt: AgentPrompt(continuation), expectedAgentID: id)
+    }
+
     private func noteHelperProgress(_ id: AgentID, last: String) {
         guard !helperParents(id).isEmpty else { return }
         let now = helperWatchdogNow()
@@ -8912,6 +9121,8 @@ final class AgentSupervisor {
     }
 
     private func notifyTurnCapabilitiesChanged(_ id: AgentID) {
+        if !accountSwitchStartedAt.isEmpty { reconcileAccountSwitches() }
+        announceAccountPlacement(id)
         updateCompanionTasks { ledger in
             try ledger.reconcileQueued(agentID: id.rawValue, itemIDs: (queuedWorkItemsCache[id] ?? []).map(\.id))
         }
@@ -12920,7 +13131,7 @@ final class AgentSupervisor {
         // that is the same reason it gets no composer and no Stop.
         let responder = mirrored ? nil : (runners[id] as? AgentRequestResponding)
         let canRespond = responder?.canRespondToRequests ?? false
-        return AgentTileTurnSnapshot(
+        var snapshot = AgentTileTurnSnapshot(
             state: state,
             capabilities: AgentTurnCapabilities(
                 canSend: !mirrored && !occupied && heldForReadiness[id] == nil
@@ -12949,6 +13160,8 @@ final class AgentSupervisor {
             isMirrored: mirrored,
             presence: facts.presence
         )
+        snapshot.stall = turnStalls[id]
+        return snapshot
     }
 
     /// The sidebar counts executable queued work with the in-flight turn. A
@@ -17681,6 +17894,11 @@ final class AgentSupervisor {
         // The presence owner reduces EVERY event first; the record stamps below
         // are side effects of the same transitions, never a second state.
         facts.presence.reduce(event, at: now)
+        // Output resumed (or the turn ended): the stall is over at once.
+        if turnStalls.removeValue(forKey: id) != nil {
+            turnFacts[id] = facts
+            notifyTurnCapabilitiesChanged(id)
+        }
         switch event {
         case .turnCompleted, .runtimeError, .sessionStateChanged(.stopped), .sessionStateChanged(.error):
             // The provider can terminate without resolving every open request.
@@ -17850,6 +18068,8 @@ final class AgentSupervisor {
             // A CLI update landed while this turn ran: its session process is the
             // old binary, so it ends here instead of serving the next turn.
             let retire = retireSessionAfterTurn.remove(id) != nil
+            switchRetired.remove(id)
+            liveTurnPrompts[id] = nil
             let retained = !retire && runner.keepsSessionAliveBetweenTurns && runner.canAcceptAnotherTurn
             if retained {
                 idleSessionRunners[id] = runner
