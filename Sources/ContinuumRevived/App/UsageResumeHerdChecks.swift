@@ -6,11 +6,11 @@ import Foundation
 /// cold-cache resumes in 3 minutes. Drives the production supervisor, runner
 /// (fake `claude`) and resume clock with 4 leads and 12 helpers paused on one
 /// account, then opens the window:
-/// 1. exactly 2 leads resume, 0 helpers, however many ticks pass;
-/// 2. the next resume waits for a fresh reading under 60%, and a reading at
-///    70% does not free it;
-/// 3. helpers with a live lead never resume by themselves, and each lead is
-///    told once which helpers Array left paused.
+/// 1. one agent resumes at once, and however many ticks pass nobody else does
+///    until the stagger (a few seconds) has passed;
+/// 2. then one more per stagger, leads before helpers, until EVERY agent has
+///    resumed exactly once: nothing caps it, a reading at 70% included, and a
+///    lead's helper resumes by itself.
 @MainActor
 func runUsageResumeHerdChecks() async throws {
     struct Failure: Error, CustomStringConvertible { let description: String }
@@ -51,7 +51,8 @@ func runUsageResumeHerdChecks() async throws {
     var now = Date()
     supervisor.usagePauseNow = { now }
     supervisor.helperCompletionNow = { now }
-    supervisor.usageResumeStagger = 20
+    try require((1...10).contains(supervisor.usageResumeStagger),
+                "resumes are a few seconds apart, got \(supervisor.usageResumeStagger) s")
     defer { supervisor.stopAll() }
 
     let account = supervisor.activeAccount(for: .claudeCode)
@@ -84,61 +85,37 @@ func runUsageResumeHerdChecks() async throws {
     now.addTimeInterval(30)
     await supervisor.flushHelperCompletions()
 
-    // The window opens: one agent on the account succeeds.
+    // The window opens: one agent on the account succeeds, and the account
+    // reads 70% used, which is room.
     try exhaust(false)
     let before = supervisor.usageResumeLogForQA.count
     try require(supervisor.send("PLAIN open", to: other), "the unrelated agent refused")
     try await waitFor("the window opening resumes a lead") { supervisor.usageResumeLogForQA.count > before }
-    for _ in 0..<10 {
-        now.addTimeInterval(supervisor.usageResumeStagger + 1)
-        supervisor.runUsageResumeTick()
-        try await Task.sleep(for: .milliseconds(150))
-        try await waitFor("resumed turns settle") { (leads + helpers + [other]).allSatisfy { !supervisor.isRunning($0) } }
-    }
-    func who(_ id: AgentID) -> String {
-        leads.firstIndex(of: id).map { "lead \($0)" } ?? helpers.firstIndex(of: id).map { "helper \($0)" } ?? "other"
-    }
-    var resumed = Array(supervisor.usageResumeLogForQA.dropFirst(before))
-    print("usage-resume-herd-check: after the opening resumed \(resumed.map(who))")
-    try require(resumed.count == 2 && resumed.allSatisfy { leads.contains($0) },
-                "a window opening resumes exactly 2 leads and 0 helpers, got \(resumed.map(who))")
-    try require(helpers.allSatisfy { supervisor.usagePause(for: $0) != nil }, "every helper stays paused, one Resume click away")
-
-    // The lead was told, once, which helpers Array left paused.
-    try await waitFor("a lead is told which helpers were left paused") {
-        leads.contains { lead in
-            supervisor.queuedMessages(for: lead).contains { $0.text.contains("left these helpers paused") }
-                || AgentSteeringQAFakes.receivedFrames(in: claudeBin).contains { frame in
-                    guard let data = try? JSONSerialization.data(withJSONObject: frame) else { return false }
-                    return String(decoding: data, as: UTF8.self).contains("left these helpers paused")
-                }
-        }
-    }
-
-    // 2. A stale-or-high reading frees nothing; a fresh one under 60% frees one.
-    func reading(_ used: Double) -> AgentAccountUsageProbe.Reading {
+    supervisor.applyAccountUsageReading(
         .init(identity: AgentAccountIdentity(harness: .claudeCode, email: "me@example.com", organizationName: "Me",
                                              organizationId: "org-me", plan: "max", observedAt: now),
               quota: AgentAccountQuotaSnapshot(harness: .claudeCode,
-                  windows: [AgentQuotaWindow(kind: .fiveHour, utilization: used, resetsAt: now.addingTimeInterval(3 * 3600))],
-                  observedAt: now, source: .claudeUsageRequest, accountId: account.id))
+                  windows: [AgentQuotaWindow(kind: .fiveHour, utilization: 0.70, resetsAt: now.addingTimeInterval(3 * 3600))],
+                  observedAt: now.addingTimeInterval(120), source: .claudeUsageRequest, accountId: account.id)),
+        accountId: account.id)
+    for _ in 0..<5 { supervisor.runUsageResumeTick() }
+    try await Task.sleep(for: .milliseconds(400))
+    try require(supervisor.usageResumeLogForQA.count == before + 1,
+                "inside the stagger only one resumes, got \(supervisor.usageResumeLogForQA.count - before)")
+    let everyone = leads + helpers
+    for step in 1..<everyone.count {
+        try await waitFor("resumed turns settle") { (everyone + [other]).allSatisfy { !supervisor.isRunning($0) } }
+        now.addTimeInterval(supervisor.usageResumeStagger + 1)
+        supervisor.runUsageResumeTick()
+        try await waitFor("resume \(step + 1) of \(everyone.count) starts; \(supervisor.usagePauses.count) still paused") {
+            supervisor.usageResumeLogForQA.count >= before + step + 1
+        }
+        try require(supervisor.usageResumeLogForQA.count == before + step + 1, "one per stagger")
     }
-    now.addTimeInterval(supervisor.usageResumeStagger + 1)
-    supervisor.applyAccountUsageReading(reading(0.70), accountId: account.id)
-    supervisor.runUsageResumeTick()
-    try await Task.sleep(for: .milliseconds(300))
-    try require(supervisor.usageResumeLogForQA.count == before + 2, "a reading at 70% resumes no one")
-    now.addTimeInterval(supervisor.usageResumeStagger + 1)
-    supervisor.applyAccountUsageReading(reading(0.40), accountId: account.id)
-    supervisor.runUsageResumeTick()
-    try await waitFor("a fresh reading under 60% resumes the next lead") { supervisor.usageResumeLogForQA.count == before + 3 }
-    try await waitFor("it settles") { (leads + [other]).allSatisfy { !supervisor.isRunning($0) } }
-    now.addTimeInterval(supervisor.usageResumeStagger + 1)
-    supervisor.runUsageResumeTick()
-    try await Task.sleep(for: .milliseconds(300))
-    try require(supervisor.usageResumeLogForQA.count == before + 3, "one fresh reading frees one resume, got \(supervisor.usageResumeLogForQA.dropFirst(before).map(who))")
-    resumed = Array(supervisor.usageResumeLogForQA.dropFirst(before))
-    try require(resumed.allSatisfy { leads.contains($0) } && helpers.allSatisfy { supervisor.usagePause(for: $0) != nil },
-                "helpers never auto-resume, got \(resumed.map(who))")
+    let resumed = Array(supervisor.usageResumeLogForQA.dropFirst(before))
+    try require(resumed.count == everyone.count && Set(resumed) == Set(everyone) && Set(resumed.prefix(4)) == Set(leads),
+                "every agent resumes once, leads first")
+    try await waitFor("everything settles") { everyone.allSatisfy { !supervisor.isRunning($0) } }
+    try require(supervisor.usagePauses.isEmpty, "nothing stays paused, got \(supervisor.usagePauses.count)")
     print("usage-resume-herd-check: PASS")
 }

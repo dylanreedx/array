@@ -48,7 +48,7 @@ public struct SidebarTruth: Sendable {
     public static func isWorking(_ row: AgentInboxRow) -> Bool {
         if row.state == .working, !row.isUnconfirmed { return true }
         if let resumes = row.usageWillResume { return resumes }
-        return row.usageExhaustedNow && !row.usageWaitsForLead && SidebarRecovery.cause(for: row) == .usageLimit
+        return row.usageExhaustedNow && SidebarRecovery.cause(for: row) == .usageLimit
     }
 
     /// Only a live provider request or a lead's own declaration reaches the

@@ -1061,9 +1061,6 @@ public struct AgentInboxRow: Equatable, Sendable, Identifiable {
     /// Another signed-in account of the row's CLI exists to switch to. Never
     /// assumed: most people have one subscription per provider.
     public var usageCanSwitchAccount: Bool = false
-    /// Its usage pause will not end at the reset by itself: a helper whose lead
-    /// resumes it by messaging it. Stamped from the supervisor's rule.
-    public var usageWaitsForLead: Bool = false
     /// A live hold Array will resume under its scheduling policy. Older row
     /// producers can leave this nil and use the existing usage facts.
     public var usageWillResume: Bool?
@@ -1297,7 +1294,6 @@ public struct AgentInboxRow: Equatable, Sendable, Identifiable {
         row.isStanding = source.isStanding
         row.usageExhaustedNow = source.usageExhaustedNow
         row.usageCanSwitchAccount = source.usageCanSwitchAccount
-        row.usageWaitsForLead = source.usageWaitsForLead
         row.usageWillResume = source.usageWillResume
         row.lastTurnAt = source.lastTurnAt
         return row

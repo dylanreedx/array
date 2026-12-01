@@ -80,10 +80,15 @@ public struct AgentAccountStore {
         /// account id. The default account is never stored, so its label lives
         /// here; an added account's label is on its record.
         public var defaultLabels: [String: String]
-        public init(accounts: [AgentAccount] = [], active: [String: String] = [:], defaultLabels: [String: String] = [:]) {
+        /// The account a person chose while it already read used up, by
+        /// `AgentHarness` raw value. Automatic fallback never moves off it.
+        public var pinned: [String: String]
+        public init(accounts: [AgentAccount] = [], active: [String: String] = [:], defaultLabels: [String: String] = [:],
+                    pinned: [String: String] = [:]) {
             self.accounts = accounts
             self.active = active
             self.defaultLabels = defaultLabels
+            self.pinned = pinned
         }
 
         public init(from decoder: Decoder) throws {
@@ -92,6 +97,7 @@ public struct AgentAccountStore {
             active = try container.decode([String: String].self, forKey: .active)
             // Absent in files written before accounts could be renamed.
             defaultLabels = try container.decodeIfPresent([String: String].self, forKey: .defaultLabels) ?? [:]
+            pinned = try container.decodeIfPresent([String: String].self, forKey: .pinned) ?? [:]
         }
     }
 

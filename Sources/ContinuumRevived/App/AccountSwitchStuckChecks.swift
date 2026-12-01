@@ -340,6 +340,12 @@ func runAccountSwitchStuckChecks() async throws {
     // 8. (Retired at merge: per-agent fallback overrides no longer exist.
     //    Automatic fallback changes the one Settings pick, as 62fba936c made it.)
     await run("8b an automatic fallback is not left as a switch") { b in
+        // Added: fallback picks only a login the CLI has verified (62fba936c).
+        for account in [b.personal, b.work] {
+            b.supervisor.applyAccountUsageReading(.init(identity: AgentAccountIdentity(
+                harness: .claudeCode, email: "\(account.id)@example.com", organizationName: account.label,
+                organizationId: "org-\(account.id)", plan: "max", observedAt: Date()), quota: nil), accountId: account.id)
+        }
         b.press(b.work)
         b.supervisor.accountFallbackPreference = true
         try (b.folder(b.work) + "\n").write(to: claudeBin.appendingPathComponent("exhausted.txt"), atomically: true, encoding: .utf8)
@@ -350,7 +356,7 @@ func runAccountSwitchStuckChecks() async throws {
                 && b.supervisor.records[agent]?.latestTerminalEvent?.outcome == .succeeded
         }
         try await waitFor("nothing is left switching: \(b.state())") { !b.switching() }
-        try require(b.row(b.personal)?.primaryAction == .switchTo, "Personal stays switchable: \(b.state())")
+        try require(b.row(b.work)?.primaryAction == .switchTo, "Work stays switchable: \(b.state())")
     }
 
     // 9. Both subscriptions spent: the switch ends, nothing is looped on, not
@@ -368,8 +374,6 @@ func runAccountSwitchStuckChecks() async throws {
         try require(b.supervisor.send("PLAIN spend", to: one), "send refused")
         try require(b.supervisor.send("PLAIN spend", to: two), "send refused")
         try await waitFor("both pause for usage") { b.supervisor.usagePause(for: one) != nil && b.supervisor.usagePause(for: two) != nil }
-        b.press(b.work)
-        try await waitFor("the switch ends: \(b.state())") { !b.switching() }
         func launches() -> Int { b.script.folders(one).count + b.script.folders(two).count }
         try await Task.sleep(for: .seconds(1))
         let settled = launches()
@@ -379,9 +383,11 @@ func runAccountSwitchStuckChecks() async throws {
             try await Task.sleep(for: .milliseconds(400))
         }
         try require(launches() == settled, "spent accounts were relaunched after the stagger: \(settled) -> \(launches())")
-        try require(!b.switching() && b.row(b.personal)?.primaryAction == .switchTo, "Personal stays switchable: \(b.state())")
-        b.press(b.personal)
-        try await waitFor("switching back ends: \(b.state())") { !b.switching() }
+        let idle = b.supervisor.activeAccount(for: .claudeCode).id == b.work.id ? b.personal : b.work
+        try require(!b.switching() && b.row(idle)?.primaryAction == .switchTo, "the other account stays switchable: \(b.state())")
+        let other = b.supervisor.activeAccount(for: .claudeCode).id == b.work.id ? b.personal : b.work
+        b.press(other)
+        try await waitFor("a person's switch ends: \(b.state())") { !b.switching() }
     }
 
     // 10. A shared agent cannot be admitted a replacement turn: Move now stops

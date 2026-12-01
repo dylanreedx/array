@@ -15,8 +15,8 @@ import Foundation
 /// and resume clock; one lead, one helper:
 /// 1. Fallback selects an account with room in Settings. The helper resumes
 ///    there automatically, and the lead gets the corresponding status.
-/// 2. usage is back and the helper was held for its lead: the lead's message
-///    is delivered, not held, and resumes it on its own session;
+/// 2. its own account resets: the helper resumes by itself, and the lead and
+///    the sidebar were told Array would (changed: no helper waits for its lead);
 /// 3. no account has room: the message is held, and the hold says when the
 ///    helper resumes;
 /// 4. the same sender sends newer instructions, then a retryOf resumes it:
@@ -142,8 +142,7 @@ func runUsageHoldTruthChecks() async throws {
                 "a helper Array moved to an account with room must not be reported left paused")
     print("usage-hold-truth-check: 1 failover resumes: PASS")
 
-    // 2. Usage back on its own account; the helper waits for its lead, and the
-    //    lead's message is the ask that resumes it.
+    // 2. Its own account's reset resumes a lead's helper by itself.
     supervisor.accountFallbackPreference = false
     try await waitFor("the lead settles before the person switches") { !supervisor.isRunning(lead) }
     try require(supervisor.switchAccount(to: work.id) == .switched(finishingTurns: 0), "the person selects Work again")
@@ -154,31 +153,29 @@ func runUsageHoldTruthChecks() async throws {
     now.addTimeInterval(30)
     await supervisor.flushHelperCompletions()
     guard let reset = supervisor.usagePause(for: helper)?.resetsAt else { throw Failure(description: "no reset on the helper's pause") }
+    try await waitFor("the pause notice must say Array resumes it") {
+        leadHeard(lead, "finished: paused for Claude usage; Array resumes it at")
+    }
+    // Changed: a pause Array resumes by itself keeps the row Working, so the
+    // sidebar raises no usage incident (it used to say "its lead resumes it").
+    try require(sidebarUsageDetail() == nil,
+                "an automatically resuming helper stays Working, got \(sidebarUsageDetail() ?? "nil")")
     try exhaust([])
-    now = reset.addingTimeInterval(5)
+    now = reset.addingTimeInterval(30)
     let atReset = supervisor.usageResumeLogForQA.count
     supervisor.runUsageResumeTick()
-    try await waitFor("the lead is told usage is back and the helper waits for it") { leadHeard(lead, "left these helpers paused") }
-    try require(supervisor.usagePause(for: helper) != nil && !supervisor.usageResumeLogForQA.dropFirst(atReset).contains(helper),
-                "the reset alone does not resume a helper with a live lead; \(state())")
-    // 2026-11-25 3:50 PM: the pause notice said "Array resumes it at 3:50 PM",
-    // and at 3:50 Array left it paused. The notice must say what happens.
-    try require(!leadHeard(lead, "finished: paused for Claude usage; Array resumes it at"),
-                "a lead's helper must not be promised a resume at the reset it will not get")
-    try await waitFor("the pause notice must tell the lead its message resumes the helper") {
-        leadHeard(lead, "Array does not resume a lead's helper by itself: message it")
+    try await waitFor("the reset resumes the helper by itself; \(state())") {
+        // The lead stopped on the same limit and resumes first; once its turn
+        // settles, a stagger passes and the helper follows.
+        if !supervisor.isRunning(lead) && !supervisor.isRunning(helper) && supervisor.usagePause(for: helper) != nil {
+            now.addTimeInterval(31)
+            supervisor.runUsageResumeTick()
+        }
+        return supervisor.usageResumeLogForQA.dropFirst(atReset).contains(helper)
     }
-    // The sidebar reads the same rule: no "Array resumes it at the reset".
-    try require(sidebarUsageDetail() == "1 agent in 1 family · its lead resumes it by messaging it",
-                "the sidebar must say the lead resumes it, got \(sidebarUsageDetail() ?? "nil")")
-    let asked = supervisor.deliverAgentMessage("GO-AHEAD-FROM-LEAD", from: lead, to: helper, hops: 1)
-    try require(asked.delivery != .held && asked.delivery != .refused,
-                "the lead's message is the resume the note promised, got \(asked.delivery) \(supervisor.agentMessageHoldReason(for: helper, sender: lead) ?? "")")
-    try await waitFor("the message resumes the helper on its session and runs; \(state())") {
-        supervisor.usageResumeLogForQA.dropFirst(atReset).contains(helper) && received("GO-AHEAD-FROM-LEAD")
-    }
+    try require(!leadHeard(lead, "left these helpers paused"), "no helper is reported left paused")
     try await waitFor("it settles; \(state())") { !supervisor.isRunning(helper) && supervisor.queuedMessages(for: helper).isEmpty }
-    print("usage-hold-truth-check: 2 a lead message resumes: PASS")
+    print("usage-hold-truth-check: 2 a reset resumes a lead's helper: PASS")
 
     // 3. Every account spent: the message is held and says when.
     supervisor.accountFallbackPreference = nil
@@ -201,8 +198,9 @@ func runUsageHoldTruthChecks() async throws {
     try require(why.contains("usage limit") && why.contains("resumes it at \(clock)"),
                 "the hold must say when the helper resumes (\(clock)), got: \(why)")
     // A message now waits: the reset resumes it, and the sidebar may say so.
-    try require(sidebarUsageDetail() == "1 agent in 1 family · Array resumes it at the reset",
-                "with a message waiting the reset resumes it, got \(sidebarUsageDetail() ?? "nil")")
+    // Changed: the row stays Working while Array will resume it, so no incident.
+    try require(sidebarUsageDetail() == nil,
+                "with a message waiting the helper stays Working, got \(sidebarUsageDetail() ?? "nil")")
     try await Task.sleep(for: .milliseconds(300))
     try require(!received("WAIT-FOR-RESET") && supervisor.usageResumeLogForQA.count == atSpent,
                 "a held message must not run into a spent account; \(state())")

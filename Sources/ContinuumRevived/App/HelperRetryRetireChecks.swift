@@ -186,8 +186,8 @@ func runHelperRetryRetireChecks() async throws {
     report(supervisor.usagePause(for: old) == nil, "no new pause (and so no new auto-resume) appears")
 
     step("usage returns")
-    // Usage returns. Without its lead the original would be resumed by Array.
-    supervisor.qaDetachFromParent(old)
+    // Usage returns, which resumes a paused helper by itself. (Changed: no
+    // detaching from the lead is needed, since no helper waits for one.)
     try exhaust(false)
     now.addTimeInterval(24 * 3600)
     for _ in 0..<3 {

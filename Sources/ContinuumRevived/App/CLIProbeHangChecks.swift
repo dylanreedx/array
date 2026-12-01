@@ -64,7 +64,8 @@ func runCLIProbeHangChecks() throws {
     catalog.enableLiveRefresh()
     try waitFor("readiness never settled (claude, codex, pi): \(readiness())", timeout: 14) { !readiness().contains(.checking) }
     let took = Date().timeIntervalSince(began)
-    guard readiness() == [.loggedOut, .ready, .loggedOut] else {
+    let silent = HarnessReadiness.unavailable("not responding")
+    guard readiness() == [silent, .ready, silent] else {
         throw Failure(description: "settled as \(readiness())")
     }
     print("cli-probe-hang-check: settled in \(String(format: "%.1f", took)) s: PASS")
