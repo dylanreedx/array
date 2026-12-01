@@ -2059,7 +2059,8 @@ run_app_check .build/debug/Array --sidebar-event-cost-check
 # 2,000+ agents streaming: a long list derives off main, a camera gesture holds
 # the swap, and a focus change mid-push carries the pending rows, never drops them.
 run_app_check .build/debug/Array --sidebar-stream-cost-check
-# Twelve offscreen agents emit assistant deltas through their scripted runners.
+# Twelve agents stream through scripted runners in an offscreen workspace.
+# Budget sidebar updates, clipped tile work, visible stream frames and tool detail.
 # Unchanged rows stay untouched, and completing one turn updates only that row.
 run_app_check .build/debug/Array --sidebar-streaming-budget-check
 # 0.7.59 hotfix: pushes faster than one off-main build threw every finished build
@@ -3009,8 +3010,8 @@ fi
 # what Dylan reported. Not display-dependent: far parking bakes nothing.
 run_app_check .build/debug/Array --gesture-telemetry-check
 # Streaming ingest (.plans/84 motion benchmark): the supervisor's transcript copy
-# re-parses an open message at its own low rate and keeps every chunk; streamed
-# chunks refresh a tile's status row at most every 0.25 s.
+# re-parses an open message at its own low rate and keeps every chunk. A streamed
+# phase change refreshes the tile status, and steady text schedules nothing.
 run_app_check .build/debug/Array --streaming-ingest-check
 # The one-view CoreText transcript behind ARRAY_TRANSCRIPT_RENDERER=canvas, driven
 # through a real agent tile: a delta re-lays out only its block, tail follow,

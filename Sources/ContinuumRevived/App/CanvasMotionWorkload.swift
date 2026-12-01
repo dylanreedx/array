@@ -73,12 +73,13 @@ final class CanvasMotionWorkload {
 
     /// `offscreen`: headless counters (`--canvas-zoom-step-cost-check`) park the
     /// window far off every display and never activate, so they never take the screen.
-    init(root: URL, support: URL, markdownCount: Int, agentCount: Int, offscreen: Bool = false) throws {
+    init(root: URL, support: URL, markdownCount: Int, agentCount: Int, offscreen: Bool = false,
+         dormantAgentCount: Int = 0) throws {
         let env = ProcessInfo.processInfo.environment
         guard CanvasMotionVariants.isValid else {
             throw Failure(description: "CANVAS_MOTION_VARIANT must be full, baseline, no-code, no-diff, no-prose, no-pacing or a mask from 0 through 15")
         }
-        guard markdownCount >= 0, agentCount >= 0 else {
+        guard markdownCount >= 0, agentCount >= 0, (0...agentCount).contains(dormantAgentCount) else {
             throw Failure(description: "motion workload requires nonnegative tile counts")
         }
         guard Bundle.main.bundleIdentifier != AppChannel.prodBundleIdentifier,
@@ -116,7 +117,7 @@ final class CanvasMotionWorkload {
         }
         realDocumentCopies = realDocument == nil ? 0 : min(markdownCount, 2)
         let now = Date()
-        let workspaceID = UUID(), projectID = UUID(), zoneID = UUID()
+        let workspaceID = UUID(), projectID = UUID(), zoneID = UUID(), dormantZoneID = UUID()
         let startZoom = Double(env["CANVAS_MOTION_ZOOM"] ?? "").flatMap { $0 > 0.05 && $0 <= 4 ? $0 : nil } ?? 0.35
         let initialViewport = CanvasViewport(x: 0, y: 0, zoom: startZoom)
         let project = Project(
@@ -159,9 +160,12 @@ final class CanvasMotionWorkload {
         }
         var managedTileIDs: [UUID] = []
         for index in 0..<(env["CANVAS_MOTION_REPLAY"] == nil ? agentCount : 0) {
+            let dormant = index >= agentCount - dormantAgentCount
+            var placement = frame(index: index, agent: true)
+            if dormant { placement.x = 30_100 + Double(index) * 670 }
             let tile = Tile(id: UUID(), kind: .managedAgent, title: "Motion agent \(index + 1)",
-                            frame: frame(index: index, agent: true), zPosition: .fromLegacyRank(tiles.count + 1),
-                            zoneId: zoneID, runtimeRef: nil,
+                            frame: placement, zPosition: .fromLegacyRank(tiles.count + 1),
+                            zoneId: dormant ? dormantZoneID : zoneID, runtimeRef: nil,
                             metadata: TileMetadata(launchProfileId: "managed-agent", projectRelativeCwd: "."))
             managedTileIDs.append(tile.id)
             tiles.append(tile)
@@ -185,8 +189,14 @@ final class CanvasMotionWorkload {
         let zone = replay?.document.zones.first ?? ZonePlacement(zoneId: zoneID, projectId: projectID,
                                  origin: ZonePoint(x: 0, y: 0), size: ZoneSize(width: 14_000, height: 12_000),
                                  color: "blue", collapsed: false, hydrationPolicy: .pinnedLive)
-        var document = replay?.document ?? WorkspaceDocument(viewport: initialViewport, zones: [zone],
-                                         zoneZOrder: [zoneID], lastActiveZoneId: zoneID)
+        var zones = [zone]
+        if dormantAgentCount > 0 {
+            zones.append(ZonePlacement(zoneId: dormantZoneID, projectId: projectID,
+                origin: ZonePoint(x: 30_000, y: 0), size: ZoneSize(width: 14_000, height: 12_000),
+                color: "blue", collapsed: false, hydrationPolicy: .automatic))
+        }
+        var document = replay?.document ?? WorkspaceDocument(viewport: initialViewport, zones: zones,
+                                         zoneZOrder: zones.map(\.zoneId), lastActiveZoneId: zoneID)
         document.viewport = viewport
         try WorkspaceStore(workspaceId: workspaceID, applicationSupportDirectory: support).save(document)
         var registry = Registry.empty()
@@ -290,6 +300,12 @@ final class CanvasMotionWorkload {
                                                projectStore: projectStore, canvasState: state,
                                                installsGlobalEventMonitors: true)
         for (index, tileID) in managedTileIDs.enumerated() {
+            if replay == nil, index >= agentCount - dormantAgentCount {
+                guard scene.tileView(for: tileID) == nil else {
+                    throw Failure(description: "dormant agent unexpectedly mounted at boot")
+                }
+                continue
+            }
             guard let view = scene.tileView(for: tileID) as? ManagedAgentTileNSView else {
                 // A replayed zone below the live hydration tier installs no tiles at
                 // boot, exactly as in the app; its agents run tile-less.
@@ -464,6 +480,10 @@ final class CanvasMotionWorkload {
 
     func qaFinishSidebarStream(of id: AgentID) -> Bool { emitter.finishTurn(of: id) }
 
+    func qaEmitSidebarStreamBurst(of id: AgentID) -> Bool { emitter.emitWitnessBurst(of: id) }
+
+    func qaEmitSidebarDeltaBurst(of id: AgentID) -> Bool { emitter.emitWitnessDeltaBurst(of: id) }
+
     var qaSidebarStreamProgress: (finished: Bool, byAgent: [AgentID: (deltas: Int, bytes: Int)]) {
         emitter.sidebarStreamProgress
     }
@@ -498,6 +518,7 @@ final class CanvasMotionWorkload {
             let supervisorFinal = marker("motion-final-", in: durable.text)
             let sourceFinal = marker("motion-final-", in: supervisor.latestAssistantLine(for: id) ?? "")
             let textsMatch = !local.text.isEmpty && local.text == durable.text
+            let requiresLocalParity = tile?.isAgentTileInViewport == true
             return [
                 "agentID": id.rawValue.uuidString, "sourceDeltas": produced,
                 "expectedMarker": expected, "tileLastMarker": tileMarker,
@@ -507,8 +528,11 @@ final class CanvasMotionWorkload {
                 "expectedFinalMarker": expectedFinal, "tileFinalMarker": tileFinal,
                 "supervisorFinalMarker": supervisorFinal,
                 "supervisorRawSourceFinalMarker": sourceFinal,
-                "finalSourceDelivered": expectedFinal >= 0 && tileFinal == expectedFinal
-                    && supervisorFinal == expectedFinal && textsMatch
+                // Hidden and unhydrated projections are intentionally stale.
+                // The canonical transcript must still contain every final marker.
+                "requiresLocalParity": requiresLocalParity,
+                "finalSourceDelivered": expectedFinal >= 0 && supervisorFinal == expectedFinal
+                    && (!requiresLocalParity || (tileFinal == expectedFinal && textsMatch))
             ] as [String: Any]
         }
     }
@@ -867,6 +891,40 @@ private final class CanvasMotionEmitter: @unchecked Sendable {
                                                   outcome: .completed, errorMessage: nil)) else { return false }
             entry.started = false
             entries[id] = entry
+            return true
+        }
+    }
+
+    /// Different tool identities keep the provider bridge from combining the
+    /// entire burst into one content event before it reaches the tile.
+    func emitWitnessBurst(of id: AgentID) -> Bool {
+        lock.withLock {
+            guard sourceFinished, !finalized, let entry = entries[id], entry.started else { return false }
+            for index in 0..<8 {
+                let item = "\(entry.turn)-witness-\(index)"
+                guard entry.runner.emit(.itemStarted(threadId: entry.thread, itemId: item, kind: .commandExecution,
+                                                      title: "Measure detail \(index)")),
+                      entry.runner.emit(.contentDelta(threadId: entry.thread, turnId: entry.turn,
+                                                       streamKind: .commandOutput, delta: "witness-detail-\(index)\n")),
+                      entry.runner.emit(.itemCompleted(threadId: entry.thread, itemId: item,
+                                                        kind: .commandExecution, status: .completed)) else { return false }
+            }
+            return entry.runner.emit(.contentDelta(threadId: entry.thread, turnId: entry.turn,
+                                                  streamKind: .assistant, delta: "\n\nviewport-witness-last\n"))
+        }
+    }
+
+    /// Switching channel prevents the runner's text coalescer from turning
+    /// this into one event before the tile sees it.
+    func emitWitnessDeltaBurst(of id: AgentID) -> Bool {
+        lock.withLock {
+            guard sourceFinished, !finalized, let entry = entries[id], entry.started else { return false }
+            for index in 0..<8 {
+                guard entry.runner.emit(.contentDelta(threadId: entry.thread, turnId: entry.turn,
+                            streamKind: .reasoning, delta: "frame-witness-reasoning-\(index) ")),
+                      entry.runner.emit(.contentDelta(threadId: entry.thread, turnId: entry.turn,
+                            streamKind: .assistant, delta: "\n\nframe-witness-assistant-\(index) ")) else { return false }
+            }
             return true
         }
     }

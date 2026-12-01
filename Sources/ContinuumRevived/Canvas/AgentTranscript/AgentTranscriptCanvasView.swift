@@ -368,9 +368,12 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     private var appliedVersion: UInt64?
     private var document = AgentDocument()
     private var renderingError: Error?
+    private var pendingDocument: AgentDocument?
     private var pendingTouchedIDs: Set<AgentNodeID> = []
+    private var pendingToolDetailEntries: Set<AgentNodeID> = []
     private var pendingNeedsFullRebuild = false
     private var entryPlacementStarts: [Int] = []
+    private var toolEntryIndices: [AgentNodeID: Int] = [:]
     private var historicalChipSources: Set<String> = []
     private var earliestUndatedReasoning: Int?
     private var hasHistoricalReferences = false
@@ -390,6 +393,8 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     private var tailSettled = false
     private var tailText = ""
     private var tailLine: (line: CTLine, top: CGFloat, baseline: CGFloat, x: CGFloat)?
+    var onLiveStatusVisibilityChange: (() -> Void)?
+    private var lastLiveStatusVisibility = false
     private var turnInFlight = false
     private let gyro = AgentTranscriptCanvasGyroLayer()
     /// Plan 110: one sprite per character slot on screen now, and none for a
@@ -450,6 +455,8 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     /// Documents applied (each a rebuild): the positive control for a witness
     /// that asserts how little each one re-laid.
     private(set) var qaVisualApplyCount = 0
+    private(set) var qaToolDetailFullRebuildCount = 0
+    private(set) var qaToolDetailUpdatesApplied = 0
     /// Semantic units visited by the most recent presentation rebuild.
     private(set) var qaLastRebuildVisitedBlockCount = 0
     private(set) var qaLastDrawScale: CGFloat = 0
@@ -478,9 +485,8 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         layer?.addSublayer(gyro)
         gyro.isHidden = true
         updateScheduler.isPresentable = { [weak self] in self?.isOnScreenForVisualUpdates ?? true }
-        toolDetail.onRefresh = { [weak self] in
-            guard let self else { return }
-            self.preservingTail { self.rebuild() }
+        toolDetail.onPresentationRefresh = { [weak self] entries in
+            self?.refreshToolDetails(in: entries)
         }
         renderContext = contextWithDisclosureState(renderContext)
         setAccessibilityElement(true)
@@ -589,7 +595,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         rebuild()
         scrollOffset = min(scrollOffset, maximumScrollOffset)
         releasingDistantLayout()
-        syncCharacters()
+        positionGyro()
         needsDisplay = true
     }
 
@@ -604,28 +610,62 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
             throw UpdateError.versionMismatch(expected: expected, actual: patch.fromVersion)
         }
         latestEnqueuedVersion = patch.toVersion
+        pendingDocument = document
         pendingTouchedIDs.formUnion(patch.inserted)
         pendingTouchedIDs.formUnion(patch.updated)
         if patch.isEmpty || !patch.removed.isEmpty || !patch.moved.isEmpty {
             pendingNeedsFullRebuild = true
         }
-        updateScheduler.schedule({ [weak self] in
-            guard let self else { return }
-            let ids = self.pendingTouchedIDs
-            let needsFullRebuild = self.pendingNeedsFullRebuild
-            self.pendingTouchedIDs.removeAll(keepingCapacity: true)
-            self.pendingNeedsFullRebuild = false
-            let oldCount = self.document.entries.count
-            let oldTail = self.document.entries.last
-            self.document = document
-            self.appliedVersion = document.version
-            self.qaVisualApplyCount += 1
-            self.preservingTail {
-                if needsFullRebuild || !self.rebuildSuffix(oldCount: oldCount, oldTail: oldTail, touched: ids) {
-                    self.rebuild()
+        schedulePresentation(final: final)
+    }
+
+    private func schedulePresentation(final: Bool = false) {
+        updateScheduler.schedule({ [weak self] in self?.applyPendingPresentation() }, final: final)
+    }
+
+    private func applyPendingPresentation() {
+        let ids = pendingTouchedIDs
+        let needsFullRebuild = pendingNeedsFullRebuild
+        pendingTouchedIDs.removeAll(keepingCapacity: true)
+        pendingNeedsFullRebuild = false
+        // New, as-yet-unplaced entries will take the detail on their first
+        // layout. For rows already placed, find the earliest affected entry.
+        let hasToolDetailUpdates = !pendingToolDetailEntries.isEmpty
+        var detailStart: Int?
+        var changesFileFold = false
+        for id in pendingToolDetailEntries {
+            guard let index = toolEntryIndices[id] else { continue }
+            let entry = document.entries[index]
+            detailStart = min(detailStart ?? index, index)
+            if entry.blocks.contains(where: { $0.kind == .diff }) { changesFileFold = true }
+        }
+        pendingToolDetailEntries.removeAll(keepingCapacity: true)
+        if hasToolDetailUpdates && (detailStart != nil || pendingDocument != nil) { qaToolDetailUpdatesApplied += 1 }
+        if let nextDocument = pendingDocument {
+            pendingDocument = nil
+            let oldCount = document.entries.count
+            let oldTail = document.entries.last
+            document = nextDocument
+            appliedVersion = nextDocument.version
+            qaVisualApplyCount += 1
+            preservingTail {
+                if needsFullRebuild {
+                    rebuild()
+                } else if changesFileFold {
+                    qaToolDetailFullRebuildCount += 1
+                    rebuild()
+                } else if !rebuildSuffix(oldCount: oldCount, oldTail: oldTail, touched: ids, detailStart: detailStart) {
+                    rebuild()
                 }
             }
-        }, final: final)
+        } else if let detailStart {
+            preservingTail {
+                if changesFileFold || !rebuildPlacements(from: detailStart) {
+                    qaToolDetailFullRebuildCount += 1
+                    rebuild()
+                }
+            }
+        }
     }
 
     func flushPendingVisualUpdate() { updateScheduler.flush() }
@@ -710,6 +750,16 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     }
 
     func refreshFallbackToolPresentation() { preservingTail { rebuild() } }
+
+    func refreshFallbackToolPresentation(for entries: Set<AgentNodeID>) {
+        refreshToolDetails(in: entries)
+    }
+
+    private func refreshToolDetails(in entries: Set<AgentNodeID>) {
+        guard !entries.isEmpty else { return }
+        pendingToolDetailEntries.formUnion(entries)
+        schedulePresentation()
+    }
 
     func captureRuntimeObservation(_ observation: AgentRuntimeObservation) {
         toolDetail.captureRuntimeObservation(observation)
@@ -867,7 +917,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
 
     /// Rebuild a verified tail only. A reducer patch is the authority on which
     /// nodes changed; missing or ambiguous locality always takes the full walk.
-    private func rebuildSuffix(oldCount: Int, oldTail: AgentEntry?, touched: Set<AgentNodeID>) -> Bool {
+    private func rebuildSuffix(oldCount: Int, oldTail: AgentEntry?, touched: Set<AgentNodeID>, detailStart: Int?) -> Bool {
         let entries = document.entries
         guard oldCount > 0, entries.count >= oldCount,
               entryPlacementStarts.count == oldCount, let oldTail,
@@ -923,6 +973,18 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         if let unresolved = earliestUndatedReasoning, unresolved < start,
            suffix.contains(where: { $0.createdAt != nil }) { return false }
 
+        guard rebuildPlacements(from: min(start, detailStart ?? start)) else { return false }
+        hasHistoricalSenders = hasHistoricalSenders || containsSender
+        hasHistoricalImages = hasHistoricalImages || containsImage
+        return true
+    }
+
+    /// Keep the placed prefix; only a change that could affect a fold outside
+    /// the suffix needs a full document rebuild.
+    private func rebuildPlacements(from start: Int) -> Bool {
+        let entries = document.entries
+        guard entryPlacementStarts.indices.contains(start), entries.indices.contains(start),
+              bounds.width > 0, laidWidth > 0, abs(columnWidth - laidWidth) <= Self.widthHysteresis else { return false }
         let first = entryPlacementStarts[start]
         guard first <= placed.count else { return false }
         var oldSuffixIDs: Set<AgentNodeID> = []
@@ -953,6 +1015,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         for index in start..<entries.count {
             let entry = entries[index]
             entryPlacementStarts.append(placed.count)
+            indexToolPresentation(of: entry, at: index)
             qaLastRebuildVisitedBlockCount += max(1, entry.blocks.count)
             for unit in units(of: entries, at: index) {
                 oldSuffixIDs.remove(unit.id)
@@ -988,8 +1051,6 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         }
         blocksBottom = y
         pruneTransientImageResources()
-        hasHistoricalSenders = hasHistoricalSenders || containsSender
-        hasHistoricalImages = hasHistoricalImages || containsImage
         if !runningToolUnits.isEmpty { ToolRowLiveClock.shared.add(self) }
         qaBlockLayoutCount += relaid.count
         qaLastRelaidBlockIDs = relaid
@@ -999,6 +1060,15 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         placeTail()
         if let anchor = selectionAnchor, anchor > text { selectionAnchor = nil; selectionFocus = nil }
         return true
+    }
+
+    private func indexToolPresentation(of entry: AgentEntry, at index: Int) {
+        guard case .providerItem = entry.provenance else { return }
+        if entry.blocks.contains(where: { $0.kind == .toolCall || $0.kind == .diff }) {
+            toolEntryIndices[entry.id] = index
+        } else {
+            toolEntryIndices[entry.id] = nil
+        }
     }
 
     /// What one entry draws, as units, in order.
@@ -1033,6 +1103,9 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     /// Never called from `draw`.
     func rebuild() {
         guard bounds.width > 0 else { needsDeferredRebuild = true; return }
+        // A whole rebuild already reads the latest tool details for the current
+        // entries. Keep any queued document; its new rows read them on insertion.
+        pendingToolDetailEntries.removeAll(keepingCapacity: true)
         qaDocumentRebuildCount += 1
         needsDeferredRebuild = false
         qaLastRebuildVisitedBlockCount = 0
@@ -1055,6 +1128,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         chipFold = Self.foldDelegations(entries)
         fileFold = foldFileCreations(entries)
         entryPlacementStarts.removeAll(keepingCapacity: true)
+        toolEntryIndices.removeAll(keepingCapacity: true)
         historicalChipSources.removeAll(keepingCapacity: true)
         earliestUndatedReasoning = nil
         hasHistoricalReferences = false
@@ -1086,6 +1160,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         }
         for (entryIndex, entry) in entries.enumerated() {
             entryPlacementStarts.append(result.count)
+            indexToolPresentation(of: entry, at: entryIndex)
             qaLastRebuildVisitedBlockCount += max(1, entry.blocks.count)
             for unit in units(of: entries, at: entryIndex) {
                 let (revision, presented, variant) = identity(of: unit)
@@ -1506,7 +1581,6 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
             tailLine = nil
         }
         contentHeight = y + insets.bottom
-        positionGyro()
     }
 
     // MARK: Gyro
@@ -1530,7 +1604,23 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
 
     /// Every scroll, resize and rebuild comes through here: the gyro and the
     /// character sprites follow the drawn document together.
+    var isLiveStatusVisible: Bool {
+        guard tailVisible, !tailSettled, let tail = tailLine,
+              !isHiddenOrHasHiddenAncestor else { return false }
+        let viewport = visibleRect
+        let top = tail.top - scrollOffset
+        return !viewport.isEmpty && top < viewport.maxY
+            && top + DualPlaneGyroIndicatorModel.side > viewport.minY
+    }
+
     private func positionGyro() {
+        if let onLiveStatusVisibilityChange {
+            let visible = isLiveStatusVisible
+            if lastLiveStatusVisibility != visible {
+                lastLiveStatusVisibility = visible
+                onLiveStatusVisibilityChange()
+            }
+        }
         syncCharacters()
         guard let tail = tailLine, !gyro.isHidden else { return }
         let side = DualPlaneGyroIndicatorModel.side
@@ -2775,7 +2865,10 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
 
     /// Waits for the tool-detail snapshot in flight, whose landing re-lays out
     /// the presented rows.
-    func qaWaitForToolDetailRefresh() async { await toolDetail.qaWaitForRefresh() }
+    func qaWaitForToolDetailRefresh() async {
+        await toolDetail.qaWaitForRefresh()
+        updateScheduler.flush()
+    }
     func qaAdoptStoreRecords() async { await toolDetail.qaAdoptStoreRecords() }
 
     /// The tail carries the working gyro: a placed, unsettled tail row, and —

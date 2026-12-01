@@ -47,6 +47,9 @@ enum IdleFramesChecks {
 
         let deltaMs = max(5, Int(env["CANVAS_MOTION_DELTA_MS"] ?? "") ?? 50)
         fixture.startStreaming(delay: 0, tickLimit: Int((seconds + 3) * 1_000 / Double(deltaMs)))
+        // Keep one live clock in view as a positive control for status polling.
+        (fixture.canvas.visibleTileViews.first { $0 is ManagedAgentTileNSView } as? ManagedAgentTileNSView)?
+            .qaTranscriptSurface?.jumpToLatest()
         await spin(1.5)
 
         // Heartbeat: one record per beat, so a long gap carries the counter deltas
@@ -73,7 +76,12 @@ enum IdleFramesChecks {
             // change has it) has let go of its agent entirely; both must refresh
             // on return.
             let before = tile.qaLocationRefreshCount
-            tile.promoteBodyToNative()
+            let frame = tile.frame
+            // Bring the tile into the viewport through the camera. Promoting
+            // its body while it is still clipped must leave its clock asleep.
+            fixture.canvas.setViewport(CanvasViewport(x: frame.minX - 80, y: frame.minY - 80,
+                                                       zoom: fixture.canvas.canvasState.viewport.zoom))
+            await spin(0.15)
             returnWitness = ["checked": true, "refreshedOnReturn": tile.qaLocationRefreshCount > before,
                              "heldAfterReturn": tile.qaStatusHeldWhileParked, "parkedAfterReturn": tile.isFarParked]
         }
@@ -124,8 +132,8 @@ enum IdleFramesChecks {
             guard parkedRefreshes == 0 else {
                 throw Failure(description: "far-parked tiles rebuilt their status row \(Int(parkedRefreshes)) times in \(seconds)s")
             }
-            guard (delta["statusRefreshes"] ?? 0) > 0 else {
-                throw Failure(description: "positive control: visible tiles never refreshed their status row")
+            guard (delta["statusTicks"] ?? 0) > 0 else {
+                throw Failure(description: "positive control: the visible elapsed clock never ticked")
             }
             guard returnWitness["checked"] as? Bool == true, returnWitness["refreshedOnReturn"] as? Bool == true,
                   returnWitness["heldAfterReturn"] as? Bool == false else {

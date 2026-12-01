@@ -16,7 +16,7 @@ enum StreamingIngestChecks {
 
     static func run() throws {
         try runSupervisorParsesAnOpenStreamAtItsOwnRate()
-        try runChunksRefreshTheStatusRowAtMostEveryInterval()
+        try runChunksRefreshTheStatusRowOnlyForPhaseChanges()
         try runCameraMotionSlowsAVisibleStreamsParse()
     }
 
@@ -116,15 +116,20 @@ enum StreamingIngestChecks {
         print("streaming ingest: the supervisor parsed \(chunks) chunks \(parses) times in \(String(format: "%.2f", elapsed)) s and kept every chunk")
     }
 
-    /// The status row was rebuilt on every streamed chunk though a chunk changes no
-    /// status fact. Chunks now refresh it at most every `chunkStatusInterval`; any
-    /// other event refreshes it at once.
-    private static func runChunksRefreshTheStatusRowAtMostEveryInterval() throws {
+    /// The first assistant chunk changes the live phase. More text in the same
+    /// phase must not schedule a status or header rebuild.
+    private static func runChunksRefreshTheStatusRowOnlyForPhaseChanges() throws {
         let tile = Tile(id: UUID(), kind: .managedAgent, title: "streaming-ingest",
                         frame: TileFrame(x: 0, y: 0, width: 420, height: 300),
                         zPosition: .fromLegacyRank(1), zoneId: nil, runtimeRef: nil, metadata: TileMetadata())
         let view = ManagedAgentTileNSView(tile: tile, threadId: "status")
         view.ingest(.turnStarted(threadId: "status", turnId: "t"))
+        let beforeWriting = view.qaLocationRefreshCount
+        let beforeWritingSnapshot = view.qaTurnSnapshotRefreshCount
+        view.ingest(.contentDelta(threadId: "status", turnId: "t", streamKind: .assistant, delta: "first "))
+        try expect(view.qaLocationRefreshCount == beforeWriting + 1
+                   && view.qaTurnSnapshotRefreshCount == beforeWritingSnapshot + 1,
+                   "the first assistant chunk must refresh its new streaming phase at once")
         let before = view.qaLocationRefreshCount
         let snapshotsBefore = view.qaTurnSnapshotRefreshCount
         for index in 0..<20 {
@@ -134,14 +139,12 @@ enum StreamingIngestChecks {
                    "20 chunks refreshed the status row \(view.qaLocationRefreshCount - before) times at once")
         try expect(view.qaTurnSnapshotRefreshCount == snapshotsBefore,
                    "20 chunks re-read the turn snapshot \(view.qaTurnSnapshotRefreshCount - snapshotsBefore) times at once")
-        RunLoop.main.run(until: Date().addingTimeInterval(ManagedAgentTileNSView.chunkStatusInterval + 0.1))
-        try expect(view.qaTurnSnapshotRefreshCount == snapshotsBefore + 1,
-                   "the chunks must re-read the snapshot once after the interval; \(view.qaTurnSnapshotRefreshCount - snapshotsBefore)")
-        try expect(view.qaLocationRefreshCount == before + 1,
-                   "the chunks must refresh the row once after the interval; \(view.qaLocationRefreshCount - before)")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        try expect(view.qaTurnSnapshotRefreshCount == snapshotsBefore && view.qaLocationRefreshCount == before,
+                   "repeated text must leave the header and status row alone after the old timer interval")
         view.ingest(.turnCompleted(threadId: "status", turnId: "t", outcome: .completed, errorMessage: nil))
-        try expect(view.qaLocationRefreshCount == before + 2, "a turn boundary must refresh the row at once")
-        try expect(view.qaTurnSnapshotRefreshCount == snapshotsBefore + 2, "a turn boundary must re-read the snapshot at once")
-        print("streaming ingest: 20 chunks refreshed the status row once; a turn boundary refreshed it at once")
+        try expect(view.qaLocationRefreshCount == before + 1, "a turn boundary must refresh the row at once")
+        try expect(view.qaTurnSnapshotRefreshCount == snapshotsBefore + 1, "a turn boundary must re-read the snapshot at once")
+        print("streaming ingest: a phase change refreshed status at once, and 20 repeated chunks scheduled no refresh")
     }
 }

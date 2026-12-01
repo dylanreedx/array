@@ -1,4 +1,5 @@
 import AppKit
+import ContinuumRevivedAgentContent
 import ContinuumRevivedAgentUI
 import ContinuumRevivedCore
 import Darwin
@@ -52,9 +53,18 @@ enum SidebarStreamingBudgetChecks {
         }
         let mixed = env["ARRAY_SIDEBAR_STREAM_MIXED"] == "1"
         let tools = mixed || env["ARRAY_SIDEBAR_STREAM_TOOLS"] == "1"
+        let profiling = env["ARRAY_SIDEBAR_STREAM_PROFILE"] == "1"
+        let checksPresentation = !tools && !profiling
+        let dormantCount = checksPresentation ? 2 : 0
         let fixture = try CanvasMotionWorkload(root: URL(fileURLWithPath: root), support: URL(fileURLWithPath: support),
-                                              markdownCount: 0, agentCount: 12, offscreen: true)
+                                              markdownCount: 0, agentCount: 12, offscreen: true,
+                                              dormantAgentCount: dormantCount)
         defer { fixture.close() }
+        if checksPresentation {
+            // A truly mounted, clipped tile is the case far parking alone misses.
+            fixture.canvas.farParkingEnabled = false
+            fixture.canvas.occlusionVisibilityProvider = { true }
+        }
         fixture.qaConfigureSidebarStream(tools: tools, turnBoundaries: mixed)
         let app = fixture.qaSidebarStreamHost
         let ids = fixture.qaSidebarStreamAgentIDs
@@ -67,9 +77,12 @@ enum SidebarStreamingBudgetChecks {
         var deliveredBytesByAgent: [AgentID: Int] = [:]
         var toolEvents = 0
         var endedTurns = 0
+        var deliveredBurstOutputs = 0
         let observer = app.qaAgentSupervisor.addDeliveredEventObserver { id, event in
             switch event {
             case .contentDelta(_, _, .assistant, let delta): deliveredBytesByAgent[id, default: 0] += delta.utf8.count
+            case .contentDelta(_, _, .commandOutput, let delta) where delta.contains("witness-detail-"):
+                deliveredBurstOutputs += 1
             case .itemStarted: toolEvents += 1
             case .turnCompleted: endedTurns += 1
             default: break
@@ -79,8 +92,13 @@ enum SidebarStreamingBudgetChecks {
 
         // Keep all twelve turns open across the pure-text sample. The mixed arm
         // matches run-arm.sh's tool and turn cadence under the same input rate.
-        let ticks = 100
+        let ticks = profiling ? 400 : 100
         fixture.startStreaming(tickLimit: ticks)
+        if checksPresentation {
+            for id in fixture.agentTileIDs.prefix(4) {
+                (fixture.canvas.tileView(for: id) as? ManagedAgentTileNSView)?.qaTranscriptSurface?.jumpToLatest()
+            }
+        }
         try await Task.sleep(for: .milliseconds(900))
         let warmCount = fixture.qaSidebarStreamProgress.byAgent.values.reduce(0) { $0 + $1.deltas }
         let warmTools = toolEvents
@@ -91,7 +109,36 @@ enum SidebarStreamingBudgetChecks {
               !inbox.visibleAgentIdsForQA.isEmpty else {
             throw Failure(description: "expected 12 working rows in the scoped list and a live provider source after warmup, got \(warmCount) emitted deltas, \(rowsBefore.map(\.state)) and \(inbox.visibleAgentIdsForQA.count) rows in the viewport")
         }
+        // Four tiles are in the viewport. The budget also drives six mounted
+        // offscreen and two dormant without any tile body.
+        let tiles = fixture.agentTileIDs.compactMap { fixture.canvas.tileView(for: $0) as? ManagedAgentTileNSView }
+        let visible = Array(tiles.prefix(4))
+        let hidden = Array(tiles.dropFirst(4))
+        let dormantTiles = fixture.agentTileIDs.suffix(dormantCount)
+        guard visible.count == 4, hidden.count == 8 - dormantCount,
+              fixture.canvas.qaTilesIntersectingViewport == 4,
+              dormantTiles.allSatisfy({ fixture.canvas.tileView(for: $0) == nil }),
+              !checksPresentation || hidden.allSatisfy({ $0.window != nil && !$0.isFarParked }) else {
+            throw Failure(description: "expected four visible, \(8 - dormantCount) mounted offscreen, and \(dormantCount) dormant tiles")
+        }
+        func hiddenWork() -> (deltas: Int, statusTicks: Int) {
+            (hidden.reduce(0) { $0 + $1.qaTailContentDeltasApplied },
+             hidden.reduce(0) { $0 + $1.qaCompactStatusTickFireCount })
+        }
+        let hiddenBefore = hiddenWork()
+        let visibleDeltasBefore = visible.reduce(0) { $0 + $1.qaTailContentDeltasApplied }
+        let visibleTicksBefore = visible.reduce(0) { $0 + $1.qaCompactStatusTickFireCount }
+        let elapsedBefore = visible.map(\.qaTailStatusText)
+        let detailBefore = visible.reduce(0) { $0 + ($1.qaCanvasTranscript?.qaToolDetailFullRebuildCount ?? 0) }
+        let preparationBefore = visible.reduce(0) { $0 + $1.qaStreamPresentationFrames }
+        let tailWallBefore = ManagedAgentTileNSView.qaTailEventSeconds
+        let statusWallBefore = ManagedAgentTileNSView.qaStatusRefreshSeconds
+        let statusBefore = ManagedAgentTileNSView.qaChunkStatusRefreshes
+        let tickMsBefore = ManagedAgentTileNSView.qaStatusTickSeconds * 1_000
         let start = Cost(app, inbox)
+        if profiling {
+            FileHandle.standardOutput.write(Data("sidebar streaming profile ready\n".utf8))
+        }
         // Runners can come online on different ticks, and the supervisor may
         // merge provider chunks. Compare emitted bytes with observed content.
         func deliverySummary() -> String {
@@ -101,7 +148,8 @@ enum SidebarStreamingBudgetChecks {
                 return "\(deliveredBytesByAgent[id, default: 0])/\(emitted?.bytes ?? 0) bytes (\(emitted?.deltas ?? 0) chunks)"
             }.joined(separator: ", ")
         }
-        try await waitFor("the emitted assistant content to reach all 12 supervisor observers (\(deliverySummary()))") {
+        try await waitFor("the emitted assistant content to reach all 12 supervisor observers (\(deliverySummary()))",
+                          timeout: profiling ? 28 : 8) {
             let source = fixture.qaSidebarStreamProgress
             return source.finished && ids.allSatisfy { id in
                 guard let emitted = source.byAgent[id], emitted.deltas >= ticks - 10 else { return false }
@@ -114,6 +162,22 @@ enum SidebarStreamingBudgetChecks {
         let phase = mixed ? "mixed" : tools ? "tools and text" : "plain text"
         let emittedCount = fixture.qaSidebarStreamProgress.byAgent.values.reduce(0) { $0 + $1.deltas }
         end.report(since: start, phase: phase, deltas: emittedCount - warmCount)
+        let hiddenAfter = hiddenWork()
+        let hiddenDeltas = hiddenAfter.deltas - hiddenBefore.deltas
+        let hiddenTicks = hiddenAfter.statusTicks - hiddenBefore.statusTicks
+        let visibleDeltas = visible.reduce(0) { $0 + $1.qaTailContentDeltasApplied } - visibleDeltasBefore
+        let visibleTicks = visible.reduce(0) { $0 + $1.qaCompactStatusTickFireCount } - visibleTicksBefore
+        let fullToolRebuilds = visible.reduce(0) { $0 + ($1.qaCanvasTranscript?.qaToolDetailFullRebuildCount ?? 0) } - detailBefore
+        let statusRefreshes = ManagedAgentTileNSView.qaChunkStatusRefreshes - statusBefore
+        let visiblePreparations = visible.reduce(0) { $0 + $1.qaStreamPresentationFrames } - preparationBefore
+        let sampleSeconds = Double(end.wall - start.wall) / 1e9
+        let tailWallMsPerSecond = (ManagedAgentTileNSView.qaTailEventSeconds - tailWallBefore) * 1_000 / sampleSeconds
+        let statusWallMsPerSecond = (ManagedAgentTileNSView.qaStatusRefreshSeconds - statusWallBefore) * 1_000 / sampleSeconds
+        let tickMs = ManagedAgentTileNSView.qaStatusTickSeconds * 1_000 - tickMsBefore
+        print(String(format: "streaming tile work: %d visible delta applications, %d offscreen delta applications, %d visible / %d offscreen status ticks, %d chunk status refreshes, %d full tool detail rebuilds, %.2f status tick wall ms",
+                     visibleDeltas, hiddenDeltas, visibleTicks, hiddenTicks, statusRefreshes, fullToolRebuilds, tickMs))
+        print(String(format: "streaming tile owner rates: %d visible preparations, %.2f tail delivery wall ms/s, %.2f full status refresh wall ms/s",
+                     visiblePreparations, tailWallMsPerSecond, statusWallMsPerSecond))
         if tools {
             guard toolEvents > warmTools, mixed == (endedTurns > warmTurns) else {
                 throw Failure(description: "\(phase) did not deliver its expected tool and turn events")
@@ -122,6 +186,18 @@ enum SidebarStreamingBudgetChecks {
             return
         }
 
+        var budgetFailures: [String] = []
+        if checksPresentation {
+            if hiddenDeltas != 0 { budgetFailures.append("clipped, mounted tiles applied \(hiddenDeltas) deltas") }
+            if hiddenTicks != 0 { budgetFailures.append("clipped tiles ran \(hiddenTicks) status ticks") }
+            if statusRefreshes != 0 { budgetFailures.append("steady text refreshed the full status \(statusRefreshes) times") }
+            if visibleDeltas == 0 || visibleTicks == 0 || elapsedBefore == visible.map(\.qaTailStatusText) {
+                budgetFailures.append("visible transcript or live elapsed clock made no progress")
+            }
+            if dormantTiles.contains(where: { fixture.canvas.tileView(for: $0) != nil }) {
+                budgetFailures.append("streaming mounted a dormant tile")
+            }
+        }
         guard end.builds == start.builds, end.copies == start.copies,
               end.displayBuilds == start.displayBuilds,
               rowsBefore.allSatisfy({ row in inbox.drawnRowForQA(id: row.id)?.matchesIgnoringLiveElapsed(row) == true }) else {
@@ -149,10 +225,83 @@ enum SidebarStreamingBudgetChecks {
               }) else {
             throw Failure(description: "one turn completion must update only its changed row")
         }
+
+        if checksPresentation {
+            guard let transcript = visible[1].qaCanvasTranscript else {
+                throw Failure(description: "budget needs the production canvas transcript")
+            }
+            let streamTile = visible[1]
+            let deltaAppsBefore = streamTile.qaTailContentDeltasApplied
+            let prepBefore = streamTile.qaStreamPresentationFrames
+            guard fixture.qaEmitSidebarDeltaBurst(of: ids[1]) else {
+                throw Failure(description: "could not stream the presentation burst")
+            }
+            try await waitFor("the last of the burst to be laid out") {
+                transcript.qaLaidOutText.contains("frame-witness-assistant-7")
+            }
+            let deltaApps = streamTile.qaTailContentDeltasApplied - deltaAppsBefore
+            let preparations = streamTile.qaStreamPresentationFrames - prepBefore
+            print("streaming tile frame budget: \(deltaApps) delivered deltas, \(preparations) presentation preparations")
+            if deltaApps < 8 || preparations == 0 || preparations > min(4, deltaApps / 2) {
+                budgetFailures.append("the visible burst prepared \(preparations) presentations for \(deltaApps) deltas")
+            }
+
+            let appliesBefore = transcript.qaVisualApplyCount
+            let rebuildsBefore = transcript.qaToolDetailFullRebuildCount
+            let detailAppliesBefore = transcript.qaToolDetailUpdatesApplied
+            guard fixture.qaEmitSidebarStreamBurst(of: ids[1]) else {
+                throw Failure(description: "could not stream the command output burst")
+            }
+            try await waitFor("the tool burst to reach the supervisor and the final prose to be laid out") {
+                let commandWasDrawn = streamTile.qaDocumentForChecks.entries.contains { entry in
+                    guard case let .providerItem(_, itemID?) = entry.provenance,
+                          itemID.contains("-witness-") else { return false }
+                    return entry.blocks.contains { block in
+                        guard case .toolCall(let payload)? = streamTile.qaPresentedToolBlock(for: block.id)?.payload else { return false }
+                        return payload.presentedToolNameText != nil
+                    }
+                }
+                return deliveredBurstOutputs > 0 && commandWasDrawn && transcript.qaLaidOutText.contains("viewport-witness-last")
+            }
+            // Give the asynchronous detail store a chance to deliver its final
+            // presentation changes after the assistant marker reaches the canvas.
+            try await Task.sleep(for: .milliseconds(300))
+            let applies = transcript.qaVisualApplyCount - appliesBefore
+            let rebuilds = transcript.qaToolDetailFullRebuildCount - rebuildsBefore
+            let detailApplies = transcript.qaToolDetailUpdatesApplied - detailAppliesBefore
+            print("streaming tile burst: \(deliveredBurstOutputs) output deliveries, \(applies) document applies, \(detailApplies) detail batches, \(rebuilds) full detail rebuilds")
+            if rebuilds != 0 { budgetFailures.append("command output triggered \(rebuilds) full transcript rebuilds") }
+            if applies == 0 || detailApplies == 0 { budgetFailures.append("the tool burst did not update document and detail presentation") }
+
+            transcript.scrollTranscript(toY: 0)
+            try await Task.sleep(for: .milliseconds(80))
+            if streamTile.qaCompactStatusTickScheduled { budgetFailures.append("a scrolled-out elapsed label kept its timer") }
+            transcript.jumpToLatest()
+            try await waitFor("the visible elapsed label to rearm its timer") { streamTile.qaCompactStatusTickScheduled }
+
+            let returning = hidden[0]
+            let returningID = ids[4]
+            guard let source = fixture.qaSidebarStreamProgress.byAgent[returningID] else {
+                throw Failure(description: "missing source for returning tile")
+            }
+            let marker = "motion-stream-\((source.deltas / 8) * 8 - 1)"
+            let frame = returning.frame
+            fixture.canvas.setViewport(CanvasViewport(x: frame.minX - 80, y: frame.minY - 80,
+                                                       zoom: fixture.canvas.canvasState.viewport.zoom))
+            try await waitFor("a returned tile to lay out its skipped text") {
+                returning.qaCanvasTranscript?.qaLaidOutText.contains(marker) == true
+            }
+            print("streaming tile return: laid out \(marker) after reveal")
+        }
+
+        guard budgetFailures.isEmpty else {
+            throw Failure(description: budgetFailures.joined(separator: "; "))
+        }
     }
 
-    private static func waitFor(_ description: @autoclosure () -> String, until ready: () -> Bool) async throws {
-        let deadline = ProcessInfo.processInfo.systemUptime + 8
+    private static func waitFor(_ description: @autoclosure () -> String, timeout: TimeInterval = 8,
+                                until ready: () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while !ready() {
             guard ProcessInfo.processInfo.systemUptime < deadline else {
                 throw Failure(description: "timed out waiting for \(description())")

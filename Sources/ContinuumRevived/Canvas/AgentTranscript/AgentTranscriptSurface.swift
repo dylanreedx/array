@@ -28,6 +28,8 @@ protocol AgentTranscriptSurface: NSView {
     func setThinkingStatusText(_ text: String?)
     func setTurnPresence(_ presence: AgentTurnPresence?)
     func setSettledTailStatus(_ text: String)
+    var isLiveStatusVisible: Bool { get }
+    var onLiveStatusVisibilityChange: (() -> Void)? { get set }
 
     /// The transcript's scroll origin (y grows down the document). A tile bake
     /// compares it to decide whether its picture is stale.

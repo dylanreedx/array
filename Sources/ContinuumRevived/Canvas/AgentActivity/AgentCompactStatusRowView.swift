@@ -1050,6 +1050,9 @@ final class AgentCompactStatusRowView: NSView, TokenThemed, AgentPageZoomScalabl
 
     var qaLocationText: String { locationLabel.stringValue }
     var qaLocationSymbolName: String { presentation?.location.symbolName ?? "" }
+    var elapsedClockIsVisible: Bool {
+        !elapsedLabel.isHiddenOrHasHiddenAncestor && !elapsedLabel.visibleRect.isEmpty
+    }
     var qaActivityText: String { activityLabel.stringValue }
     var qaActivityPhase: AgentCompactActivityPhase { presentation?.activity.phase ?? .ready }
     var qaActivitySymbolName: String { presentation?.activity.symbolName ?? "" }
