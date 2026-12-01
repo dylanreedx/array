@@ -4155,6 +4155,24 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        // A lead opens and closes its own helpers' tiles over the production
+        // workspace API: placement in the lead's zone, descendants only, a tile
+        // the user is using refused, and the agent untouched by the close.
+        if CommandLine.arguments.contains("--workspace-api-helper-tile-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runWorkspaceAPIHelperTileChecks()
+                    print("ContinuumRevivedWorkspaceAPIHelperTileChecks passed")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--workspace-api-delegation-check") {
             _ = NSApplication.shared
             Task { @MainActor in
@@ -12089,6 +12107,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         armHelperTileTidy(in: helperTileTidyRetry)
     }
 
+    /// Why a helper's tile is the user's right now, or nil when it is not:
+    /// the closed set `agent.close_tile` refuses on. The same facts "Tidy
+    /// finished helper tiles" reads (`helperTileTidyDecision`), plus a short
+    /// memory of a look or a keystroke (`HelperTileUserActivity.recentWindow`),
+    /// because a lead can ask at any moment, not only after the helper finished.
+    func helperTileUserActivity(tileId: UUID, agentId: AgentID) -> HelperTileUserActivity? {
+        guard let canvasView else { return nil }
+        if canvasView.tileSelection.ownsPointer || canvasView.isGeometryGestureActive { return .gestureActive }
+        if focusBroker.activeSurface == .tile(tileId) || agentSupervisor.focusedAgentID == agentId { return .focused }
+        if canvasView.tileSelection.ids.contains(tileId) { return .selected }
+        if hoveredCompletionTileID == tileId { return .hovered }
+        if (canvasView.tileView(for: tileId) as? ManagedAgentTileNSView)?.hasUnsentDraft == true { return .typedInto }
+        if let handled = helperTilesHandledAt[tileId],
+           helperTileTidyNow().timeIntervalSince(handled) < HelperTileUserActivity.recentWindow { return .recentlyUsed }
+        return nil
+    }
+
     private func noteUserHandledTiles(_ tileIds: Set<UUID>) {
         let now = helperTileTidyNow()
         for id in tileIds { helperTilesHandledAt[id] = now }
@@ -19009,9 +19044,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // Parked layers must forget the tile too, or remount resurrects it.
         workspaceRuntime?.removeParkedHelperTile(tileId, projectId: projectId)
         if canvasView?.tileRecord(for: tileId) != nil, let canvasView {
+            // Focus moves only when it was ON this tile. Recovering unconditionally
+            // handed focus to the top tile (or the canvas) whenever a helper's tile
+            // went, which `agent.close_tile` must never do to a user working elsewhere.
+            let heldFocus = focusBroker.activeSurface == .tile(tileId)
             (canvasView.tileView(for: tileId) as? ManagedAgentTileNSView)?.detach()
             canvasView.removeTile(id: tileId)
-            recoverFocusAfterTileRemoval(deletedTileId: tileId, in: canvasView)
+            if heldFocus { recoverFocusAfterTileRemoval(deletedTileId: tileId, in: canvasView) }
         }
         helperTileClosed(agentId: id)
         let sessions = owner?.managedSessionStore ?? ManagedAgentSessionStore(projectRoot: URL(fileURLWithPath: root))
@@ -25876,6 +25915,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             // move/resize of the agent's OWN checkout lands here.
             alert.messageText = "Allow \(prompt.agentDisplayName) to arrange tiles and change agent colours in \(prompt.checkoutDisplayName)?"
             detail = "This grants canvas writes in this checkout: moving or resizing tiles, and changing another agent’s identity colour or name. Geometry changes use the same undo history as a drag. These operations preserve the camera, focus and selection."
+        } else if prompt.op == .agentOpenTile || prompt.op == .agentCloseTile {
+            alert.messageText = "Allow \(prompt.agentDisplayName) to open and close its helpers' tiles in \(prompt.checkoutDisplayName)?"
+            detail = "The agent can put a helper it created on the canvas beside itself, and take that tile back off it. Closing a tile never stops, archives or deletes the helper, which keeps running in the sidebar, and Array leaves any tile you are using. These operations preserve the camera, focus and selection."
         } else if prompt.op == .boardManage {
             // board.manage create/delete change which tiles exist; renames ride
             // the board.apply preset and never land here.
@@ -26694,6 +26736,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         agentSupervisor.removeHelperTile = { [weak self] id, tile in
             guard let self else { throw AgentSupervisor.HelperTileError(message: "The canvas is unavailable.") }
             try self.foldHelperTile(id, tileId: tile)
+        }
+        workspaceAPI.helperTileUserActivity = { [weak self] tile, agent in
+            self?.helperTileUserActivity(tileId: tile, agentId: agent)
         }
         agentSupervisor.hostToolHandler = { [weak self] agentId, call in
             guard let self else { call.respond(.unsupportedUnbound); return }

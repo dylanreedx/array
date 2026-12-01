@@ -102,6 +102,10 @@ final class WorkspaceAPIService {
     /// managed-agent tile view to its agent (P2A.5). Checks may leave it nil; the
     /// durable record binding (`supervisor.attach`) happens regardless.
     var tileWiring: ((UUID, AgentID) -> Void)?
+    /// Production: `AppDelegate.helperTileUserActivity` — why a helper's tile is
+    /// the user's right now, or nil. `agent.close_tile` refuses a tile for which
+    /// this answers. Left as the default, nothing is ever the user's.
+    var helperTileUserActivity: (UUID, AgentID) -> HelperTileUserActivity? = { _, _ in nil }
     /// CX-01 Phase 2b (§10.3): the bounded operation store behind
     /// `agent.delegate` / `operation.get`.
     var operations = WorkspaceOperationStore()
@@ -645,6 +649,12 @@ final class WorkspaceAPIService {
             catch { return .error(.init(code: .invalidRequest, message: "Use choice, reason and titled contracts in parts.")) }
         case .agentStatus:
             return declareStatus(agentId: agentId, ownHandle: ownHandle, payload: payload)
+        case .agentOpenTile:
+            return openAgentTile(agentId: agentId, record: record, ownHandle: ownHandle, requestId: requestId,
+                                 payload: payload, runtime: runtime, canvas: canvas)
+        case .agentCloseTile:
+            return closeAgentTile(agentId: agentId, record: record, ownHandle: ownHandle, requestId: requestId,
+                                  payload: payload, runtime: runtime, canvas: canvas)
         }
     }
 

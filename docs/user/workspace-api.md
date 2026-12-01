@@ -10,7 +10,7 @@ Array supplies these tools to managed agents when Workspace Tools is enabled. Cl
 Browser access to remote domains and user-owned browsers needs separate approval. A browser snapshot supplies element references for actions; use a screenshot to inspect appearance. iOS automation uses host-owned disposable simulators, not arbitrary existing simulator identifiers. Observations must be fresh for device actions.
 
 These tools do not grant access to another project’s canvas, let an agent grant itself permission, or turn the workspace API into an operating-system sandbox. An agent cannot assume an unhydrated zone has no saved tiles. Presentation can be deferred or require the user to open a workspace; canvas edits do not move the camera.
-**Free within a project** is the default. It permits gated workspace operations in the agent’s own project without a general workspace prompt. Opening a file or inspecting an agent in another project can still require approval. **Ask first** requests permission for the first delegation, message, canvas move or resize, browser control action, iOS device operation, and board creation or deletion. Board rename uses the board-edit grant and does not add a separate prompt. Inspecting another agent and opening a document outside the preset scope can also ask. Updating another agent’s identity uses the canvas-write grant; changing your own identity does not. Board operations use the project grant. The exact available and approval-required operations are in `array_workspace_context` and can depend on the target.
+**Free within a project** is the default. It permits gated workspace operations in the agent’s own project without a general workspace prompt. Opening a file or inspecting an agent in another project can still require approval. **Ask first** requests permission for the first delegation, message, canvas move or resize, opening or closing a helper’s tile, browser control action, iOS device operation, and board creation or deletion. Board rename uses the board-edit grant and does not add a separate prompt. Inspecting another agent and opening a document outside the preset scope can also ask. Updating another agent’s identity uses the canvas-write grant; changing your own identity does not. Board operations use the project grant. The exact available and approval-required operations are in `array_workspace_context` and can depend on the target.
 
 When Array asks, choose **Allow Once**, **Allow for This Agent Session**, **Allow for This Project Session**, or **Deny**. Agent Session approves this agent until its tools are disabled or Array quits. Project Session shares the same action and target scope with agents in the same project until Array quits. Turning off an agent’s Workspace Tools blocks that agent immediately; it does not revoke other agents’ access. **Off** gives new agents no Workspace Tools by default; existing agents keep their own setting. Turning an agent’s tools off clears its own Agent Session approvals; a Project Session approval lasts until Array quits. An agent cannot issue its own approval.
 
@@ -32,7 +32,7 @@ A message with `agentIds` returns `results`: one entry per agent, with `agentId`
 
 ## What agents cannot do
 
-Workspace tools cannot grant themselves access, write another project’s canvas, message an agent in another project, or infer that an unhydrated zone is empty. They can move and resize tiles, but cannot move, resize or rename zones through this API. Existing agent harness, model and home, tile names, and workspace-tool permissions remain user-controlled. Browser tools drive Array browser tiles and device tools drive eligible iOS simulators; they do not control arbitrary Mac apps. Device actions do not provide shell, raw HID, arbitrary code execution or the Mac clipboard. The API is not an operating-system sandbox for other programs run by the agent.
+Workspace tools cannot grant themselves access, write another project’s canvas, message an agent in another project, or infer that an unhydrated zone is empty. They can move and resize tiles, and open or close the tile of a helper they created, but cannot move, resize or rename zones through this API, and a close never stops, archives or deletes the helper. Existing agent harness, model and home, tile names, and workspace-tool permissions remain user-controlled. Browser tools drive Array browser tiles and device tools drive eligible iOS simulators; they do not control arbitrary Mac apps. Device actions do not provide shell, raw HID, arbitrary code execution or the Mac clipboard. The API is not an operating-system sandbox for other programs run by the agent.
 
 ## Reading results and errors
 
@@ -42,7 +42,7 @@ A reply has a status (`ok`, `error`, or `cancelled`), with a result on success o
 | --- | --- |
 | `scope_approval_required` | The necessary scope, browser handover, domain or evaluation approval was not granted. Stop and ask the user. |
 | `not_found` | The requested resource or operation is unavailable in the allowed scope. |
-| `target_conflict` | The target is ambiguous, stale, busy or otherwise conflicts with the request; read the message and refresh context. `board_not_empty` means a board still has tasks; `board_in_use` means the user is working in its tile. |
+| `target_conflict` | The target is ambiguous, stale, busy or otherwise conflicts with the request; read the message and refresh context. `board_not_empty` means a board still has tasks; `board_in_use` means the user is working in its tile. For `array_close_agent_tile` the message starts with why: `focused`, `selected`, `hovered`, `gesture_active`, `typed_into` or `recently_used`. |
 | `revision_conflict` | Query the current canvas or board before deciding on another write. |
 | `cursor_expired` | Restart the query; its underlying data changed. |
 | `busy` | A conflicting operation or user gesture is in progress. |
@@ -206,6 +206,27 @@ Present an EXISTING agent's tile on the canvas (yourself or one of your children
 | --- | --- |
 | `agentId` | Required. The agent's id (your own, or a childAgentId array_delegate returned). |
 | `presentation` | Optional.  |
+
+### `array_open_agent_tile`
+
+Put a helper you created (or one of its helpers) on the canvas: opens its tile in YOUR zone, beside you, without starting, stopping or changing the agent. Idempotent: when the agent already has a tile, that tile is returned with created=false. Never moves the camera, focus, selection or the armed zone unless presentation asks. Works only on your own descendants; anyone else is permission_denied. Returns tileId, zone, world rect and whether the agent is running.
+
+| Input | Meaning |
+| --- | --- |
+| `agentId` | Required. The helper's id (a childAgentId array_delegate returned, or a helper of one). |
+| `presentation` | Optional. The same camera, keyboardFocus and selection requests as `array_reveal_agent`; everything defaults to preserve. A camera reveal into a zone that is not armed is reported `unavailable`, and a reveal while the user is active is `deferred`; the tile is opened either way. |
+
+The tile is placed by the same route as a delegated helper's: beside the lead's own tile, dodging every sibling, framed and installed against the lead's zone (never the armed zone). It is saved with the project canvas. A helper whose tile is in a zone that is not installed right now is `unsupported` (`zone_unhydrated`) rather than given a second tile. Tiles opened this way are not counted by the Managed-mode cap of three popped-out helpers and are not folded back by its timer: the lead decides when they close. Under Ask first the first open asks once; Free asks nothing inside the project.
+
+### `array_close_agent_tile`
+
+Take a helper's tile off the canvas and leave the helper in the inbox. The agent keeps running, keeps its session and transcript, and its sidebar row stays: nothing is stopped, archived or deleted, and no other tile moves. Idempotent: when the agent has no tile, closed=false. Works only on your own descendants; anyone else is permission_denied. A tile the user is using right now (focused, selected, hovered, being dragged, typed in, or used within the last two minutes) is refused with target_conflict, and its message starts with the reason; leave it and try later.
+
+| Input | Meaning |
+| --- | --- |
+| `agentId` | Required. The helper's id (a childAgentId array_delegate returned, or a helper of one). |
+
+This is the sidebar’s **Fold back** on a helper, called by its lead: the tile leaves the canvas, the saved canvas and the tile’s session record, and nothing else changes. `array_open_agent_tile` brings a tile back, in the lead’s zone, for the same running agent. Under Ask first the first close asks once, separately from the first open.
 
 ### `array_get_operation`
 

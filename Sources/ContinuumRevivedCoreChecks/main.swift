@@ -233,6 +233,10 @@ if CommandLine.arguments.contains("--workspace-api-board-contract-check") {
     runWorkspaceAPIBoardContractChecks()
     Foundation.exit(0)
 }
+if CommandLine.arguments.contains("--workspace-api-helper-tile-contract-check") {
+    runWorkspaceAPIHelperTileContractChecks()
+    Foundation.exit(0)
+}
 if CommandLine.arguments.contains("--resource-bundle-layout-check") {
     runResourceBundleLayoutChecks()
     Foundation.exit(0)
@@ -12906,6 +12910,7 @@ runWorkspaceAPIAgentsContractChecks()
 // compare, and the grant preset that deliberately excludes canvas.apply.
 runWorkspaceAPICanvasContractChecks()
 runWorkspaceAPIBoardContractChecks()
+runWorkspaceAPIHelperTileContractChecks()
 
 // CX-01 — the pi host tool bridge driven end to end against a scripted fake
 // `pi --mode rpc`: an Array-owned `extension_ui_request` reaches the host handler

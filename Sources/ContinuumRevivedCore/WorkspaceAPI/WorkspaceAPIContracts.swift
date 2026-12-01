@@ -80,6 +80,10 @@ public enum WorkspaceAPIOp: String, Codable, Sendable, CaseIterable {
     case agentPlan = "agent.plan"
     // A lead stops its own helpers (descendants only). Appended last.
     case agentStop = "agent.stop"
+    // A lead opens or closes the tile of one of its own descendants without
+    // touching the agent (`WorkspaceAPIContracts+HelperTiles.swift`). Appended last.
+    case agentOpenTile = "agent.open_tile"
+    case agentCloseTile = "agent.close_tile"
 }
 
 // MARK: - Identity

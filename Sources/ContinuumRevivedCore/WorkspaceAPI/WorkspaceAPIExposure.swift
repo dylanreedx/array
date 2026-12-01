@@ -82,7 +82,7 @@ public enum WorkspaceAPIExposure {
         "agent.latestTerminalEvent": .internal,
         "agent.acknowledgedTerminalSequence": .internal,
         "agent.lastVisitedAtReferenceInterval": .internal,
-        "agent.tileId": .internal,
+        "agent.tileId": .exposed(.agentOpenTile), // agent.close_tile clears it again; both only for the caller's own descendants.
         "agent.pinned": .notExposed("Helper tile pin is controlled by the internal sidebar lifecycle API."),
         "agent.helperTileOpenedAtReferenceInterval": .internal,
         "agent.lastContextWindow": .internal,

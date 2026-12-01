@@ -488,7 +488,7 @@ extension WorkspaceAPIService {
         }
     }
 
-    private enum Attachment {
+    enum Attachment {
         case attached(tileId: UUID, zoneId: UUID)
         case failed(String)
     }
@@ -498,7 +498,7 @@ extension WorkspaceAPIService {
     /// workspace, otherwise the project's installed zone. One `zoneId` for framing
     /// (`makeProjectTilePlacement`), siblings, z-order and `installProjectTile`
     /// (`.plans/47`). No arming, no camera, no focus.
-    private func attachTile(
+    func attachTile(
         for childId: AgentID, parent: AgentRecord, placement: AgentDelegateRequest.Placement?,
         runtime: WorkspaceRuntime, canvas: CanvasNSView
     ) -> Attachment {
