@@ -10134,6 +10134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             }
             window.makeFirstResponder(canvasView)
             self.window = window
+            WindowRestoration.reenterFullScreen(window)
             LaunchTimeline.shared.mark("windowShown")
 
             // Activate after runtimes are wired up: NSApp.activate can fire
@@ -17511,6 +17512,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         WindowRestoration.optOut(window)
         Self.applyMergedTitlebarChrome(to: window)
         window.center()
+        WindowRestoration.restorePlacement(of: window)
         let contentFrame = window.contentRect(forFrameRect: window.frame)
         window.contentView = makeWorkspaceContentView(canvasView: canvasView, frame: NSRect(origin: .zero, size: contentFrame.size))
         window.delegate = self
@@ -27645,15 +27647,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
 
     /// Full screen moves the traffic lights into the auto-hiding overlay, so the
     /// clearance the bar reserves for them becomes a 62pt hole at the leading edge.
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window, let window else { return }
+        WindowRestoration.willEnterFullScreen(window)
+    }
+
     func windowDidEnterFullScreen(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+        guard (notification.object as? NSWindow) === window, let window else { return }
         workspaceTopBarView?.trafficLightInset = 0
+        WindowRestoration.didChangeFullScreen(window, isFullScreen: true)
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+        guard (notification.object as? NSWindow) === window, let window else { return }
         workspaceTopBarView?.trafficLightInset = Self.workspaceTrafficLightInset
+        WindowRestoration.didChangeFullScreen(window, isFullScreen: false)
     }
+
+    /// A check's stand-in for the window launch keeps.
+    func adoptWindowForChecks(_ window: NSWindow) { self.window = window }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === window else { return true }
