@@ -1,4 +1,5 @@
 import AppKit
+import ContinuumRevivedAgentUI
 import ContinuumRevivedCore
 import Foundation
 
@@ -51,15 +52,31 @@ func runAccountSwitchStuckChecks() async throws {
         func observeRuntimeObservations(_ handler: @escaping @Sendable (AgentRuntimeObservation) -> Void) {}
         var commandCapabilities: AgentSessionCommandCapabilities { .init(interpretsLeadingSlash: false, canDelegateCommands: false) }
     }
+    /// A turn that opens a question and ends only when told to.
+    final class Asks: AgentRunning, @unchecked Sendable {
+        private let gate = DispatchSemaphore(value: 0)
+        func run(prompt: AgentPrompt, onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) throws {
+            onEvent(.turnStarted(threadId: "t", turnId: "ask"))
+            onEvent(.requestOpened(threadId: "t", requestId: "r1", kind: .commandExecutionApproval))
+            gate.wait()
+            onEvent(.requestResolved(threadId: "t", requestId: "r1", decision: "accept"))
+            onEvent(.turnCompleted(threadId: "t", turnId: "ask", outcome: .completed, errorMessage: nil))
+        }
+        func answer() { gate.signal() }
+        func stop() { gate.signal() }
+        func observeSpawnRequests(_ handler: @escaping @Sendable (SpawnRequest) -> Void) {}
+        func observeRuntimeObservations(_ handler: @escaping @Sendable (AgentRuntimeObservation) -> Void) {}
+        var commandCapabilities: AgentSessionCommandCapabilities { .init(interpretsLeadingSlash: false, canDelegateCommands: false) }
+    }
     /// Per agent: the deaf runner its first launch gets, the answering runner
     /// every later launch gets, and every launch's folder.
     final class Script: @unchecked Sendable {
         private let lock = NSLock()
-        private var deaf: [AgentID: Deaf] = [:]
+        private var deaf: [AgentID: AgentRunning] = [:]
         private var answers: [AgentID: Answers] = [:]
         private var used: Set<AgentID> = []
         private var folders: [AgentID: [String]] = [:]
-        func set(_ id: AgentID, _ runner: Deaf) { lock.withLock { deaf[id] = runner } }
+        func set(_ id: AgentID, _ runner: AgentRunning) { lock.withLock { deaf[id] = runner } }
         func folders(_ id: AgentID) -> [String] { lock.withLock { folders[id] ?? [] } }
         func answered(_ id: AgentID) -> [AgentPrompt] { lock.withLock { answers[id] }?.prompts ?? [] }
         func make(_ launch: AgentRunnerLaunch) -> AgentRunning {
@@ -80,6 +97,7 @@ func runAccountSwitchStuckChecks() async throws {
     defer { try? fm.removeItem(at: root) }
     let claudeBin = root.appendingPathComponent("claude-bin", isDirectory: true)
     _ = try AgentSteeringQAFakes.install(.claude, in: claudeBin)
+    defer { FakeCLILifecycleChecks.terminate(in: claudeBin) }
     let originalPath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
     setenv("PATH", "\(claudeBin.path):\(originalPath)", 1)
     defer { setenv("PATH", originalPath, 1) }
@@ -210,6 +228,13 @@ func runAccountSwitchStuckChecks() async throws {
         try require(b.row(b.work)?.primaryAction != .moveNow, "before the deadline there is no Move now")
         try await waitFor("past its deadline the row must offer Move now: \(b.state())", timeout: 4) { b.row(b.work)?.primaryAction == .moveNow }
         try require(b.supervisor.isRunning(agent), "the deadline alone stops nothing")
+        let fixture = SettingsFixtureWindow(model: b.settings, size: NSSize(width: 1_000, height: 900),
+                                            appearance: NSAppearance(named: .aqua))
+        fixture.show(paneID: "agents")
+        fixture.settle(0.3)
+        let drawnRow = b.settings.renderedTexts["account.\(b.work.id)"] ?? "not drawn"
+        fixture.tearDown()
+        try require(drawnRow.contains(": Waiting ·"), "past its deadline the row reads Waiting, got \(drawnRow)")
         b.press(b.work)
         try await waitFor("the turn continues on Work, got \(b.script.folders(agent))") {
             b.script.folders(agent).last == b.folder(b.work) && !b.supervisor.isRunning(agent)
@@ -382,6 +407,41 @@ func runAccountSwitchStuckChecks() async throws {
         b.press(b.work)
         try require(deaf.stopCount == 0 && b.supervisor.isRunning(agent), "nothing was stopped")
         try require(b.row(b.work)?.switchingDetail?.contains("can't be moved") == true, "the row says why: \(b.state())")
+    }
+
+    // 11. A process that holds nothing up (it was asking a question) ends on
+    //     the old account with no switch armed: Settings and the tile's account
+    //     chip are told the agent has moved.
+    await run("11 a move with no switch waiting still redraws", deadline: 60) { b in
+        for (account, org) in [(b.personal, "Org Alpha"), (b.work, "Org Beta")] {
+            b.supervisor.applyAccountUsageReading(
+                .init(identity: AgentAccountIdentity(harness: .claudeCode, email: "\(account.label)@example.com", organizationName: org,
+                                                     organizationId: "org-\(account.id)", plan: "team", observedAt: Date()),
+                      quota: nil),
+                accountId: account.id)
+        }
+        let agent = b.spawn()
+        let asks = Asks()
+        b.script.set(agent, asks)
+        let tile = AgentContextCompactionTileFixture.makeAttachedTile(
+            supervisor: b.supervisor, id: agent, tileID: UUID(), scratch: b.cwd.appendingPathComponent("tile"))
+        defer { tile.window.orderOut(nil); tile.tile.detach() }
+        @MainActor func chip() -> String { String(describing: tile.tile.qaCompactStatusRow.qaAccountPresentation) }
+        try require(b.supervisor.send("work", to: agent), "send refused")
+        try await waitFor("the request is open") { b.supervisor.turnSnapshot(for: agent).map { "\($0.state)".contains("needsAction") } == true }
+        b.press(b.work)
+        try require(!b.switching(), "a question holds nothing up: \(b.state())")
+        try await waitFor("the chip names the account the turn is using: \(chip())") { chip().contains("Personal@example.com") }
+        final class Told: @unchecked Sendable { var accounts: [String?] = [] }
+        let told = Told()
+        let observer = NotificationCenter.default.addObserver(
+            forName: AgentSupervisor.accountUsageDidChangeNotification, object: b.supervisor, queue: nil
+        ) { _ in MainActor.assumeIsolated { told.accounts.append(b.supervisor.account(forAgent: agent)?.id) } }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        asks.answer()
+        try await waitFor("the turn finishes") { !b.supervisor.isRunning(agent) }
+        try await waitFor("nobody was told the agent moved to Work: \(told.accounts)", timeout: 3) { told.accounts.last == b.work.id }
+        try await waitFor("the chip still names the old account: \(chip())", timeout: 3) { chip().contains("Work@example.com") }
     }
 
     // Review stills: the real Settings pane (Agents, Accounts) in light and dark,

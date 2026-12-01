@@ -3557,6 +3557,19 @@ final class AgentSupervisor {
         NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
     }
 
+    /// What each agent's account chip and Settings were last told: its account,
+    /// and whether a process of it holds that account.
+    private var announcedAccounts: [AgentID: String] = [:]
+    /// Tells Settings and tiles when an agent has moved account, or its process
+    /// started or ended, whatever caused it.
+    private func announceAccountPlacement(_ id: AgentID) {
+        guard let harness = records[id]?.harness, harness != .pi else { return }
+        let placement = "\(account(forAgent: id)?.id ?? "") \(hasLiveRunner(id))"
+        guard announcedAccounts[id] != placement else { return }
+        announcedAccounts[id] = placement
+        NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
+    }
+
     enum AccountSwitchOutcome: Equatable {
         case unchanged
         /// The CLI's agents move now; this many finish a running turn first.
@@ -8876,6 +8889,7 @@ final class AgentSupervisor {
 
     private func notifyTurnCapabilitiesChanged(_ id: AgentID) {
         if !accountSwitchStartedAt.isEmpty { reconcileAccountSwitches() }
+        announceAccountPlacement(id)
         updateCompanionTasks { ledger in
             try ledger.reconcileQueued(agentID: id.rawValue, itemIDs: (queuedWorkItemsCache[id] ?? []).map(\.id))
         }
@@ -10603,6 +10617,7 @@ final class AgentSupervisor {
             appendLocalNotice(id: id, key: "account-moved", title: "Moved to \(target.label)",
                               body: "\(from) is at its limit\(until).")
             appendAgentDiagnostics("usage fallback: account \(held) -> \(target.id)", agentID: id)
+            announceAccountPlacement(id)
         }
     }
 
