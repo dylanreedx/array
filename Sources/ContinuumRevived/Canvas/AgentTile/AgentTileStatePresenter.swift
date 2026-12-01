@@ -48,7 +48,7 @@ struct AgentTileStatePresenter {
             anchor = snapshot.turnStartedAt ?? startedAt
         }
         let effectiveStart = isTimed ? anchor : nil
-        let elapsed = effectiveStart.map { max(0, Int(now.timeIntervalSince($0))) }
+        let elapsed = effectiveStart.map { max(0, UntrustedNumber.wholeSeconds(now.timeIntervalSince($0))) }
         let accessibleState = elapsed.map { "\(resolved.accessibility), \($0) seconds elapsed" }
             ?? resolved.accessibility
         return Presentation(
@@ -79,7 +79,7 @@ struct AgentTileStatePresenter {
         let label = AgentStatusVocabulary.label(for: status)
         let isTimed = status == .working || status == .needsAttention
         let effectiveStart = isTimed ? startedAt : nil
-        let elapsed = effectiveStart.map { max(0, Int(now.timeIntervalSince($0))) }
+        let elapsed = effectiveStart.map { max(0, UntrustedNumber.wholeSeconds(now.timeIntervalSince($0))) }
         let accessibleState = elapsed.map { "\(label), \($0) seconds elapsed" } ?? label
         return Presentation(
             name: trimmedName.isEmpty ? "Agent" : trimmedName,

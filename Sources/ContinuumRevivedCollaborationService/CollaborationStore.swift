@@ -320,7 +320,7 @@ public actor CollaborationStore {
                            _ command: SharedArea.Command, document: SharedArea.Document) throws {
         // Track admissions in the same atomic command as well as already
         // published objects. Geometry does not imply ownership of a source.
-        var items = Dictionary(uniqueKeysWithValues: document.items.map { ($0.id, $0) })
+        var items = Dictionary(document.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         func require(_ capability: Collaboration.Capability) throws {
             guard current.allows(capability) else { throw CollaborationStoreError.forbidden }
         }

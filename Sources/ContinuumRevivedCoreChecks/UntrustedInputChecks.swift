@@ -90,11 +90,32 @@ func runUntrustedInputChecks(only: String? = nil) async throws {
             }
         }),
         ("duplicate-tile", {
-            let tile = Tile(id: UUID(), kind: .note, title: "n", frame: TileFrame(x: 0, y: 0, width: 400, height: 300),
-                            zPosition: .first, runtimeRef: nil, metadata: TileMetadata())
-            let canvas = CanvasState(viewport: CanvasViewport(x: 0, y: 0, zoom: 1), tiles: [tile, tile], groups: [], lastActiveTileId: nil)
+            func tile(_ title: String) -> Tile {
+                Tile(id: UUID(uuidString: "00000000-0000-4000-8000-0000000000AA")!, kind: .note, title: title,
+                     frame: TileFrame(x: 0, y: 0, width: 400, height: 300), zPosition: .first, runtimeRef: nil, metadata: TileMetadata())
+            }
+            let canvas = CanvasState(viewport: CanvasViewport(x: 0, y: 0, zoom: 1), tiles: [tile("one"), tile("two")], groups: [], lastActiveTileId: nil)
             let result = CanvasEngine.sanitizePersistedCanvas(canvas)
-            expect(result.canvas.tiles.map(\.id) == [tile.id] && result.changed, "one tile per id survives a load")
+            expect(result.changed && result.canvas.tiles.count == 2, "both tiles survive a load")
+            expect(Set(result.canvas.tiles.map(\.id)).count == 2, "each tile ends with its own id")
+            expect(result.canvas.tiles.map(\.title) == ["one", "two"] && result.canvas.tiles[0].id == tile("").id, "the first keeps the id; order and content are kept")
+            // The next save writes these; the next load must find nothing left to repair.
+            let reloaded = CanvasEngine.sanitizePersistedCanvas(result.canvas)
+            expect(!reloaded.changed && reloaded.canvas.tiles.count == 2, "a repaired canvas stays repaired across save and reload")
+        }),
+        ("duplicate-rows", {
+            let id = UUID(), now = Date(timeIntervalSince1970: 1_000)
+            func row(_ title: String) -> AgentInboxRow {
+                AgentInboxRow(id: id, title: title, workspaceName: "w", workspaceId: UUID(), state: .ready, attention: .none,
+                              lifecycle: .active, createdAt: now)
+            }
+            let bounded = InboxSort.boundedForInbox(rows: [row("a"), row("b")], now: now)
+            expect(bounded.rows.count >= 1, "rows sharing an id still lay out")
+            let remainder = FanoutRemainder(parentId: id, hiddenChildIDs: [], hiddenDescendantIDs: [], afterRowID: id,
+                                            hiddenWorking: 1, hiddenNeedsYou: 0, hiddenFailed: 0, isExpanded: false)
+            let other = FanoutRemainder(parentId: id, hiddenChildIDs: [], hiddenDescendantIDs: [], afterRowID: id,
+                                        hiddenWorking: 2, hiddenNeedsYou: 0, hiddenFailed: 0, isExpanded: false)
+            expect(BoundedInbox(rows: [], remainders: [remainder, other]).remainderByParent[id] == remainder, "the first remainder wins")
         }),
         ("sidebar-clear-marks", {
             let suite = "continuum.untrusted-input.\(UUID().uuidString)"
@@ -200,6 +221,52 @@ func runUntrustedInputChecks(only: String? = nil) async throws {
             registry.projects = [entry("first"), entry("second")]
             expect(registry.projectsByID.count == 1 && registry.projectsByID[id]?.name == "first",
                    "a project id listed twice resolves to its first entry")
+        }),
+        ("corrupt-dates", {
+            let impossible = [Date(timeIntervalSinceReferenceDate: -1e300), Date(timeIntervalSinceReferenceDate: 1e300),
+                              Date(timeIntervalSinceReferenceDate: .infinity)]
+            for start in impossible {
+                expect(!AgentBackgroundJobText.uptime(since: start, now: Date()).isEmpty, "an impossible start date still reads as a duration")
+                expect(!AgentBackgroundJobText.uptime(since: Date(), now: start).isEmpty, "an impossible clock still reads as a duration")
+            }
+            expect(UntrustedNumber.wholeSeconds(.nan) == 0, "NaN seconds read as zero")
+            expect(UntrustedNumber.wholeSeconds(90.9) == 90 && UntrustedNumber.wholeSeconds(-5.5) == -5, "ordinary spans keep their value")
+            expect(UntrustedNumber.wholeSeconds(1e300) > 0 && UntrustedNumber.wholeSeconds(-1e300) < 0, "huge spans saturate")
+        }),
+        ("task-ledger-references", {
+            let root = try scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let handle = try CompanionTaskLedger(applicationSupportDirectory: root).beginUnknown(agentID: UUID())
+            // Remove the run's task from the saved journal, as a crash or an older build could.
+            let journal = root.appendingPathComponent("companion-tasks/ledger.journal")
+            var rewritten = Data()
+            for line in try Data(contentsOf: journal).split(separator: UInt8(ascii: "\n")) {
+                var object = try JSONSerialization.jsonObject(with: Data(line)) as! [String: Any]
+                if let pairs = object["tasks"] as? [Any] {
+                    var kept: [Any] = []
+                    var index = 0
+                    while index + 1 < pairs.count {
+                        if (pairs[index] as? String) != handle.taskID.uuidString { kept += [pairs[index], pairs[index + 1]] }
+                        index += 2
+                    }
+                    object["tasks"] = kept
+                }
+                rewritten.append(try JSONSerialization.data(withJSONObject: object)); rewritten.append(UInt8(ascii: "\n"))
+            }
+            try rewritten.write(to: journal)
+            let reopened = try CompanionTaskLedger(applicationSupportDirectory: root)
+            var refused = false
+            do { _ = try reopened.reserveAdmission(parent: handle) } catch { refused = true }
+            expect(refused, "a run whose task is gone is refused, not trapped on")
+        }),
+        ("codex-rollout-folder", {
+            let root = try scratch()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let rollout = root.appendingPathComponent("rollout.jsonl")
+            let meta = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"t\",\"cwd\":\"\(trapping)\",\"timestamp\":\"2026-01-01T00:00:00Z\"}}\n"
+            try Data(meta.utf8).write(to: rollout)
+            let snapshot = CodexAgentStateReader(sessionsRoot: root).read(storeURL: rollout, asOf: Date())
+            expect(snapshot.title == "[", "the folder name of an odd cwd is its last component, got \(snapshot.title ?? "nil")")
         }),
         ("hostile-text", {
             let root = try scratch()

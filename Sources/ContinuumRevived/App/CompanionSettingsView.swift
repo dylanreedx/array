@@ -156,7 +156,7 @@ final class CompanionSettingsView: NSView {
 
     private func refreshExpiry() {
         guard let expiresAt = pairingExpiresAt else { return }
-        let seconds = max(0, Int(expiresAt.timeIntervalSinceNow.rounded(.up)))
+        let seconds = max(0, UntrustedNumber.wholeSeconds(expiresAt.timeIntervalSinceNow.rounded(.up)))
         expiryLabel.stringValue = seconds > 0 ? "Expires in \(seconds / 60):\(String(format: "%02d", seconds % 60))" : "Invitation expired"
         if seconds == 0 {
             expiryTimer?.invalidate()

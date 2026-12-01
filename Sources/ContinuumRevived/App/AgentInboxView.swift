@@ -6241,7 +6241,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             return (id: target.id, facts: target.facts, now: now)
         }
         guard !reversible.isEmpty else { return }
-        pendingUndo = Dictionary(uniqueKeysWithValues: reversible.map { ($0.id, $0.facts) })
+        pendingUndo = Dictionary(reversible.map { ($0.id, $0.facts) }, uniquingKeysWith: { first, _ in first })
         undoToast.show(InboxUndoToast.message(
             verb: verb, count: reversible.count,
             // The wake time is read off what the action LEFT, in screen order — the view
@@ -6309,7 +6309,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
             }
         }
         pendingHideUndo = sessions.isEmpty ? nil : Set(sessions.map(\.key))
-        pendingUndo = snoozed.isEmpty ? nil : Dictionary(uniqueKeysWithValues: snoozed.map { ($0.id, $0.facts) })
+        pendingUndo = snoozed.isEmpty ? nil : Dictionary(snoozed.map { ($0.id, $0.facts) }, uniquingKeysWith: { first, _ in first })
         guard pendingHideUndo != nil || pendingUndo != nil else { return }
         var words: [String] = []
         if !sessions.isEmpty {

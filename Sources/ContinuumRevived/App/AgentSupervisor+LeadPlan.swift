@@ -145,7 +145,7 @@ extension AgentSupervisor {
 
     /// "3d ago", "2h ago", "14 min ago"; nil under a minute.
     static func relativeAge(_ date: Date, now: Date) -> String? {
-        let seconds = Int(now.timeIntervalSince(date))
+        let seconds = UntrustedNumber.wholeSeconds(now.timeIntervalSince(date))
         if seconds < 60 { return nil }
         if seconds < 3600 { return "\(seconds / 60) min ago" }
         if seconds < 86400 { return "\(seconds / 3600)h ago" }

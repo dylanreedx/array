@@ -17,7 +17,7 @@ enum SharedAgentChromePresenter {
             availableActionDescription: header.availableActionDescription,
             branch: header.branch.map { .init(text: $0.text, tooltip: $0.tooltip, isWarning: $0.isWarning) },
             startedAt: header.startedAt,
-            elapsedSeconds: header.startedAt.map { max(0, Int(now.timeIntervalSince($0))) })
+            elapsedSeconds: header.startedAt.map { max(0, UntrustedNumber.wholeSeconds(now.timeIntervalSince($0))) })
     }
 
     /// The status row, as the host tile paints it (its account and cost stay home).

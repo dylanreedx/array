@@ -665,7 +665,10 @@ public enum SidebarClearMarks {
               let decoded = try? JSONDecoder().decode([String: SidebarClearMark].self, from: data) else { return [:] }
         // "ab…" and "AB…" are two JSON keys and one UUID.
         return Dictionary(decoded.compactMap { key, value in UUID(uuidString: key).map { ($0, value) } },
-                          uniquingKeysWith: { first, _ in first })
+                          uniquingKeysWith: { a, b in
+            // Which spelling wins must not depend on dictionary order.
+            (a.sequence, a.clearedAt, a.activityAt) >= (b.sequence, b.clearedAt, b.activityAt) ? a : b
+        })
     }
 
     public static func save(_ marks: [UUID: SidebarClearMark], to defaults: UserDefaults) {

@@ -3111,7 +3111,7 @@ final class AgentTranscriptListView: NSView, RichInlineTextSelectionContainer {
     /// stays sub-minute-oriented ("12.4s") because a single fold rarely
     /// crosses a minute; a whole turn often does.
     static func formatWorkedDuration(_ duration: TimeInterval) -> String {
-        let totalSeconds = Int(duration.rounded())
+        let totalSeconds = UntrustedNumber.wholeSeconds(duration.rounded())
         let minutes = totalSeconds / 60
         let seconds = totalSeconds % 60
         return minutes > 0 ? "\(minutes)m \(seconds)s" : "\(seconds)s"

@@ -170,6 +170,7 @@ public final class CompanionTaskLedger: @unchecked Sendable {
                 try FileManager.default.copyItem(at: journalURL, to: aside)
                 fputs("CompanionTaskLedger: damaged journal line; replay stopped before it, journal set aside at \(aside.path)\n", stderr)
             }
+            Self.repairReferences(in: &file)
             // The base does not hold the last session's journal yet. Fold it in
             // before this launch writes anything, so no failed startup write can
             // trim a committed line; if this throws, the journal is untouched.
@@ -196,6 +197,20 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         try change(touching: false) { next in
             for id in Array(next.tasks.keys) where next.tasks[id]!.touchedAt == nil { next.tasks[id]!.touchedAt = now }
         }
+    }
+
+    /// A ledger is read back from disk, where a crash, an older build or an edit
+    /// can leave a run naming a task that is gone, or a pointer naming a run that
+    /// is gone. Every later change looks those up with `!`. Drop what dangles,
+    /// so an inconsistent file costs those entries, never the app.
+    private static func repairReferences(in file: inout File) {
+        let orphaned = file.runs.filter { file.tasks[$0.value.task] == nil }.map(\.key)
+        guard !orphaned.isEmpty || file.current.values.contains(where: { file.runs[$0] == nil })
+                || file.observations.values.contains(where: { file.runs[$0] == nil }) else { return }
+        for id in orphaned { file.runs.removeValue(forKey: id) }
+        file.current = file.current.filter { file.runs[$0.value] != nil }
+        file.observations = file.observations.filter { file.runs[$0.value] != nil }
+        fputs("CompanionTaskLedger: dropped \(orphaned.count) run(s) whose task was missing and any pointers to missing runs\n", stderr)
     }
 
     private enum Replay { case clean, damaged }

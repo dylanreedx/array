@@ -666,7 +666,7 @@ final class ToolCallView: NSView, CornerStyled {
     static func runningStatusText(status: AgentItemStatus, elapsed: TimeInterval) -> String {
         let presentation = status.agentToolStatusPresentation
         guard elapsed >= 1 else { return "\(presentation.glyph) \(presentation.label)" }
-        let seconds = Int(elapsed)
+        let seconds = UntrustedNumber.wholeSeconds(elapsed)
         let text = seconds < 60 ? "\(seconds)s"
             : (seconds % 60 == 0 ? "\(seconds / 60)m" : "\(seconds / 60)m \(seconds % 60)s")
         return "\(presentation.glyph) \(text)"

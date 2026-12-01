@@ -1140,7 +1140,7 @@ final class AgentSupervisor {
     func idleWaitingFact(for id: AgentID, now: Date) -> HelperLivenessFact? {
         guard runners[id] == nil, let jobs = processTracker?.jobs(for: id), let first = jobs.min(by: { $0.startedAt < $1.startedAt })
         else { return nil }
-        let age = Int(now.timeIntervalSince(first.startedAt))
+        let age = UntrustedNumber.wholeSeconds(now.timeIntervalSince(first.startedAt))
         let name = Self.firstWord(first.label) ?? "process"
         return HelperLivenessFact(state: .waitingOnChild, since: first.startedAt,
             lastProgressAt: records[id]?.lastActivityAt ?? first.startedAt, liveChildren: jobs.count,

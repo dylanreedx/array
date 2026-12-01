@@ -51,7 +51,7 @@ final class AgentIdleWaker {
         guard !jobs.isEmpty, isIdle(agent), !cliTracksBackgroundWork(agent) else { return }
         let now = Date()
         let lines = jobs.map { job -> String in
-            let secs = Int(now.timeIntervalSince(job.startedAt))
+            let secs = UntrustedNumber.wholeSeconds(now.timeIntervalSince(job.startedAt))
             return "`\(String(job.label.prefix(80)))` finished (exit status not observed) after \(Self.duration(secs))."
         }
         let text = (jobs.count == 1

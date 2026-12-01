@@ -399,7 +399,7 @@ public enum AgentInboxRowBuilder {
     /// as past, "was: Applying…, 2h ago", never as present tense.
     static func declaredNowLine(_ status: AgentDeclaredStatus, endedAt: Date?, at now: Date) -> String {
         guard let endedAt, endedAt >= status.declaredAt else { return status.now }
-        let seconds = max(0, Int(now.timeIntervalSince(status.declaredAt)))
+        let seconds = max(0, UntrustedNumber.wholeSeconds(now.timeIntervalSince(status.declaredAt)))
         let ago = seconds < 60 ? "just now" : seconds < 3600 ? "\(seconds / 60)m ago" : seconds < 86_400 ? "\(seconds / 3600)h ago" : "\(seconds / 86_400)d ago"
         return "was: \(status.now), \(ago)"
     }

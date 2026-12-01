@@ -358,7 +358,7 @@ public enum AgentBackgroundJobText {
     }
 
     public static func uptime(since start: Date, now: Date) -> String {
-        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        let seconds = max(0, UntrustedNumber.wholeSeconds(now.timeIntervalSince(start)))
         if seconds < 60 { return "\(seconds)s" }
         if seconds < 3600 { return "\(seconds / 60)m" }
         if seconds < 86_400 { return "\(seconds / 3600)h \(seconds % 3600 / 60)m" }
