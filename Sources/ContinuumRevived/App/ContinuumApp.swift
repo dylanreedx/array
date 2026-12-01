@@ -4611,6 +4611,20 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--helper-retry-retire-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runHelperRetryRetireChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         // Automatic account fallback and the lead's truthful usage notice.
         if CommandLine.arguments.contains("--usage-account-fallback-check") {
             _ = NSApplication.shared
