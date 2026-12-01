@@ -19598,7 +19598,15 @@ func runAgentSupervisorChecks() async throws {
         thinking: config.thinking,
         tileId: UUID()
     )
-    let expected = script.map { $0.withThreadId(AgentSupervisor.threadId(for: agentId)) }
+    let agentThread = AgentSupervisor.threadId(for: agentId)
+    let expected = script.map { $0.withThreadId(agentThread) }
+    // Adjacent deltas may share one emission. The hidden-agent timer can
+    // flush between them if the producer is descheduled. In either case all
+    // three subscribers must see the same full text and ordered boundaries.
+    var batched = expected
+    batched.replaceSubrange(2...3, with: [
+        .contentDelta(threadId: agentThread, turnId: "t1", streamKind: .assistant, delta: "onetwo")
+    ])
 
     // Both subscribers attach BEFORE the prompt, which is the tile's real ordering.
     let inboxA = EventInbox()
@@ -19611,16 +19619,21 @@ func runAgentSupervisorChecks() async throws {
         throw fail("both subscribers should be registered; got \(supervisor.subscriberCount(for: agentId))")
     }
 
-    supervisor.send("first prompt", to: agentId)
-    guard await waitUntil(timeout: 10, pollInterval: 0.02, {
-        inboxA.events.count == script.count && inboxB.events.count == script.count
-    }) else {
-        throw fail("subscribers did not both receive all \(script.count) events — A got \(inboxA.events.count), B got \(inboxB.events.count)")
+    guard supervisor.send("first prompt", to: agentId) else {
+        throw fail("the fan-out fixture's prompt was refused")
     }
-    if let divergence = firstDivergence(inboxA.events, expected) {
+    guard await waitUntil(timeout: 10, pollInterval: 0.02, {
+        inboxA.events.last == .sessionStateChanged(.ready)
+            && inboxB.events.last == .sessionStateChanged(.ready)
+    }) else {
+        throw fail("live subscribers did not both receive final readiness: A \(inboxA.events.map(eventLabel)), B \(inboxB.events.map(eventLabel))")
+    }
+    let published = inboxA.events
+    let expectedDelivery = published.count == batched.count ? batched : expected
+    if let divergence = firstDivergence(published, expectedDelivery) {
         throw fail("subscriber A received the wrong sequence \(divergence)")
     }
-    if let divergence = firstDivergence(inboxB.events, expected) {
+    if let divergence = firstDivergence(inboxB.events, published) {
         throw fail("subscriber B received the wrong sequence \(divergence)")
     }
     // Restamping is not cosmetic: every consumer must see the AGENT's thread, not
@@ -19675,10 +19688,12 @@ func runAgentSupervisorChecks() async throws {
     let inboxC = EventInbox()
     let streamC = supervisor.events(for: agentId)
     let taskC = Task { @MainActor in for await event in streamC { inboxC.append(event) } }
-    guard await waitUntil(timeout: 5, pollInterval: 0.02, { inboxC.events.count == script.count }) else {
-        throw fail("a subscriber attaching after the turn should replay the history; got \(inboxC.events.count) of \(script.count)")
+    guard await waitUntil(timeout: 5, pollInterval: 0.02, {
+        inboxC.events.last == .sessionStateChanged(.ready)
+    }) else {
+        throw fail("a subscriber attaching after the turn did not replay final readiness: \(inboxC.events.map(eventLabel))")
     }
-    if let divergence = firstDivergence(inboxC.events, expected) {
+    if let divergence = firstDivergence(inboxC.events, published) {
         throw fail("the replayed history is not the delivered sequence \(divergence)")
     }
 
@@ -20009,8 +20024,8 @@ func runAgentSupervisorChecks() async throws {
     let observedRaceReport = try await checkObservedRunBindingSurvivesAdoptionRace(fail: fail)
     let observedLivenessReport = try await checkObservedRunLivenessSweepClosesQuietDeadRun(fail: fail)
     for task in [taskA, taskB, taskC, taskD] { task.cancel() }
-    print("AgentSupervisor: \(script.count) events fanned out to 2 live + 1 late subscriber, \(locationProjectionReport), spawn persisted headless, stop made a blocked run() return, a send on a busy agent refused, \(composerKeyAssertions) composer key/IME/undo/history assertions, \(completionAssertions) production completion assertions, \(namingReport), \(generatedNameReport), \(scannedFiles) source files scanned for stray runner construction; \(tileReport); \(liveV2Report); \(capabilityReport); \(persistentRunnerReport); \(detachReport); \(snapshotTailReport); \(headlessReport); \(isolationReport); \(cleanupReport); \(transcriptPersistenceReport); \(branchReport); \(spawnCallReport); \(spawnResultReport); \(readStateReport); \(unsettleReport); \(lifecycleReport); \(inboxLifecycleReport); \(providerReport); \(rowStatusReport); \(rendererReport); \(turnStateReport); \(agentReferenceStatusReport); \(clearCommandReport); \(commandDispatchReport); \(deadRunnerReport); \(piDelegateReport); \(piRewriteFirstReport); \(codexSubagentReport); \(refusalReport); \(observedCapReport); \(observedRaceReport); \(observedLivenessReport); \(retiredRunnerReport)")
-    print("AgentSupervisor: \(script.count) events fanned out to 2 live + 1 late subscriber, \(locationProjectionReport), spawn persisted headless, stop made a blocked run() return, a send on a busy agent refused, \(composerKeyAssertions) composer key/IME/undo/history assertions, \(completionAssertions) production completion assertions, \(namingReport), \(generatedNameReport), \(automaticRefreshReport), \(scannedFiles) source files scanned for stray runner construction; \(tileReport); \(liveV2Report); \(capabilityReport); \(persistentRunnerReport); \(detachReport); \(snapshotTailReport); \(headlessReport); \(isolationReport); \(cleanupReport); \(transcriptPersistenceReport); \(branchReport); \(spawnCallReport); \(spawnResultReport); \(readStateReport); \(unsettleReport); \(lifecycleReport); \(inboxLifecycleReport); \(providerReport); \(rowStatusReport); \(rendererReport); \(turnStateReport); \(agentReferenceStatusReport); \(clearCommandReport); \(deadRunnerReport); \(piDelegateReport); \(piRewriteFirstReport); \(codexSubagentReport); \(refusalReport); \(observedCapReport); \(observedRaceReport); \(observedLivenessReport); \(retiredRunnerReport)")
+    print("AgentSupervisor: \(published.count) events fanned out to 2 live + 1 late subscriber, \(locationProjectionReport), spawn persisted headless, stop made a blocked run() return, a send on a busy agent refused, \(composerKeyAssertions) composer key/IME/undo/history assertions, \(completionAssertions) production completion assertions, \(namingReport), \(generatedNameReport), \(scannedFiles) source files scanned for stray runner construction; \(tileReport); \(liveV2Report); \(capabilityReport); \(persistentRunnerReport); \(detachReport); \(snapshotTailReport); \(headlessReport); \(isolationReport); \(cleanupReport); \(transcriptPersistenceReport); \(branchReport); \(spawnCallReport); \(spawnResultReport); \(readStateReport); \(unsettleReport); \(lifecycleReport); \(inboxLifecycleReport); \(providerReport); \(rowStatusReport); \(rendererReport); \(turnStateReport); \(agentReferenceStatusReport); \(clearCommandReport); \(commandDispatchReport); \(deadRunnerReport); \(piDelegateReport); \(piRewriteFirstReport); \(codexSubagentReport); \(refusalReport); \(observedCapReport); \(observedRaceReport); \(observedLivenessReport); \(retiredRunnerReport)")
+    print("AgentSupervisor: \(published.count) events fanned out to 2 live + 1 late subscriber, \(locationProjectionReport), spawn persisted headless, stop made a blocked run() return, a send on a busy agent refused, \(composerKeyAssertions) composer key/IME/undo/history assertions, \(completionAssertions) production completion assertions, \(namingReport), \(generatedNameReport), \(automaticRefreshReport), \(scannedFiles) source files scanned for stray runner construction; \(tileReport); \(liveV2Report); \(capabilityReport); \(persistentRunnerReport); \(detachReport); \(snapshotTailReport); \(headlessReport); \(isolationReport); \(cleanupReport); \(transcriptPersistenceReport); \(branchReport); \(spawnCallReport); \(spawnResultReport); \(readStateReport); \(unsettleReport); \(lifecycleReport); \(inboxLifecycleReport); \(providerReport); \(rowStatusReport); \(rendererReport); \(turnStateReport); \(agentReferenceStatusReport); \(clearCommandReport); \(deadRunnerReport); \(piDelegateReport); \(piRewriteFirstReport); \(codexSubagentReport); \(refusalReport); \(observedCapReport); \(observedRaceReport); \(observedLivenessReport); \(retiredRunnerReport)")
 }
 
 /// A callback queued by a runner that Stop has already retired must not reopen
@@ -21503,40 +21518,50 @@ private func checkAgentNameContract<Failure: Error>(
         throw fail("the real headless role-based fan-out did not use its source item after an identifier prompt")
     }
 
-    // A role-based child with no usable prompt falls to a durable parent-relative
-    // slot. The parent deliberately remains the sentinel, so the result must still
-    // be readable and must not simply copy the parent's title.
+    // Role-based delegation titles a real task from the brief. An identifier-only
+    // request instead falls back to a durable parent-relative slot. Supply the
+    // role and its exact Pi model so neither case depends on the checkout's roles.
+    let roleProject = root.appendingPathComponent("role-naming", isDirectory: true)
+    let roleModel = "openai-codex/gpt-5.6-sol"
+    try writeSpawnCheckRole(in: roleProject, id: "code-scout", model: roleModel)
     let sentinelParent = supervisor.spawn(
         role: "operator",
         prompt: nil,
-        cwd: cwd,
-        // Project roles live under `.pi/agents` and may override the model to a
-        // provider Pi owns. Keep this witness on that real harness instead of
-        // inheriting the machine's ambient default (often Claude Code), which
-        // would correctly refuse the role's OpenAI model before naming runs.
+        cwd: roleProject,
         harness: .pi,
-        model: config.model,
-        thinking: config.thinking
+        model: roleModel,
+        thinking: "low"
     )
     guard supervisor.records[sentinelParent]?.displayName == AgentRecord.defaultAgentName else {
         throw fail("the ordinal witness parent did not remain on the shared sentinel")
     }
-    let roleNamingModel = try RoleRegistry(projectRoot: cwd).resolve(
-        roleId: "code-scout",
-        inheriting: AgentModelConfig.Resolution(model: config.model, thinking: config.thinking)
-    ).model
+    let identifierOnlyBrief = "80065C13-19A0-4BC2-BFD9-DC981390F952"
+    let roleRuns = runner.runCount
     guard let roleChild = supervisor.handleSpawnRequest(
-        SpawnRequest(role: "code-scout", prompt: roleNamingModel, isolated: false),
+        SpawnRequest(role: "code-scout", prompt: identifierOnlyBrief, isolated: false),
         from: sentinelParent
-    ),
-          await waitUntil(timeout: 5, pollInterval: 0.02, { !supervisor.isRunning(roleChild) }),
-          let roleRecord = supervisor.records[roleChild],
+    ) else {
+        throw fail("the identifier-only role delegation did not create a child: \(String(describing: supervisor.spawnRefusal(for: sentinelParent)))")
+    }
+    guard await waitUntil(timeout: 5, pollInterval: 0.02, {
+        runner.runCount > roleRuns && !supervisor.isRunning(roleChild)
+    }) else {
+        throw fail("the identifier-only role child did not run: \(supervisor.sendRefusal(for: roleChild) ?? "no refusal")")
+    }
+    guard let roleRecord = supervisor.records[roleChild],
+          let helperNaming = roleRecord.helperNaming,
+          helperNaming.brief == nil,
           roleRecord.displayName == "New agent agent 1",
           roleRecord.displayNameSource == .parent,
           roleRecord.parentRelativeOrdinal == 1,
           roleRecord.role == "code-scout",
-          roleRecord.displayName != supervisor.records[sentinelParent]?.displayName else {
-        throw fail("a headless role-based child did not receive the parent-relative ordinal fallback")
+          roleRecord.harness == .pi,
+          roleRecord.model == roleModel,
+          roleRecord.tileId == nil,
+          let durableRole = try store.load(id: roleChild),
+          durableRole.displayName == roleRecord.displayName,
+          durableRole.parentRelativeOrdinal == roleRecord.parentRelativeOrdinal else {
+        throw fail("the identifier-only role child did not keep its parent-relative ordinal fallback: \(supervisor.records[roleChild]?.displayName ?? "missing child")")
     }
     let siblingTwo = supervisor.spawn(
         role: "code-scout", prompt: nil, cwd: cwd, model: config.model,
@@ -21570,6 +21595,25 @@ private func checkAgentNameContract<Failure: Error>(
           restoredNamingSupervisor.records[siblingFive]?.displayNameSource == .parent,
           try store.load(id: sentinelParent)?.nextChildOrdinal == 6 else {
         throw fail("a restored parent reused a deleted sibling ordinal: \(String(describing: restoredNamingSupervisor.records[siblingFive]?.displayName))")
+    }
+
+    let taskParent = supervisor.spawn(
+        role: "operator", prompt: nil, cwd: roleProject, harness: .pi, model: roleModel, thinking: "low")
+    let taskBrief = "Audit parser fixtures"
+    let taskRuns = runner.runCount
+    guard let taskChild = supervisor.handleSpawnRequest(
+        SpawnRequest(role: "code-scout", prompt: taskBrief, isolated: false), from: taskParent
+    ),
+          await waitUntil(timeout: 5, pollInterval: 0.02, {
+              runner.runCount > taskRuns && !supervisor.isRunning(taskChild)
+          }),
+          let taskNamedRecord = supervisor.records[taskChild],
+          taskNamedRecord.helperNaming?.brief == taskBrief,
+          taskNamedRecord.displayName == taskBrief,
+          taskNamedRecord.displayNameSource == .prompt,
+          taskNamedRecord.parentRelativeOrdinal == 1,
+          try store.load(id: taskChild)?.displayName == taskBrief else {
+        throw fail("a role delegation with a usable brief did not persist its task title and ordinal")
     }
 
     // Two supervisors restore the same parent BEFORE either allocates. Their
@@ -21760,13 +21804,14 @@ private func checkAgentNameContract<Failure: Error>(
     // parent fallback; the sentinel substring itself is expected in safe output.
     let namingInventory = AgentInventory.snapshot(
         terminalDescriptors: [], liveStatuses: [:],
-        agents: [promptNamedRecord, sourceRecord, roleRecord],
+        agents: [promptNamedRecord, sourceRecord, roleRecord, taskNamedRecord],
         activityByAgent: [:], replicaId: UUID(), now: Date()
     )
     let namingPayload = String(decoding: try JSONCodec.makeEncoder().encode(namingInventory), as: UTF8.self)
     guard !namingPayload.contains("Prompt child"),
           !namingPayload.contains("QUEUE-SOURCE-42"),
-          !namingPayload.contains("New agent agent 1") else {
+          !namingPayload.contains("New agent agent 1"),
+          !namingPayload.contains(taskBrief) else {
         throw fail("prompt/source/parent-derived child text crossed the companion boundary")
     }
 
