@@ -294,6 +294,31 @@ enum SidebarStreamingBudgetChecks {
             print("streaming tile return: laid out \(marker) after reveal")
         }
 
+        if checksPresentation {
+            // Focus Mode reparents the tile into an overlay pane whose bounds start
+            // at 0,0, so its frame is no longer in world coordinates. The agent the
+            // person is looking at must keep streaming, not read as clipped.
+            let focused = visible[2]
+            let focusedID = ids[2]
+            app.qaAttachWindowForOfflineCheck(fixture.window)
+            app.qaOpenFocusMode(primaryTileId: fixture.agentTileIDs[2])
+            guard focused.superview !== fixture.canvas.worldPlane, focused.window != nil,
+                  let focusTranscript = focused.qaCanvasTranscript else {
+                throw Failure(description: "Focus Mode did not reparent the streaming tile")
+            }
+            guard fixture.qaEmitSidebarDeltaBurst(of: focusedID) else {
+                throw Failure(description: "could not stream into the Focus Mode tile")
+            }
+            do {
+                try await waitFor("streamed text to render in Focus Mode", timeout: 4) {
+                    focusTranscript.qaLaidOutText.contains("frame-witness-assistant-7")
+                }
+            } catch {
+                budgetFailures.append("Focus Mode froze the focused agent: the burst never rendered")
+            }
+            print("streaming tile focus mode: the burst rendered live in the reparented tile")
+        }
+
         guard budgetFailures.isEmpty else {
             throw Failure(description: budgetFailures.joined(separator: "; "))
         }

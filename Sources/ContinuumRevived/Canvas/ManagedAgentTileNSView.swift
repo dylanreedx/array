@@ -5428,9 +5428,16 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     var isAgentTileInViewport: Bool {
         guard !isFarParked, !hasRetiredFromScene else { return false }
         guard let canvas else { return true }
-        return windowVisibleState && !isHiddenOrHasHiddenAncestor
-            && (window != nil || (!wasInCanvasWindow && canvas.window == nil))
-            && canvas.worldPlane.bounds.intersects(frame)
+        guard windowVisibleState, !isHiddenOrHasHiddenAncestor,
+              window != nil || (!wasInCanvasWindow && canvas.window == nil) else { return false }
+        // The world-plane test is for a tile that lives on the world plane. A tile
+        // hosted elsewhere (Focus Mode's overlay pane, a pop-out) has a frame in
+        // that host's coordinates, so comparing it to the world bounds would read
+        // the agent the person is looking at as clipped and freeze its stream.
+        // Away from the plane, being in a visible window is the whole test.
+        guard isDescendant(of: canvas.worldPlane) else { return window != nil }
+        let rect = superview === canvas.worldPlane ? frame : canvas.worldPlane.convert(bounds, from: self)
+        return canvas.worldPlane.bounds.intersects(rect)
     }
 
     override func windowOcclusionChanged(visible: Bool) {
@@ -5463,6 +5470,16 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         refreshStatusVisibility()
     }
 
+    /// The next free frame slot for a catch-up snapshot. The first resume in a
+    /// burst runs at once; each further one waits one more frame.
+    private static var nextResumeSlot: CFTimeInterval = 0
+    private static func nextResumeDelay() -> TimeInterval {
+        let now = CACurrentMediaTime()
+        let slot = max(now, nextResumeSlot)
+        nextResumeSlot = slot + 1.0 / 60.0
+        return slot - now
+    }
+
     private func refreshTranscriptTailVisibility(visible: Bool) {
         guard let gate = transcriptDeltaVisibility else { return }
         if !visible {
@@ -5478,8 +5495,10 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
               !gate.missedDeltas || gate.pendingLifecycleEvents == 0 else { return }
         transcriptResumeScheduled = true
         // A camera pass only records the transition. The snapshot can lay out
-        // text, so take it outside AppKit's geometry/occlusion pass.
-        DispatchQueue.main.async { [weak self] in
+        // text, so take it outside AppKit's geometry/occlusion pass, and one
+        // frame apart from the other tiles revealed with it (a window coming
+        // back from occlusion reveals them all at once).
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.nextResumeDelay()) { [weak self] in
             guard let self, self.transcriptDeltaVisibility === gate else { return }
             self.transcriptResumeScheduled = false
             guard self.isAgentTileInViewport,

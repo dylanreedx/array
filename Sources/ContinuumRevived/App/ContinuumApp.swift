@@ -26440,6 +26440,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     func qaDispatchTicket(_ row: LinearTicketQueueRow, fromQueueTile tileId: UUID) { dispatchAgent(for: row, fromQueueTile: tileId) }
     /// QA: the companion focus mode pairs with `primaryTileId`.
     func qaFocusModeCompanion(for primaryTileId: UUID) -> UUID? { focusModeCompanionAgent(for: primaryTileId) }
+    /// QA: the production Focus Mode entry, which reparents the tile into an overlay pane.
+    func qaOpenFocusMode(primaryTileId: UUID) { openFocusMode(primaryTileId: primaryTileId) }
     /// QA: Ghostty surfaces still alive when `windowWillClose` reached the
     /// `ghostty_app_free` step. Anything above zero traps there (ADR-0010).
     private(set) var qaLiveTerminalSurfacesAtGhosttyShutdown: Int?
