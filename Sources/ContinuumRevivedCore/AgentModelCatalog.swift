@@ -499,11 +499,12 @@ public final class AgentModelCatalog: @unchecked Sendable {
             apply(readiness: .missing, for: .pi)
             return
         }
+        var hung = false
         guard let output = boundedProbeOutput(
             command: command,
             arguments: Self.piModelProbeArguments,
-            timeout: timeout) else {
-            apply(readiness: .loggedOut, for: .pi)
+            timeout: timeout, hung: &hung) else {
+            apply(readiness: hung ? .unavailable(Self.notRespondingReason) : .loggedOut, for: .pi)
             return
         }
         guard !Self.parse(listModelsOutput: output).isEmpty else {
@@ -534,8 +535,9 @@ public final class AgentModelCatalog: @unchecked Sendable {
             apply(readiness: .missing, for: .claudeCode)
             return
         }
+        var hung = false
         let output = boundedProbeOutput(
-            command: command, arguments: ["auth", "status", "--json"], timeout: timeout)
+            command: command, arguments: ["auth", "status", "--json"], timeout: timeout, hung: &hung)
         let loggedIn = output.map { ClaudeCLIBackend.isLoggedIn(authStatusJSON: Data($0.utf8)) } ?? false
         // The catalogue BEFORE readiness, so claude never reads as ready with no
         // models while the handshake is out.
@@ -544,6 +546,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
             apply(claudeCatalog: catalog)
         }
         apply(claudeBackendAvailable: loggedIn)
+        if hung { apply(readiness: .unavailable(Self.notRespondingReason), for: .claudeCode) }
     }
 
     /// Ask claude for its own model list: the `initialize` control handshake
@@ -676,11 +679,13 @@ public final class AgentModelCatalog: @unchecked Sendable {
     /// executable reproducing codex's stderr-only "Logged in" stream — an
     /// injected `probeExecutor` bypasses the pipes this exists to pin.
     public func probeCodexBackend(command: PiAgentRunner.ResolvedCommand, timeout: TimeInterval) {
+        var hung = false
         let output = boundedProbeOutput(
             command: command, arguments: ["login", "status"], includeStderr: true,
-            timeout: timeout)
+            timeout: timeout, hung: &hung)
         let loggedIn = output.map { CodexCLIBackend.isLoggedIn(statusOutput: $0, exitCode: 0) } ?? false
         apply(codexBackendAvailable: loggedIn)
+        if hung { apply(readiness: .unavailable(Self.notRespondingReason), for: .codex) }
         guard loggedIn, probeExecutor == nil else { return }
         if var live = probeCodexLiveCatalog(command: command, timeout: timeout) {
             // model/list owns membership. The CLI cache contributes context
@@ -716,6 +721,10 @@ public final class AgentModelCatalog: @unchecked Sendable {
         return cacheRoot.appendingPathComponent("models_cache.json")
     }
 
+    /// A CLI still running at the probe's deadline: nothing was learned about
+    /// its login, so it is never reported as signed out.
+    static let notRespondingReason = "not responding"
+
     /// The probe deadline's clock: seconds the Mac has been awake, so a sleep
     /// in the middle of a probe is not the CLI being slow. A check replaces it.
     nonisolated(unsafe) public static var probeUptime: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
@@ -731,7 +740,8 @@ public final class AgentModelCatalog: @unchecked Sendable {
         command: PiAgentRunner.ResolvedCommand,
         arguments: [String],
         includeStderr: Bool,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        hung: inout Bool
     ) -> String? {
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = PiAgentRunner.augmentedPath(
@@ -775,6 +785,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
                 _ = poll(&fds, nfds_t(fds.count), 20)
             }
         }
+        hung = status == nil
         // Something is still running or still holding the output: end it all.
         if status == nil || open.contains(true) { child.terminateGroup(graceSeconds: ProcessGroupChild.Grace.harness) }
         // Zero is a normal exit with code 0.
@@ -794,14 +805,15 @@ public final class AgentModelCatalog: @unchecked Sendable {
         command: PiAgentRunner.ResolvedCommand,
         arguments: [String],
         includeStderr: Bool = false,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        hung: inout Bool
     ) -> String? {
         let injected = lock.withLock { () -> ProbeExecutor? in
             probeLaunchCount += 1
             return probeExecutor
         }
         if let injected { return injected(command, arguments, timeout) }
-        return Self.runProbe(command: command, arguments: arguments, includeStderr: includeStderr, timeout: timeout)
+        return Self.runProbe(command: command, arguments: arguments, includeStderr: includeStderr, timeout: timeout, hung: &hung)
     }
     #else
     private func startProbe(timeout: TimeInterval = 5.0) { finishRefresh() }

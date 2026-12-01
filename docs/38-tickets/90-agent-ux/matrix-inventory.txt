@@ -548,6 +548,7 @@ check --usage-hold-truth-check
 check --usage-pause-account-switch-check
 check --usage-resume-herd-check
 check --usage-stop-queue-check
+check --usage-switch-when-needed-check
 check --uuid-string-order-check
 check --viewport-sanitize-check
 check --visible-tile-delete-check
@@ -1179,6 +1180,7 @@ leg run_app_check .build/debug/Array --usage-hold-truth-check
 leg run_app_check .build/debug/Array --usage-pause-account-switch-check
 leg run_app_check .build/debug/Array --usage-resume-herd-check
 leg run_app_check .build/debug/Array --usage-stop-queue-check
+leg run_app_check .build/debug/Array --usage-switch-when-needed-check
 leg run_app_check .build/debug/Array --viewport-sanitize-check
 leg run_app_check .build/debug/Array --visible-tile-delete-check
 leg run_app_check .build/debug/Array --web-link-open-check

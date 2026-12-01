@@ -2030,7 +2030,8 @@ run_leg .build/debug/ContinuumRevivedCoreChecks --agent-usage-limit-check
 # A usage stop pauses the agent, tells its lead, and resumes the same session
 # on the same harness at the reset or the first proof of room, staggered.
 run_app_check .build/debug/Array --agent-usage-resume-check
-# A window opening resumes at most 2 leads, never helpers (2026-11-20 herd).
+# A window opening resumes every paused agent, one per stagger of a few seconds,
+# never all at once (2026-11-20 herd) and never capped.
 run_app_check .build/debug/Array --usage-resume-herd-check
 # A runner killed by a signal Array did not send stays down, queue held.
 run_app_check .build/debug/Array --runner-signal-kill-check
@@ -2055,6 +2056,8 @@ run_app_check .build/debug/Array --codex-silent-child-check
 run_app_check .build/debug/Array --cli-probe-hang-check
 run_app_check .build/debug/Array --usage-account-fallback-check
 run_app_check .build/debug/Array --delegation-account-check
+# While any account has room, paused agents and new delegations go to it.
+run_app_check .build/debug/Array --usage-switch-when-needed-check
 run_app_check .build/debug/Array --helper-retry-session-check
 # A helper replaced by retryOf never starts another turn.
 run_app_check .build/debug/Array --helper-retry-retire-check

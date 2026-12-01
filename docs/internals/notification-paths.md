@@ -347,58 +347,59 @@ usage stop is not a failure: the supervisor records a per-agent usage pause
 (`AgentSupervisor.openUsagePause`, the agent's own account and the stated
 reset) before the transient retry, failure signal, helper result or queue see
 the turn, and delivers it as an interrupted turn carrying the CLI's line. Its
-lead receives ONE delivery headed `finished: paused for Claude usage until
-10:20 PM. Array does not resume a lead's helper by itself: message it (now or
-later) and it resumes on the same session once usage is back` (or `…until usage
-frees up` with no stated reset, or `…when someone resumes it` with Resume
-automatically off), never `failed`; the spawn-result file carries the same
-words. An agent with no live lead reads `…; Array resumes it at 10:20 PM`
-instead, because only for it is that true (2026-11-25: a helper was promised
-"Array resumes it at 3:50 PM" and was left paused at 3:50). Array then resumes the SAME session
-on the SAME harness with one continuation turn — at the reset, at a later
-success on the same account, or at a reading under 99% — oldest stop first,
-one agent per `usageResumeStagger` (20 s), never a fresh session or another
-CLI; an agent with no existing session, or a shared agent, waits for a person.
-The resume leaves the lead a progress NOTE (`resumed after the Claude usage
-reset, on the same session`), which never starts a lead turn. Witness:
-`--agent-usage-resume-check`.
+lead receives ONE delivery headed `finished: paused for Claude usage; Array
+resumes it at 10:20 PM` (or `…resumes it when usage frees up` with no stated
+reset, or `…when someone resumes it` with Resume automatically off), never
+`failed`; the spawn-result file carries the same words. Array then resumes the
+SAME session on the SAME harness with one continuation turn — at the reset, at a
+later success on the same account, at a reading under 99%, or when fallback
+selects an account with room — a lead's helper like any other agent, leads
+first, then oldest stop, one agent per `usageResumeStagger` (5 s) with no cap,
+never a fresh session or another CLI. A resume refused for now (the agent or its
+checkout is busy) stays automatic and is tried again 30 s later; an agent with
+no existing session, or a shared agent, waits for a person. The resume leaves
+the lead a progress NOTE (`resumed after the Claude usage reset, on the same
+session`), which never starts a lead turn. Witnesses:
+`--agent-usage-resume-check`, `--usage-resume-herd-check`.
 
 The notice names the account that reached its limit. If the Settings pick
 changed, the lead also hears which login is now selected for the CLI and
 whether its helper is resuming there on the same session. Otherwise the lead
 hears whether another account has room. With automatic fallback enabled, a
 usage stop on the current pick or a delegation that finds the pick exhausted
-uses the same account switch as Settings. Array selects the verified signed-in
+uses the same account switch as Settings, and so does the resume timer while
+agents are paused on a spent pick, including when another account later reads
+as having room or reaches its reset. Array selects the verified signed-in
 login with the most headroom and posts one workspace notice (MAC-16). Running
 turns finish on their original login. The new pick's own usage controls resume.
 A newer quota reading with a reset for the same exhausted window supersedes
-that account's older stop deadline. The pick stays selected when the previous
-account resets. A lead's `retryOf` on a helper with a Claude session continues
+that account's older stop deadline. Automatic switching cannot flip between
+two spent accounts: an account that stopped, or read used up, with no reset date
+is not a fallback target until a fresh reading shows room (or a stated reset
+passes), so each stop moves the pick at most once, then the app re-reads on a
+10 min probe. An account a person chose while it already read used up is pinned:
+fallback leaves it selected, the row keeps the used-up state with Switch, and
+one notice (MAC-17) names the account with room; the pin ends when the account
+shows room or the person switches. A lead's `retryOf` on a helper with a Claude session continues
 that agent. A replacement
 marks the old one `supersededBy` and cancels its queue with a note to each sender.
 Witnesses include `--delegation-account-check`, `--usage-pause-account-switch-check`,
-`--usage-account-fallback-check` and `--helper-retry-session-check`.
+`--usage-account-fallback-check`, `--usage-switch-when-needed-check` (cases 10, 11) and
+`--helper-retry-session-check`.
 
-One verdict, every path (2026-11-25). `AgentSupervisor.usagePauseVerdict` is
-the single answer to whether a usage-paused agent runs: `resumes` (its next
-turn's account has room and nothing holds it), `waitsForLead` (usage is back on
-its own account but a helper with a live lead waits for that lead, so one reset
-does not resume everything), or `waitsForUsage`. The resume tick, the lead's
-"switched … and is resuming it there" line, the lead NOTE `Usage is back, but
-Array left these helpers paused … Each resumes on its own session when you
-message it, or from its Resume button`, message delivery and the rail's Resume
-all read it. When the Settings pick changes to a login with room, a helper
-with automatic resume enabled is `resumes`. If the pick is spent, the notice
-says the helper waits for room on that login. A message (not
+One rule, every path. `AgentSupervisor.usagePauseDue` is the single answer to
+whether a usage-paused agent runs: the account its next turn uses has room and
+automatic resume is on. No helper waits for its lead and no `left these helpers
+paused` note exists. The resume tick, the lead's "switched … and is resuming it
+there" line, message delivery and the rail's Resume all read it. If the pick is
+spent, the notice says the helper waits for room on that login. A message (not
 a note) waiting in a usage-paused agent's queue is an ask: when the account its
 next turn uses has room the message resumes it at once on its own session
 (continuation, then the message) and is delivered `queued`, never `held`; the
 rail's Resume does the same. Only with no room is a message `held`, and its
 `heldReason` names the reset time (`Array resumes it at 1:00 PM, when usage
 returns …`), or a usage reading with no stated reset, or a person's Resume
-when automatic resume is off. Before this the tick held every helper with a
-lead whatever the notice said, and a lead's message was held for usage while
-the note told it the message would resume the helper. Held agent messages are
+when automatic resume is off. Held agent messages are
 never replayed after the agent has been resumed on its session: when a
 `retryOf` continuation or a usage resume starts the agent's next turn, every
 agent message held in its paused queue rides that turn as ONE note (`Note:
@@ -412,7 +413,7 @@ finished the brief. Witness: `--usage-hold-truth-check` (case 4).
 
 The sidebar reads the same rule through `AgentSupervisor.stampSidebarUsage`.
 An agent that automatically resumes remains working. A hold that requires
-its lead or a manual resume keeps the completed turn's clock. Usage details
+a manual resume keeps the completed turn's clock. Usage details
 and account actions stay with the agent's transcript, hover details and
 queue rail. Resume in the queue rail calls `resumeQueueByPerson`: a
 usage-paused agent with room resumes on its session (continuation with any
@@ -812,6 +813,7 @@ step 6c. The full permission inventory is in
 | MAC-14 | Workspace API result tile fully outside the canvas | Local canvas edge indicator, silent; click or Return visits via `revealTileForWork`, which focuses the real agent composer while saved history prepares | Visible tiles stay quiet. The indicator follows the replacement view and clears on visibility or visit. Missing/unmounted tile has no indicator. No push, retry, sound or startup presentation. Behavioral leg: `--workspace-api-agent-camera-check` |
 | MAC-15 | A sidebar row's semantic status changes during a row push | `AgentInboxView.updateStatusSnapshots` reads the shared sidebar truth and posts `NSAccessibility.announcementRequested` to local assistive technology. The message carries the title and Working, Done or the lead's live human ask. A quota pause with automatic resume retains Working. Respond on a Needs-you incident opens the source of the pending provider request, or its lead for a declared ask | Initial snapshot, elapsed-only changes, repeated status and removed identities are quiet. Usage and watchdog details do not announce. No phone push, local banner, sound or retry is sent by this path. Framework delivery has no acknowledgement. `--sidebar-quiet-inbox-check` drives a routed provider question, Respond and resolution. `--sidebar-dogfood-check` drives quota entry and exit on the mounted sidebar. Actual VoiceOver audio is not witnessed |
 | MAC-16 | Automatic usage fallback successfully saves a different Settings account for Claude or Codex | `AgentSupervisor.switchAccountForUsage` → `AppDelegate.setWorkspaceManagementMessage` → workspace success notice and its accessibility announcement. Names the CLI, both accounts and the previous account's reset when reported | One notice per saved automatic switch. It replaces the current workspace notice and can be dismissed or expires after six seconds. Manual switches, finishing turns on the old login, disabled fallback, exhausted alternatives and failed saves are quiet on this path. Local only, with no sound or push. `--delegation-account-check` witnesses the app notice on the mounted workspace. `--usage-account-fallback-check` witnesses one notice per switch and quiet outcomes |
+| MAC-17 | Automatic usage fallback meets an account the person chose while it read used up, and another account has room | `AgentSupervisor.switchAccountForUsage` → `onAccountFallbackNotice` → `AppDelegate.setWorkspaceManagementMessage` (same workspace success notice as MAC-16). Names the kept account and the account with room; Settings shows the used-up row with Switch | One notice per pinned account until it has room or the person switches. Nothing is moved, no turn is stranded. A delegation to it is refused naming the account with room. Local only, no sound or push. `--usage-switch-when-needed-check` cases 9 and 10 witness the notice, the kept pick and the refusal |
 
 **MAC-03** also covers the persisted turn result used by the sidebar. Each
 synthetic observed-child completion with an error has its own terminal identity. A new

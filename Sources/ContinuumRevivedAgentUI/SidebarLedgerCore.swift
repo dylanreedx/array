@@ -437,16 +437,7 @@ public enum SidebarIncidents {
             switch group.cause {
             case .usageLimit:
                 title = "Waiting for \(provider) usage"
-                // Only what is true: a helper waiting for its lead is not
-                // resumed at the reset (`AgentSupervisor.stampSidebarUsage`).
-                let waiting = group.rows.filter(\.usageWaitsForLead).count
-                if waiting == 0 {
-                    detail = "\(agents) in \(familyWord) · Array resumes \(count == 1 ? "it" : "them") at the reset"
-                } else if waiting == count {
-                    detail = "\(agents) in \(familyWord) · " + (count == 1 ? "its lead resumes it by messaging it" : "their leads resume them by messaging them")
-                } else {
-                    detail = "\(agents) in \(familyWord) · Array resumes \(count - waiting) at the reset; \(waiting) wait for their lead"
-                }
+                detail = "\(agents) in \(familyWord) · Array resumes \(count == 1 ? "it" : "them") at the reset"
             case .signInExpired:
                 title = "\(provider) sign-in expired"
                 detail = count == 1 ? where1 : "\(agents) in \(familyWord)"
@@ -722,12 +713,10 @@ public enum SidebarUsageLive {
     /// usage pause (set at the stop, cleared at the reset, by a later success
     /// on the same account, or by a reading under 100%). Neither another
     /// account's reading nor an old failure's words make it one.
-    public static func stamp(_ rows: [AgentInboxRow], pausedAgents: Set<UUID>,
-                             waitingForLead: Set<UUID> = []) -> [AgentInboxRow] {
+    public static func stamp(_ rows: [AgentInboxRow], pausedAgents: Set<UUID>) -> [AgentInboxRow] {
         rows.map { row in
             var stamped = row
             stamped.usageExhaustedNow = pausedAgents.contains(row.id)
-            stamped.usageWaitsForLead = pausedAgents.contains(row.id) && waitingForLead.contains(row.id)
             stamped.usageCanSwitchAccount = false
             return stamped
         }

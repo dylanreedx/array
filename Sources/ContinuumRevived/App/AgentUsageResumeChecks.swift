@@ -15,9 +15,10 @@ import Foundation
 /// supervisor, its helper-completion courier and its resume clock:
 /// 1. the stop is a per-agent usage pause on the agent's own account, with the
 ///    reset, delivered as interrupted, never failed;
-/// 2. the lead is told "paused for Claude usage until …" and that a message resumes it;
+/// 2. the lead is told "paused for Claude usage" and when Array resumes it;
 /// 3. a later success on the same account ends every pause on it (the Nov 16
-///    shape) and resumes them staggered, oldest first, one at a time;
+///    shape) and resumes them staggered, one at a time: the lead, then its
+///    helpers oldest stop first;
 /// 4. each resume is the SAME session on the SAME harness, a continuation, and
 ///    the lead hears "resumed";
 /// 5. a stated reset resumes it by itself, once; a reading at 99% frees
@@ -122,9 +123,7 @@ func runAgentUsageResumeChecks() async throws {
     // 2. The lead hears the truth.
     now.addTimeInterval(30)
     await supervisor.flushHelperCompletions()
-    // A lead's helper is not resumed by the reset alone, so the lead is told
-    // the reset time and that its message resumes it (`--usage-hold-truth-check`).
-    let pausedNotice = "finished: paused for Claude usage until "
+    let pausedNotice = "finished: paused for Claude usage; Array resumes it at "
     try await waitFor("the lead must be told its helpers paused for Claude usage") {
         received(pausedNotice) || supervisor.queuedMessages(for: lead).contains { $0.text.contains(pausedNotice) }
     }
@@ -133,11 +132,8 @@ func runAgentUsageResumeChecks() async throws {
     // The lead's own turn on the spent account pauses too (drained in 3).
     try await waitFor("the lead's own turn settles") { !supervisor.isRunning(lead) }
 
-    // The mechanics below are for agents Array resumes by itself: a helper with a
-    // live lead never is (`--usage-resume-herd-check`), so orphan these.
-    for helper in helpers { supervisor.qaDetachFromParent(helper) }
-
     // 3. The Nov 16 shape: a later success on the SAME account ends the pauses.
+    let order = (supervisor.usagePause(for: lead) != nil ? [lead] : []) + helpers
     try exhaust(false)
     let before = supervisor.usageResumeLogForQA.count
     try require(supervisor.send("PLAIN unrelated", to: other), "the unrelated agent refused")
@@ -147,29 +143,23 @@ func runAgentUsageResumeChecks() async throws {
     try await waitFor("one success on the account must resume the oldest pause") {
         supervisor.usageResumeLogForQA.count == before + 1
     }
-    try require(supervisor.usageResumeLogForQA[before] == helpers[0], "the oldest stop resumes first, got \(supervisor.usageResumeLogForQA)")
     try await Task.sleep(for: .milliseconds(300))
     try require(supervisor.usageResumeLogForQA.count == before + 1 && supervisor.usagePause(for: helpers[1]) != nil,
-                "resumes are staggered: the second waits, got \(supervisor.usageResumeLogForQA)")
-    try await waitFor("helper 0's continuation must finish") { !supervisor.isRunning(helpers[0]) }
-    now.addTimeInterval(supervisor.usageResumeStagger + 1)
-    supervisor.runUsageResumeTick()
-    try await waitFor("after the stagger the next pause resumes") {
-        supervisor.usageResumeLogForQA.count >= before + 2 && supervisor.usagePause(for: helpers[1]) == nil
+                "resumes are staggered: the next waits, got \(supervisor.usageResumeLogForQA)")
+    for step in 1..<order.count {
+        try await waitFor("the resumed turn settles") { !supervisor.isRunning(order[step - 1]) }
+        now.addTimeInterval(supervisor.usageResumeStagger + 1)
+        supervisor.runUsageResumeTick()
+        try await waitFor("after the stagger the next pause resumes") { supervisor.usageResumeLogForQA.count >= before + step + 1 }
     }
-    try await waitFor("every resumed turn settles") { helpers.allSatisfy { !supervisor.isRunning($0) } }
+    try require(Array(supervisor.usageResumeLogForQA.dropFirst(before)) == order,
+                "the lead first, then the oldest stop, got \(supervisor.usageResumeLogForQA.dropFirst(before))")
+    try await waitFor("every resumed turn settles") { (helpers + [lead]).allSatisfy { !supervisor.isRunning($0) } }
     for helper in helpers {
         try require(supervisor.usagePause(for: helper) == nil && supervisor.records[helper]?.latestTerminalEvent?.outcome == .succeeded,
                     "a resumed helper finishes its continuation, got \(String(describing: supervisor.records[helper]?.latestTerminalEvent?.outcome))")
     }
     try require(continuations() >= 2, "each resume is a continuation turn, got \(continuations())")
-    // The lead's own turn stopped on the same account: the success freed it too.
-    // Drain it, then stop waking it so later helper turns cannot move the counts.
-    if supervisor.usagePause(for: lead) != nil {
-        now.addTimeInterval(supervisor.usageResumeStagger + 1)
-        supervisor.runUsageResumeTick()
-        try await waitFor("the lead's own pause resumes too") { supervisor.usagePause(for: lead) == nil }
-    }
     try await waitFor("the lead settles") { !supervisor.isRunning(lead) }
     supervisor.helperCompletionEnabled = { _ in false }
     // The reset and probe cases must only receive the helpers' own turns.
@@ -216,7 +206,20 @@ func runAgentUsageResumeChecks() async throws {
     try require(supervisor.usageResumeLogForQA.filter { $0 == waiter }.count == 2,
                 "one resume per pause, got \(supervisor.usageResumeLogForQA)")
 
+    // Changed: the reset resumes every helper, one per stagger (none waits for
+    // its lead any more), so the probe helper is already on its way back. Let it
+    // finish, so 5b starts from a fresh stop with no stated reset.
+    for _ in 0..<6 where supervisor.usagePause(for: helpers[1]) != nil || supervisor.isRunning(helpers[1]) {
+        try await Task.sleep(for: .milliseconds(300))
+        now = now.addingTimeInterval(supervisor.usageResumeStagger + 1)
+        supervisor.runUsageResumeTick()
+    }
+    try await waitFor("the probe helper's reset resume settles") { supervisor.usagePause(for: helpers[1]) == nil && !supervisor.isRunning(helpers[1]) }
+
     // 5b. A probe at 99% frees nothing (Codex's stop reads 99%); one under it does.
+    // Changed: the stop names no reset. With the stated one the pause is due at
+    // that reset, and Array now resumes it there without waiting for a lead.
+    try "You've hit your 5-hour limit".write(to: claudeBin.appendingPathComponent("limit-line.txt"), atomically: true, encoding: .utf8)
     try exhaust(true)
     let probed = helpers[1]
     try require(supervisor.send("PLAIN probe", to: probed), "probe helper refused")
