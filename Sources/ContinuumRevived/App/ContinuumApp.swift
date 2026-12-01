@@ -818,6 +818,10 @@ enum ContinuumApp {
             do { try LiveCheckGuardChecks.run(); Foundation.exit(0) }
             catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
         }
+        if CommandLine.arguments.contains("--check-boot-probe-check") {
+            do { try CheckBootProbeChecks.run(); Foundation.exit(0) }
+            catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+        }
         // Before any leg or launch: AppKit reads it when the app first runs.
         WindowRestoration.registerDefaults()
         // A traced launch measures a copy of a store; it never runs on a real one.
@@ -8610,54 +8614,6 @@ enum ContinuumApp {
         }
         #endif
 
-        // PATH augmentation must precede the first ProcessInfo.environment
-        // read (NSProcessInfo caches on first access) — AppDelegate's
-        // initializers already read it. See ToolEnvironment.
-        // A multiplayer preview runs the check fakes, never a real CLI: they lead
-        // PATH, and the login-shell PATH (where a real claude lives) never merges.
-        let multiplayerPreview = MultiplayerPreview.current
-        // `--real` previews run the person's own CLIs: no fakes, the login PATH.
-        let previewRunsFakes = multiplayerPreview.map { !$0.usesRealCLIs } ?? false
-        if previewRunsFakes { multiplayerPreview?.installFakeCLIs() }
-        ToolEnvironment.shared.bootstrap()
-        if !previewRunsFakes { ToolEnvironment.shared.startLoginShellUpgrade() }
-        #if ARRAY_FILM
-        // Film build: `--film` stages its scene on disk BEFORE `AppDelegate` reads
-        // any store, and freezes the catalogue to the scene's. No provider is
-        // probed and no session is titled during a film.
-        if let filmPath = FilmScene.requestedPath {
-            do {
-                let scene = try FilmScene.load(URL(fileURLWithPath: filmPath))
-                try FilmStager.stage(scene, roots: try FilmStager.liveRoots(for: scene))
-                scene.catalogSnapshots.forEach(AgentModelCatalog.shared.resetForQA(snapshot:))
-            } catch {
-                fputs("FILM REFUSED: \(error)\n", stderr)
-                Foundation.exit(2)
-            }
-        } else {
-            AgentModelCatalog.shared.enableLiveRefresh()
-            AgentHookSurfaceCatalog.shared.startRefresh()
-            AgentSupervisor.enableLiveNameTitling()
-            AgentSupervisor.enableLiveAccountUsage()
-        }
-        #else
-        // Live model catalogue: opt in to bounded `pi --list-models` probes
-        // (startup + throttled re-probes on picker open / onboarding
-        // re-check) so the picker offers whatever providers the user has
-        // authed in pi. QA never enables this and keeps the frozen fallback,
-        // and neither does a multiplayer preview, whose CLIs are the fakes.
-        if !previewRunsFakes, LiveCheckGate.allowsLiveProviders(arguments: CommandLine.arguments) {
-            AgentModelCatalog.shared.enableLiveRefresh()
-            AgentHookSurfaceCatalog.shared.startRefresh()
-            // Session titles: each harness titles with its own CLI. Same opt-in rule
-            // as the catalogue, so no check can ever spend a real provider call.
-            AgentSupervisor.enableLiveNameTitling()
-            // .plans/101: account identity and 5h/weekly limits, read from each
-            // CLI on demand. Same opt-in rule: no check ever asks a real login.
-            AgentSupervisor.enableLiveAccountUsage()
-        }
-        #endif
-
         // Every `--*-check` flag is handled above and exits. Reaching here with
         // one still on the command line means it was MISSPELLED or belongs to a
         // different binary — and falling through booted the FULL app instead.
@@ -8709,6 +8665,57 @@ enum ContinuumApp {
             """, stderr)
             Foundation.exit(1)
         }
+
+        // PATH augmentation must precede the first ProcessInfo.environment
+        // read (NSProcessInfo caches on first access) — AppDelegate's
+        // initializers already read it. See ToolEnvironment.
+        // A multiplayer preview runs the check fakes, never a real CLI: they lead
+        // PATH, and the login-shell PATH (where a real claude lives) never merges.
+        let multiplayerPreview = MultiplayerPreview.current
+        // `--real` previews run the person's own CLIs: no fakes, the login PATH.
+        let previewRunsFakes = multiplayerPreview.map { !$0.usesRealCLIs } ?? false
+        if previewRunsFakes { multiplayerPreview?.installFakeCLIs() }
+        ToolEnvironment.shared.bootstrap()
+        // A check, a probe or a QA run starts no login shell and no real CLI;
+        // only an opted-in live leg does.
+        let liveProviders = !previewRunsFakes && LiveCheckGate.allowsLiveProviders(arguments: CommandLine.arguments)
+        if liveProviders { ToolEnvironment.shared.startLoginShellUpgrade() }
+        #if ARRAY_FILM
+        // Film build: `--film` stages its scene on disk BEFORE `AppDelegate` reads
+        // any store, and freezes the catalogue to the scene's. No provider is
+        // probed and no session is titled during a film.
+        if let filmPath = FilmScene.requestedPath {
+            do {
+                let scene = try FilmScene.load(URL(fileURLWithPath: filmPath))
+                try FilmStager.stage(scene, roots: try FilmStager.liveRoots(for: scene))
+                scene.catalogSnapshots.forEach(AgentModelCatalog.shared.resetForQA(snapshot:))
+            } catch {
+                fputs("FILM REFUSED: \(error)\n", stderr)
+                Foundation.exit(2)
+            }
+        } else if liveProviders {
+            AgentModelCatalog.shared.enableLiveRefresh()
+            AgentHookSurfaceCatalog.shared.startRefresh()
+            AgentSupervisor.enableLiveNameTitling()
+            AgentSupervisor.enableLiveAccountUsage()
+        }
+        #else
+        // Live model catalogue: opt in to bounded `pi --list-models` probes
+        // (startup + throttled re-probes on picker open / onboarding
+        // re-check) so the picker offers whatever providers the user has
+        // authed in pi. QA never enables this and keeps the frozen fallback,
+        // and neither does a multiplayer preview, whose CLIs are the fakes.
+        if liveProviders {
+            AgentModelCatalog.shared.enableLiveRefresh()
+            AgentHookSurfaceCatalog.shared.startRefresh()
+            // Session titles: each harness titles with its own CLI. Same opt-in rule
+            // as the catalogue, so no check can ever spend a real provider call.
+            AgentSupervisor.enableLiveNameTitling()
+            // .plans/101: account identity and 5h/weekly limits, read from each
+            // CLI on demand. Same opt-in rule: no check ever asks a real login.
+            AgentSupervisor.enableLiveAccountUsage()
+        }
+        #endif
 
         let application = NSApplication.shared
         #if ARRAY_FILM
@@ -9834,9 +9841,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // C8's fourth blocker was that nothing ever installed the extension, so
         // the whole pi spawn path shipped unreachable. This is that call site,
         // and it is HERE rather than beside `ToolEnvironment.bootstrap()`
-        // deliberately: `applicationDidFinishLaunching` runs only on the
-        // interactive path, after the entire `--*-check` cascade, so no self-check
-        // leg can write into the developer's real `~/.pi/agent/extensions`.
+        // deliberately. Some checks boot the app and reach this line too, so
+        // `LiveCheckGate` keeps them and QA runs out of the developer's real
+        // `~/.pi/agent/extensions`.
         // The installer never overwrites a copy whose bytes are not ours.
         // A film run (film build only) never writes into the real ~/.pi, never
         // takes focus, and runs its director instead of the interactive app.
@@ -9847,7 +9854,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         #endif
         // A multiplayer preview likewise leaves ~/.pi alone and never takes focus.
         let isMultiplayerPreview = MultiplayerPreview.current != nil
-        if !isFilmRun, !isMultiplayerPreview, LaunchTimeline.tracePath == nil { Task.detached {
+        if !isFilmRun, !isMultiplayerPreview, LaunchTimeline.tracePath == nil,
+           LiveCheckGate.allowsLiveProviders(arguments: CommandLine.arguments) { Task.detached {
             let result = PiExtensionInstaller.install()
             if case .leftUserModifiedCopy = result {
                 FileHandle.standardError.write(Data(
@@ -15346,7 +15354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
 
     private func showOnboardingPanel() {
         let panel = onboardingPanel ?? {
-            let created = OnboardingPanel(probes: OnboardingPanel.liveProbes(environment: { ToolEnvironment.shared.environment() }))
+            let created = OnboardingPanel(probes: OnboardingPanel.appProbes())
             created.onCreateZone = { [weak self] in _ = self?.performPaletteAction(.createZone) }
             created.onOpenTile = { [weak self] profileId in
                 self?.spawnTerminalFromProfile(profileId, trigger: "onboarding:\(profileId)")

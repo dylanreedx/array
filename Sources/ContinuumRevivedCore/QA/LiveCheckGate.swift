@@ -24,6 +24,7 @@ public enum LiveCheckGate {
         Leg(flag: "--managed-agent-live-check", variable: "CONTINUUM_CHECK_MANAGED_AGENT_LIVE"),
         Leg(flag: "--agent-location-live-check", variable: "CONTINUUM_CHECK_AGENT_LOCATION_LIVE"),
         Leg(flag: "--replay-live-run", variable: "REPLAY_LIVE_CLAUDE", anyValue: true),
+        Leg(flag: "--seed-stress-workspace-check", variable: "CONTINUUM_CHECK_SEED_STRESS_LIVE"),
     ]
 
     public static let coreChecksLegs: [Leg] = [
@@ -48,13 +49,24 @@ public enum LiveCheckGate {
         return "\(leg.flag) runs a real agent CLI and spends subscription usage; set \(leg.variable)=\(value) to allow it."
     }
 
-    /// Whether an app launch may start the real-CLI background work (model probes,
-    /// session titles, account usage). A check run may only when it is an opted-in
-    /// live leg.
+    /// A check, a probe, or a run set up through a QA variable.
+    /// `CONTINUUM_APP_SUPPORT` and `CONTINUUM_PROJECT_ROOT` are not QA variables
+    /// here: the preview app runs on both.
+    public static func isAutomatedRun(arguments: [String],
+                                      environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        arguments.contains { $0.hasPrefix("--") && ($0.hasSuffix("-check") || $0.hasSuffix("-probe")) }
+            || environment.keys.contains {
+                $0.hasPrefix("CONTINUUM_QA_") || $0 == "CONTINUUM_SMOKE_TEST" || $0 == "CONTINUUM_COMPONENT_SNAPSHOT"
+            }
+    }
+
+    /// Whether an app launch may start real-CLI work: the login shell, model and
+    /// hook probes, session titles, account usage, auth probes and the pi
+    /// extension install. An automated run may only when it is an opted-in live leg.
     public static func allowsLiveProviders(arguments: [String],
                                            environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         if environment["CONTINUUM_LEGACY_LIVE_GATE"] == "1" { return true }
-        guard arguments.contains(where: { $0.hasPrefix("--") && $0.hasSuffix("-check") }) else { return true }
+        guard isAutomatedRun(arguments: arguments, environment: environment) else { return true }
         return appLegs.contains { arguments.contains($0.flag) && optedIn($0, environment) }
     }
 

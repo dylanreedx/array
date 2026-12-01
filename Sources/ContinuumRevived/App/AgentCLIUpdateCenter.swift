@@ -133,7 +133,8 @@ final class AgentCLIUpdateCenter {
         arguments: [String] = CommandLine.arguments,
         bundleURL: URL = Bundle.main.bundleURL
     ) -> Bool {
-        guard bundleURL.pathExtension == "app" else { return false }
+        guard bundleURL.pathExtension == "app",
+              !LiveCheckGate.isAutomatedRun(arguments: arguments, environment: environment) else { return false }
         for key in ["CONTINUUM_APP_SUPPORT", "CONTINUUM_SMOKE_TEST", "CONTINUUM_QA_FLOW", "CONTINUUM_COMPONENT_SNAPSHOT"]
             where environment[key] != nil { return false }
         return !arguments.dropFirst().contains { $0.hasPrefix("--") }
