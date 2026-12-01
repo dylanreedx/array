@@ -2423,6 +2423,7 @@ run_app_check .build/debug/Array --unloaded-file-reuse-check
 run_app_check .build/debug/Array --visible-tile-delete-check
 run_app_check .build/debug/Array --note-delete-recovery-check
 run_app_check .build/debug/Array --note-delete-canvas-fault-check
+run_app_check .build/debug/Array --cold-file-callback-reveal-check
 run_app_check .build/debug/Array --ios-preview-tile-check
 run_app_check .build/debug/Array --ios-preview-reclaim-check
 run_app_check .build/debug/Array --workspace-api-device-check

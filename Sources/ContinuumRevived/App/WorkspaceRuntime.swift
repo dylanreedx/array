@@ -1858,6 +1858,10 @@ final class WorkspaceRuntime {
             guard let self else { throw TileSpawner.SpawnError.canvasUnavailable }
             return try self.existingDocumentTiles(at: path, includesBrowserPreviews: includesBrowserPreviews)
         }
+        spawner.prepareExistingDocumentForUserReveal = { [weak self] existing in
+            guard let self else { throw TileSpawner.SpawnError.canvasUnavailable }
+            try self.prepareExistingDocumentTile(existing)
+        }
         // T4 (`.plans/47`): a tile's managed-agent memos outlive the spawner that
         // recorded them, when a controller moves to a new canvas.
         if let previous, previous !== spawner { spawner.adoptManagedAgentMemos(from: previous) }

@@ -190,12 +190,7 @@ final class TileSpawner {
         self.browserProfiles = browserProfiles
         WorkspaceSwitchCounters.spawnersBuilt += 1
         canvasView.onFileURLDrop = { [weak self] path, worldPoint in
-            guard let self else { return }
-            if let fileOpenHandler {
-                fileOpenHandler(path, worldPoint)
-            } else {
-                _ = spawnFile(path: path, at: worldPoint)
-            }
+            self?.openFileFromCanvasAction(path: path, at: worldPoint)
         }
     }
 
@@ -2967,6 +2962,7 @@ final class TileSpawner {
 
     /// A mounted workspace supplies durable coverage across its projects.
     var existingDocumentTilesProvider: ((String, Bool) throws -> [ExistingDocumentTile])?
+    var prepareExistingDocumentForUserReveal: ((ExistingDocumentTile) throws -> Void)?
 
     private func existingDocumentTiles(at canonicalPath: String, includesBrowserPreviews: Bool = true) throws -> [ExistingDocumentTile] {
         guard let canvasView else { throw SpawnError.canvasUnavailable }
@@ -3005,6 +3001,20 @@ final class TileSpawner {
     /// instead of calling back into whichever spawner instance happened to wire the
     /// tile. Nil in checks that drive a spawner directly.
     var fileOpenHandler: ((String, CGPoint?) -> Void)?
+
+    private func openFileFromCanvasAction(path: String, title: String? = nil, at worldPoint: CGPoint? = nil) {
+        if let fileOpenHandler {
+            fileOpenHandler(path, worldPoint)
+            return
+        }
+        guard case let .alreadyOpen(existing) = spawnFile(path: path, title: title, at: worldPoint) else { return }
+        do {
+            try prepareExistingDocumentForUserReveal?(existing)
+            revealTile(existing.tile.id)
+        } catch {
+            fputs("Could not reveal the document: \(error.localizedDescription)\n", stderr)
+        }
+    }
 
     /// Spawns a read-only file preview tile and persists the canvas state.
     func spawnFile(path: String, title: String? = nil, at worldPoint: CGPoint? = nil) -> FileOutcome {
@@ -7132,12 +7142,7 @@ final class TileSpawner {
             fileTreePersistenceHandler?()
         }
         view.onSpawnFile = { [weak self] path in
-            guard let self else { return }
-            if let fileOpenHandler {
-                fileOpenHandler(path, nil)
-            } else {
-                _ = spawnFile(path: path, title: URL(fileURLWithPath: path).lastPathComponent)
-            }
+            self?.openFileFromCanvasAction(path: path, title: URL(fileURLWithPath: path).lastPathComponent)
         }
         view.onOpenFile = { [weak self] path in
             self?.openFileInPreferredEditor(path: path)

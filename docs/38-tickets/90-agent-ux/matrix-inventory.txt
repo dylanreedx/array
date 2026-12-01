@@ -133,6 +133,7 @@ check --cli-update-settings-check
 check --codex-agent-backend-check
 check --codex-appserver-runner-check
 check --codex-hook-bridge-check
+check --cold-file-callback-reveal-check
 check --collaboration-cursor-motion-check
 check --collaboration-full-access-check
 check --collaboration-native-check
@@ -726,6 +727,7 @@ leg run_app_check .build/debug/Array --child-crash-isolation-check
 leg run_app_check .build/debug/Array --choice-geometry-check
 leg run_app_check .build/debug/Array --claude-adopted-turn-check
 leg run_app_check .build/debug/Array --cli-update-settings-check
+leg run_app_check .build/debug/Array --cold-file-callback-reveal-check
 leg run_app_check .build/debug/Array --collaboration-cursor-motion-check
 leg run_app_check .build/debug/Array --collaboration-full-access-check
 leg run_app_check .build/debug/Array --collaboration-native-check

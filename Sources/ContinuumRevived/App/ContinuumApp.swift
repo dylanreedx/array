@@ -2646,6 +2646,16 @@ enum ContinuumApp {
             CFRunLoopRun()
             return
         }
+        if CommandLine.arguments.contains("--cold-file-callback-reveal-check") {
+            do {
+                _ = NSApplication.shared
+                try ColdFileCallbackRevealChecks.run()
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
         if CommandLine.arguments.contains("--note-delete-recovery-check") {
             _ = NSApplication.shared
             installMainMenu(showsDeveloperMenus: false)
