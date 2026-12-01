@@ -3656,7 +3656,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         _ presence: AgentTurnPresence, now: Date
     ) -> (text: String, clearsWithOutput: Bool)? {
         guard presence.isLive else { return nil }
-        if let stall = v2TurnSnapshot?.stall { return "\(stall.message) · stalled" }
+        // A stall clears when output resumes, like the quiet notice.
+        if let stall = v2TurnSnapshot?.stall { return ("\(stall.message) · stalled", true) }
         if let retry = presence.retry {
             var text = "Retrying"
             if let maximum = retry.maxAttempts {
@@ -5903,7 +5904,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     func qaPressCompactOffer(_ title: String) -> Bool { v2Composer?.qaPressCompactOffer(title) ?? false }
     var qaStallNotice: [String] { v2Composer?.qaStallNotice ?? [] }
     func qaPressStallNotice(_ title: String) -> Bool { v2Composer?.qaPressStallNotice(title) ?? false }
-    var qaPresenceTailOverride: String? { presenceTailOverride(now: Date()) }
+    var qaPresenceTailOverride: String? { presenceTailOverride(currentPresence, now: Date())?.text }
     /// Runs the same refresh production runs on a turn-capability change.
     func qaRefreshTurnSnapshotForChecks() { refreshV2TurnSnapshot() }
     @discardableResult
