@@ -5405,6 +5405,17 @@ enum ContinuumApp {
             }
         }
 
+        if CommandLine.arguments.contains("--timestamp-formatter-reuse-check") {
+            do {
+                try TimestampFormatterReuseChecks.run()
+                print("TimestampFormatterReuseChecks passed")
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+
         if CommandLine.arguments.contains("--symbol-raster-cache-check") {
             do {
                 _ = NSApplication.shared

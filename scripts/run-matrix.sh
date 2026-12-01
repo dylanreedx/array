@@ -1040,6 +1040,7 @@ run_app_check .build/debug/Array --palette-jump-check
   run_app_check .build/debug/Array --agent-local-file-link-check
   run_app_check .build/debug/Array --focus-border-check
   run_app_check .build/debug/Array --canvas-visibility-index-check
+  run_app_check .build/debug/Array --timestamp-formatter-reuse-check
   run_app_check .build/debug/Array --perf-budget-camera-slope-check
   run_app_check .build/debug/Array --camera-chrome-redraw-check
   run_app_check .build/debug/Array --tile-chrome-scale-check

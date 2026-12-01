@@ -505,6 +505,11 @@ struct AgentRadialContextMeterPresentation: Equatable {
 }
 
 enum AgentRadialContextMeterPresenter {
+    // One shared formatter: this runs on every agent status refresh, and building
+    // one per call was a visible slice of the main thread with agents streaming.
+    // ISO8601DateFormatter is thread-safe.
+    nonisolated(unsafe) private static let observedFormatter = ISO8601DateFormatter()
+
     static func present(
         _ snapshot: AgentContextWindowSnapshot?,
         policy: AgentRadialContextMeterPolicy = .productionDefault
@@ -686,7 +691,7 @@ enum AgentRadialContextMeterPresenter {
         }
         lines.append("Source: \(source)")
         lines.append("Freshness: \(freshness)")
-        lines.append("Observed: \(ISO8601DateFormatter().string(from: snapshot.observedAt))")
+        lines.append("Observed: \(observedFormatter.string(from: snapshot.observedAt))")
 
         let usageFields = [
             snapshot.inputTokens.map { "input \($0)" },
