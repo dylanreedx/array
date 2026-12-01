@@ -18801,10 +18801,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             setWorkspaceManagementMessage("\(verb) ignored: no managed agent was selected.")
             return false
         }
+        let runningWhenAsked = Set(targets.map(\.id).filter { agentSupervisor.isRunning($0) })
         let request = AgentDeleteConfirmationRequest(
             verb: verb,
             agentNames: targets.map(\.displayName),
-            runningCount: targets.filter { agentSupervisor.isRunning($0.id) }.count,
+            runningCount: runningWhenAsked.count,
             branchesAtStake: targets.compactMap(\.worktreeBranch))
         guard agentDeleteConfirmationProvider?(request) ?? confirmDeleteAgents(request) else {
             setWorkspaceManagementMessage(
@@ -18815,8 +18816,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // reversible Archive, it removes both the durable agent and its canvas
         // view binding. Documents the agent referenced remain; only the workspace
         // relationship edges are removed.
+        // Agents keep working under the dialog. Resolve again, and keep any that
+        // started a turn the dialog did not mention.
+        let confirmed = managedAgents(for: rowIds).filter {
+            runningWhenAsked.contains($0.id) || !agentSupervisor.isRunning($0.id)
+        }
+        let started = managedAgents(for: rowIds).filter { record in !confirmed.contains { $0.id == record.id } }
+        let startedSentence = started.isEmpty ? ""
+            : " Kept \(countedAgents(started.count)) that started working while you were asked: \(agentNameList(started))."
+        guard !confirmed.isEmpty else {
+            setWorkspaceManagementMessage("\(verb) skipped." + startedSentence, kind: .warning)
+            return false
+        }
         var reports: [AgentSupervisor.ArchiveReport] = []
-        for record in targets {
+        for record in confirmed {
             if let tileId = record.tileId { agentSupervisor.suppressAgentRespawn(forTile: tileId) }
             let report = agentSupervisor.archive(record.id)
             reports.append(report)
@@ -18825,8 +18838,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             if let tileId = record.tileId { deleteTile(id: tileId) }
         }
         setWorkspaceManagementMessage(
-            agentArchiveMessage(verb: verb, targets: targets, reports: reports, ignored: ignored),
-            kind: ignored == 0 && reports.allSatisfy { $0.recordDeleted && $0.branchRetained == nil && $0.worktreeRetained == nil } ? .success : .warning)
+            agentArchiveMessage(verb: verb, targets: confirmed, reports: reports, ignored: ignored) + startedSentence,
+            kind: started.isEmpty && ignored == 0 && reports.allSatisfy { $0.recordDeleted && $0.branchRetained == nil && $0.worktreeRetained == nil } ? .success : .warning)
         refreshAgentSurfaces(notify: false)
         return true
     }
