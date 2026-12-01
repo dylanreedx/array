@@ -157,18 +157,7 @@ public enum PiSessionTranscriptReader {
         }
     }
 
-    private static func intValue(_ value: Any?) -> Int? {
-        switch value {
-        case let value as Int:
-            return value
-        case let value as NSNumber:
-            return value.intValue
-        case let value as Double where value.isFinite:
-            return Int(value)
-        default:
-            return nil
-        }
-    }
+    private static func intValue(_ value: Any?) -> Int? { UntrustedNumber.int(value) }
 
     /// pi's session-dir slug: the cwd's path components joined by `-`, wrapped
     /// in `--…--`. Dots are PRESERVED (unlike claude's `encodeCwd`). Verified

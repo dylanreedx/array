@@ -435,6 +435,15 @@ public enum CanvasEngine {
             notes.append("sanitized persisted viewport")
         }
 
+        // Two records with one id trap every id-keyed table built from the canvas.
+        var seenTileIds: Set<UUID> = []
+        sanitized.tiles = sanitized.tiles.filter { tile in
+            if seenTileIds.insert(tile.id).inserted { return true }
+            changed = true
+            notes.append("dropped duplicate persisted tile \(tile.id.uuidString)")
+            return false
+        }
+
         sanitized.tiles = sanitized.tiles.map { tile in
             var next = tile
             let originalFrame = next.frame

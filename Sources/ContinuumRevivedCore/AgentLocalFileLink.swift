@@ -72,7 +72,7 @@ public enum AgentLocalFileLinkResolver {
         let rootDirectory = URL(fileURLWithPath: checkoutRoot.path, isDirectory: true)
         let candidate = pathText.hasPrefix("/")
             ? URL(fileURLWithPath: pathText)
-            : URL(fileURLWithPath: pathText, relativeTo: rootDirectory)
+            : URL(fileURLWithPath: UntrustedPath.text(pathText), relativeTo: rootDirectory)
 
         // Canonicalize BOTH sides: /var is a symlink to /private/var on macOS, so
         // containment between a raw and a resolved path is meaningless.

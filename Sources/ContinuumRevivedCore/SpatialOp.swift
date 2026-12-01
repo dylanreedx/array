@@ -61,7 +61,7 @@ public struct FracIndex: Comparable, Codable, Hashable, Sendable {
     /// global renumber pass; equal legacy ranks stay equal and resolve through
     /// the deterministic (zPosition, id) sort like any other tie.
     public static func fromLegacyRank(_ rank: Int) -> FracIndex {
-        FracIndex(value: 0.5 + atan(Double(rank)) / Double.pi)
+        FracIndex(value: inInterval(0.5 + atan(Double(rank)) / Double.pi))
     }
 
     /// A position strictly above `x` (the bring-to-front step): halfway
@@ -89,8 +89,12 @@ public struct FracIndex: Comparable, Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         let value = try container.decode(Double.self)
-        precondition(value > 0 && value < 1, "FracIndex value must be strictly between 0 and 1")
-        self.value = value
+        // Persisted and synced data: pull a stray value back in, never trap.
+        self.value = Self.inInterval(value)
+    }
+
+    private static func inInterval(_ value: Double) -> Double {
+        min(max(value, Double.leastNonzeroMagnitude), (1.0).nextDown)
     }
 
     public func encode(to encoder: Encoder) throws {

@@ -100,7 +100,7 @@ public struct AgentShellInvocation: Equatable, Sendable {
     /// that took no measurable time or two events that arrived together, and
     /// in neither case does "0.0s" tell the reader anything true.
     public var durationText: String? {
-        guard let duration, duration.isFinite, duration >= 0.05 else { return nil }
+        guard let duration, duration >= 0.05, duration < 1e12 else { return nil }
         if duration < 10 { return String(format: "%.1fs", duration) }
         if duration < 60 { return "\(Int(duration.rounded()))s" }
         let total = Int(duration.rounded())

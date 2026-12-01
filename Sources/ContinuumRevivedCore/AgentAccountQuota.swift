@@ -445,13 +445,13 @@ public enum AgentAccountQuota {
     /// NOT cap the upper end, because a spend limit legitimately exceeds 1.0
     /// and capping is how a wrong reading hides.
     private static func fraction(fromFraction raw: Any?) -> Double? {
-        guard let value = doubleValue(raw), value >= 0 else { return nil }
+        guard let value = doubleValue(raw), value >= 0, value <= 1e9 else { return nil }
         return value
     }
 
     /// A value expressed as 0...100.
     private static func fraction(fromPercent raw: Any?) -> Double? {
-        guard let value = doubleValue(raw), value >= 0 else { return nil }
+        guard let value = doubleValue(raw), value >= 0, value <= 1e11 else { return nil }
         return value / 100.0
     }
 

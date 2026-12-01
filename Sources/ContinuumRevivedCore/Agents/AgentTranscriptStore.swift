@@ -343,6 +343,8 @@ public actor AgentTranscriptStore {
             // snapshot is authoritative and complete in that crash window.
             return base
         }
+        // The reducer traps on a document that breaks identity; a saved file may.
+        try base.validateIdentityInvariants()
         var reducer = AgentDocumentReducer(document: base)
         for mutation in journal?.mutations ?? [] {
             do { _ = try reducer.apply(mutation) }

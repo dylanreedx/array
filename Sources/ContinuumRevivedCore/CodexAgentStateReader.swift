@@ -182,7 +182,7 @@ public struct CodexAgentStateReader: AgentStateReader {
     }
 
     private static func canonicalPath(_ path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        URL(fileURLWithPath: UntrustedPath.text(path)).resolvingSymlinksInPath().path
     }
 
     private func rolloutFiles() -> [URL] {

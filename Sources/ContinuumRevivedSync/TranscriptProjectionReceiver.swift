@@ -111,6 +111,8 @@ public actor TranscriptProjectionReceiver {
                         expected: plaintext.documentVersion,
                         actual: incoming.version)
                 }
+                // Received data: the next delta's reducer traps on a duplicate id.
+                try incoming.validateIdentityInvariants()
                 document = incoming
             case .mutations(let baseVersion, let values):
                 guard let current = documents[plaintext.agentID], current.version == baseVersion else {

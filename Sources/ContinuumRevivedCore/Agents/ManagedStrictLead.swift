@@ -63,11 +63,11 @@ public enum ManagedStrictLead {
                 guard let text = try? String(contentsOf: dotGit, encoding: .utf8),
                       let line = text.split(separator: "\n").first(where: { $0.hasPrefix("gitdir:") }) else { return [] }
                 let path = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
-                let gitDir = URL(fileURLWithPath: path, relativeTo: directory).standardizedFileURL
+                let gitDir = URL(fileURLWithPath: UntrustedPath.text(path), relativeTo: directory).standardizedFileURL
                 var found = [gitDir.path]
                 if let common = try? String(contentsOf: gitDir.appendingPathComponent("commondir"), encoding: .utf8)
                     .trimmingCharacters(in: .whitespacesAndNewlines), !common.isEmpty {
-                    found.append(URL(fileURLWithPath: common, relativeTo: gitDir).standardizedFileURL.path)
+                    found.append(URL(fileURLWithPath: UntrustedPath.text(common), relativeTo: gitDir).standardizedFileURL.path)
                 }
                 return found
             }

@@ -125,11 +125,7 @@ public enum ClaudeSessionTranscriptReader {
             .joined()
     }
 
-    private static func intValue(_ value: Any?) -> Int? {
-        if let value = value as? Int { return value }
-        if let value = value as? NSNumber { return value.intValue }
-        return nil
-    }
+    private static func intValue(_ value: Any?) -> Int? { UntrustedNumber.int(value) }
 
     /// A `user` line is either a real prompt (content is a String, or text
     /// blocks) or the carrier for tool_result completions of the assistant's

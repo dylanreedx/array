@@ -173,6 +173,10 @@ public enum StandardsReadPage {
             case .rule(let s, let r):
                 let rule = index.standards[s].rules[r]
                 let pieces = chunks(rule.text)
+                // A cursor is unsigned text the caller can edit.
+                guard position.part < pieces.count else {
+                    return .failure(WorkspaceAPIError(code: .invalidRequest, message: "That cursor names a part this rule does not have; start again without a cursor."))
+                }
                 let piece = StandardsReadResult.Rule(id: rule.id, text: pieces[position.part],
                                                      part: pieces.count > 1 ? position.part + 1 : nil,
                                                      parts: pieces.count > 1 ? pieces.count : nil)
