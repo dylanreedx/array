@@ -122,9 +122,11 @@ func runUntrustedInputChecks(only: String? = nil) async throws {
             let defaults = UserDefaults(suiteName: suite)!
             defer { defaults.removePersistentDomain(forName: suite) }
             let id = "abcdef00-0000-4000-8000-000000000001"
-            let mark = #"{"sequence":1,"activityAt":0,"clearedAt":0}"#
-            defaults.set(Data("{\"\(id)\":\(mark),\"\(id.uppercased())\":\(mark)}".utf8), forKey: SidebarClearMarks.defaultsKey)
-            expect(SidebarClearMarks.load(from: defaults).count == 1, "two spellings of one id load as one mark")
+            func mark(_ sequence: Int) -> String { "{\"sequence\":\(sequence),\"activityAt\":0,\"clearedAt\":0}" }
+            defaults.set(Data("{\"\(id)\":\(mark(1)),\"\(id.uppercased())\":\(mark(2))}".utf8), forKey: SidebarClearMarks.defaultsKey)
+            let loaded = SidebarClearMarks.load(from: defaults)
+            expect(loaded.count == 1, "two spellings of one id load as one mark")
+            expect(loaded.values.first?.sequence == 2, "the newer mark wins, whichever spelling the dictionary lists first")
         }),
         ("saved-transcript", {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("untrusted-\(UUID().uuidString)", isDirectory: true)
