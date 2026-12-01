@@ -169,6 +169,9 @@ public struct AgentComposerQueuedMessage: Codable, Equatable, Sendable, Identifi
     public var helperNote: Bool = false
     public var agentMessageHops: Int?
     public var agentMessageContext: AgentMessageQueueContext?
+    /// Set when the queue could not deliver this message (an image it holds is
+    /// gone). It stays queued with its text so the person can Edit or retry.
+    public var deliveryFailure: String?
 
     public init(
         id: UUID = UUID(),
@@ -194,7 +197,7 @@ public struct AgentComposerQueuedMessage: Codable, Equatable, Sendable, Identifi
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, imageAttachments, fileReferences, agentReferences, boardReferences, queuedAt, isSteer, agentMessageHops, agentMessageContext, steerInFlight, steerUncertain, helperCompletion, helperNote
+        case id, text, imageAttachments, fileReferences, agentReferences, boardReferences, queuedAt, isSteer, agentMessageHops, agentMessageContext, deliveryFailure, steerInFlight, steerUncertain, helperCompletion, helperNote
     }
 
     public init(from decoder: Decoder) throws {
@@ -213,6 +216,7 @@ public struct AgentComposerQueuedMessage: Codable, Equatable, Sendable, Identifi
         steerUncertain = try values.decodeIfPresent(Bool.self, forKey: .steerUncertain) ?? false
         helperCompletion = try values.decodeIfPresent(Bool.self, forKey: .helperCompletion) ?? false
         helperNote = try values.decodeIfPresent(Bool.self, forKey: .helperNote) ?? false
+        deliveryFailure = try values.decodeIfPresent(String.self, forKey: .deliveryFailure)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -231,6 +235,7 @@ public struct AgentComposerQueuedMessage: Codable, Equatable, Sendable, Identifi
         if steerUncertain { try values.encode(true, forKey: .steerUncertain) }
         if helperCompletion { try values.encode(true, forKey: .helperCompletion) }
         if helperNote { try values.encode(true, forKey: .helperNote) }
+        try values.encodeIfPresent(deliveryFailure, forKey: .deliveryFailure)
     }
 }
 
@@ -792,6 +797,14 @@ public actor AgentComposerDraftStore {
         } catch {
             warn("AgentComposerDraftStore.resolveSendIntent: preserving recoverable submission for agent \(agentID.rawValue)")
         }
+    }
+
+    /// The composer queued (or held) its draft: the message owns its images now,
+    /// so the visible draft is only dropped. No submission journal is begun and
+    /// no attachment ownership moves; a journal here would later restore the
+    /// OLD draft over a fresher one.
+    public func discardDraftAfterQueueing(for agentID: AgentID) {
+        clearVisibleDraft(for: agentID, clearThrough: clock.now())
     }
 
     // MARK: - B4 follow-up queue

@@ -1263,7 +1263,10 @@ final class AgentSupervisor {
     private var companionAcceptedStarts: Set<AgentID> = []
     private var companionQueueHydrationPending: Set<AgentID> = []
     var qaBeforeRestoreQueueHydration: (() async -> Void)?
+    /// Check seam: between launch repair's queue read and its ownership writes.
+    var qaAfterRestoreQueueSnapshot: (() async -> Void)?
     var qaPendingQueueHydrationCount: Int { companionQueueHydrationPending.count }
+    func qaQueueHydrated(_ id: AgentID) -> Bool { !companionQueueHydrationPending.contains(id) }
     private var companionHeldStarts: [AgentID: CompanionTaskRunHandle] = [:]
     var onCompanionTasksChanged: (() -> Void)?
     /// Channel-local storage for browser images produced by this agent.
@@ -5293,6 +5296,7 @@ final class AgentSupervisor {
                     AgentComposerDraftFileReference(displayName: $0.displayName, contentType: $0.contentType, path: $0.fileURL.path)
                 }, agentReferences: prompt.agentReferences, boardReferences: prompt.boardReferences, queuedAt: now)
         } else { inFlightUserMessages[id] = nil }
+        markQueuedImagesDelivered(prompt, for: id)
         // P4.4: a user message is the plainest real activity there is, so a settle
         // does not survive it. Before the runner starts, because this write is the
         // same one `persist` below carries — the clear must not wait for the first
@@ -9073,6 +9077,10 @@ final class AgentSupervisor {
         do {
             try store.delete(id: id)
             report.recordDeleted = true
+            // Its queued and unsent draft images go with it.
+            let attachments = attachmentStore
+            Task { _ = try? await attachments.cleanupUnreferencedDraftAttachments(
+                retaining: [], graceInterval: 0, ownedBy: id, includingQueued: true) }
         } catch {
             warn("AgentSupervisor.archive: could not delete agent \(id.rawValue.uuidString), so nothing was cleaned up: \(error)")
             return report
@@ -15587,6 +15595,9 @@ final class AgentSupervisor {
             do { try await self.recoverAgentMessageQueue(for: id, restoredOutbox: restoredOutbox, snapshotRevision: revision) }
             catch { self.warn("Agent message queue recovery could not complete.") }
             await self.bundleStaleAgentMessages(for: id, store: store)
+            await self.repairQueuedAttachmentOwnership(for: id, store: store)
+            // Read last, with no await between this and the cache write: a
+            // message queued during the repair above must not be overwritten.
             let messages = await store.queuedWorkItems(for: id)
             self.queuedWorkItemsCache[id] = self.agentMessageQueueCache(messages, for: id, restoredOutbox: revision == self.agentMessageOutbox.writeRevision ? restoredOutbox : nil)
             if messages.contains(where: { if case .prompt(let m) = $0 { return m.steerUncertain }; return false }) {
@@ -15608,6 +15619,18 @@ final class AgentSupervisor {
             self.companionQueueHydrationPending.remove(id)
             if !messages.isEmpty { self.notifyTurnCapabilitiesChanged(id) }
         }
+    }
+
+    /// A queue written before images were claimed (or one a crash left
+    /// half-claimed) is brought under queue ownership at launch.
+    private func repairQueuedAttachmentOwnership(for id: AgentID, store: AgentComposerDraftStore) async {
+        var queuedImages: [AgentComposerDraftImageAttachment] = []
+        for case .prompt(let message) in await store.queuedWorkItems(for: id) { queuedImages += message.imageAttachments }
+        await qaAfterRestoreQueueSnapshot?()
+        for image in queuedImages {
+            try? await attachmentStore.claimDraftAttachmentsForQueue(for: id, draftAttachments: [image])
+        }
+        try? await attachmentStore.reconcileQueuedAttachments(for: id, referenced: Set(queuedImages.map(\.attachmentID)))
     }
 
     /// Deletes one visible chip. Direct manipulation of Array's own queue,
@@ -16260,7 +16283,8 @@ final class AgentSupervisor {
         queuedWorkItemsCache[id] = await store.queuedWorkItems(for: id)
         notifyTurnCapabilitiesChanged(id)
         guard case .prompt(let message) = item else { return nil }
-        releaseQueuedAttachments(of: [message], for: id)
+        // Awaited: the composer may resubmit these images the moment it has them.
+        try? await attachmentStore.releaseQueuedAttachments(for: id, draftAttachments: message.imageAttachments)
         return message
     }
 
@@ -16477,7 +16501,7 @@ final class AgentSupervisor {
                     notTaken.append(message)
                     continue
                 }
-                guard let prompt = await self.preparedQueuedPrompt(message, for: id) else { notTaken.append(message); continue }
+                guard let prompt = await self.preparedQueuedPrompt(message, for: id, requeueOnFailure: false) else { notTaken.append(message); continue }
                 self.queuedWorkItemsCache[id] = await store.queuedWorkItems(for: id)
                 let sharedPermit = await self.queuedSharedAdmission(id, item: message.id, prompt: prompt)
                 guard self.runners[id] === runner, self.runnerGenerationTokens[id] == generation,
@@ -16519,6 +16543,7 @@ final class AgentSupervisor {
     /// What a consumed steer shows: the transcript row, the shared-agent
     /// publication and the echo (a merged helper item settles its queued run).
     private func publishConsumedSteer(_ entry: (id: UUID, message: AgentComposerQueuedMessage, prompt: AgentPrompt), for id: AgentID) {
+        markQueuedImagesDelivered(entry.prompt, for: id)
         if mergedHelperFallbackIDs[id]?.contains(entry.id) == true {
             // Its text was in the turn its batch-mate started; that turn's
             // run carries the work, so this queued run is settled.
@@ -16764,11 +16789,15 @@ final class AgentSupervisor {
     }
 
     /// A queued message's prompt, its managed attachments re-validated. A
-    /// message is never dropped for a missing file: the text and every image
-    /// that survives still go, and the transcript names each thing that did
-    /// not make it. Only a message with nothing left to send is not sent, and
-    /// its row says which file went.
-    private func preparedQueuedPrompt(_ message: AgentComposerQueuedMessage, for id: AgentID) async -> AgentPrompt? {
+    /// message leaves the queue only by being delivered. If an image it holds is
+    /// gone it is NOT sent (never sent short, never sent empty): it goes back to
+    /// the front of the queue marked failed, the queue holds, and the transcript
+    /// names each missing image. Edit pulls it back into the composer with its
+    /// text; Resume retries. A moved file reference is named but does not stop
+    /// the message, since the agent reads its path and reports the miss itself.
+    /// `requeueOnFailure` is false for a held steer, whose own handoff returns it.
+    private func preparedQueuedPrompt(_ message: AgentComposerQueuedMessage, for id: AgentID,
+                                      requeueOnFailure: Bool = true) async -> AgentPrompt? {
         var prepared: [AgentPromptImageAttachment] = []
         var missingImages: [String] = []
         for draft in message.imageAttachments {
@@ -16784,29 +16813,42 @@ final class AgentSupervisor {
                 fileURL: URL(fileURLWithPath: $0.path))
         }
         let missingFiles = fileReferences.filter { !FileManager.default.fileExists(atPath: $0.fileURL.path) }.map(\.displayName)
-        let hasText = !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let nothingLeft = !hasText && prepared.isEmpty && fileReferences.isEmpty
-            && message.agentReferences.isEmpty && message.boardReferences.isEmpty
+        let names = (missingImages + missingFiles).map { "\u{201C}\($0)\u{201D}" }.joined(separator: ", ")
         if !missingImages.isEmpty || !missingFiles.isEmpty {
             warn("AgentSupervisor: queued message for agent \(id.rawValue.uuidString) lost \(missingImages.count) image(s) and \(missingFiles.count) file reference(s)")
             let threadId = Self.threadId(for: id)
             let itemID = "queued-attachment-invalid:\(message.id.uuidString)"
-            let names = (missingImages + missingFiles).map { "\u{201C}\($0)\u{201D}" }.joined(separator: ", ")
-            let what = missingImages.isEmpty ? "a file it refers to was moved or deleted" : "an attachment is no longer available"
-            let outcome = nothingLeft ? "so it was not sent" : "the rest of it was sent"
+            let outcome = missingImages.isEmpty
+                ? "a file it refers to was moved or deleted; it was still sent"
+                : "it was not sent and is still queued: Edit it or Resume the queue"
             deliver(.itemStarted(
                 threadId: threadId, itemId: itemID, kind: .error,
-                title: "A queued message had \(what): \(names) — \(outcome)"
+                title: "A queued message could not use \(names) — \(outcome)"
             ), to: id)
             deliver(.itemCompleted(threadId: threadId, itemId: itemID, kind: .error, status: .failed), to: id)
         }
-        if nothingLeft { return nil }
-        if !prepared.isEmpty {
-            // Handed to the runner: the images are the transcript's now.
-            try? await attachmentStore.markQueuedAttachmentsDelivered(
-                for: id, draftAttachments: prepared.map { AgentComposerDraftImageAttachment(metadata: $0.metadata) })
+        if !missingImages.isEmpty {
+            if requeueOnFailure, let store = submissionRecoveryStore {
+                var failed = message
+                failed.deliveryFailure = names
+                await store.requeueWorkItemAtFront(.prompt(failed), for: id)
+                pauseQueue(id, .held)
+                queuedWorkItemsCache[id] = await store.queuedWorkItems(for: id)
+                notifyTurnCapabilitiesChanged(id)
+            }
+            return nil
         }
         return AgentPrompt(text: message.text, imageAttachments: prepared, fileReferences: fileReferences, agentReferences: message.agentReferences, boardReferences: message.boardReferences)
+    }
+
+    /// The runner took this prompt: images a queued message held become sent,
+    /// kept for the transcript. Only queued images move; a composer send's
+    /// draft images already travel through their own journal.
+    private func markQueuedImagesDelivered(_ prompt: AgentPrompt, for id: AgentID) {
+        guard !prompt.imageAttachments.isEmpty else { return }
+        let store = attachmentStore
+        let drafts = prompt.imageAttachments.map { AgentComposerDraftImageAttachment(metadata: $0.metadata) }
+        Task { try? await store.markQueuedAttachmentsDelivered(for: id, draftAttachments: drafts) }
     }
 
     /// The person removed these messages or pulled them back to edit: their

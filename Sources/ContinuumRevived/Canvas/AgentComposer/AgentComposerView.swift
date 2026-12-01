@@ -177,6 +177,7 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     private var actionTask: Task<Void, Never>?
     private var isPreparingTask = false
     private var restoreTask: Task<Void, Never>?
+    private var acceptedDraftClearTask: Task<Void, Never>?
     private var submissionLease: AgentComposerSubmissionLease?
     private var submissionReleaseTask: Task<Void, Never>?
     private var pendingSubmittedPrompt: String?
@@ -1550,10 +1551,17 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
             }
             guard self.isCurrentBinding(agentID: agentID, generation: generation) else { return }
             if let submittedPrompt {
+                // A queued or held message already owns its images (queued
+                // ownership); it must not run the send-confirmation journal,
+                // which would try to mark them sent and leave a confirming
+                // journal that later overwrites a fresher draft.
+                var holdsAttachments = false
+                switch intent { case .queue, .steer: holdsAttachments = true; default: break }
                 self.completeAcceptedSend(
                     submittedPrompt,
                     submittedRevision: submittedRevision,
-                    retainRecoveryUntilStart: isPromptSubmission
+                    retainRecoveryUntilStart: isPromptSubmission,
+                    queuedForLater: holdsAttachments
                 )
             }
             if case .providerCommand = intent { self.selectedDraftCommand = nil }
@@ -1564,7 +1572,8 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     private func completeAcceptedSend(
         _ prompt: String,
         submittedRevision: UInt64? = nil,
-        retainRecoveryUntilStart: Bool = false
+        retainRecoveryUntilStart: Bool = false,
+        queuedForLater: Bool = false
     ) {
         textView.recordAcceptedPrompt(prompt)
         pendingSubmittedPrompt = nil
@@ -1572,7 +1581,7 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
             let currentPrompt = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
             guard draft.revision == submittedRevision, currentPrompt == prompt else { return }
         }
-        clearAcceptedDraft(retainRecoveryUntilStart: retainRecoveryUntilStart)
+        clearAcceptedDraft(retainRecoveryUntilStart: retainRecoveryUntilStart, queuedForLater: queuedForLater)
     }
 
     private func currentPersistedDraft() -> ContinuumRevivedCore.AgentComposerDraft {
@@ -1705,9 +1714,13 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         }
     }
 
-    private func clearAcceptedDraft(retainRecoveryUntilStart: Bool = false) {
+    private func clearAcceptedDraft(retainRecoveryUntilStart: Bool = false, queuedForLater: Bool = false) {
         if !retainRecoveryUntilStart, let draftStore, let draftAgentID {
-            Task { await draftStore.resolveSendIntent(for: draftAgentID, accepted: true) }
+            if queuedForLater {
+                acceptedDraftClearTask = Task { await draftStore.discardDraftAfterQueueing(for: draftAgentID) }
+            } else {
+                acceptedDraftClearTask = Task { await draftStore.resolveSendIntent(for: draftAgentID, accepted: true) }
+            }
         }
         apply(.empty)
     }
@@ -1895,6 +1908,7 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     func qaRemoveBoardReference(at index: Int) { agentReferenceRail.qaRemoveBoard(at: index) }
 
     func qaAwaitDraftRestore() async { await restoreTask?.value }
+    func qaAwaitAcceptedDraftClear() async { await acceptedDraftClearTask?.value }
 
     /// Called by the tile's private reference-drop route. This only edits a
     /// draft; agent identity never enters the canvas move/layout lifecycle.
@@ -1954,9 +1968,11 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         updateAttachmentRail()
         publishDraftChange()
         if let attachmentStore {
-            Task { try? await attachmentStore.cleanupUnreferencedDraftAttachments(
-                retaining: Set(importedAttachments.map { $0.metadata.id }), graceInterval: 60
-            ) }
+            let owner = draftAgentID
+            if owner != nil { Task { try? await attachmentStore.cleanupUnreferencedDraftAttachments(
+                retaining: Set(importedAttachments.map { $0.metadata.id }), graceInterval: 60,
+                ownedBy: owner
+            ) } }
         }
     }
 
@@ -2074,6 +2090,21 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     func qaRemoveFileReference(at index: Int) {
         guard importedFileReferences.indices.contains(index) else { return }
         removeFileReference(importedFileReferences[index])
+    }
+
+    /// Check seam: the same managed-store import and rail update a paste performs.
+    @discardableResult
+    func qaImportImageForChecks(_ data: Data, name: String) async throws -> AgentImageAttachmentID {
+        guard let attachmentStore, let agentID = draftAgentID else {
+            throw NSError(domain: "AgentComposer", code: 1)
+        }
+        let validation = try AgentComposerImageValidation(validatedContentType: "image/png", byteCount: UInt64(data.count))
+        let stored = try await attachmentStore.importValidatedPastedImage(
+            data, displayName: name, validation: validation, forDraftOf: agentID)
+        importedAttachments.append(stored.promptAttachment)
+        updateAttachmentRail()
+        publishDraftChange()
+        return stored.manifest.id
     }
 
     func qaRemoveImageAttachment(at index: Int) {

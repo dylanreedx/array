@@ -240,6 +240,9 @@ public actor AgentComposerAttachmentStore {
     private let writeImportCleanupJournal: @Sendable (AgentComposerImportCleanupJournal, URL) throws -> Void
     private let removeItem: @Sendable (URL) throws -> Void
     private var unpublishedBrowserImages: [AgentImageAttachmentID: AgentID] = [:]
+    /// Images claimed for the queue by this process. A claim lands before its
+    /// queue row is written, so launch repair must never undo one of these.
+    private var claimedThisSession: Set<AgentImageAttachmentID> = []
 
     public init(
         applicationSupportDirectory: URL? = nil,
@@ -372,10 +375,11 @@ public actor AgentComposerAttachmentStore {
         draftAttachments: [AgentComposerDraftImageAttachment]
     ) throws {
         try recoverPendingOwnershipTransfers()
-        let prepared = try preparedDraftManifests(for: agentID, draftAttachments: draftAttachments, allowing: [.draft, .queued])
+        let prepared = try preparedDraftManifests(for: agentID, draftAttachments: draftAttachments, allowing: [.draft, .queued, .sent])
         try transferPreparedDraftManifestsToSent(
             prepared.map(\.manifest).filter { $0.ownership.state == .draft },
             sentAt: clock.now(), to: .queued)
+        claimedThisSession.formUnion(draftAttachments.map(\.attachmentID))
     }
 
     /// Queue-drain preparation. Accepts every state a queued message's image
@@ -398,7 +402,7 @@ public actor AgentComposerAttachmentStore {
         try recoverPendingOwnershipTransfers()
         let prepared = try preparedDraftManifests(for: agentID, draftAttachments: draftAttachments, allowing: [.draft, .queued, .sent])
         try transferPreparedDraftManifestsToSent(
-            prepared.map(\.manifest).filter { $0.ownership.state != .sent }, sentAt: clock.now())
+            prepared.map(\.manifest).filter { $0.ownership.state == .queued }, sentAt: clock.now())
     }
 
     /// The person removed the message (or pulled it back to edit): its images
@@ -415,6 +419,27 @@ public actor AgentComposerAttachmentStore {
                manifest.ownership.state == .queued, manifest.ownership.agentID == agentID { held.append(manifest) }
         }
         try transferPreparedDraftManifestsToSent(held, sentAt: clock.now(), to: .draft)
+    }
+
+    /// Launch-time repair. A crash between claiming images and writing the
+    /// queue, or a queue the person removed while the app was away, can leave
+    /// queued manifests nothing refers to. They go back to draft rules.
+    public func reconcileQueuedAttachments(
+        for agentID: AgentID,
+        referenced: Set<AgentImageAttachmentID>
+    ) throws {
+        try recoverPendingOwnershipTransfers()
+        guard FileManager.default.fileExists(atPath: layout.manifestsDirectory.path) else { return }
+        var stranded: [AgentComposerAttachmentManifest] = []
+        for url in try FileManager.default.contentsOfDirectory(
+            at: layout.manifestsDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        where url.pathExtension == "json" {
+            guard let manifest: AgentComposerAttachmentManifest = try? reader.read(at: url),
+                  manifest.ownership.state == .queued, manifest.ownership.agentID == agentID,
+                  !referenced.contains(manifest.id), !claimedThisSession.contains(manifest.id) else { continue }
+            stranded.append(manifest)
+        }
+        try transferPreparedDraftManifestsToSent(stranded, sentAt: clock.now(), to: .draft)
     }
 
     public func manifest(for id: AgentImageAttachmentID) throws -> AgentComposerAttachmentManifest? {
@@ -462,7 +487,9 @@ public actor AgentComposerAttachmentStore {
     @discardableResult
     public func cleanupUnreferencedDraftAttachments(
         retaining referencedIDs: Set<AgentImageAttachmentID>,
-        graceInterval: TimeInterval
+        graceInterval: TimeInterval,
+        ownedBy owner: AgentID? = nil,
+        includingQueued: Bool = false
     ) throws -> [AgentImageAttachmentID] {
         guard FileManager.default.fileExists(atPath: layout.manifestsDirectory.path) else { return [] }
         let cutoff = clock.now().addingTimeInterval(-max(0, graceInterval))
@@ -482,7 +509,10 @@ public actor AgentComposerAttachmentStore {
                         actual: manifest.metadata.id
                     )
                 }
-                guard manifest.ownership.state == .draft else { continue }
+                guard manifest.ownership.state == .draft || (includingQueued && manifest.ownership.state == .queued) else { continue }
+                // A composer knows only its own agent's chips; another agent's
+                // unsent draft images are not its to reap.
+                if let owner, manifest.ownership.agentID != owner { continue }
                 guard !referencedIDs.contains(manifest.id) else { continue }
                 guard manifest.updatedAt <= cutoff else { continue }
                 let objectURL = try fileURL(for: manifest)
