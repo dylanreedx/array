@@ -1270,6 +1270,8 @@ final class AgentSupervisor {
     /// for deterministic checks that need to model an AtomicWriter throw before or
     /// after rename; every real write still goes through AgentStore unchanged.
     private let upsertRecord: (AgentRecord) throws -> Void
+    /// Distinct records at once. An injected `upsertRecord` keeps its one-by-one calls.
+    private let upsertRecordBatch: ([AgentRecord]) -> [(AgentID, Error)]
     /// P2C.1's `git worktree` wrapper, used only by the isolated `spawn`. Not
     /// injectable: the checks exercise the failure path with a real failure (a `cwd`
     /// that is not a repository), so a fake would test less than the real thing.
@@ -2770,6 +2772,15 @@ final class AgentSupervisor {
         do { self.companionTaskLedger = try CompanionTaskLedger(applicationSupportDirectory: store.layout.applicationSupportDirectory) }
         catch { self.companionTaskTrackingHealthy = false; warn("Companion task tracking unavailable; no task completion can be inferred.") }
         self.upsertRecord = upsertRecord ?? { record in try store.upsert(record) }
+        if let upsertRecord {
+            self.upsertRecordBatch = { records in
+                records.compactMap { record in
+                    do { try upsertRecord(record); return nil } catch { return (record.id, error) }
+                }
+            }
+        } else {
+            self.upsertRecordBatch = { records in store.upsert(batch: records) }
+        }
         self.nameTitlerCommand = nameTitlerCommand
         self.nameGenerationTimeout = nameGenerationTimeout
         self.claudeSessionTitle = claudeSessionTitle
@@ -3934,6 +3945,9 @@ final class AgentSupervisor {
     /// tile reads this buffer directly. See `seedRehydratedTranscript`.
     private var rehydratedTranscripts: [AgentID: RehydratedTranscript] = [:]
 
+    /// `CONTINUUM_LEGACY_ADOPT_WRITES=1`: one write per repair, in the loop (RED arm).
+    private static var legacyAdoptWrites: Bool { ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_ADOPT_WRITES"] == "1" }
+
     static let restoreRolloutMainBytes: UInt64 = 1_048_576
     private(set) var deepRolloutScanForQA: Task<Void, Never>?
 
@@ -3989,7 +4003,14 @@ final class AgentSupervisor {
             warn("AgentSupervisor.restore: could not read the agent store: \(error)")
             return report
         }
+        // Migrations and repairs are collected here and written once each, side by
+        // side, after the loop: one durable write at a time took seconds of boot.
+        var adoptionWrites: [AgentID: AgentRecord] = [:]
         func persistBeforeAdoption(_ record: AgentRecord) {
+            if !Self.legacyAdoptWrites {
+                adoptionWrites[record.id] = record
+                return
+            }
             do {
                 try withAgentStoreLock { try upsertRecord(record) }
             } catch {
@@ -4136,6 +4157,19 @@ final class AgentSupervisor {
             }
             restoredIDs.insert(record.id)
             report.restored.append(record.id)
+        }
+        if !adoptionWrites.isEmpty {
+            // The adopted record as it stands now; a skipped stale one as repaired.
+            let batch = adoptionWrites.map { records[$0.key] ?? $0.value }
+            do {
+                try withAgentStoreLock {
+                    for (id, error) in upsertRecordBatch(batch) {
+                        warn("AgentSupervisor.restore: could not persist migrated agent \(id.rawValue.uuidString): \(error)")
+                    }
+                }
+            } catch {
+                warn("AgentSupervisor.restore: could not persist \(batch.count) migrated agents: \(error)")
+            }
         }
         LaunchTimeline.shared.mark("restore.adopt")
         // T6.6: every observed pi child restored above may have a delegated run

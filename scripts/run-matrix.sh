@@ -1991,6 +1991,7 @@ run_app_check .build/debug/Array --window-restoration-check
 run_app_check .build/debug/Array --orphan-reaper-check
 run_app_check .build/debug/Array --launch-trace-guard-check
 run_app_check .build/debug/Array --helper-release-revalidate-check
+run_app_check .build/debug/Array --restore-adopt-batch-check
 # A check that spends subscription usage refuses to run without its opt-in.
 run_app_check .build/debug/Array --live-check-guard-check
 run_leg .build/debug/ContinuumRevivedCoreChecks --live-check-guard-check
