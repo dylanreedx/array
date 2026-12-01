@@ -601,10 +601,8 @@ public struct AtomicWriter: Sendable {
                 timestamp.replaceSubrange(index...index, with: ":")
             }
             let suffix = body[body.index(after: separator)...]
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             guard (suffix.count == 6 || suffix.count == 12), suffix.allSatisfy(\.isNumber),
-                  formatter.date(from: timestamp) != nil else { return nil }
+                  Self.backupTimestampFormatter.date(from: timestamp) != nil else { return nil }
             return BackupEntry(url: makeURL(name), generation: nil, timestamp: String(body.prefix(24)))
         }
     }
@@ -651,11 +649,17 @@ public struct AtomicWriter: Sendable {
         return true
     }
 
-    private func backupName(for url: URL, at date: Date, generation: UInt64) -> String {
-        let identity = targetNamespace(for: url)
+    // Shared: every save builds a backup name, mostly on the main thread.
+    // ISO8601DateFormatter is thread-safe once configured.
+    nonisolated(unsafe) private static let backupTimestampFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let iso = formatter.string(from: date).replacingOccurrences(of: ":", with: "-")
+        return formatter
+    }()
+
+    private func backupName(for url: URL, at date: Date, generation: UInt64) -> String {
+        let identity = targetNamespace(for: url)
+        let iso = Self.backupTimestampFormatter.string(from: date).replacingOccurrences(of: ":", with: "-")
         return "array-backup-v2-\(identity)-\(String(format: "%020llu", generation))-\(iso)"
     }
 }

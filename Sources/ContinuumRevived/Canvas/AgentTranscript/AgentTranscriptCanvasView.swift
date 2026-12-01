@@ -385,6 +385,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     private var contentHeight: CGFloat = 0
     private var blocksBottom: CGFloat = 0
     private var laidWidth: CGFloat = -1
+    private var laidPixel: CGFloat = 0
     private var needsDeferredRebuild = false
     private var scrollOffset: CGFloat = 0
     private let nearBottomThreshold = AgentTranscriptScrollController().nearBottomThreshold
@@ -850,10 +851,12 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         needsDisplay = true
     }
 
-    /// The same 2pt band `AssistantProseView` uses: pixel snapping during a camera
+    /// The same band `AssistantProseView` uses: pixel snapping during a camera
     /// zoom re-rounds widths by about a device pixel, and that must not re-shape
     /// every line. Lines are drawn at the width they were laid out at.
-    static let widthHysteresis: CGFloat = 2
+    private var widthHysteresis: CGFloat {
+        AssistantProseView.widthTolerance(in: self, measuredPixel: laidPixel)
+    }
 
     override func setFrameSize(_ newSize: NSSize) {
         let oldSize = frame.size
@@ -870,7 +873,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     override func layout() {
         super.layout()
         guard bounds.width > 0 else { return }
-        if needsDeferredRebuild || laidWidth < 0 || abs(columnWidth - laidWidth) > Self.widthHysteresis {
+        if needsDeferredRebuild || laidWidth < 0 || abs(columnWidth - laidWidth) > widthHysteresis {
             preservingTail { rebuild() }
         }
     }
@@ -923,7 +926,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
               entryPlacementStarts.count == oldCount, let oldTail,
               entries[oldCount - 1].id == oldTail.id,
               bounds.width > 0, laidWidth > 0,
-              abs(columnWidth - laidWidth) <= Self.widthHysteresis,
+              abs(columnWidth - laidWidth) <= widthHysteresis,
               !touched.isEmpty else { return false }
         // External sources are allowed to change independently of the document.
         // A source without a change contract must retain the full identity walk.
@@ -1109,8 +1112,11 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         qaDocumentRebuildCount += 1
         needsDeferredRebuild = false
         qaLastRebuildVisitedBlockCount = 0
-        let width = (laidWidth > 0 && abs(columnWidth - laidWidth) <= Self.widthHysteresis) ? laidWidth : columnWidth
-        if width != laidWidth { qaFullRelayoutCount += 1 }
+        let width = (laidWidth > 0 && abs(columnWidth - laidWidth) <= widthHysteresis) ? laidWidth : columnWidth
+        if width != laidWidth {
+            qaFullRelayoutCount += 1
+            laidPixel = AssistantProseView.devicePixelWidth(in: self)
+        }
         laidWidth = width
         let signature = Self.signature(of: renderContext)
         let zoom = renderContext.pageZoom
