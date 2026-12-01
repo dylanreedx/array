@@ -889,6 +889,23 @@ enum ContinuumApp {
             NSApp.run()
             return
         }
+        // Zoom pixel snapping must not re-wrap text. Off-screen window.
+        if CommandLine.arguments.contains("--zoom-reflow-check") {
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                do {
+                    try await CanvasZoomStepCostChecks.runReflow()
+                    print("ContinuumRevivedZoomReflowChecks passed")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+            return
+        }
         // Headless witness that a main-thread stall is logged with its label and
         // the gesture it landed in, and that an idle app logs nothing.
         if CommandLine.arguments.contains("--hitch-log-check") {

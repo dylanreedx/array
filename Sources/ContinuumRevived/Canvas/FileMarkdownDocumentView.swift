@@ -490,11 +490,11 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
         static private(set) var qaTotalMeasurePasses = 0
 
         private func measureIfNeeded(width: CGFloat) {
-            // Same hysteresis as `AssistantProseView.measureWidthHysteresis`, for
+            // Same tolerance as `AssistantProseView.widthTolerance(in:)`, for
             // the same measured reason: zoom-driven pixel snapping jiggles this
             // width by up to a device pixel per step, and re-measuring a whole
             // markdown document for ±1.3 pt is what made zooming horrendous.
-            guard abs(measuredWidth - width) > AssistantProseView.measureWidthHysteresis else { return }
+            guard abs(measuredWidth - width) > AssistantProseView.widthTolerance(in: self) else { return }
             Self.qaLastMeasureTrigger = String(format: "markdown %.1f->%.1f", measuredWidth, width)
             Self.qaTotalMeasurePasses += 1
             let available = max(1, width - Self.documentInset * 2)

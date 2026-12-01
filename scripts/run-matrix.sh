@@ -2893,6 +2893,9 @@ run_app_check .build/debug/Array --canvas-zoom-invalidation-probe-check
 # workload's four visible Markdown tiles, each reflowing its document. They wait
 # for the settle now. Off-screen window, production camera driver entry.
 run_app_check .build/debug/Array --canvas-zoom-step-cost-check
+# Zoom pixel snapping re-rounds widths by a device pixel; at far zoom that passed
+# the fixed re-wrap guard and measured every Markdown row again mid-gesture.
+run_app_check .build/debug/Array --zoom-reflow-check
 # The same scene with the Markdown visible-rows switch on and off, six
 # interleaved pairs: switch on must repaint fewer layers every pair, at most half
 # the Markdown text views, and never remount a row during a zoom. ms reported only.

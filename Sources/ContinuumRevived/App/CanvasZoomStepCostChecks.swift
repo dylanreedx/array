@@ -385,6 +385,76 @@ enum CanvasZoomStepCostChecks {
               + "every deferred retile ran at settle")
     }
 
+    /// `--zoom-reflow-check`: zooming out and back re-wraps no text. A tile's
+    /// width does not change with the camera, but pixel snapping re-rounds
+    /// interior widths by up to a device pixel, and below about zoom 0.25 on a
+    /// 2x display one device pixel is wider than a fixed 2 pt guard.
+    ///
+    /// RED with the fixed guard: every visible Markdown row is measured again on
+    /// the way out and on the way back (150-400 ms stalls in the motion probe).
+    static func runReflow() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let rootPath = env["CONTINUUM_PROJECT_ROOT"], let supportPath = env["CONTINUUM_APP_SUPPORT"] else {
+            throw Failure(description: "requires isolated CONTINUUM_PROJECT_ROOT and CONTINUUM_APP_SUPPORT")
+        }
+        // The motion probe's arm: residency on, so tiles also cross between
+        // their parked and mounted layouts during the sweep.
+        setenv("ARRAY_TILE_SURFACE_RESIDENCY", "1", 1)
+        let fixture = try CanvasMotionWorkload(root: URL(fileURLWithPath: rootPath),
+            support: URL(fileURLWithPath: supportPath), markdownCount: 6, agentCount: 12, offscreen: true)
+        defer { fixture.close() }
+        let canvas = fixture.canvas
+        await spin(3)
+        let startZoom = canvas.viewport.zoom
+        let startWidth = AssistantProseView.qaWidthRemeasures
+        guard AssistantProseView.qaMeasurementCount > 0, !markdownDocuments(in: canvas).isEmpty else {
+            throw Failure(description: "positive control: the scene measured no Markdown rows")
+        }
+        var lowest = startZoom
+        // Out to under 0.2 and back in many small steps, so the sweep passes
+        // through the pixel roundings a pinch does.
+        for (pass, step) in [0.9983, 0.9969].enumerated() {
+            let posts = Int((log(0.19 / startZoom) / log(step)).rounded(.up))
+            for factor in [step, 1 / step] {
+                // Anchored where the motion probe anchors its zoom.
+                for _ in 0..<posts {
+                    fixture.postMagnify(delta: factor - 1)
+                    await spin(1.0 / 120)
+                }
+                lowest = min(lowest, canvas.viewport.zoom)
+                await spin(0.5)
+            }
+            print("[zoom-reflow] pass \(pass): scale \(canvas.window?.backingScaleFactor ?? 0), zoom \(startZoom) down to \(lowest), \(posts) steps each way, width re-measures \(AssistantProseView.qaWidthRemeasures - startWidth) \(AssistantProseView.qaRecentWidthTriggers.last ?? "-")")
+        }
+        guard lowest < 0.23 else {
+            throw Failure(description: "positive control: the zoom only reached \(lowest)")
+        }
+        let jiggle = AssistantProseView.qaWidthRemeasures - startWidth
+        guard jiggle == 0 else {
+            throw Failure(description: "zooming re-wrapped text \(jiggle) times with no width change: "
+                + AssistantProseView.qaRecentWidthTriggers.suffix(4).joined(separator: "; "))
+        }
+        // A real width change still re-wraps.
+        guard let document = markdownDocuments(in: canvas).first(where: { $0.window != nil }) else {
+            throw Failure(description: "positive control: no mounted Markdown document")
+        }
+        let before = AssistantProseView.qaMeasurementCount
+        guard let tile = CanvasZoomStepCostChecks.tile(containing: document) else {
+            throw Failure(description: "positive control: the document is in no tile")
+        }
+        tile.setFrameSize(NSSize(width: tile.frame.width - 120, height: tile.frame.height))
+        tile.layoutSubtreeIfNeeded()
+        await spin(0.3)
+        guard AssistantProseView.qaMeasurementCount > before else {
+            throw Failure(description: "a 120 pt narrower tile did not re-wrap")
+        }
+        print("[zoom-reflow] no re-wrap across two zoom sweeps; a real resize re-wrapped")
+    }
+
+    static func tile(containing view: NSView) -> TileNSView? {
+        sequence(first: view, next: \.superview).lazy.compactMap { $0 as? TileNSView }.first
+    }
+
     // MARK: Markdown visible rows, switch on vs off
 
     static func markdownDocuments(in canvas: CanvasNSView) -> [FileMarkdownDocumentView] {

@@ -203,11 +203,19 @@ final class AssistantProseView: NSView {
     /// pixel snapping at the effective scale (which includes the zoom) re-rounds
     /// interior widths by up to one device pixel — ±1.3 pt at zoom 0.4, measured in
     /// a live gesture log — and a 0.5 pt guard re-shaped every row for it: 4,310
-    /// measurements in one 8-step gesture, 569 ms per frame. Two points is wider
-    /// than a device pixel at any zoom the canvas allows and invisibly small for a
-    /// ragged text edge; rows are laid out at the MEASURED width, so wrap geometry
-    /// always matches what was measured and nothing can clip.
+    /// measurements in one 8-step gesture, 569 ms per frame. Rows are laid out at
+    /// the MEASURED width, so wrap geometry always matches what was measured and
+    /// nothing can clip.
     static let measureWidthHysteresis: CGFloat = 2.0
+
+    /// The width change `view` must ignore: never under 2 pt, and one and a half
+    /// device pixels at its current effective scale. Zoomed far out one pixel
+    /// alone passes 2 pt — 2.15 pt at zoom 0.23 on a 2x display — and a fixed
+    /// guard re-wrapped every row mid-zoom.
+    static func widthTolerance(in view: NSView) -> CGFloat {
+        let pixel = view.convertFromBacking(NSSize(width: 1, height: 1))
+        return max(measureWidthHysteresis, 1.5 * abs(pixel.width))
+    }
 
     override func layout() {
         super.layout()
@@ -217,7 +225,7 @@ final class AssistantProseView: NSView {
         let zoom = renderContext.pageZoom
         let readingInset = Self.horizontalReadingInset(zoom: zoom)
         let availableWidth = max(1, bounds.width - readingInset * 2)
-        if abs(cachedWidth - availableWidth) > Self.measureWidthHysteresis
+        if abs(cachedWidth - availableWidth) > Self.widthTolerance(in: self)
             || cachedRowHeights.count != rows.count {
             Self.qaLastMeasureTrigger = String(
                 format: "prose %.1f->%.1f rows %d->%d", cachedWidth, availableWidth,

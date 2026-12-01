@@ -578,6 +578,7 @@ check --zone-tier-transition-check
 check --zone-tile-detach-sweep-check
 check --zone-tile-hydration-check
 check --zone-unacquired-project-check
+check --zoom-reflow-check
 leg run env IOS_PREVIEW_PROOF_OUT="$MATRIX_RESULTS/ios-preview-proof" scripts/check-ios-preview-proof.sh --prepare-only
 leg run git diff --check
 leg run python3 scripts/check-multiplayer-journey.py --relay local --name "$journey" --prepare-only
@@ -1141,6 +1142,7 @@ leg run_app_check .build/debug/Array --zone-tier-transition-check
 leg run_app_check .build/debug/Array --zone-tile-detach-sweep-check
 leg run_app_check .build/debug/Array --zone-tile-hydration-check
 leg run_app_check .build/debug/Array --zone-unacquired-project-check
+leg run_app_check .build/debug/Array --zoom-reflow-check
 leg run_ios_build
 leg run_leg .build/debug/ContinuumRevivedAgentContentChecks
 leg run_leg .build/debug/ContinuumRevivedAgentContentChecks --parser-identity-prefix-check
