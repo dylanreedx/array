@@ -261,7 +261,9 @@ func runAgentSteeringRecoveryChecks() async throws -> String {
         try expect(await h.supervisor.accept(.queue(AgentPrompt("held after pause")), for: h.id) == .accepted,
                    "drain pause: queue refused")
         try await eventually("drain pause: drain never reached suspended boundary") { entered }
-        h.supervisor.stop(h.id)
+        // A person's Stop is the one that holds a queue (the inbox action);
+        // a programmatic stop(_:) is teardown and leaves the queue to run.
+        h.supervisor.stop(h.id, byUser: true)
         released = true
         h.supervisor.qaBeforeQueueDrain = nil
         try await Task.sleep(for: .milliseconds(350))
