@@ -6946,12 +6946,15 @@ final class CanvasNSView: NSView, TokenThemed {
     /// tiles are both framed in true world coordinates.
     func framedViewportForTileJump(_ tileId: UUID) -> CanvasViewport? {
         guard let snapshot = navigationTileSnapshot(for: tileId) else { return nil }
-        let frame = snapshot.worldFrame
+        return framedViewportForTileJump(worldFrame: snapshot.worldFrame, kind: snapshot.kind)
+    }
+
+    /// Also used to check presentation policy from a saved world frame before
+    /// obtaining a dormant project's controller or creating its views.
+    func framedViewportForTileJump(worldFrame frame: TileFrame, kind: TileKind) -> CanvasViewport {
         let rect = CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
-        if snapshot.kind == .managedAgent, AgentJumpConfig.composerFirst(defaults: agentJumpDefaults) {
-            return framedWorkViewport(for: rect, kind: snapshot.kind, composerFirst: true)
-        }
-        return framedWorkViewport(for: rect, kind: snapshot.kind)
+        let composerFirst = kind == .managedAgent && AgentJumpConfig.composerFirst(defaults: agentJumpDefaults)
+        return framedWorkViewport(for: rect, kind: kind, composerFirst: composerFirst)
     }
 
     /// Where `AgentJumpConfig` is read: Settings writes `.standard`; a check

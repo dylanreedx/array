@@ -778,7 +778,7 @@ final class WorkspaceRuntime {
 
     /// Read the placement of an existing tile for agent.reveal. A dormant
     /// project's controller is acquired only if presentation is permitted.
-    func dormantZone(containing tileId: UUID, projectId: UUID) -> UUID? {
+    func dormantTile(_ tileId: UUID, projectId: UUID) -> (zoneId: UUID, tile: Tile)? {
         let projectZones = document.zones.filter { $0.projectId == projectId && !foreignZoneIds.contains($0.zoneId) }
         guard let first = projectZones.first,
               let project = (try? registryStore.loadOrEmpty())?.projects.first(where: { $0.id == projectId && !$0.missing }),
@@ -789,7 +789,8 @@ final class WorkspaceRuntime {
         let resolved = CanvasEngine.resolveZoneMembership(
             tiles: matches, projectZones: projectZones, documentZoneIds: Set(document.zones.map(\.zoneId)),
             homeZoneId: document.lastActiveZoneId ?? first.zoneId, keepsBare: true)
-        return resolved.byZone.keys.first
+        guard let zone = resolved.byZone.first, let tile = zone.value.first else { return nil }
+        return (zone.key, tile)
     }
 
     private func membership(

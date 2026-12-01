@@ -642,9 +642,11 @@ extension WorkspaceAPIService {
         guard let tileId = target.tileId else {
             return .error(WorkspaceAPIError(code: .notFound, message: "That agent has no tile on the canvas. It is still in the inbox; nothing was created."))
         }
-        let resolvedZoneId = canvas.zoneId(containing: tileId)
-            ?? target.projectId.flatMap { runtime.dormantZone(containing: tileId, projectId: $0) }
-        guard let zoneId = resolvedZoneId else {
+        let installedZoneId = canvas.zoneId(containing: tileId)
+        let dormant = installedZoneId == nil
+            ? target.projectId.flatMap { runtime.dormantTile(tileId, projectId: $0) }
+            : nil
+        guard let zoneId = installedZoneId ?? dormant?.zoneId else {
             if let projectId = target.projectId,
                let projectWorkspaceId = (try? registryStoreProvider()?.loadOrEmpty())?.projects
                    .first(where: { $0.id == projectId && !$0.missing })?.workspaceId,
@@ -662,6 +664,7 @@ extension WorkspaceAPIService {
         }
         let (presentation, effects) = present(
             tileId: tileId, policy: policy, generationAtDispatch: generationAtDispatch, runtime: runtime, canvas: canvas,
+            dormantViewport: dormant.map { canvas.framedViewportForTileJump(worldFrame: $0.tile.frame, kind: $0.tile.kind) },
             prepareTile: { runtime.prepareTileForReveal(tileId, inZone: zoneId, reportUnavailable: false) })
         var result = AgentRevealResult(
             operationId: requestId, agentId: request.agentId, tileId: tileId, actualZoneId: zoneId,

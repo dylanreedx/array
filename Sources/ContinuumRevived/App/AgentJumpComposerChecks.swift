@@ -80,7 +80,7 @@ enum AgentJumpComposerChecks {
                 state.tiles.append(tile)
             }
             try store.saveCanvas(state)
-        }, hiddenBKind: .managedAgent)
+        }, hiddenBKind: .managedAgent, includeColdProjectInWorkspace: true)
         defer { f.delegate.qaAgentSupervisor.stopAll(); f.tearDown() }
         guard let tallAgent, let shortAgent else { throw Failure(description: "precondition: agents were not spawned") }
         let delegate = f.delegate
@@ -241,6 +241,25 @@ enum AgentJumpComposerChecks {
                     "agentId": dormantAgent.rawValue.uuidString,
                     "presentation": ["camera": "revealResult", "expectedInteractionGeneration": expected],
                 ])
+            }
+            let coldAgent = delegate.qaAgentSupervisor.spawn(
+                role: nil, prompt: nil, cwd: f.pcRoot, harness: .codex, mode: .managed,
+                model: AgentCatalogQAFixture.codex.models[0], thinking: "medium",
+                projectId: f.projectPc, projectRoot: f.pcRoot, tileId: f.tileC)
+            let lockPath = f.pcRoot.appendingPathComponent(".array/lock").path
+            let lockExisted = FileManager.default.fileExists(atPath: lockPath)
+            let refused = f.api.dispatch(agentId: coldAgent, requestId: "unarmed-\(UUID().uuidString)", op: "agent.reveal", payload: [
+                "agentId": coldAgent.rawValue.uuidString,
+                "presentation": ["camera": "revealResult"],
+            ])
+            if case let .result(result) = refused,
+               result["presentationEffects"]?.object?["camera"]?.string == "unavailable",
+               canvas.installedZonePlacement(for: f.zoneC) == nil,
+               f.runtime.controller(for: f.projectPc) == nil, !lockExisted,
+               !FileManager.default.fileExists(atPath: lockPath), canvas.viewport == viewport {
+                report.append("  API agent.reveal: refused the unarmed dormant target before taking its project lock")
+            } else {
+                failures.append("[unarmed dormant API reveal] changed the scene or acquired the project's lock: \(refused)")
             }
             let stale = request(generation - 1)
             let deferred: Bool
