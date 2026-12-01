@@ -817,6 +817,8 @@ enum ContinuumApp {
             do { try LiveCheckGuardChecks.run(); Foundation.exit(0) }
             catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
         }
+        // Before any leg or launch: AppKit reads it when the app first runs.
+        WindowRestoration.registerDefaults()
         // Plan 110: the character-set validator agents call. First, so it never
         // touches the app's state, a window or a lock; prints JSON and exits.
         if let index = CommandLine.arguments.firstIndex(of: AgentCharacterValidator.flag) {
@@ -2642,6 +2644,11 @@ enum ContinuumApp {
             }
             CFRunLoopRun()
             return
+        }
+        if CommandLine.arguments.contains("--window-restoration-check") {
+            _ = NSApplication.shared
+            do { try WindowRestorationChecks.run(); Foundation.exit(0) }
+            catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
         }
         if CommandLine.arguments.contains("--boot-read-budget-check") {
             _ = NSApplication.shared
@@ -17461,6 +17468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // and the dock preview read. It is just no longer DRAWN — see
         // `applyMergedTitlebarChrome`.
         window.title = title
+        WindowRestoration.optOut(window)
         Self.applyMergedTitlebarChrome(to: window)
         window.center()
         let contentFrame = window.contentRect(forFrameRect: window.frame)
