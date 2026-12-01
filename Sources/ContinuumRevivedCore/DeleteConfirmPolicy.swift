@@ -10,7 +10,7 @@ import Foundation
 ///
 /// Default `.runtimes` confirms only `.terminal` and `.browser` tiles, where a
 /// running PTY or WKWebView session may be lost. Deleted note bodies are
-/// retained in the project's .array/deleted-notes folder.
+/// moved to the macOS Trash.
 public enum DeleteConfirmPolicy: String, Sendable {
     case never
     case runtimes
@@ -73,7 +73,7 @@ public enum DeleteConfirmPolicy: String, Sendable {
         case .browserInspector:
             informative = "The linked inspector view will be closed."
         case .note:
-            informative = "The note text will be moved to this project’s .array/deleted-notes folder."
+            informative = "The note text will be moved to the Trash. You can undo the deletion."
         default:
             informative = "This action cannot be undone."
         }

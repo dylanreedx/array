@@ -17,17 +17,27 @@ enum VisibleTileDeleteChecks {
         override var canBecomeMain: Bool { true }
     }
 
-    static func run() -> Int32 {
+    private enum Scenario: String {
+        case visibility = "visible-tile-delete-check"
+        case recovery = "note-delete-recovery-check"
+        case saveFailure = "note-delete-canvas-fault-check"
+    }
+
+    static func run() -> Int32 { run(.visibility) }
+    static func runRecovery() -> Int32 { run(.recovery) }
+    static func runSaveFailure() -> Int32 { run(.saveFailure) }
+
+    private static func run(_ scenario: Scenario) -> Int32 {
         do {
-            try check()
+            try check(scenario)
             return 0
         } catch {
-            fputs("visible-tile-delete-check: \(error)\n", stderr)
+            fputs("\(scenario.rawValue): \(error)\n", stderr)
             return 1
         }
     }
 
-    private static func check() throws {
+    private static func check(_ scenario: Scenario) throws {
         guard ProcessInfo.processInfo.environment["CONTINUUM_APP_SUPPORT"] != nil else {
             throw Failure(description: "CONTINUUM_APP_SUPPORT is required for an isolated mount")
         }
@@ -37,7 +47,7 @@ enum VisibleTileDeleteChecks {
         ])
         defer { unpin() }
 
-        let fixture = try Fixture(label: "visible-tile-delete")
+        let fixture = try Fixture(label: scenario.rawValue)
         defer { fixture.dispose() }
         guard let projectRoot = fixture.projectRoots[Fixture.projectA1],
               let bootViewport = Fixture.seededViewports[Fixture.workspaceA] else {
@@ -60,6 +70,7 @@ enum VisibleTileDeleteChecks {
         let staleVisibleId = UUID()
         let visibleId = UUID()
         let deselectedId = UUID()
+        let visibleTitle = "Travel Notes"
         let cases = [Fixture.noteA3a, staleNavId, staleVisibleId, visibleId, deselectedId]
         var bodies: [UUID: String] = [:]
         for (index, id) in cases.enumerated() {
@@ -70,16 +81,38 @@ enum VisibleTileDeleteChecks {
             let column = id == deselectedId ? 0 : index
             let y: Double = id == deselectedId ? 1230 : 1060
             var tile = Tile(
-                id: id, kind: .note, title: "Note \(index)",
+                id: id, kind: .note, title: id == visibleId ? visibleTitle : "Note \(index)",
                 frame: TileFrame(x: annexX + 40 + Double(column) * 200, y: y, width: 180, height: 150),
                 zPosition: .fromLegacyRank(index + 8), runtimeRef: nil, metadata: TileMetadata(noteId: id))
             tile.zoneId = Fixture.zoneA3
             state.tiles.append(tile)
         }
+        let noteTimestamp = Date(timeIntervalSince1970: 1_900_000_000)
+        let visibleDescriptor = NoteTile(
+            id: visibleId, tileId: visibleId, filename: layout.noteFile(id: visibleId).lastPathComponent,
+            title: visibleTitle, createdAt: noteTimestamp, updatedAt: noteTimestamp)
+        try store.saveNoteState(NoteState(tiles: [visibleDescriptor]))
         try workspace.save(document)
         try store.saveCanvas(state)
         try fixture.mount()
         let scene = try fixture.requireMounted("keyboard delete")
+        let testTrash = fixture.root.appendingPathComponent("Trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: testTrash, withIntermediateDirectories: true)
+        var trashAttempts = 0
+        var trashedFiles: [URL] = []
+        scene.delegate.qaTrashNoteBody = { staged in
+            trashAttempts += 1
+            let stem = staged.deletingPathExtension().lastPathComponent
+            var destination = testTrash.appendingPathComponent(staged.lastPathComponent)
+            var suffix = 2
+            while FileManager.default.fileExists(atPath: destination.path) {
+                destination = testTrash.appendingPathComponent("\(stem) \(suffix).\(staged.pathExtension)")
+                suffix += 1
+            }
+            try FileManager.default.moveItem(at: staged, to: destination)
+            trashedFiles.append(destination)
+            return destination
+        }
         let canvas = scene.canvas
         let broker = scene.delegate.qaFocusBroker
         guard !canvas.qaInstalledLayerZoneIds.contains(Fixture.zoneA3),
@@ -145,7 +178,7 @@ enum VisibleTileDeleteChecks {
 
         var failures: [String] = []
         func record(_ label: String, _ condition: Bool) {
-            print("visible-tile-delete-check: \(condition ? "PASS" : "FAIL") \(label)")
+            print("\(scenario.rawValue): \(condition ? "PASS" : "FAIL") \(label)")
             if !condition { failures.append(label) }
         }
 
@@ -155,37 +188,39 @@ enum VisibleTileDeleteChecks {
         }
 
         let backspace = "\u{7f}"
-        try select(Fixture.noteA3a)
-        try panAway(from: Fixture.noteA3a)
-        try key(backspace, code: 51, modifiers: .command)
-        record("⌘⌫ preserves the offscreen note tile and body", try noteIsIntact(Fixture.noteA3a))
+        if scenario == .visibility {
+            try select(Fixture.noteA3a)
+            try panAway(from: Fixture.noteA3a)
+            try key(backspace, code: 51, modifiers: .command)
+            record("⌘⌫ preserves the offscreen note tile and body", try noteIsIntact(Fixture.noteA3a))
 
-        try select(staleNavId)
-        try panAway(from: staleNavId)
-        try key(" ", code: 49, modifiers: .control)
-        guard broker.activeSurface == .modal(.navMode) else {
-            throw Failure(description: "⌃Space did not reach the production navigation key monitor")
+            try select(staleNavId)
+            try panAway(from: staleNavId)
+            try key(" ", code: 49, modifiers: .control)
+            guard broker.activeSurface == .modal(.navMode) else {
+                throw Failure(description: "⌃Space did not reach the production navigation key monitor")
+            }
+            try key("x", code: 7)
+            record("navigation mode X preserves the offscreen note tile and body", try noteIsIntact(staleNavId))
+            if broker.activeSurface == .modal(.navMode) { try key("\u{1b}", code: 53) }
+
+            try select(staleVisibleId)
+            guard broker.requestFocus(.canvas, reason: .userClick),
+                  canvas.canvasState.lastActiveTileId == staleVisibleId else {
+                throw Failure(description: "canvas focus must leave the historical tile ID available")
+            }
+            try key(backspace, code: 51, modifiers: .command)
+            record("⌘⌫ preserves a visible note after focus leaves it", try noteIsIntact(staleVisibleId))
+
+            try select(deselectedId)
+            canvas.tileSelection.selectOnly(visibleId)
+            try key(backspace, code: 51, modifiers: .command)
+            let deselectedNoteIntact = try noteIsIntact(deselectedId)
+            let selectedNoteIntact = try noteIsIntact(visibleId)
+            record("⌘⌫ preserves both notes when selection and focus disagree",
+                   deselectedNoteIntact && selectedNoteIntact)
+            canvas.tileSelection.clear()
         }
-        try key("x", code: 7)
-        record("navigation mode X preserves the offscreen note tile and body", try noteIsIntact(staleNavId))
-        if broker.activeSurface == .modal(.navMode) { try key("\u{1b}", code: 53) }
-
-        try select(staleVisibleId)
-        guard broker.requestFocus(.canvas, reason: .userClick),
-              canvas.canvasState.lastActiveTileId == staleVisibleId else {
-            throw Failure(description: "canvas focus must leave the historical tile ID available")
-        }
-        try key(backspace, code: 51, modifiers: .command)
-        record("⌘⌫ preserves a visible note after focus leaves it", try noteIsIntact(staleVisibleId))
-
-        try select(deselectedId)
-        canvas.tileSelection.selectOnly(visibleId)
-        try key(backspace, code: 51, modifiers: .command)
-        let deselectedNoteIntact = try noteIsIntact(deselectedId)
-        let selectedNoteIntact = try noteIsIntact(visibleId)
-        record("⌘⌫ preserves both notes when selection and focus disagree",
-               deselectedNoteIntact && selectedNoteIntact)
-        canvas.tileSelection.clear()
 
         try select(visibleId)
         guard let note = canvas.tileView(for: visibleId) as? NoteTileNSView,
@@ -200,14 +235,82 @@ enum VisibleTileDeleteChecks {
               window.makeFirstResponder(canvas) else {
             throw Failure(description: "the final edit must still be pending when the delete shortcut runs")
         }
+        let savedTileBeforeDelete = fixture.readProjectFile(Fixture.projectA1).canvas?.tiles.first { $0.id == visibleId }
+        guard let savedTileBeforeDelete else {
+            throw Failure(description: "the note must have a record in canvas.json before deletion")
+        }
+        let latestText = original + draft
+
+        if scenario == .saveFailure {
+            let canvasFileName = layout.canvasFile.lastPathComponent
+            StoreFileWriter.install(.init(fault: .failFrom(1), scope: layout.stateRoot,
+                                          matching: { $0.lastPathComponent == canvasFileName }))
+            defer { StoreFileWriter.uninstall() }
+            try key(backspace, code: 51, modifiers: .command)
+            guard StoreFileWriter.trace.contains(where: { $0.mutation == .write && $0.outcome == .failed }) else {
+                throw Failure(description: "⌘⌫ did not reach the injected canvas write failure")
+            }
+            let diskTile = fixture.readProjectFile(Fixture.projectA1).canvas?.tiles.first { $0.id == visibleId }
+            guard diskTile == savedTileBeforeDelete else {
+                throw Failure(description: "failed canvas write changed the persisted note tile")
+            }
+            guard store.tryLoadNoteBody(id: visibleId) == latestText else {
+                throw Failure(description: "canvas still contains the tile after the failed write, but its latest active note body is gone")
+            }
+            guard let liveNote = canvas.tileView(for: visibleId) as? NoteTileNSView,
+                  liveNote.textView.string == latestText,
+                  try store.loadNoteState().tiles.contains(where: { $0.id == visibleId && $0.tileId == visibleId }) else {
+                throw Failure(description: "failed canvas write removed the live note or its index entry")
+            }
+            guard trashAttempts == 0 else {
+                throw Failure(description: "failed canvas write sent a note to Trash")
+            }
+            print("\(scenario.rawValue): PASS the failed canvas write preserved the tile, index, and latest body")
+            return
+        }
+
         try key(backspace, code: 51, modifiers: .command)
-        let removedFromDisk = try !store.loadCanvas().tiles.contains { $0.id == visibleId }
+        let removedFromDisk = fixture.readProjectFile(Fixture.projectA1).canvas?.tiles.contains { $0.id == visibleId } == false
         record("⌘⌫ removes the visible focused note tile", canvas.tileRecord(for: visibleId) == nil && removedFromDisk)
-        let recoveryURL = layout.stateRoot.appendingPathComponent("deleted-notes", isDirectory: true)
-            .appendingPathComponent(layout.noteFile(id: visibleId).lastPathComponent)
-        let recovered = try? String(contentsOf: recoveryURL, encoding: .utf8)
-        record("the deleted note body and its pending edit are recoverable byte for byte",
-               recovered == original + draft && store.tryLoadNoteBody(id: visibleId) == nil)
+        let recoveryURL = testTrash.appendingPathComponent("\(visibleTitle).md")
+        let recoveredBytes = try? Data(contentsOf: recoveryURL)
+        record("Trash receives the note under its title with the latest bytes",
+               recoveredBytes == Data(latestText.utf8) && store.tryLoadNoteBody(id: visibleId) == nil)
+        let indexedAfterDelete = try store.tryLoadNoteState()?.tiles.contains(where: { $0.id == visibleId }) ?? false
+        record("the deleted note no longer has an active index entry", !indexedAfterDelete)
+        if scenario == .recovery {
+            let undoMenuItem = NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+            guard window.firstResponder === canvas, canvas.validateMenuItem(undoMenuItem) else {
+                throw Failure(description: "note deletion did not hand keyboard focus to the canvas with Undo available")
+            }
+            try key("z", code: 6, modifiers: .command)
+            let restoredTile = fixture.readProjectFile(Fixture.projectA1).canvas?.tiles.first { $0.id == visibleId }
+            guard let restored = canvas.tileView(for: visibleId) as? NoteTileNSView,
+                  restoredTile?.zoneId == savedTileBeforeDelete.zoneId,
+                  restoredTile?.frame == savedTileBeforeDelete.frame else {
+                let status = scene.delegate.qaWorkspaceManagementMessage ?? "no workspace message"
+                throw Failure(description: "⌘Z did not restore the note tile at its saved world frame. \(status)")
+            }
+            guard restored.textView.string == latestText,
+                  store.tryLoadNoteBody(id: visibleId) == latestText,
+                  try store.loadNoteState().tiles.contains(where: { $0.id == visibleId && $0.tileId == visibleId }) else {
+                throw Failure(description: "⌘Z did not restore the latest note body and index entry")
+            }
+            guard failures.isEmpty else { throw Failure(description: failures.joined(separator: ", ")) }
+            print("\(scenario.rawValue): PASS ⌘Z restores the tile, index, and latest body")
+
+            try key("Z", code: 6, modifiers: [.command, .shift])
+            guard canvas.tileRecord(for: visibleId) == nil,
+                  fixture.readProjectFile(Fixture.projectA1).canvas?.tiles.contains(where: { $0.id == visibleId }) == false,
+                  store.tryLoadNoteBody(id: visibleId) == nil,
+                  try store.tryLoadNoteState()?.tiles.contains(where: { $0.id == visibleId }) != true,
+                  let redoneTrashURL = trashedFiles.last,
+                  try Data(contentsOf: redoneTrashURL) == Data(latestText.utf8) else {
+                throw Failure(description: "⌘⇧Z did not re-delete the tile and leave its latest body in Trash")
+            }
+            print("\(scenario.rawValue): PASS ⌘⇧Z removes the restored note and leaves its latest body in Trash")
+            return
+        }
 
         guard failures.isEmpty else { throw Failure(description: failures.joined(separator: ", ")) }
     }

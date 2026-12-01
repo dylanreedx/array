@@ -42,8 +42,8 @@ public protocol ProjectStoring: Sendable {
     func saveNoteBody(id: UUID, text: String) throws
     func loadNoteBody(id: UUID) throws -> String
     func tryLoadNoteBody(id: UUID) -> String?
-    /// Remove the note from active storage while retaining its body for recovery.
-    func deleteNoteBody(id: UUID) throws
+    /// Remove the active note body. Preserve it if it backs the exported file.
+    func deleteNoteBody(id: UUID, keeping exportedFile: URL?) throws
 
     // Boards (KB-01)
     func saveBoardState(_ state: BoardState) throws
@@ -70,6 +70,10 @@ public protocol WorkspaceStoring: Sendable {
 }
 
 extension ProjectStoring {
+    public func deleteNoteBody(id: UUID) throws {
+        try deleteNoteBody(id: id, keeping: nil)
+    }
+
     /// Stores without their own gate keep the full `saveCanvas`.
     public func saveCanvasAfterVerifiedRead(_ canvas: CanvasState) throws {
         try saveCanvas(canvas)

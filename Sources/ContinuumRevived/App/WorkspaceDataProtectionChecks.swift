@@ -135,10 +135,13 @@ enum WorkspaceDataProtectionChecks {
 extension WorkspaceDataProtectionChecks {
     // MARK: - --note-conversion-writer-check
 
-    /// Converting a note to a document that is already open keeps every other
-    /// record of the project exactly where it was.
+    /// Converting a note to an open document writes its body to the destination
+    /// and preserves every other project tile at its original frame.
     static func runNoteConversionWriter() throws -> URL {
-        try runScenarios("note-conversion-writer", [("reuse-open-document", noteReusesOpenDocument)])
+        try runScenarios("note-conversion-writer", [
+            ("reuse-open-document", noteReusesOpenDocument),
+            ("export-to-original-path", noteExportsToOriginalPath)
+        ])
     }
 
     /// A note in zone A1 (origin 600,200) is saved as the Markdown file a file
@@ -148,12 +151,21 @@ extension WorkspaceDataProtectionChecks {
     /// the project — its zone-mate and the sibling zone's tile — is still there
     /// with its WORLD frame.
     private static func noteReusesOpenDocument(_ fixture: Fixture) throws -> [String: Any] {
+        let trash = isolateNoteTrash(in: fixture)
         try fixture.mount()
         let m = try fixture.requireMounted("note reuse")
         guard let noteView = m.canvas.tileView(for: Fixture.noteA1a) as? NoteTileNSView else {
             throw Failure(message: "note A1a is not hydrated as a note view")
         }
-        let destination = fixture.projectRoots[Fixture.projectA1]!.appendingPathComponent(Fixture.fileA1Name)
+        let projectRoot = fixture.projectRoots[Fixture.projectA1]!
+        let destination = projectRoot.appendingPathComponent(Fixture.fileA1Name)
+        let layout = ProjectStoreLayout(projectRoot: projectRoot)
+        let sourceBody = layout.noteFile(id: noteView.noteId)
+        let deletedNotes = layout.stateRoot.appendingPathComponent("deleted-notes", isDirectory: true)
+        let expectedBody = Data(noteView.textView.string.utf8)
+        try expect(!expectedBody.isEmpty && FileManager.default.fileExists(atPath: sourceBody.path),
+                   "the fixture must begin with a saved note body")
+
         // The note's own Save-as-Markdown callback, as its menu item fires it.
         noteView.onSaveAsMarkdownRequested?(destination)
         try expect(m.canvas.tileView(for: Fixture.noteA1a) == nil, "the note was not converted")
@@ -168,7 +180,78 @@ extension WorkspaceDataProtectionChecks {
             .map { "\($0.id.uuidString.suffix(4)) \($0.frame)" } ?? []
         try expect(violations.isEmpty,
                    "after the conversion and a remount: \(violations.map(\.description)); project A1's file holds \(onDisk)")
-        return ["projectA1": onDisk]
+        let exportedBody = try Data(contentsOf: destination)
+        try expect(exportedBody == expectedBody, "conversion did not write the note body to the destination")
+        try expect(!FileManager.default.fileExists(atPath: sourceBody.path),
+                   "conversion left the source note body in active storage")
+        try expect(!FileManager.default.fileExists(atPath: deletedNotes.path),
+                   "conversion archived a stale copy of the exported note")
+        try expect(!FileManager.default.fileExists(atPath: trash.path),
+                   "conversion sent an exported note to Trash")
+        return ["projectA1": onDisk, "exportedBodyBytes": exportedBody.count, "createdRecoveryCopy": false]
+    }
+
+    /// The destination can be the note's own Markdown file. The file tile
+    /// still needs those bytes after the conversion retires the note record.
+    private static func noteExportsToOriginalPath(_ fixture: Fixture) throws -> [String: Any] {
+        guard let root = fixture.projectRoots[Fixture.projectA1] else {
+            throw Failure(message: "the fixture has no note project")
+        }
+        let store = ProjectStore(projectRoot: root)
+        let project = try store.loadProject()
+        let formerRoot = fixture.root.appendingPathComponent("former-note-project", isDirectory: true)
+        try store.saveProject(Project(
+            id: project.id, name: project.name, rootPath: formerRoot.path,
+            createdAt: project.createdAt, updatedAt: project.updatedAt, defaultLaunchProfileId: project.defaultLaunchProfileId,
+            editorPreference: project.editorPreference, settings: project.settings, remoteEnvironment: project.remoteEnvironment
+        ))
+
+        let trash = isolateNoteTrash(in: fixture)
+        try fixture.mount()
+        let mounted = try fixture.requireMounted("export to original note path")
+        guard let note = mounted.canvas.tileView(for: Fixture.noteA1a) as? NoteTileNSView else {
+            throw Failure(message: "the fixture must begin with a mounted note")
+        }
+        let layout = ProjectStoreLayout(projectRoot: root)
+        let source = layout.noteFile(id: note.noteId)
+        let alias = layout.notesDirectory.appendingPathComponent(source.lastPathComponent.lowercased())
+        // Exercise the alternate spelling on case-insensitive volumes.
+        let destination = FileManager.default.fileExists(atPath: alias.path) ? alias : source
+        let expectedPath = destination.standardizedFileURL.resolvingSymlinksInPath().path
+        let expectedBody = Data(note.textView.string.utf8)
+        try expect(!expectedBody.isEmpty && FileManager.default.fileExists(atPath: destination.path),
+                   "the original path must start with the note's Markdown body")
+
+        note.onSaveAsMarkdownRequested?(destination)
+        try expect(mounted.canvas.tileView(for: Fixture.noteA1a) is FileTileNSView,
+                   "conversion did not replace the note with a file tile")
+        try fixture.remount(crash: true)
+
+        let tile = fixture.readProjectFile(Fixture.projectA1).canvas?.tiles.first { $0.id == Fixture.noteA1a }
+        try expect(tile?.kind == .file && tile?.metadata.noteId == nil &&
+                    tile?.metadata.filePath == expectedPath,
+                   "conversion did not persist the file tile at the original Markdown path")
+        try expect(FileManager.default.fileExists(atPath: destination.path),
+                   "conversion removed the destination when it was also the original note body")
+        let exportedBody = try Data(contentsOf: destination)
+        try expect(exportedBody == expectedBody, "the converted file at the original path lost its note text")
+        try expect(!FileManager.default.fileExists(atPath: trash.path),
+                   "conversion to the original path sent its destination to Trash")
+        return ["tilePreserved": true, "exportedBodyBytes": exportedBody.count]
+    }
+
+    private static func isolateNoteTrash(in fixture: Fixture) -> URL {
+        let trash = fixture.root.appendingPathComponent("trash", isDirectory: true)
+        fixture.configureMount = { delegate, _ in
+            delegate.qaTrashNoteBody = { source in
+                let files = FileManager.default
+                try files.createDirectory(at: trash, withIntermediateDirectories: true)
+                let destination = trash.appendingPathComponent(source.lastPathComponent)
+                try files.moveItem(at: source, to: destination)
+                return destination
+            }
+        }
+        return trash
     }
 }
 

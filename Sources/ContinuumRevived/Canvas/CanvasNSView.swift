@@ -9531,11 +9531,42 @@ final class CanvasNSView: NSView, TokenThemed {
             return .flatCanvasState
         }
 
+        upsertProjectTileView(tileView, for: tile, in: layer)
+        // T7: unconditional for a zone auto-layout does not own — with it off, a
+        // spawned tile sat outside its zone until someone dragged it.
+        //
+        // Into an auto-layout zone the caller's post-save settle docks the tile
+        // onto the zone's members and grows the zone right/down only, clear of its
+        // neighbours (`arrangeAutoLayoutAfterSpawn`, `TileSpawner.persistThenArrange`).
+        if !isAutoLayoutActive(inZone: zoneId) {
+            growZone(zoneId, toInclude: CanvasEngine.worldFrame(tile: tile, in: layer.placement))
+        }
+        return .zoneLayer(zoneId)
+    }
+
+    /// Restore a removed record in its original layer and frame space.
+    func restoreProjectTile(tileView: TileNSView, for tile: Tile, projectId: UUID) -> Bool {
+        guard tileRecord(for: tile.id) == nil else { return false }
+        let layer = if let zoneId = tile.zoneId {
+            zoneLayers.first { $0.placement.zoneId == zoneId && $0.placement.projectId == projectId }
+        } else {
+            bareLayers.first { $0.placement.projectId == projectId }
+        }
+        if let layer {
+            upsertProjectTileView(tileView, for: tile, in: layer)
+            return true
+        }
+        guard flatCompatibilitySceneActive, zoneLayers.isEmpty, bareLayers.isEmpty else { return false }
+        install(tileView: tileView, for: tile)
+        return true
+    }
+
+    private func upsertProjectTileView(_ tileView: TileNSView, for tile: Tile, in layer: ZoneLayer) {
         if let existing = layer.tileViews[tile.id], existing !== tileView {
             retireTileView(existing)
         }
         var installed = tile
-        installed.zoneId = zoneId
+        installed.zoneId = layer.isBare ? nil : layer.placement.zoneId
         layer.tileViews[tile.id] = tileView
         if let index = layer.tiles.firstIndex(where: { $0.id == tile.id }) {
             layer.tiles[index] = installed
@@ -9544,19 +9575,9 @@ final class CanvasNSView: NSView, TokenThemed {
         }
         adoptTileView(tileView, tileId: tile.id)
         _layoutLayerTile(installed, in: layer)
-        tileZoneMembership[tile.id] = zoneId
+        tileZoneMembership[tile.id] = installed.zoneId
         reorderTileSubviewsByZIndex()
         delegate?.canvasSidebarModelDidChange(self)
-        // T7: unconditional for a zone auto-layout does not own — with it off, a
-        // spawned tile sat outside its zone until someone dragged it.
-        //
-        // Into an auto-layout zone the caller's post-save settle docks the tile
-        // onto the zone's members and grows the zone right/down only, clear of its
-        // neighbours (`arrangeAutoLayoutAfterSpawn`, `TileSpawner.persistThenArrange`).
-        if !isAutoLayoutActive(inZone: zoneId) {
-            growZone(zoneId, toInclude: CanvasEngine.worldFrame(tile: installed, in: layer.placement))
-        }
-        return .zoneLayer(zoneId)
     }
 
     /// Replaces the VIEW of a tile record that already exists: a browser snapshot

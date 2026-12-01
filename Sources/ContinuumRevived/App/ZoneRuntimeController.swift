@@ -736,7 +736,7 @@ final class ZoneRuntimeController {
         onCanvasUnavailable?(project.id, error)
     }
 
-    private func canvasStateToPersist(canvasView: CanvasNSView) throws -> CanvasState {
+    private func canvasStateToPersist(canvasView: CanvasNSView, removingTileId: UUID? = nil) throws -> CanvasState {
         let persistedTiles: [Tile]
         do {
             persistedTiles = try projectStore.tryLoadCanvas()?.tiles ?? []
@@ -747,11 +747,16 @@ final class ZoneRuntimeController {
             throw error
         }
         // Base on the LIVE canvas: this path's whole job is saving the camera.
-        return canvasView.canvasStateForPersistence(
+        var snapshot = canvasView.canvasStateForPersistence(
             projectId: project.id,
             base: canvasView.canvasState,
             persistedTiles: persistedTiles
         )
+        if let removingTileId {
+            snapshot.tiles.removeAll { $0.id == removingTileId }
+            if snapshot.lastActiveTileId == removingTileId { snapshot.lastActiveTileId = nil }
+        }
+        return snapshot
     }
 
     func scheduleCanvasSave() {
@@ -849,17 +854,19 @@ final class ZoneRuntimeController {
     /// QA: mutate isolated storage after projection, before the real write.
     var qaBeforeCanvasWrite: (() -> Void)?
 
-    func flushCanvasSave() throws {
+    /// A note deletion commits its proposed removal while the live tile and
+    /// its body are still in place.
+    func flushCanvasSave(removingTileId: UUID? = nil) throws {
         saveTimer?.invalidate()
         saveTimer = nil
-        if isCanvasDirty {
+        if isCanvasDirty || removingTileId != nil {
             guard let canvasView else {
                 Self.canvasSaveQueue.sync {}
                 throw HydrationLifecycleError.uiUnavailable
             }
             let snapshot: CanvasState
             do {
-                snapshot = try canvasStateToPersist(canvasView: canvasView)
+                snapshot = try canvasStateToPersist(canvasView: canvasView, removingTileId: removingTileId)
             } catch {
                 // Keep the lifecycle boundary a true barrier even when taking
                 // the new snapshot reveals an unreadable canvas. A queued older
@@ -889,7 +896,7 @@ final class ZoneRuntimeController {
             isCanvasDirty = true
             throw error
         }
-        guard isCanvasDirty else { return }
+        guard isCanvasDirty || removingTileId != nil else { return }
         isCanvasDirty = false
         onCanvasStatePersisted?()
     }
