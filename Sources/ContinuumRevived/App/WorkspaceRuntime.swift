@@ -3101,6 +3101,20 @@ final class WorkspaceRuntime {
         }
     }
 
+    /// A deleted agent's tile returns to a warm scene too, or that workspace
+    /// would come back without it and save it away.
+    func insertParkedTile(_ worldTile: Tile, zoneId: UUID, projectId: UUID, makeView: (Tile) -> TileNSView) {
+        for layer in warmScenes.flatMap(\.layers)
+        where layer.placement.projectId == projectId && layer.placement.zoneId == zoneId
+            && !layer.tiles.contains(where: { $0.id == worldTile.id }) {
+            var local = worldTile
+            local.frame = CanvasEngine.worldToZoneLocal(worldTile.frame, zoneOrigin: layer.placement.origin)
+            local.zoneId = zoneId
+            layer.tiles.append(local)
+            layer.tileViews[local.id] = makeView(local)
+        }
+    }
+
     func parkedTileView(for tileId: UUID, projectId: UUID) -> TileNSView? {
         warmScenes.flatMap(\.layers).first(where: {
             $0.placement.projectId == projectId && $0.tiles.contains { $0.id == tileId }

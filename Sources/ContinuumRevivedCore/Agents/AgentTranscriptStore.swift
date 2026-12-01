@@ -116,6 +116,15 @@ public actor AgentTranscriptStore {
         return generation
     }
 
+    /// The proof of the snapshot on disk now: for a last save whose own
+    /// process moved the generation while it held an older proof.
+    public func currentSnapshotProof(agentID: AgentID, sessionID: String) -> (version: UInt64, generation: UUID)? {
+        guard let data = try? Data(contentsOf: snapshotURL(agentID: agentID, sessionID: sessionID)),
+              let archive = try? JSONCodec.makeDecoder().decode(AgentTranscriptArchive.self, from: data),
+              let generation = archive.saveGeneration else { return nil }
+        return (archive.document.version, generation)
+    }
+
     /// Save a supervisor projection only if this process can prove which
     /// archive it is extending. A restored provider transcript may be bounded
     /// and must never replace a richer or unreadable canonical archive.
@@ -541,6 +550,18 @@ public actor AgentTranscriptStore {
         guard manager.fileExists(atPath: source.path) else { return false }
         let destination = root.appendingPathComponent(
             "quarantine-\(agentID.rawValue.uuidString)", isDirectory: true)
+        return (try? manager.moveItem(at: source, to: destination)) != nil
+    }
+
+    /// The other direction, for an undone Delete. A transcript written under
+    /// the agent since then is never overwritten.
+    @discardableResult
+    public func restoreQuarantinedTranscript(agentID: AgentID) -> Bool {
+        let manager = FileManager.default
+        let source = root.appendingPathComponent(
+            "quarantine-\(agentID.rawValue.uuidString)", isDirectory: true)
+        guard manager.fileExists(atPath: source.path) else { return false }
+        let destination = root.appendingPathComponent(agentID.rawValue.uuidString, isDirectory: true)
         return (try? manager.moveItem(at: source, to: destination)) != nil
     }
 

@@ -5,11 +5,13 @@ check --agent-account-manage-check
 check --agent-account-usage-check
 check --agent-awareness-check
 check --agent-browser-spawn-check
+check --agent-bulk-delete-check
 check --agent-child-transcript-check
 check --agent-compaction-ui-check
 check --agent-completion-semantic-check
 check --agent-composer-draft-store-check
 check --agent-context-live-compaction-check
+check --agent-delete-recovery-check
 check --agent-display-name-check
 check --agent-face-flip-check
 check --agent-face-switch-check
@@ -660,10 +662,12 @@ leg run_app_check .build/debug/Array --agent-account-manage-check
 leg run_app_check .build/debug/Array --agent-account-usage-check
 leg run_app_check .build/debug/Array --agent-awareness-check
 leg run_app_check .build/debug/Array --agent-browser-spawn-check
+leg run_app_check .build/debug/Array --agent-bulk-delete-check
 leg run_app_check .build/debug/Array --agent-child-transcript-check
 leg run_app_check .build/debug/Array --agent-compaction-ui-check
 leg run_app_check .build/debug/Array --agent-completion-semantic-check
 leg run_app_check .build/debug/Array --agent-context-live-compaction-check
+leg run_app_check .build/debug/Array --agent-delete-recovery-check
 leg run_app_check .build/debug/Array --agent-display-name-check
 leg run_app_check .build/debug/Array --agent-face-flip-check
 leg run_app_check .build/debug/Array --agent-face-switch-check

@@ -2692,6 +2692,9 @@ run_app_check .build/debug/Array --sidebar-pills-check
 run_app_check .build/debug/Array --sidebar-hide-any-row-check
 run_app_check .build/debug/Array --sidebar-hidden-footer-check
 run_app_check .build/debug/Array --sidebar-bulk-hide-check
+# A cleanup of subagent rows never takes their lead, and Delete can be taken back: ⌘-click, ⇧-range, bulk bar, row menu, ⌘Z and the command center, through real events.
+run_app_check .build/debug/Array --agent-bulk-delete-check
+run_app_check .build/debug/Array --agent-delete-recovery-check
 run_app_check .build/debug/Array --sidebar-scope-popover-check
 # Sidebar round, Quiet inbox layout: live Layout switch, the Needs you box (never empty), one chip per family, Clear/Undo, through real events.
 run_app_check .build/debug/Array --sidebar-quiet-inbox-check

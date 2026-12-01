@@ -1704,6 +1704,7 @@ final class AgentSupervisor {
     /// debounce, or one started and not yet on disk.
     var hasTranscriptSavesPending: Bool {
         !transcriptPersistDeadline.isEmpty || !transcriptPersistenceTasks.isEmpty || !canonicalTranscriptPreflights.isEmpty
+            || !transcriptQuarantines.isEmpty
     }
 
     /// App quit: starts every save still waiting out a debounce, then waits for
@@ -1718,7 +1719,9 @@ final class AgentSupervisor {
         var awaited: Set<Task<Void, Never>> = []
         while true {
             // A preflight that finishes starts the save it was holding, so look again.
-            let pending = Set(transcriptPersistenceTasks.values).union(canonicalTranscriptPreflights.values).subtracting(awaited)
+            // A deleted agent's last save runs with its transcript's move aside.
+            let pending = Set(transcriptPersistenceTasks.values).union(canonicalTranscriptPreflights.values)
+                .union(transcriptQuarantines.values).subtracting(awaited)
             if pending.isEmpty { return true }
             awaited.formUnion(pending)
             let finished = await withTaskGroup(of: Bool.self) { group in
@@ -6950,6 +6953,8 @@ final class AgentSupervisor {
     /// The home the CLIs keep their session files under (`.claude/`, `.pi/`,
     /// `.codex/`): the user's. Only checks move it.
     var sessionFilesHome = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    /// The Mac's processes, read before a restore gives a session a writer.
+    var externalProcessSampler: () -> [ProcessSample] = { ProcessTableReader().sample() }
 
     /// The mark in `url`, when the agent's transcript is known to end there:
     /// where Array's own last turn left the file, or where the last read of it
@@ -9362,6 +9367,127 @@ final class AgentSupervisor {
     /// archive/delete action performs.
     @discardableResult
     func archive(_ id: AgentID) -> ArchiveReport {
+        remove(id, recoverably: false)
+    }
+
+    /// A person's Delete. The same teardown as `archive`, except that nothing is
+    /// destroyed: the record moves aside, and its checkout, branch, helper result
+    /// rows and transcript stay, so `restoreDeleted` can bring the agent back.
+    @discardableResult
+    func delete(_ id: AgentID) -> ArchiveReport {
+        remove(id, recoverably: true)
+    }
+
+    /// Agents a person deleted that can still be restored, newest first.
+    func deletedAgents() -> [AgentRecord] {
+        store.deletedRecords().filter { records[$0.id] == nil }
+    }
+
+    func isRestorableDeleted(_ id: AgentID) -> Bool {
+        records[id] == nil && FileManager.default.fileExists(atPath: store.layout.deletedAgentFile(id: id).path)
+    }
+
+    /// Why the deleted agent `id` cannot come back now, nil when it can. A
+    /// restore must never give one provider session a second writer, and must
+    /// not use up the record when the agent could not be adopted.
+    func restoreRefusal(for id: AgentID) -> String? {
+        guard records[id] == nil, let record = try? store.loadDeleted(id: id) else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: record.cwd, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return "its folder \(record.cwd) is gone. Put the folder back, then restore it."
+        }
+        let sessions = Self.writableSessionIds(of: record)
+        guard !sessions.isEmpty else { return nil }
+        let others = Array(records.values) + ((try? store.loadArchived()) ?? [])
+        if let owner = others.first(where: { $0.id != id && !Self.writableSessionIds(of: $0).isDisjoint(with: sessions) }) {
+            return "its session now belongs to \u{201C}\(owner.displayName)\u{201D}. Delete that agent, then restore this one."
+        }
+        var inputs = ExternalSessionDiscovery.Inputs.live(reader: ProcessTableReader(), arrayShellPanes: [:])
+        if sessionFilesHome.standardizedFileURL.path != URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path {
+            inputs.homeURL = sessionFilesHome
+            inputs.codexHomeURL = sessionFilesHome.appendingPathComponent(".codex", isDirectory: true)
+        }
+        inputs.processes = externalProcessSampler()
+        if let held = ExternalSessionDiscovery().discover(inputs).sessions.first(where: { sessions.contains($0.sessionId) }) {
+            return "its session is open in \(ExternalSessionHandoff.hostName(of: held)). Close it there, then restore it."
+        }
+        return nil
+    }
+
+    /// The provider sessions this record's next turn, or its external link,
+    /// would write to.
+    private static func writableSessionIds(of record: AgentRecord) -> Set<String> {
+        var ids: Set<String> = []
+        switch record.harness {
+        case .claudeCode: ids.insert(record.providerSessionId ?? claudeSessionId(for: record.id))
+        case .codex: if let thread = record.codexThreadId, !thread.isEmpty { ids.insert(thread) }
+        default: break
+        }
+        if let link = record.externalSession { ids.insert(link.sessionId) }
+        return ids
+    }
+
+    /// A deleted agent's helper gets back how its tile stood.
+    func restoreHelperPresentation(_ id: AgentID, pinned: Bool, openedAt: Date?) {
+        guard var record = records[id], record.tileId != nil else { return }
+        record.pinned = pinned
+        record.helperTileOpenedAt = openedAt
+        setRecord(record, for: id)
+        persist(record)
+        helperFoldEligibleSince[id] = nil
+        onSelfReportChanged?(id)
+    }
+
+    /// Whether claude is mid-turn in this agent's Terminal face.
+    func isTerminalFaceBusy(_ id: AgentID) -> Bool {
+        terminalFaceBusyAgents.contains(id) || terminalFaceWatches[id]?.isBusy == true
+    }
+
+    /// Ends the face of an agent being deleted: nothing may keep writing its
+    /// session. The record keeps the session claude was last on.
+    func endTerminalFaceForDelete(_ id: AgentID) {
+        if let watch = terminalFaceWatches.removeValue(forKey: id) {
+            if watch.currentSessionId != watch.state.sessionId, var record = records[id] {
+                record.providerSessionId = watch.currentSessionId
+                setRecord(record, for: id)
+                persist(record)
+            }
+            watch.endClaude(surface: nil)
+            watch.end(appendedTurns: 0)
+        }
+        terminalFaceAgents.remove(id)
+        terminalFaceBusyAgents.remove(id)
+        endingTerminalFaces.remove(id)
+    }
+
+    /// Brings a deleted agent back: transcript, then record. Its tile is gone,
+    /// so it returns unbound and the caller gives it one. Returns the record as
+    /// it was when deleted (old `tileId` included), nil when nothing came back.
+    func restoreDeleted(_ id: AgentID) async -> AgentRecord? {
+        guard isRestorableDeleted(id), restoreRefusal(for: id) == nil else { return nil }
+        // The move aside runs detached; never race it.
+        await transcriptQuarantines.removeValue(forKey: id)?.value
+        await transcriptStore?.restoreQuarantinedTranscript(agentID: id)
+        // Asked again after the wait, right before the record moves.
+        guard restoreRefusal(for: id) == nil else { return nil }
+        let deleted: AgentRecord
+        do {
+            guard let record = try withAgentStoreLock({ try store.restoreDeleted(id: id) }) else { return nil }
+            deleted = record
+        } catch {
+            warn("AgentSupervisor.restoreDeleted: could not restore agent \(id.rawValue.uuidString): \(error)")
+            return nil
+        }
+        var record = deleted
+        record.tileId = nil
+        do { try store.upsert(record) } catch {
+            warn("AgentSupervisor.restoreDeleted: restored \(id.rawValue.uuidString) but could not unbind its old tile: \(error)")
+        }
+        adoptUnarchived(record)
+        return deleted
+    }
+
+    private func remove(_ id: AgentID, recoverably: Bool) -> ArchiveReport {
         var report = ArchiveReport()
         guard let record = records[id] else {
             warn("AgentSupervisor.archive: no agent \(id.rawValue.uuidString)")
@@ -9391,18 +9517,27 @@ final class AgentSupervisor {
         // next launch restores an agent whose checkout is gone. If the store refuses,
         // nothing is cleaned up and the agent stays exactly where it was.
         do {
-            try store.delete(id: id)
+            if recoverably {
+                try store.moveToDeleted(records[id] ?? record)
+            } else {
+                try store.delete(id: id)
+            }
             report.recordDeleted = true
         } catch {
             warn("AgentSupervisor.archive: could not delete agent \(id.rawValue.uuidString), so nothing was cleaned up: \(error)")
             return report
         }
-        cleanUpWorktree(of: record, into: &report)
+        if !recoverably {
+            cleanUpWorktree(of: record, into: &report)
+        } else if let branch = record.worktreeBranch {
+            report.worktreeRetained = (URL(fileURLWithPath: record.checkoutRoot), "kept so the agent can be restored")
+            report.branchRetained = (branch, "kept so the agent can be restored")
+        }
         // A spawned child's result file goes with the child. Archiving the
         // PARENT deliberately leaves its `spawn-results/` directory alone —
         // `.array/` is project-local scratch and the parent's cwd may already
         // be gone with its worktree.
-        if let handle = record.spawnResultHandle,
+        if !recoverably, let handle = record.spawnResultHandle,
            let parentID = record.parentAgentID,
            let parent = records[parentID] {
             try? FileManager.default.removeItem(
@@ -9410,7 +9545,7 @@ final class AgentSupervisor {
         }
         // Delivered rows naming this agent, as lead or as helper, go with it:
         // in its own cwd and its parent's, the journals it can appear in.
-        for cwd in Set([record.cwd] + [record.parentAgentID.flatMap { records[$0]?.cwd }].compactMap { $0 }) {
+        for cwd in Set([record.cwd] + [record.parentAgentID.flatMap { records[$0]?.cwd }].compactMap { $0 }) where !recoverably {
             SpawnResultFile.pruneDeliveredRows(parentCwd: cwd, helper: id.rawValue, recipient: id.rawValue)
         }
         helperCompletionBatches[id] = nil
@@ -9454,6 +9589,17 @@ final class AgentSupervisor {
         // their work (the same rule the C3 migration follows) — quarantined,
         // never `rm`'d, so a deleted agent's history is still on disk if
         // someone goes looking for it.
+        // A recoverable delete keeps what a pending debounce has not written.
+        let unsaved: (document: AgentDocument, proof: (version: UInt64, generation: UUID)?)? = {
+            guard recoverably, canonicalTranscriptReady.contains(id), !transcriptPersistenceBlocked.contains(id),
+                  var projection = canonicalTranscriptSeparate.contains(id)
+                    ? canonicalTranscriptProjections[id] : transcriptProjections[id] else { return nil }
+            _ = projection.flushPendingStreamingMarkup()
+            guard projection.document.version != savedTranscriptVersions[id] else { return nil }
+            return (projection.document, transcriptSaveProofs[id])
+        }()
+        let archiveProof = canonicalTranscriptArchiveProofs[id]
+        let protectedPrefix = canonicalTranscriptProtectedPrefix[id]
         transcriptPersistDebounce[id]?.cancel()
         transcriptPersistDebounce.removeValue(forKey: id)
         transcriptPersistDeadline.removeValue(forKey: id)
@@ -9509,14 +9655,46 @@ final class AgentSupervisor {
         if let transcriptStore {
             let quarantineStarted = qaQuarantineStarted
             let quarantineFinished = qaQuarantineFinished
-            Task.detached {
+            let token = UUID()
+            transcriptQuarantineTokens[id] = token
+            let move = Task.detached {
                 quarantineStarted?()
                 // Cancellation does not cancel a detached file write already
                 // in progress. Await its owner before moving the archive so a
                 // late write cannot recreate the source after quarantine.
                 await pendingTranscriptSave?.value
+                if let unsaved {
+                    let sessionID = AgentTranscriptStore.canonicalSessionID(for: id)
+                    do {
+                        _ = try await transcriptStore.saveGuardedSnapshot(
+                            agentID: id, sessionID: sessionID,
+                            document: unsaved.document, expectedVersion: unsaved.proof?.version,
+                            expectedGeneration: unsaved.proof?.generation, expectedArchiveProof: archiveProof,
+                            protectedPrefixCount: protectedPrefix)
+                    } catch {
+                        // The save in flight when Delete came wrote a newer
+                        // generation than the proof held here. Extend that one;
+                        // the store still refuses to drop anything it holds.
+                        do {
+                            guard let current = await transcriptStore.currentSnapshotProof(agentID: id, sessionID: sessionID) else { throw error }
+                            _ = try await transcriptStore.saveGuardedSnapshot(
+                                agentID: id, sessionID: sessionID, document: unsaved.document,
+                                expectedVersion: current.version, expectedGeneration: current.generation,
+                                protectedPrefixCount: protectedPrefix)
+                        } catch {
+                            fputs("AgentSupervisor.delete: the last transcript save of \(id.rawValue.uuidString) failed: \(error)\n", stderr)
+                        }
+                    }
+                }
                 _ = await transcriptStore.quarantineTranscript(agentID: id)
                 quarantineFinished?()
+            }
+            // Kept until it lands, so quit and restore can wait for it.
+            transcriptQuarantines[id] = Task { [weak self] in
+                await move.value
+                guard let self, self.transcriptQuarantineTokens[id] == token else { return }
+                self.transcriptQuarantineTokens[id] = nil
+                self.transcriptQuarantines[id] = nil
             }
         }
         // P6.4: the in-memory watermark throttle goes with the agent. The durable
@@ -9526,6 +9704,10 @@ final class AgentSupervisor {
         if focusedAgentID == id { focusedAgentID = nil }
         return report
     }
+
+    /// The transcript moves still running, so a restore can wait for its own.
+    private var transcriptQuarantines: [AgentID: Task<Void, Never>] = [:]
+    private var transcriptQuarantineTokens: [AgentID: UUID] = [:]
 
     // Ticket: docs/38-tickets/90-agent-ux/P3.15-wire-destructive-row-actions.md
     //
@@ -9692,7 +9874,9 @@ final class AgentSupervisor {
                 "\(quarantined.count) quarantined archive file(s) in \(quarantine.path) could not be read or are not named for an agent, so an agent could be mistaken for an orphan"
             )
         }
-        return Set(records.values.map(\.cwd)).union(stored.map(\.cwd)).union(try store.loadArchived().map(\.cwd))
+        // So does a deleted one: it can be restored into that checkout.
+        let setAside = try store.loadArchived() + store.loadDeleted()
+        return Set(records.values.map(\.cwd)).union(stored.map(\.cwd)).union(setAside.map(\.cwd))
     }
 
     // MARK: - View binding (P2A.5)
@@ -15448,6 +15632,14 @@ final class AgentSupervisor {
     func qaWaitForTranscriptPersistence(for id: AgentID) async {
         await canonicalTranscriptPreflights[id]?.value
         await transcriptPersistenceTasks[id]?.value
+    }
+
+    /// True when the SAVED archive (what a restore would load), not the live projection, holds `text`.
+    func qaSavedTranscriptContains(_ text: String, for id: AgentID) async -> Bool {
+        guard let transcriptStore,
+              let document = try? await transcriptStore.load(agentID: id, sessionID: AgentTranscriptStore.canonicalSessionID(for: id)),
+              let data = try? JSONEncoder().encode(document) else { return false }
+        return data.range(of: Data(text.utf8)) != nil
     }
 
     func qaTranscriptPersistenceIsBlocked(_ id: AgentID) -> Bool { transcriptPersistenceBlocked.contains(id) }

@@ -1311,6 +1311,11 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// button nothing performs is worse than no toast, which is the call P3.15 already
     /// made for the menu's greyed items.
     var onUndoLifecycle: (([UUID: InboxLifecycleSnapshot]) -> Void)?
+    /// What a Delete the host just ran can undo, and the notice's words; nil
+    /// when it deleted nothing (cancelled, refused).
+    var deleteUndoOffer: (([UUID]) -> (ids: [UUID], message: String)?)?
+    var onUndoDelete: (([UUID]) -> Void)?
+    private var pendingDeleteUndo: [UUID]?
     // Ticket: docs/38-tickets/90-agent-ux/P3.13-inline-rename.md
     /// A new name was COMMITTED for this agent — trimmed, non-empty and different
     /// from the one on screen, so a host never has to re-decide any of those.
@@ -6300,6 +6305,15 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         // offering to restore four fields onto a record that is gone. (Raised in
         // cross-review.)
         dismissUndoToast()
+        // A deleted agent has no lifecycle facts left to read; the host says
+        // what it can bring back.
+        if verb == InboxUndoToast.deletedVerb, let offer = deleteUndoOffer?(captured.map(\.id)) {
+            pendingDeleteUndo = offer.ids
+            undoToast.show(offer.message)
+            updateBottomStack()
+            restartUndoToastTimer()
+            return
+        }
         guard let reader = lifecycleFacts, !captured.isEmpty else { return }
         let reversible = captured.compactMap { target -> (id: UUID, facts: InboxLifecycleSnapshot, now: InboxLifecycleSnapshot)? in
             guard let now = reader(target.id), now != target.facts else { return nil }
@@ -6453,7 +6467,8 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
 
     /// ⌘Z on the list presses the toast's Undo while it is up.
     fileprivate func undoFromKeyboard() -> Bool {
-        guard !undoToast.isHidden, pendingHideUndo != nil || pendingUndo != nil || pendingClearUndo != nil else { return false }
+        guard !undoToast.isHidden, pendingHideUndo != nil || pendingUndo != nil || pendingClearUndo != nil
+                || pendingDeleteUndo != nil else { return false }
         performUndo()
         return true
     }
@@ -6473,6 +6488,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         pendingUndo = nil
         pendingHideUndo = nil
         pendingClearUndo = nil
+        pendingDeleteUndo = nil
         undoToast.hide()
         updateBottomStack()
     }
@@ -6486,12 +6502,13 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     /// back.
     private func performUndo() {
         // One press puts back the whole batch: the hidden sessions and the snoozes.
-        let keys = pendingHideUndo, restoring = pendingUndo, cleared = pendingClearUndo
-        guard keys != nil || restoring != nil || cleared != nil else { return }
+        let keys = pendingHideUndo, restoring = pendingUndo, cleared = pendingClearUndo, deleted = pendingDeleteUndo
+        guard keys != nil || restoring != nil || cleared != nil || deleted != nil else { return }
         dismissUndoToast()
         if let keys { showHiddenExternalSessions(keys) }
         if let restoring { onUndoLifecycle?(restoring) }
         if let cleared { unclear(cleared) }
+        if let deleted { onUndoDelete?(deleted) }
     }
 
     /// P3.5's `isInteracting`: hover, selection, or keyboard-active. The last two
@@ -7976,6 +7993,9 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     var listFrameForQA: NSRect { scrollView.frame }
     /// The table, to make it first responder the way a click on a row does.
     var tableForQA: NSTableView { tableView }
+    func tableRowForQA(agentId: UUID) -> Int? { tableRow(forAgentId: agentId) }
+    var bulkActionButtonForQA: NSView? { bulkBar.isHidden ? nil : bulkBar.qaActionButton }
+    var bulkChoiceListForQA: ChoiceListView? { bulkBar.qaChoiceList }
     /// How far below the view's top edge the list starts.
     var listTopInsetForQA: CGFloat {
         let frame = scrollView.frame
@@ -10695,6 +10715,8 @@ final class InboxBulkActionBar: NSView, TokenThemed {
         keptLabel.textColor = TextToken.textSecondary.color.nsColor(in: self)
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); applyTokens() }
+    var qaActionButton: ChoiceButton { actionButton }
+    var qaChoiceList: ChoiceListView? { actionButton.qaPresentedList }
     var qaActionTitles: [String] {
         guard !isHidden, !actionButton.isHidden else { return [] }
         return actionButton.items.map(\.title)

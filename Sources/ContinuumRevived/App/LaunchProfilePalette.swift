@@ -271,7 +271,7 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
             }
         case let .jumpToTile(tile): return "Jump to \(tile.title)"
         case let .jumpToZone(zone): return "Jump to \(zone.title)"
-        case let .tilelessAgent(agent): return "Reopen \(agent.displayName)"
+        case let .tilelessAgent(agent): return "\(agent.isDeleted ? "Restore" : "Reopen") \(agent.displayName)"
         }
     }
 

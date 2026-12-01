@@ -386,6 +386,8 @@ public struct TilelessAgentPaletteRow: Equatable, Sendable {
     /// the sidebar's History section also holds SETTLED agents (decisions pass),
     /// which the command center keeps offering as live agents to open.
     public let isClosed: Bool
+    /// Deleted: choosing the row restores the agent. Listed with History.
+    public let isDeleted: Bool
     /// Live status word, when the agent has a turn snapshot.
     public let statusLabel: String?
     /// Set when the agent is blocked on the user; promotes the row to Needs You
@@ -397,6 +399,7 @@ public struct TilelessAgentPaletteRow: Equatable, Sendable {
         displayName: String,
         detail: String? = nil,
         isClosed: Bool = false,
+        isDeleted: Bool = false,
         statusLabel: String? = nil,
         attentionReason: CommandCenterAttentionReason? = nil
     ) {
@@ -404,6 +407,7 @@ public struct TilelessAgentPaletteRow: Equatable, Sendable {
         self.displayName = displayName
         self.detail = detail
         self.isClosed = isClosed
+        self.isDeleted = isDeleted
         self.statusLabel = statusLabel
         self.attentionReason = attentionReason
     }
@@ -442,6 +446,7 @@ public enum LaunchPaletteRow: Equatable, Sendable {
         case let .jumpToTile(tile): return "Jump to \(tile.title)"
         case let .jumpToZone(zone): return "Jump to \(zone.title)"
         case let .tilelessAgent(agent):
+            if agent.isDeleted { return "Restore \(agent.displayName)" }
             return agent.isClosed ? "Reopen \(agent.displayName)" : "Open \(agent.displayName)"
         }
     }
@@ -486,9 +491,9 @@ public enum LaunchPaletteRow: Equatable, Sendable {
         case let .tilelessAgent(agent):
             // Section vocabulary as well as the agent's own name, so the block is
             // findable without remembering what the agent was called.
-            let vocabulary = agent.isClosed
-                ? "history closed reopen agent"
-                : "agent open headless no tile"
+            let vocabulary = agent.isDeleted
+                ? "history deleted restore recover agent"
+                : agent.isClosed ? "history closed reopen agent" : "agent open headless no tile"
             let haystacks = [
                 agent.displayName, agent.detail ?? "", agent.statusLabel ?? "",
                 agent.attentionReason?.displayName ?? "", vocabulary,
@@ -783,10 +788,12 @@ public enum LaunchPaletteModel {
             let category: CommandCenterCategory = agent.isClosed
                 ? .history
                 : (attention == nil ? .agentsAndTiles : .needsYou)
-            let lead = agent.isClosed ? "Closed" : (attention?.displayName ?? agent.statusLabel ?? "No tile")
+            let lead = agent.isDeleted ? "Deleted" : agent.isClosed ? "Closed" : (attention?.displayName ?? agent.statusLabel ?? "No tile")
             let subtitle = [lead, agent.detail].compactMap { $0 }.joined(separator: " · ")
             let icon = agent.isClosed ? "clock.arrow.circlepath" : "sparkles"
-            let aliases = agent.isClosed
+            let aliases = agent.isDeleted
+                ? ["history", "deleted", "restore", "recover", "agent"]
+                : agent.isClosed
                 ? ["history", "closed", "reopen", "agent"]
                 : ["agent", "open", "no tile", "headless", attention?.displayName, agent.statusLabel]
                     .compactMap { $0 }

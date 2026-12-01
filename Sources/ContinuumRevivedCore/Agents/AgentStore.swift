@@ -75,6 +75,16 @@ public struct AgentStoreLayout: Sendable {
         archiveDirectory.appendingPathComponent("\(id.rawValue.uuidString).json", isDirectory: false)
     }
 
+    /// Agents a person deleted. Moved here whole, never erased, so Delete can
+    /// be undone. A subdirectory, so `loadAll` and the archive never read it.
+    public var deletedDirectory: URL {
+        agentsDirectory.appendingPathComponent("deleted", isDirectory: true)
+    }
+
+    public func deletedAgentFile(id: AgentID) -> URL {
+        deletedDirectory.appendingPathComponent("\(id.rawValue.uuidString).json", isDirectory: false)
+    }
+
     /// Archived files that hold no record: moved here once, never retried at
     /// boot, never deleted. A subdirectory, so nothing that lists the archive's
     /// `.json` files sees it.
@@ -309,8 +319,10 @@ public final class AgentStore: @unchecked Sendable {
         guard failure == ENOENT else { return .indeterminate(failure) }
         // An archived agent still owns its checkout, and so does one whose
         // archived file was quarantined: nothing proves it gone.
+        // So does a deleted one: it can be restored.
         for file in [layout.archivedAgentFile(id: id),
-                     quarantinedAgentFile(id: id)] {
+                     quarantinedAgentFile(id: id),
+                     layout.deletedAgentFile(id: id)] {
             if lstat(file.path, &info) == 0 { return .present }
             let archiveFailure = errno
             guard archiveFailure == ENOENT else { return .indeterminate(archiveFailure) }
@@ -325,15 +337,88 @@ public final class AgentStore: @unchecked Sendable {
     }
 
     public func delete(id: AgentID) throws {
-        // Every copy: a quarantined one left behind would bring a deleted
-        // agent back on the next lookup by id.
-        for copy in try [layout.archivedAgentFile(id: id)] + quarantinedCopies(id: id)
-            where FileManager.default.fileExists(atPath: copy.path) {
-            try FileManager.default.removeItem(at: copy)
-        }
+        try removeSideCopies(id: id, keeping: nil)
         let url = layout.agentFile(id: id)
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try FileManager.default.removeItem(at: url)
+    }
+
+    /// Every copy outside the live file: a quarantined one left behind would
+    /// bring a deleted agent back on the next lookup by id.
+    private func removeSideCopies(id: AgentID, keeping: URL?) throws {
+        for copy in try [layout.archivedAgentFile(id: id)] + quarantinedCopies(id: id)
+            where copy.path != keeping?.path && FileManager.default.fileExists(atPath: copy.path) {
+            try FileManager.default.removeItem(at: copy)
+        }
+    }
+
+    // MARK: - Delete, recoverably
+
+    /// What a person's Delete does: the record leaves every set the app reads
+    /// and waits in `deletedDirectory`. A rename where the record is on disk,
+    /// so a crash cannot lose it; `record` is written only when it is not.
+    public func moveToDeleted(_ record: AgentRecord) throws {
+        let id = record.id
+        let target = layout.deletedAgentFile(id: id)
+        try FileManager.default.createDirectory(at: layout.deletedDirectory, withIntermediateDirectories: true)
+        let sources = [layout.agentFile(id: id), layout.archivedAgentFile(id: id)]
+        let source = sources.first(where: { FileManager.default.fileExists(atPath: $0.path) })
+        // The other copies go FIRST. If one cannot, nothing has moved and the
+        // agent really did stay; failing after the move reported an agent as
+        // kept that was gone at the next launch.
+        try removeSideCopies(id: id, keeping: source)
+        if let source {
+            guard Darwin.rename(source.path, target.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } else {
+            try writer(for: id).write(record, to: target, retentionTimestamp: { $0.lastActivityAt })
+        }
+        // The file's time is when it was deleted; the list is ordered by it.
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: target.path)
+    }
+
+    /// One deleted record, nil when `id` was not deleted.
+    public func loadDeleted(id: AgentID) throws -> AgentRecord? {
+        let url = layout.deletedAgentFile(id: id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try JSONCodec.makeDecoder().decode(AgentRecord.self, from: Data(contentsOf: url))
+    }
+
+    /// Puts a deleted record back in the live set; nil when `id` was not
+    /// deleted. A live record under the same id wins and nothing moves.
+    public func restoreDeleted(id: AgentID) throws -> AgentRecord? {
+        let deleted = layout.deletedAgentFile(id: id)
+        guard FileManager.default.fileExists(atPath: deleted.path) else { return nil }
+        let record = try JSONCodec.makeDecoder().decode(AgentRecord.self, from: Data(contentsOf: deleted))
+        guard renamex_np(deleted.path, layout.agentFile(id: id).path, UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return record
+    }
+
+    /// Every deleted record that can be read, newest deletion first.
+    public func deletedRecords() -> [AgentRecord] {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: layout.deletedDirectory, includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles])) ?? []
+        let decoder = JSONCodec.makeDecoder()
+        func date(_ url: URL) -> Date {
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        }
+        return files.filter { $0.pathExtension == "json" }
+            .sorted { date($0) > date($1) }
+            .compactMap { try? decoder.decode(AgentRecord.self, from: Data(contentsOf: $0)) }
+    }
+
+    /// Every deleted record, STRICT, for the same reason as `loadArchived`.
+    public func loadDeleted() throws -> [AgentRecord] {
+        let dir = layout.deletedDirectory
+        guard FileManager.default.fileExists(atPath: dir.path) else { return [] }
+        let decoder = JSONCodec.makeDecoder()
+        return try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            .filter { $0.pathExtension == "json" }
+            .map { try decoder.decode(AgentRecord.self, from: Data(contentsOf: $0)) }
     }
 
     // MARK: - Archive (performance at scale, item 4)
