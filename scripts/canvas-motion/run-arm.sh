@@ -1,6 +1,6 @@
 #!/bin/zsh
 # One benchmark arm: run-arm.sh <label> <phase zoom|pan|mixed> [KEY=VALUE ...]
-# Agents stream deltas every 50 ms, a tool row every TOOL_EVERY (8) deltas and a
+# Agents stream deltas every 50 ms, a tool row every TOOL_EVERY (7) deltas and a
 # turn boundary (status flip) every TURN_DELTAS (110); set either to 0 for the old quiet arm.
 # Launches the Release "Array Motion" bundle with --canvas-motion-probe in a fresh
 # root and store, samples the main thread across the motion phase, waits for exit.
@@ -14,7 +14,7 @@ out="$run/report.json"
 envargs=(--env "CONTINUUM_PROJECT_ROOT=$run/root" --env "CONTINUUM_APP_SUPPORT=$run/support"
   --env "CANVAS_MOTION_OUTPUT=$out" --env "CANVAS_MOTION_PHASE=$phase"
   --env "CANVAS_MOTION_MARKDOWN_COUNT=${DOCS:-6}" --env "CANVAS_MOTION_AGENT_COUNT=${AGENTS:-8}"
-  --env "CANVAS_MOTION_TOOL_EVERY=${TOOL_EVERY:-8}" --env "CANVAS_MOTION_TURN_DELTAS=${TURN_DELTAS:-110}"
+  --env "CANVAS_MOTION_TOOL_EVERY=${TOOL_EVERY:-7}" --env "CANVAS_MOTION_TURN_DELTAS=${TURN_DELTAS:-110}"
   --env "CANVAS_MOTION_MARKDOWN_MODE=${MODE:-preview}" --env "CANVAS_MOTION_PHASE_SECONDS=${SECONDS_PHASE:-6}"
   --env "TMUX_TMPDIR=$(mktemp -d /tmp/motion-tmux.XXXX)" --env "TMUX=" --env "TMUX_PANE=")
 for kv in "$@"; do envargs+=(--env "$kv"); done
