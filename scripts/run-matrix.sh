@@ -721,7 +721,7 @@ MATRIX_QUEUED_LEGS=0
 MATRIX_JOB_JOIN=0
 matrix_awake_leg() {
   case "$*" in
-    *check-ios-preview-proof*|*CoreChecks*|*PaletteChecks*|*PerfChecks*|*check-app-bundle*|*multiplayer-journey*|*collaboration-pair*|*--ui-tour-check*|*--nav-mode-check*|*--agent-face-switch-check*|*--tile-surface-residency-check*|*--inbox-parent-fold-check*|*--share-agent-relay-check*|*--shell-open-as-agent-check*|*terminal*|*tmux*|*session-resume*|*focus*|*perf*|*gesture*|*pointer*|*browser*|*magnify*|*snapshot*|*appearance*|*pixel*|*geometry*|*outline*|*residency*) return 0 ;;
+    *check-ios-preview-proof*|*CoreChecks*|*PaletteChecks*|*PerfChecks*|*check-app-bundle*|*multiplayer-journey*|*collaboration-pair*|*--ui-tour-check*|*--nav-mode-check*|*--agent-face-switch-check*|*--tile-surface-residency-check*|*--inbox-parent-fold-check*|*--share-agent-relay-check*|*--check-boot-probe-check*|*--shell-open-as-agent-check*|*terminal*|*tmux*|*session-resume*|*focus*|*perf*|*gesture*|*pointer*|*browser*|*magnify*|*snapshot*|*appearance*|*pixel*|*geometry*|*outline*|*residency*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -1995,6 +1995,9 @@ run_app_check .build/debug/Array --restore-adopt-batch-check
 # A check that spends subscription usage refuses to run without its opt-in.
 run_app_check .build/debug/Array --live-check-guard-check
 run_leg .build/debug/ContinuumRevivedCoreChecks --live-check-guard-check
+# A mistyped flag, a check that boots the app and a QA run start no real CLI.
+run_app_check .build/debug/Array --check-boot-probe-check
+run_app_check .build/debug/Array --previous-focus-navigation-check
 run_app_check .build/debug/Array --startup-branch-warm-check
 run_leg .build/debug/ContinuumRevivedCoreChecks --worktree-pipe-lifecycle-check
 run_app_check .build/debug/Array --restore-delivery-scaling-check
