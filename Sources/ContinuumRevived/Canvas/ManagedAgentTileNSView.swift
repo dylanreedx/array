@@ -2481,7 +2481,12 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             ) else {
                 throw CheckError.failed("could not create key event")
             }
-            window.sendEvent(event)
+            // A borderless window in an inactive app drops `sendEvent`; deliver to
+            // the first responder as the key window would.
+            guard let responder = window.firstResponder else {
+                throw CheckError.failed("no first responder to receive the key")
+            }
+            responder.keyDown(with: event)
         }
 
         let tileId = UUID(uuidString: "00000000-0000-0000-0000-000000000551")!
@@ -2538,7 +2543,17 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         // a shell that lets the click escape to the canvas's deselect path.
         window.makeFirstResponder(nil)
         let paddingWindowPoint = composer.convert(NSPoint(x: 6, y: composer.bounds.midY), to: nil)
-        try dispatchClick(at: paddingWindowPoint, in: window)
+        // The self-check window is borderless and the app is inactive when this
+        // runs offscreen, so `window.sendEvent` drops the press before any view
+        // sees it (assertion 2 only passes because the router repairs it). Do
+        // what AppKit does after hit-testing: deliver the press to the hit view,
+        // whose default `mouseDown` forwards up the responder chain — so a shell
+        // that lets the click escape to the canvas's deselect path still fails.
+        let paddingFrame = window.contentView!.superview!
+        guard let paddingHit = paddingFrame.hitTest(paddingFrame.convert(paddingWindowPoint, from: nil)) else {
+            throw CheckError.failed("padding point hit nothing")
+        }
+        paddingHit.mouseDown(with: try makeMouse(.leftMouseDown, at: paddingWindowPoint, in: window))
         try expect(window.firstResponder === composer.textView,
                    "padding click alone should focus the editor; firstResponder=\(String(describing: window.firstResponder))")
 
