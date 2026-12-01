@@ -3154,6 +3154,21 @@ enum ContinuumApp {
             RunLoop.main.run()
             return
         }
+        if CommandLine.arguments.contains("--agent-first-automatic-title-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    let summary = try await FirstAutomaticTitleChecks.run()
+                    print("FirstAutomaticTitleChecks passed: \(summary)")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL --agent-first-automatic-title-check: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            RunLoop.main.run()
+            return
+        }
         if CommandLine.arguments.contains("--agent-tile-rename-check") {
             _ = NSApplication.shared
             Task { @MainActor in

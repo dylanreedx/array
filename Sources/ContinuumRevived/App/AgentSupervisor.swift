@@ -10302,7 +10302,7 @@ final class AgentSupervisor {
         // the concurrency cap, titler resolution, and the CAS. A refusal never
         // reaches the person — this path was not asked for by anyone — but it
         // is logged to agent-diagnostics.log.
-        _ = requestGeneratedName(agentID: id)
+        _ = requestGeneratedName(agentID: id, announceTitleChange: false)
     }
 
     /// The single switch for the automatic half of generated naming. The explicit
@@ -10333,7 +10333,9 @@ final class AgentSupervisor {
     /// request id and expected title are both checked on the completion path;
     /// checking only the id before starting work would let a rename race win.
     @discardableResult
-    func applyGeneratedName(_ name: String, for request: NamingRequest, agentID id: AgentID) -> Bool {
+    func applyGeneratedName(
+        _ name: String, for request: NamingRequest, agentID id: AgentID, announceTitleChange: Bool = true
+    ) -> Bool {
         guard var record = records[id] else {
             warn("AgentSupervisor.applyGeneratedName: no agent \(id.rawValue.uuidString)")
             return false
@@ -10364,9 +10366,11 @@ final class AgentSupervisor {
             }
             return false
         }
-        // Array's own rename of an agent that has already worked under its old
-        // name. The first title, landing during the first turn, tells nobody.
-        let row = record.latestTurnAt == nil ? nil : prepareTitleChange(&record, from: request.expectedName, by: .array)
+        // Automatic naming establishes the first generated title. It can
+        // finish after turnStarted, so the request's intent decides whether to
+        // announce it. An explicitly regenerated title can still be a rename.
+        let row = announceTitleChange && record.latestTurnAt != nil
+            ? prepareTitleChange(&record, from: request.expectedName, by: .array) : nil
         guard persist(record) else { return false }
         if let row { appendLocalBoundary(id: id, key: "title-change", text: row, symbolName: Self.titleChangeSymbol) }
         return true
@@ -10439,6 +10443,7 @@ final class AgentSupervisor {
     @discardableResult
     func requestGeneratedName(
         agentID id: AgentID,
+        announceTitleChange: Bool = true,
         onCompletion: (@Sendable (Bool) -> Void)? = nil
     ) -> Bool {
         guard let record = records[id] else {
@@ -10494,7 +10499,7 @@ final class AgentSupervisor {
         let timeout = nameGenerationTimeout
         activeNameGenerations += 1
         nameGenerationRequestIDs[id] = request.id
-        let task = Task.detached(priority: .utility) { [weak self, titler, request, prompt, timeout, onCompletion, record] in
+        let task = Task.detached(priority: .utility) { [weak self, titler, request, prompt, timeout, onCompletion, record, announceTitleChange] in
             var candidate: String?
             var failure: String?
             do {
@@ -10518,6 +10523,7 @@ final class AgentSupervisor {
                     failure: failure.map { "harness=\(titler.harness.rawValue) \($0)" },
                     request: request,
                     agentID: id,
+                    announceTitleChange: announceTitleChange,
                     onCompletion: onCompletion)
             }
         }
@@ -10569,6 +10575,7 @@ final class AgentSupervisor {
         failure: String?,
         request: NamingRequest,
         agentID id: AgentID,
+        announceTitleChange: Bool,
         onCompletion: (@Sendable (Bool) -> Void)?
     ) {
         activeNameGenerations = max(0, activeNameGenerations - 1)
@@ -10576,15 +10583,9 @@ final class AgentSupervisor {
             nameGenerationRequestIDs[id] = nil
             nameGenerationTasks[id] = nil
         }
-        let landed: Bool
-        if let candidate {
-            landed = applyGeneratedName(candidate, for: request, agentID: id)
-        } else {
-            // A current failed request consumes only its marker. The record's
-            // existing/P4.2 name remains untouched; a stale/manual request is a
-            // no-op through the same CAS guard.
-            landed = applyGeneratedName("", for: request, agentID: id)
-        }
+        // An absent candidate consumes only the current CAS marker.
+        let landed = applyGeneratedName(candidate ?? "", for: request, agentID: id,
+                                        announceTitleChange: announceTitleChange)
         if let failure {
             logNamingRefusal("\(failure); keeping its existing name", agentID: id)
         } else if !landed {
