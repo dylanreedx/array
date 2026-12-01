@@ -59,11 +59,28 @@ public enum TmuxControlError: Error, Equatable {
 /// was alive and is now dead" stay distinguishable. Mirroring real tmux, killing
 /// a session's last window destroys the session entry itself.
 public final class InMemoryTmuxControl: TmuxControl, @unchecked Sendable {
-    public var livePanes: [String: PaneStub] = [:]      // %pane_id -> stub
-    public var sessions: [String: [String]] = [:]        // session name -> [%pane_id]
-    public var killSessionFailures: Set<String> = []
-
-    public private(set) var log: [TmuxCall] = []
+    // Every mutation runs under one recursive lock: the fake is driven from
+    // several tasks at once (a supervisor and a check's own probe), and an
+    // unguarded Array.append crashed the host.
+    private let lock = NSRecursiveLock()
+    private func locked<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock(); defer { lock.unlock() }
+        return try body()
+    }
+    private var _livePanes: [String: PaneStub] = [:]
+    private var _sessions: [String: [String]] = [:]
+    private var _killSessionFailures: Set<String> = []
+    private var _log: [TmuxCall] = []
+    public var livePanes: [String: PaneStub] {      // %pane_id -> stub
+        get { locked { _livePanes } } set { locked { _livePanes = newValue } }
+    }
+    public var sessions: [String: [String]] {        // session name -> [%pane_id]
+        get { locked { _sessions } } set { locked { _sessions = newValue } }
+    }
+    public var killSessionFailures: Set<String> {
+        get { locked { _killSessionFailures } } set { locked { _killSessionFailures = newValue } }
+    }
+    public var log: [TmuxCall] { locked { _log } }
 
     public enum TmuxCall: Equatable {
         case newSession(name: String, cwd: String)
@@ -100,89 +117,109 @@ public final class InMemoryTmuxControl: TmuxControl, @unchecked Sendable {
     public init() {}
 
     public func newSession(name: String, cwd: String, innerCommand: [String]?) async throws -> String {
-        log.append(.newSession(name: name, cwd: cwd))
-        let paneId = nextPaneId()
-        sessions[name] = [paneId]
-        livePanes[paneId] = PaneStub(cwd: cwd, currentCommand: innerCommand?.first ?? "zsh", isAlive: true)
-        return paneId
+        try locked {
+            _log.append(.newSession(name: name, cwd: cwd))
+            let paneId = nextPaneId()
+            _sessions[name] = [paneId]
+            _livePanes[paneId] = PaneStub(cwd: cwd, currentCommand: innerCommand?.first ?? "zsh", isAlive: true)
+            return paneId
+        }
     }
 
     public func newWindow(inSession: String, cwd: String, innerCommand: [String]?) async throws -> String {
-        log.append(.newWindow(session: inSession, cwd: cwd))
-        guard sessions[inSession] != nil else {
-            throw InMemoryTmuxControlError.sessionNotFound(inSession)
+        try locked {
+            _log.append(.newWindow(session: inSession, cwd: cwd))
+            guard _sessions[inSession] != nil else {
+                throw InMemoryTmuxControlError.sessionNotFound(inSession)
+            }
+            let paneId = nextPaneId()
+            _sessions[inSession, default: []].append(paneId)
+            _livePanes[paneId] = PaneStub(cwd: cwd, currentCommand: innerCommand?.first ?? "zsh", isAlive: true)
+            return paneId
         }
-        let paneId = nextPaneId()
-        sessions[inSession, default: []].append(paneId)
-        livePanes[paneId] = PaneStub(cwd: cwd, currentCommand: innerCommand?.first ?? "zsh", isAlive: true)
-        return paneId
     }
 
     public func killWindow(target: String) async throws {
-        log.append(.killWindow(target: target))
-        guard var stub = livePanes[target] else { return }
-        stub.isAlive = false
-        livePanes[target] = stub
-        for (name, panes) in sessions {
-            guard panes.contains(target) else { continue }
-            let remaining = panes.filter { $0 != target }
-            if remaining.isEmpty {
-                // Real tmux destroys a session when its last window is killed.
-                sessions.removeValue(forKey: name)
-            } else {
-                sessions[name] = remaining
+        try locked {
+            _log.append(.killWindow(target: target))
+            guard var stub = _livePanes[target] else { return }
+            stub.isAlive = false
+            _livePanes[target] = stub
+            for (name, panes) in _sessions {
+                guard panes.contains(target) else { continue }
+                let remaining = panes.filter { $0 != target }
+                if remaining.isEmpty {
+                    // Real tmux destroys a session when its last window is killed.
+                    _sessions.removeValue(forKey: name)
+                } else {
+                    _sessions[name] = remaining
+                }
+                break
             }
-            break
         }
     }
 
     public func killSession(name: String) async throws {
-        log.append(.killSession(name: name))
-        if killSessionFailures.contains(name) {
-            throw InMemoryTmuxControlError.forcedFailure(name)
-        }
-        guard let panes = sessions.removeValue(forKey: name) else { return }
-        for paneId in panes {
-            guard var stub = livePanes[paneId] else { continue }
-            stub.isAlive = false
-            livePanes[paneId] = stub
+        try locked {
+            _log.append(.killSession(name: name))
+            if _killSessionFailures.contains(name) {
+                throw InMemoryTmuxControlError.forcedFailure(name)
+            }
+            guard let panes = _sessions.removeValue(forKey: name) else { return }
+            for paneId in panes {
+                guard var stub = _livePanes[paneId] else { continue }
+                stub.isAlive = false
+                _livePanes[paneId] = stub
+            }
         }
     }
 
     public func detachSession(name: String) async throws {
-        log.append(.detachSession(name: name))
+        try locked {
+            _log.append(.detachSession(name: name))
+        }
     }
 
     public func sessionExists(name: String) async throws -> Bool {
-        log.append(.sessionExists(name: name))
-        return sessions[name] != nil
+        try locked {
+            _log.append(.sessionExists(name: name))
+            return _sessions[name] != nil
+        }
     }
 
     public func isAlive(paneTarget: String) async throws -> Bool {
-        log.append(.isAlive(target: paneTarget))
-        return livePanes[paneTarget]?.isAlive ?? false
+        try locked {
+            _log.append(.isAlive(target: paneTarget))
+            return _livePanes[paneTarget]?.isAlive ?? false
+        }
     }
 
     public func paneCurrentPath(paneTarget: String) async throws -> String {
-        log.append(.paneCurrentPath(target: paneTarget))
-        guard let stub = livePanes[paneTarget] else {
-            throw InMemoryTmuxControlError.paneNotFound(paneTarget)
+        try locked {
+            _log.append(.paneCurrentPath(target: paneTarget))
+            guard let stub = _livePanes[paneTarget] else {
+                throw InMemoryTmuxControlError.paneNotFound(paneTarget)
+            }
+            return stub.cwd
         }
-        return stub.cwd
     }
 
     public func paneCurrentCommand(paneTarget: String) async throws -> String {
-        log.append(.paneCurrentCommand(target: paneTarget))
-        guard let stub = livePanes[paneTarget], stub.isAlive else {
-            throw TmuxControlError.paneNotFound(target: paneTarget)
+        try locked {
+            _log.append(.paneCurrentCommand(target: paneTarget))
+            guard let stub = _livePanes[paneTarget], stub.isAlive else {
+                throw TmuxControlError.paneNotFound(target: paneTarget)
+            }
+            return stub.currentCommand
         }
-        return stub.currentCommand
     }
 
     public func listSessions() async throws -> [TmuxSessionInfo] {
-        log.append(.listSessions)
-        return sessions.map { name, panes in
-            TmuxSessionInfo(name: name, windowCount: panes.count, paneTargets: panes)
+        try locked {
+            _log.append(.listSessions)
+            return _sessions.map { name, panes in
+                TmuxSessionInfo(name: name, windowCount: panes.count, paneTargets: panes)
+            }
         }
     }
 }
