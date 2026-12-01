@@ -811,6 +811,7 @@ enum ContinuumApp {
     @_optimize(none)
     @MainActor
     static func main() {
+        OrphanedAgentReaperChecks.runAsSleeperIfAsked()
         // Before anything that could start a process: a live leg needs its opt-in.
         LiveCheckGate.enforce(legs: LiveCheckGate.appLegs)
         if CommandLine.arguments.contains("--live-check-guard-check") {
@@ -2653,6 +2654,11 @@ enum ContinuumApp {
         if CommandLine.arguments.contains("--launch-trace-guard-check") {
             _ = NSApplication.shared
             do { try LaunchTraceGuardChecks.run(); Foundation.exit(0) }
+            catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+        }
+        if CommandLine.arguments.contains("--orphan-reaper-check") {
+            _ = NSApplication.shared
+            do { try OrphanedAgentReaperChecks.run(); Foundation.exit(0) }
             catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
         }
         if CommandLine.arguments.contains("--window-restoration-check") {
@@ -10075,6 +10081,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 self?.deleteBrowserProfile(tileId: tileId, profileId: profileId)
             }
             LaunchTimeline.shared.mark("canvasBuilt")
+            // A previous run of this install that died uncleanly left its agent CLIs
+            // running. They stop before restore resumes their sessions.
+            OrphanedAgentReaper.reap()
+            LaunchTimeline.shared.mark("orphansReaped")
             try mountWorkspaceSceneAtBoot(
                 canvasView: canvasView,
                 spawner: spawner,

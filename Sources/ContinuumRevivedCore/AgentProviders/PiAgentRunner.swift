@@ -269,6 +269,7 @@ public final class PiAgentRunner: @unchecked Sendable {
             basePath: environment["PATH"] ?? "",
             extraDirs: extraDirs ?? liveExtraDirs())
         environment[arrayHostedEnvironmentKey] = "1"
+        environment[AgentInstallIdentity.environmentKey] = AgentInstallIdentity.current
         environment[AgentProcessAttribution.ownerEnvironmentKey] = processOwner
         // Set from this agent's checkout alone, never inherited from Array's own
         // environment (an agent shell that launched Array would carry it).
