@@ -1302,6 +1302,8 @@ enum UIProbeAppearance {
             values.insert(hex(LineToken.separator.color.cgColor(for: theme)))
         case "QueueRailItemRow":
             values.insert(hex(AgentLineRole.decorativeHairline.color.cgColor(for: theme)))
+            // The "Failed" badge on a message that could not be delivered.
+            values.insert(hex(AccentToken.accentFailed.color.cgColor(for: theme)))
         case "ComposerMenuChevronButton":
             values.insert(hex(AgentSurfaceRole.composer.color.cgColor(for: theme)))
         case "ComposerDictationButton":

@@ -2401,6 +2401,11 @@ final class AgentSupervisor {
     private var queueOpTasks: [AgentID: Task<Void, Never>] = [:]
     /// The user's message the running turn is answering, kept until the turn settles.
     private var inFlightUserMessages: [AgentID: AgentComposerQueuedMessage] = [:]
+    /// The queued message whose turn has been launched but not yet started by
+    /// the provider; it is still in the durable queue, marked as sending.
+    private var awaitingAcceptance: [AgentID: AgentComposerQueuedMessage] = [:]
+    /// Send attempts begun by this process, which launch repair must not touch.
+    private var sendAttemptsThisRun: Set<UUID> = []
     private var restoredUnansweredMessages: Set<UUID> = []
     /// Queues this supervisor holds for an unanswered user message, each with the
     /// timer that ends the hold. A queue never sits held with an agent message in
@@ -5499,7 +5504,9 @@ final class AgentSupervisor {
                     AgentComposerDraftFileReference(displayName: $0.displayName, contentType: $0.contentType, path: $0.fileURL.path)
                 }, agentReferences: prompt.agentReferences, boardReferences: prompt.boardReferences, queuedAt: now)
         } else { inFlightUserMessages[id] = nil }
-        markQueuedImagesDelivered(prompt, for: id)
+        if !continuingHelperRetry.contains(id) {
+            awaitingAcceptance[id] = prepared.queuedSource.flatMap { $0.sendingAttempt == nil ? nil : $0 }
+        }
         // P4.4: a user message is the plainest real activity there is, so a settle
         // does not survive it. Before the runner starts, because this write is the
         // same one `persist` below carries — the clear must not wait for the first
@@ -5514,7 +5521,7 @@ final class AgentSupervisor {
         // tile used to supply this echo itself (`appendUserPrompt`), which is
         // exactly the tile-shaped dependency this ticket removes.
         latestRecoverablePrompts[id] = prompt
-        recordTranscriptUserPrompt(prompt, for: id)
+        recordTranscriptUserPrompt(prompt, for: id, attempt: prepared.queuedSource?.sendingAttempt)
 
         // Stamp the spawn-window anchor BEFORE the runner is built, so the
         // interval covers makeRunner (which for pi walks `.pi/agents`) and the
@@ -6560,6 +6567,7 @@ final class AgentSupervisor {
         runners[id] = nil
         liveTurnPrompts[id] = nil
         switchRetired.remove(id)
+        returnUnacceptedSend(for: id)
         if let run = runnerGenerationTokens[id] { settleHelperReceipts(lead: id, run: run, stopped: true) }
         chooserChildFinished(id)
         if let task = chooserRequests[id] {
@@ -14841,10 +14849,11 @@ final class AgentSupervisor {
     /// Echoes the user's own prompt into the durable document. `send` used to
     /// rely entirely on the tile calling `appendUserPrompt` for this; a
     /// tile-less agent (fan-out's common case) never had a tile to ask.
-    private func recordTranscriptUserPrompt(_ prompt: AgentPrompt, for id: AgentID, bypassReload: Bool = false) {
+    private func recordTranscriptUserPrompt(_ prompt: AgentPrompt, for id: AgentID, attempt: UUID? = nil, bypassReload: Bool = false) {
         guard transcriptStore != nil else { return }
-        if !bypassReload, deferUntilTranscriptReloaded(id, { [weak self] in self?.recordTranscriptUserPrompt(prompt, for: id, bypassReload: true) }) { return }
-        guard let promptID = AgentNodeID(rawValue: "supervisor-prompt-\(UUID().uuidString)") else { return }
+        if !bypassReload, deferUntilTranscriptReloaded(id, { [weak self] in self?.recordTranscriptUserPrompt(prompt, for: id, attempt: attempt, bypassReload: true) }) { return }
+        let suffix = attempt.map { Self.sendAttemptMarker($0) } ?? UUID().uuidString
+        guard let promptID = AgentNodeID(rawValue: "supervisor-prompt-\(suffix)") else { return }
         recordCanonicalTranscriptMutation(for: id) { model in
             do { try model.appendUserPromptChecked(id: promptID, prompt: prompt); return true }
             catch { return false }
@@ -16288,6 +16297,7 @@ final class AgentSupervisor {
             do { try await self.recoverAgentMessageQueue(for: id, restoredOutbox: restoredOutbox, snapshotRevision: revision) }
             catch { self.warn("Agent message queue recovery could not complete.") }
             await self.bundleStaleAgentMessages(for: id, store: store)
+            await self.reconcileUnfinishedSends(for: id, store: store)
             await self.repairQueuedAttachmentOwnership(for: id, store: store)
             // Read last, with no await between this and the cache write: a
             // message queued during the repair above must not be overwritten.
@@ -16318,7 +16328,7 @@ final class AgentSupervisor {
     /// half-claimed) is brought under queue ownership at launch.
     private func repairQueuedAttachmentOwnership(for id: AgentID, store: AgentComposerDraftStore) async {
         var queuedImages: [AgentComposerDraftImageAttachment] = []
-        for case .prompt(let message) in await store.queuedWorkItems(for: id) { queuedImages += message.imageAttachments }
+        for message in await store.allQueuedPrompts(for: id) { queuedImages += message.imageAttachments }
         await qaAfterRestoreQueueSnapshot?()
         for image in queuedImages {
             try? await attachmentStore.claimDraftAttachmentsForQueue(for: id, draftAttachments: [image])
@@ -16624,6 +16634,8 @@ final class AgentSupervisor {
             let selected: AgentComposerQueuedWorkItem?
             if case .prompt(let message) = next, message.helperCompletion {
                 selected = (try? await store.beginSteerHandoff(for: id, only: next.id))?.first.map { .prompt($0) }
+            } else if case .prompt = next {
+                selected = await self.beginQueuedSend(next.id, for: id, store: store).map { .prompt($0) }
             } else { selected = await store.dequeueNextWorkItem(ifID: next.id, for: id) }
             guard let workItem = selected else {
                 if case .compaction = next, var record = self.records[id] {
@@ -16738,6 +16750,41 @@ final class AgentSupervisor {
             // Helper fallback remains in durable custody until the runner starts
             // its next turn. Other queue entries keep their existing echo path.
             if !message.helperCompletion { self.echoPrompt(prompt, for: id) }
+        }
+    }
+
+    private func beginQueuedSend(_ itemID: UUID, for id: AgentID,
+                                 store: AgentComposerDraftStore) async -> AgentComposerQueuedMessage? {
+        let attempt = UUID()
+        sendAttemptsThisRun.insert(attempt)
+        return await store.beginSend(id: itemID, attempt: attempt, for: id)
+    }
+
+    /// The provider started the turn: the message leaves the durable queue and
+    /// its images become the transcript's.
+    private func acceptQueuedSend(for id: AgentID) {
+        guard let message = awaitingAcceptance.removeValue(forKey: id),
+              let attempt = message.sendingAttempt, let store = submissionRecoveryStore else { return }
+        let attachments = attachmentStore
+        runQueueOp(for: id) {
+            try? await attachments.markQueuedAttachmentsDelivered(for: id, draftAttachments: message.imageAttachments)
+            await store.completeSend(id: message.id, attempt: attempt, for: id)
+        }
+    }
+
+    /// The runner ended before the provider started the turn: the message goes
+    /// back to the front, held, so nothing is lost and nothing loops.
+    private func returnUnacceptedSend(for id: AgentID) {
+        guard let message = awaitingAcceptance.removeValue(forKey: id), let store = submissionRecoveryStore else { return }
+        inFlightUserMessages[id] = nil
+        if !pausedQueues.contains(id) { pauseQueue(id, userStoppedAgents.contains(id) ? .afterStop : .held) }
+        runQueueOp(for: id) { [weak self] in
+            await store.requeueWorkItemAtFront(.prompt(message), for: id)
+            let items = await store.queuedWorkItems(for: id)
+            await MainActor.run {
+                self?.queuedWorkItemsCache[id] = items
+                self?.notifyTurnCapabilitiesChanged(id)
+            }
         }
     }
 
@@ -16918,7 +16965,7 @@ final class AgentSupervisor {
                 let entry = ComposerQueueRailState.Item(
                     id: message.id, text: message.text,
                     attachmentCount: message.imageAttachments.count + message.fileReferences.count + message.agentReferences.count + message.boardReferences.count,
-                    kind: message.isSteer ? .heldSteer : .queued)
+                    kind: message.isSteer ? .heldSteer : .queued, failure: message.deliveryFailure)
                 if message.isSteer { state.steers.append(entry) } else { state.queued.append(entry) }
             case .compaction(let compaction):
                 state.queued.append(ComposerQueueRailState.Item(
@@ -17016,7 +17063,14 @@ final class AgentSupervisor {
             handOverHeldSteers(for: id, only: itemID)
             return true
         }
-        guard let item = await store.takeQueuedWorkItem(id: itemID, for: id) else { return false }
+        let item: AgentComposerQueuedWorkItem
+        if case .compaction = cached {
+            guard let taken = await store.takeQueuedWorkItem(id: itemID, for: id) else { return false }
+            item = taken
+        } else {
+            guard let message = await beginQueuedSend(itemID, for: id, store: store) else { return false }
+            item = .prompt(message)
+        }
         queuedWorkItemsCache[id] = await store.queuedWorkItems(for: id)
         notifyTurnCapabilitiesChanged(id)
         guard case .prompt(let message) = item,
@@ -17194,7 +17248,14 @@ final class AgentSupervisor {
                     notTaken.append(message)
                     continue
                 }
-                guard let prompt = await self.preparedQueuedPrompt(message, for: id, requeueOnFailure: false) else { notTaken.append(message); continue }
+                guard let prompt = await self.preparedQueuedPrompt(message, for: id, requeueOnFailure: false) else {
+                    var missing: [String] = []
+                    for image in message.imageAttachments where (try? await self.attachmentStore.prepareQueuedPromptAttachments(for: id, draftAttachments: [image])) == nil {
+                        missing.append(image.metadata.displayName ?? "image")
+                    }
+                    await store.markDeliveryFailure(id: message.id, missing.joined(separator: ", "), for: id)
+                    notTaken.append(message); continue
+                }
                 self.queuedWorkItemsCache[id] = await store.queuedWorkItems(for: id)
                 let sharedPermit = await self.queuedSharedAdmission(id, item: message.id, prompt: prompt)
                 guard self.runners[id] === runner, self.runnerGenerationTokens[id] == generation,
@@ -17534,7 +17595,33 @@ final class AgentSupervisor {
         return AgentPrompt(text: message.text, imageAttachments: prepared, fileReferences: fileReferences, agentReferences: message.agentReferences, boardReferences: message.boardReferences)
     }
 
-    /// The runner took this prompt: images a queued message held become sent,
+    private nonisolated static func sendAttemptMarker(_ attempt: UUID) -> String { "send-\(attempt.uuidString)" }
+
+    /// Launch repair for sends the last run never finished. One whose prompt
+    /// reached the saved transcript got that far and is dropped, so it is never
+    /// sent twice; any other goes back to the front of the queue.
+    private func reconcileUnfinishedSends(for id: AgentID, store: AgentComposerDraftStore) async {
+        let unfinished = await store.allQueuedPrompts(for: id).filter {
+            $0.sendingAttempt.map { !sendAttemptsThisRun.contains($0) } ?? false
+        }
+        guard !unfinished.isEmpty else { return }
+        let saved = try? await transcriptStore?.load(
+            agentID: id, sessionID: AgentTranscriptStore.canonicalSessionID(for: id))
+        for message in unfinished.reversed() {
+            guard let attempt = message.sendingAttempt else { continue }
+            let marker = Self.sendAttemptMarker(attempt)
+            if saved?.entries.contains(where: { $0.id.rawValue.contains(marker) }) == true {
+                try? await attachmentStore.markQueuedAttachmentsDelivered(for: id, draftAttachments: message.imageAttachments)
+                await store.completeSend(id: message.id, attempt: attempt, for: id)
+                appendAgentDiagnostics("unfinished send reached the transcript; not sent again", agentID: id)
+            } else {
+                await store.requeueWorkItemAtFront(.prompt(message), for: id)
+                appendAgentDiagnostics("unfinished send returned to the queue", agentID: id)
+            }
+        }
+    }
+
+    /// The runner took this steer: images a queued message held become sent,
     /// kept for the transcript. Only queued images move; a composer send's
     /// draft images already travel through their own journal.
     private func markQueuedImagesDelivered(_ prompt: AgentPrompt, for id: AgentID) {
@@ -18028,6 +18115,14 @@ final class AgentSupervisor {
         // `spawned` to a terminal status, carrying the child's final assistant
         // text. After `ingestTranscriptEvent` above on purpose — the projection
         // must already hold this turn's last assistant entry.
+        // Any sign the provider is working on the turn. Accepting late risks a
+        // second send, so more than the turn's start counts.
+        switch event {
+        case .turnStarted, .contentDelta, .itemStarted, .requestOpened, .userInputRequested,
+             .turnCompleted(_, _, .completed, _):
+            acceptQueuedSend(for: id)
+        default: break
+        }
         if case .turnStarted = event {
             for item in helperFallbackIDs[id] ?? [] {
                 settleDeliveringSteer(item, disposition: .consumed, for: id)
@@ -18339,6 +18434,7 @@ final class AgentSupervisor {
         // finishing must not have its runner cleared by the old one's completion.
         if runnerGenerationTokens[id] == generation, runners[id] === runner {
             runners[id] = nil
+            if helperProviderRetryErrors[id] == nil { returnUnacceptedSend(for: id) }
             settleHelperReceipts(lead: id, run: generation)
             scheduleTranscriptRelease(for: id)
             markOwnClaudeTurn(for: id)
