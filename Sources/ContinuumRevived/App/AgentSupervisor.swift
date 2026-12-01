@@ -7434,12 +7434,10 @@ final class AgentSupervisor {
                   record.latestTerminalEvent.map({ $0.endedAt < turnAt }) ?? true,
                   observedRunsReconciled.insert(childID).inserted
             else { continue }
-            deliver(.turnCompleted(
-                threadId: Self.threadId(for: childID),
-                turnId: "\(Self.threadId(for: childID))#restored",
-                outcome: .interrupted,
+            completeObservedChild(
+                childID, source: "restored",
                 errorMessage: "This child was still running when the previous session ended."
-            ), to: childID)
+            )
         }
         for (childID, record) in records
         where record.capabilities == .observedReadOnly && record.harness == .pi {
@@ -7470,13 +7468,29 @@ final class AgentSupervisor {
     ) {
         guard observedRunsReconciled.insert(childID).inserted else { return }
         let outcome = Self.observedRunOutcome(for: status)
-        deliver(.turnCompleted(
-            threadId: Self.threadId(for: childID),
-            turnId: "\(Self.threadId(for: childID))#observed",
+        completeObservedChild(
+            childID, source: "observed",
             outcome: outcome,
             errorMessage: outcome == .completed
                 ? nil
                 : "This delegated run ended with the previous session (\(status.rawValue))."
+        )
+    }
+
+    /// The archive keys an error row by turn ID. An error needs its own ID
+    /// each time. Keep successful restores stable so the same completed work
+    /// does not become unread again on the next launch.
+    private func completeObservedChild(
+        _ childID: AgentID, source: String, outcome: TurnOutcome = .interrupted, errorMessage: String?
+    ) {
+        let threadID = Self.threadId(for: childID)
+        let stableID = "\(threadID)#\(source)"
+        let turnID = errorMessage == nil ? stableID : "\(stableID):\(UUID().uuidString)"
+        deliver(.turnCompleted(
+            threadId: threadID,
+            turnId: turnID,
+            outcome: outcome,
+            errorMessage: errorMessage
         ), to: childID)
     }
 
@@ -17751,12 +17765,10 @@ final class AgentSupervisor {
             guard records[childID]?.capabilities == .observedReadOnly,
                   records[childID]?.harness == .codex,
                   turnFacts[childID]?.execution == .working else { continue }
-            deliver(.turnCompleted(
-                threadId: Self.threadId(for: childID),
-                turnId: "\(Self.threadId(for: childID))#codex-session-ended",
-                outcome: .interrupted,
+            completeObservedChild(
+                childID, source: "codex-session-ended",
                 errorMessage: "The Codex session ended before this child finished."
-            ), to: childID)
+            )
         }
     }
 
@@ -17766,12 +17778,10 @@ final class AgentSupervisor {
             guard records[childID]?.capabilities == .observedReadOnly,
                   records[childID]?.harness == .claudeCode,
                   turnFacts[childID]?.execution == .working else { continue }
-            deliver(.turnCompleted(
-                threadId: Self.threadId(for: childID),
-                turnId: "\(Self.threadId(for: childID))#claude-parent-ended",
-                outcome: .interrupted,
+            completeObservedChild(
+                childID, source: "claude-parent-ended",
                 errorMessage: "The Claude parent ended before this mirrored child reported a result."
-            ), to: childID)
+            )
         }
     }
 
