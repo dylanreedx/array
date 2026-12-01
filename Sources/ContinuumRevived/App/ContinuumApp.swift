@@ -13252,9 +13252,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             let alert = NSAlert()
             alert.messageText = "Delete “\(board.title)”?"
             alert.informativeText = "This deletes the board and its tasks. Closing its tile keeps them saved."
-            alert.addButton(withTitle: "Delete Board")
+            // The first button answers Return, so it must be the harmless one.
             alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            alert.addButton(withTitle: "Delete Board").hasDestructiveAction = true
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
             do {
                 let tiles = try controller.tileSpawner?.savedBoardTiles().filter { $0.metadata.boardId == id } ?? []
                 for tile in tiles {
