@@ -1983,7 +1983,7 @@ final class AgentSupervisor {
         sharedInputPermit: SharedInputPermit? = nil
     ) -> Bool {
         if sharedAgentControlGates[id]?.isEmpty == false, sharedInputPermit?.agentID != id { return false }
-        guard var record = records[id], runners[id] == nil else { return false }
+        guard var record = records[id], runners[id] == nil, record.supersededBy == nil else { return false }
         var preferredRunner = preferredRunner
         // A mode switch applies at the next launch, as in `send`: the idle
         // process still carries the old mode's tools and hooks.
@@ -2281,6 +2281,7 @@ final class AgentSupervisor {
     func canDeliverScheduledWakeup(to id: AgentID) -> Bool {
         guard let record = records[id] else { return false }
         return record.capabilities.locallyManaged && record.workspaceToolsEnabled && record.archivedAt == nil
+            && record.supersededBy == nil
             && record.settledOverride != .settled && !terminalFaceAgents.contains(id)
     }
 
@@ -5820,6 +5821,13 @@ final class AgentSupervisor {
         ), to: id)
     }
 
+    /// Why a helper another one replaced takes no more input, nil otherwise.
+    private func supersededRefusal(for id: AgentID) -> String? {
+        guard let new = records[id]?.supersededBy else { return nil }
+        let name = records[new]?.humanDisplayName ?? "its replacement"
+        return "Replaced by \(name) (\(new.rawValue.uuidString)), so this helper will not run again. Send to the replacement."
+    }
+
     /// Why a prompt for `id` would be refused right now, or nil if it would be
     /// accepted. The ONE copy of the rule — `send` asks this rather than deciding
     /// again, so the tile cannot show a reason the supervisor does not act on.
@@ -5832,6 +5840,7 @@ final class AgentSupervisor {
     /// every harness. Silence there reads as a broken app.
     func sendRefusal(for id: AgentID, ignoringWriter: Bool = false) -> String? {
         guard let record = records[id] else { return nil }
+        if let refusal = supersededRefusal(for: id) { return refusal }
         if terminalFaceAgents.contains(id) {
             return "This agent is open in its Terminal face. Switch the tile back to Array to send from here."
         }
@@ -6100,6 +6109,7 @@ final class AgentSupervisor {
                              hops: Int, context: AgentMessageQueueContext? = nil)
         -> (delivery: AgentMessageDelivery, position: Int?, error: String?) {
         let prompt = AgentPrompt(agentMessageText(text, from: senderID))
+        if let refusal = supersededRefusal(for: id) { return (.refused, nil, refusal) }
         guard records[id] != nil, sendRefusal(for: id, ignoringWriter: true) == nil,
               !contextRecoveryInFlight.contains(id), sharedAgentControlGates[id]?.isEmpty != false
         else { return (.refused, nil, nil) }
@@ -10624,7 +10634,7 @@ final class AgentSupervisor {
     }
 
     private func openUsagePause(for id: AgentID, error: String?, now: Date) -> Bool {
-        guard let record = records[id], let harness = record.harness, harness != .pi,
+        guard let record = records[id], let harness = record.harness, harness != .pi, record.supersededBy == nil,
               record.capabilities.locallyManaged, !stopRequestedAgents.contains(id),
               var stop = AgentUsageLimitStop.classify(errorMessage: error, now: now) else { return false }
         stop.message = error
@@ -11119,8 +11129,9 @@ final class AgentSupervisor {
     }
 
     /// `old` was replaced by `new`: it will not run again. Its usage pause is
-    /// dropped, every queued message is cancelled with a note to its sender,
-    /// and the record names its replacement so surfaces can fold it.
+    /// dropped, its CLI session is ended, every queued message is cancelled
+    /// with a note to its sender, and the record names its replacement, which
+    /// every way of starting a turn refuses and surfaces fold.
     func supersede(_ old: AgentID, by new: AgentID) {
         guard old != new, var record = records[old], record.supersededBy == nil else { return }
         record.supersededBy = new
@@ -11128,12 +11139,19 @@ final class AgentSupervisor {
         persist(record)
         if usagePauses.removeValue(forKey: old) != nil { usagePausesChanged(old) }
         usageFreed.remove(old)
-        releaseUsageQueueHold(old)
+        // A live session can start a turn of its own (its CLI's scheduled
+        // wakeup), so it ends now. The queue stays held until it is empty.
+        if runners[old] != nil || helperProviderRetryErrors[old] != nil {
+            killRunner(old, pauseAfterStop: true)
+        } else if let idle = idleSessionRunners[old] {
+            closeIdleSession(old, idle)
+        }
         let name = records[new]?.humanDisplayName ?? "its replacement"
         let note = "Superseded: this helper was replaced by \(name) (\(new.rawValue.uuidString)), so the message was cancelled instead of running. Message the replacement."
         for item in queuedWorkItemsCache[old] ?? [] {
             if case .prompt(let message) = item { cancelQueuedMessage(message.id, for: old, reason: note) }
         }
+        releaseUsageQueueHold(old)
         appendAgentDiagnostics("superseded by \(new.rawValue.uuidString); queue cancelled", agentID: old)
     }
 
@@ -16727,6 +16745,7 @@ final class AgentSupervisor {
     @discardableResult
     func prewarmSession(for id: AgentID) -> Bool {
         guard !Self.prewarmDisabled, let record = records[id], record.harness == .claudeCode,
+              record.supersededBy == nil,
               runners[id] == nil, idleSessionRunners[id] == nil,
               !pendingModeRestarts.contains(id), !contextRecoveryInFlight.contains(id),
               helperProviderRetryErrors[id] == nil,

@@ -19,6 +19,9 @@ func runHelperRetryRetireChecks() async throws {
     guard let support = ProcessInfo.processInfo.environment["CONTINUUM_APP_SUPPORT"] else {
         throw Failure(description: "refusing to run without CONTINUUM_APP_SUPPORT")
     }
+    // Unbuffered, so a hung run still shows how far it got.
+    setvbuf(stdout, nil, _IONBF, 0)
+    func step(_ name: String) { print("step \(name)") }
     var failures: [String] = []
     func report(_ ok: Bool, _ message: @autoclosure () -> String) {
         let text = message()
@@ -66,6 +69,7 @@ func runHelperRetryRetireChecks() async throws {
         }.count
     }
 
+    step("fixture")
     // The lead, on its tile, with workspace tools — what `array_delegate` needs.
     let model = AgentModelCatalog.shared.snapshot(for: .claudeCode).seedModel!
     let lead = supervisor.spawn(role: nil, prompt: nil, cwd: f.pbRoot, harness: .claudeCode, model: model,
@@ -79,12 +83,19 @@ func runHelperRetryRetireChecks() async throws {
     supervisor.attach(agentID: lead, to: tile)
     delegate.wireManagedAgentTile(tile, agentID: lead)
 
+    // Delegation asks the person first; unanswered, the real alert blocks here.
+    f.api.approvalHandler = { _ in .allowForSession }
     var calls = 0
-    func dispatch(_ op: String, _ fields: [String: Any]) -> WorkspaceAPIService.Reply {
+    func dispatch(_ op: String, _ fields: [String: Any]) async throws -> WorkspaceAPIService.Reply {
         calls += 1
         var payload = fields
         payload["idempotencyKey"] = "retire-\(calls)"
-        return f.api.dispatch(agentId: lead, requestId: "retire-\(calls)", op: op, payload: payload)
+        step("dispatch \(op) \(calls)")
+        var reply: WorkspaceAPIService.Reply?
+        f.api.dispatchAsync(agentId: lead, requestId: "retire-\(calls)", op: op, payload: payload) { reply = $0 }
+        try await waitFor("\(op) answers") { reply != nil }
+        step("answered \(op) \(calls)")
+        return reply!
     }
     func child(_ reply: WorkspaceAPIService.Reply, _ what: String) throws -> AgentID {
         guard case let .result(object) = reply, let raw = object["childAgentId"]?.string, let uuid = UUID(uuidString: raw) else {
@@ -93,12 +104,16 @@ func runHelperRetryRetireChecks() async throws {
         return AgentID(rawValue: uuid)
     }
 
+    step("delegate the Claude helper")
     // A Claude helper that stops on a used-up window and is left paused.
-    let old = try child(dispatch("agent.delegate", ["task": "PLAIN first", "harness": "Claude Code",
-                                                    "presentation": ["camera": "preserve"]]), "delegate")
+    let oldReply = try await dispatch("agent.delegate", ["task": "PLAIN first", "harness": "Claude Code",
+                                                    "presentation": ["camera": "preserve"]])
+    let old = try child(oldReply, "delegate")
+    step("helper spawned")
     try await waitFor("the helper's first turn") {
         !supervisor.isRunning(old) && supervisor.records[old]?.latestTerminalEvent?.outcome == .succeeded
     }
+    step("pause it on usage")
     let account = supervisor.activeAccount(for: .claudeCode)
     let folder = account.configDirectory ?? "<default>"
     func exhaust(_ on: Bool) throws {
@@ -110,13 +125,21 @@ func runHelperRetryRetireChecks() async throws {
     try require(supervisor.send("PLAIN second", to: old), "the second turn was refused")
     try await waitFor("the helper pauses on usage") { !supervisor.isRunning(old) && supervisor.usagePause(for: old) != nil }
     try require(supervisor.qaHasIdleSession(old), "the paused helper's CLI session must still be alive, as it was")
-    _ = dispatch("agent.message", ["agentId": old.rawValue.uuidString, "text": "HELD-FOR-THE-OLD-HELPER"])
+    _ = try await dispatch("agent.message", ["agentId": old.rawValue.uuidString, "text": "HELD-FOR-THE-OLD-HELPER"])
     try await waitFor("the message waits behind the pause") { !supervisor.queuedMessages(for: old).isEmpty }
     try await waitFor("the helper may be retried") { supervisor.mayRetry(old, from: lead) }
 
+    // An Array schedule of its own, due after the retry.
+    _ = supervisor.setWorkspaceToolsEnabled(agentID: old, true)
+    _ = try supervisor.wakeupRequest(["op": "create", "idempotencyKey": "retire-wake",
+                                      "prompt": "SCHEDULED-FOR-THE-OLD", "intervalSeconds": 60], for: old)
+    try require(supervisor.canDeliverScheduledWakeup(to: old), "the schedule must be deliverable before the retry")
+
+    step("retry onto Codex")
     // THE RETRY, onto another harness, through the delegation service.
-    let new = try child(dispatch("agent.delegate", ["task": "PLAIN take over", "harness": "Codex", "retryOf": old.rawValue.uuidString,
-                                                    "presentation": ["camera": "preserve"]]), "retryOf")
+    let newReply = try await dispatch("agent.delegate", ["task": "PLAIN take over", "harness": "Codex", "retryOf": old.rawValue.uuidString,
+                                                    "presentation": ["camera": "preserve"]])
+    let new = try child(newReply, "retryOf")
     try require(new != old && supervisor.records[new]?.harness == .codex, "a Codex replacement")
     try await Task.sleep(for: .milliseconds(500))
     let terminalAfterRetry = supervisor.records[old]?.latestTerminalEvent
@@ -129,6 +152,7 @@ func runHelperRetryRetireChecks() async throws {
     let rows = SidebarTruth.replacingRetries(in: delegate.agentInboxRowsForQA()).map(\.id)
     report(rows.contains(new.rawValue) && !rows.contains(old.rawValue), "the sidebar shows the replacement in the original's place")
 
+    step("scheduled wakeup")
     // The original's own scheduled wakeup comes due.
     let session = AgentSupervisor.claudeSessionId(for: old)
     try Data().write(to: bin.appendingPathComponent("wake-\(session)"))
@@ -137,6 +161,7 @@ func runHelperRetryRetireChecks() async throws {
     report(!woke, "its own scheduled wakeup cannot fire")
     report(supervisor.usagePause(for: old) == nil, "no new pause (and so no new auto-resume) appears")
 
+    step("usage returns")
     // Usage returns. Without its lead the original would be resumed by Array.
     supervisor.qaDetachFromParent(old)
     try exhaust(false)
@@ -148,10 +173,15 @@ func runHelperRetryRetireChecks() async throws {
     }
     report(!supervisor.usageResumeLogForQA.contains(old), "usage returning resumes nothing on the original")
 
+    step("other ways to start it")
     // Nothing else may start it either.
     report(!supervisor.send("PLAIN typed afterwards", to: old), "a direct prompt is refused")
-    _ = dispatch("agent.message", ["agentId": old.rawValue.uuidString, "text": "MESSAGE-AFTERWARDS"])
+    _ = try await dispatch("agent.message", ["agentId": old.rawValue.uuidString, "text": "MESSAGE-AFTERWARDS"])
     try await Task.sleep(for: .seconds(1))
+    try await supervisor.qaTickWakeups(now: Date().addingTimeInterval(120))
+    try await Task.sleep(for: .seconds(1))
+    report(supervisor.queuedMessages(for: old).isEmpty && received("SCHEDULED-FOR-THE-OLD") == 0,
+           "its due Array schedule is neither queued nor run")
     report(supervisor.prewarmSession(for: old) == false, "no new session is started for it")
     report(!supervisor.isRunning(old) && !supervisor.qaHasIdleSession(old)
             && supervisor.records[old]?.latestTerminalEvent == terminalAfterRetry
@@ -159,6 +189,7 @@ func runHelperRetryRetireChecks() async throws {
            "the original ran no turn after the retry (claude frames at retry \(sentToClaude), terminal \(String(describing: supervisor.records[old]?.latestTerminalEvent?.outcome)))")
     report(!supervisor.mayRetry(old, from: lead), "it cannot be retried again; the replacement is the one to retry")
 
+    step("relaunch")
     // After a relaunch it is still retired.
     let relaunched = AgentSupervisor(store: AgentStore(smokeTest: false), makeRunner: AgentSupervisor.productionRunner)
     relaunched.personalClaudeDirectory = personal

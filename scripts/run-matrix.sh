@@ -1985,6 +1985,8 @@ run_app_check .build/debug/Array --usage-pause-account-switch-check
 run_app_check .build/debug/Array --usage-account-fallback-check
 run_app_check .build/debug/Array --delegation-account-check
 run_app_check .build/debug/Array --helper-retry-session-check
+# A helper replaced by retryOf never starts another turn.
+run_app_check .build/debug/Array --helper-retry-retire-check
 # A usage stop holds a queue for usage (never as a Stop) and the reset releases it.
 run_app_check .build/debug/Array --usage-stop-queue-check
 # Failover, the "usage back" note, a lead's message and the hold agree (2026-11-25).
