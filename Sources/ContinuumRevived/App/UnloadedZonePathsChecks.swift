@@ -195,6 +195,10 @@ enum UnloadedZonePathsChecks {
 
     private static func boardScenes() throws -> [String] {
         var report: [String] = []
+        var itemFailures: [String] = []
+        func softAppend(_ label: String, _ body: () throws -> String) {
+            do { report.append(try body()) } catch { itemFailures.append("\(label): \(error)") }
+        }
         // Shared between items: a board and a card in the agent's project.
         func makeCard(_ s: Scene, title: String = "Hand me over") throws -> (BoardRuntime, UUID, BoardCard) {
             guard let boardRuntime = s.f.api.boardRuntimeProvider(s.f.projectPb) else {
@@ -280,8 +284,8 @@ enum UnloadedZonePathsChecks {
             }
             return "  H7: Prepare task reveals the agent in an unloaded zone and stages the task in its composer"
         })
-        // Two cards to one agent in quick succession, the first slow to stage.
-        report.append(try withScene { s in
+// Two cards to one agent in quick succession, the first slow to stage.
+        softAppend("order") { try withScene { s in
             try s.requireUnloaded("order")
             let (runtime, boardID, cardA) = try makeCard(s, title: "Slow card A")
             let columnID = runtime.board(id: boardID)!.orderedColumns[0].id
@@ -307,9 +311,9 @@ enum UnloadedZonePathsChecks {
             }
             guard saved?.text == ownText else { throw Failure(description: "order: staging replaced the agent's own text") }
             return "  order: two cards handed to one unloaded agent in quick succession leave the newer one, in order"
-        })
+        } }
         // The user's own save lands while the hand-off is being staged.
-        report.append(try withScene { s in
+        softAppend("text race") { try withScene { s in
             try s.requireUnloaded("text race")
             let (runtime, boardID, card) = try makeCard(s)
             saveDraft(s, ContinuumRevivedCore.AgentComposerDraft(text: ownText, selection: 0..<0, updatedAt: Date()))
@@ -329,9 +333,9 @@ enum UnloadedZonePathsChecks {
                 throw Failure(description: "text race: staging overwrote the text the user saved meanwhile with \"\(savedDraft(s)?.text ?? "")\"")
             }
             return "  text race: a save that lands mid-staging survives next to the staged task"
-        })
+        } }
         // The agent's tile mounts while its draft is being written.
-        report.append(try withScene { s in
+        softAppend("mount") { try withScene { s in
             try s.requireUnloaded("mount")
             let (runtime, boardID, card) = try makeCard(s)
             saveDraft(s, ContinuumRevivedCore.AgentComposerDraft(text: ownText, selection: 0..<0, updatedAt: Date()))
@@ -364,7 +368,10 @@ enum UnloadedZonePathsChecks {
                 throw Failure(description: "mount: the saved draft lost the task or the text after the tile mounted (\(saved?.taskContext?.title ?? "no task"), \"\(saved?.text ?? "")\")")
             }
             return "  mount: a tile that mounts while its draft is written receives the card and keeps the user's text"
-        })
+        } }
+        if !itemFailures.isEmpty {
+            throw Failure(description: itemFailures.joined(separator: "\n  "))
+        }
         return report
     }
 

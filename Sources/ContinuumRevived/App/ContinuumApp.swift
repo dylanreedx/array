@@ -13312,7 +13312,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 guard agentSupervisor.records[oldAgent]?.tileId != nil else { continue }
                 let drafts = agentComposerDraftStore
                 let boardID = transaction.after.id
-                enqueueBoardTaskWork(for: oldAgent) { [weak self] in
+                // Not queued behind the agent's hand-offs: removal must not wait for a
+                // slow image import, and a stage that lands late re-checks that its
+                // card is still assigned and clears itself.
+                Task { @MainActor [weak self] in
                     // A mounted tile owns its draft; with none, the saved draft is
                     // what the tile will show when it attaches. A tile that mounts
                     // during the write must hear about it too.
