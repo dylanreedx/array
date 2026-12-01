@@ -813,6 +813,14 @@ step 6c. The full permission inventory is in
 | MAC-15 | A sidebar row's semantic status changes during a row push | `AgentInboxView.updateStatusSnapshots` reads the shared sidebar truth and posts `NSAccessibility.announcementRequested` to local assistive technology. The message carries the title and Working, Done or the lead's live human ask. A quota pause with automatic resume retains Working. Respond on a Needs-you incident opens the source of the pending provider request, or its lead for a declared ask | Initial snapshot, elapsed-only changes, repeated status and removed identities are quiet. Usage and watchdog details do not announce. No phone push, local banner, sound or retry is sent by this path. Framework delivery has no acknowledgement. `--sidebar-quiet-inbox-check` drives a routed provider question, Respond and resolution. `--sidebar-dogfood-check` drives quota entry and exit on the mounted sidebar. Actual VoiceOver audio is not witnessed |
 | MAC-16 | Automatic usage fallback successfully saves a different Settings account for Claude or Codex | `AgentSupervisor.switchAccountForUsage` → `AppDelegate.setWorkspaceManagementMessage` → workspace success notice and its accessibility announcement. Names the CLI, both accounts and the previous account's reset when reported | One notice per saved automatic switch. It replaces the current workspace notice and can be dismissed or expires after six seconds. Manual switches, finishing turns on the old login, disabled fallback, exhausted alternatives and failed saves are quiet on this path. Local only, with no sound or push. `--delegation-account-check` witnesses the app notice on the mounted workspace. `--usage-account-fallback-check` witnesses one notice per switch and quiet outcomes |
 
+**MAC-03** also covers the persisted turn result used by the sidebar. Each
+synthetic observed-child completion with an error has its own terminal identity. A new
+reconciliation can mark the result unread after the previous interruption was
+visited. Replaying the same successful Pi completion preserves its read state.
+Interruptions remain quiet for Mac sounds and phone alerts. The
+`--agent-child-transcript-check` matrix leg verifies the archived interruptions
+and the read watermark across restores.
+
 Character sounds (MAC-10…13) are Settings › Notifications & Sounds › Sounds from agent icons
 (formerly Icon sounds), off by default, under the same master switch and volume, through the same
 `AgentSoundPlayer` (AVAudioPlayer, never a subprocess) at priorities below every

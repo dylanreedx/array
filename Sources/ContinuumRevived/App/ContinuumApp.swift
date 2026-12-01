@@ -3172,6 +3172,81 @@ enum ContinuumApp {
                 Foundation.exit(1)
             }
         }
+        if CommandLine.arguments.contains("--agent-no-result-transcript-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    let summary = try await NoResultTranscriptChecks.run()
+                    print("NoResultTranscriptChecks passed: \(summary)")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL --agent-no-result-transcript-check: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            RunLoop.main.run()
+            return
+        }
+        if CommandLine.arguments.contains("--agent-title-ack-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    let summary = try await TitleChangeAckChecks.run()
+                    print("TitleChangeAckChecks passed: \(summary)")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL --agent-title-ack-check: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            RunLoop.main.run()
+            return
+        }
+        if CommandLine.arguments.contains("--agent-first-automatic-title-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    let summary = try await FirstAutomaticTitleChecks.run()
+                    print("FirstAutomaticTitleChecks passed: \(summary)")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL --agent-first-automatic-title-check: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            RunLoop.main.run()
+            return
+        }
+        if CommandLine.arguments.contains("--agent-title-change-replay-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    let summary = try await TitleChangeReplayChecks.run()
+                    print("TitleChangeReplayChecks passed: \(summary)")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL --agent-title-change-replay-check: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            RunLoop.main.run()
+            return
+        }
+        if CommandLine.arguments.contains("--agent-child-transcript-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    let summary = try await ChildTranscriptChecks.run()
+                    print("ChildTranscriptChecks passed: \(summary)")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL --agent-child-transcript-check: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            RunLoop.main.run()
+            return
+        }
         if CommandLine.arguments.contains("--agent-tile-rename-check") {
             _ = NSApplication.shared
             Task { @MainActor in

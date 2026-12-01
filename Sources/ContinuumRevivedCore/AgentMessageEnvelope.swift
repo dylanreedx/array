@@ -322,3 +322,72 @@ extension AgentComposerIntent {
         }
     }
 }
+
+// MARK: - Title-change context line
+
+extension AgentMessageEnvelope {
+    public static let titleChangeTag = "array-title-change"
+
+    /// The one context line an agent's next turn carries after somebody else
+    /// renamed it. Appended after the turn's own text, so an envelope or a
+    /// command at the start of that text still opens it.
+    public static func titleChangeLine(_ notice: AgentTitleNotice) -> String {
+        func quoted(_ name: String) -> String {
+            let label = escape(name.filter { !$0.isNewline })
+                .replacingOccurrences(of: "“", with: "&#8220;")
+                .replacingOccurrences(of: "”", with: "&#8221;")
+            return "“\(label)”"
+        }
+        let by = escape(notice.by.filter { !$0.isNewline })
+        return "<\(titleChangeTag)>Your title in Array changed from \(quoted(notice.from)) to \(quoted(notice.to)), \(by).</\(titleChangeTag)>"
+    }
+
+    /// Recovers a rename row from provider history. Older sends put the line
+    /// before serialized references and file paths. Keep those intact for
+    /// transcript projection.
+    static func restoredTitleChange(in text: String) -> (prompt: String, row: String)? {
+        let prefix = "<\(titleChangeTag)>Your title in Array changed from “"
+        let suffix = ".</\(titleChangeTag)>"
+        let start: Range<String.Index>
+        if let embedded = text.range(of: "\n\n" + prefix, options: .backwards) {
+            start = embedded
+        } else if let atStart = text.range(of: prefix, options: .anchored) {
+            start = atStart
+        } else {
+            return nil
+        }
+        guard let end = text.range(of: suffix, range: start.upperBound..<text.endIndex) else { return nil }
+        let trailing = text[end.upperBound...]
+        guard trailing.isEmpty || (trailing.hasPrefix("\n") && containsOnlyPromptReferences(trailing)) else { return nil }
+        let body = String(text[start.upperBound..<end.lowerBound])
+        guard !body.contains(where: \.isNewline), !body.contains("<"), !body.contains(">") else { return nil }
+        guard let toStart = body.range(of: "” to “"),
+              !body[..<toStart.lowerBound].isEmpty,
+              let byStart = body.range(of: "”, renamed by ", range: toStart.upperBound..<body.endIndex) else { return nil }
+        let name = unescape(String(body[toStart.upperBound..<byStart.lowerBound])
+            .replacingOccurrences(of: "&#8220;", with: "“")
+            .replacingOccurrences(of: "&#8221;", with: "”"))
+        let by = body[byStart.upperBound...]
+        let actor: String
+        switch by {
+        case "the user": actor = "you"
+        case "Array": actor = "Array"
+        default:
+            guard let heading = ["your lead, “", "the agent “"].first(where: { by.hasPrefix($0) }),
+                  by.hasSuffix("”") else { return nil }
+            actor = unescape(String(by.dropFirst(heading.count).dropLast()))
+        }
+        guard !name.isEmpty, !actor.isEmpty else { return nil }
+        let leading = text[..<start.lowerBound]
+        let prompt = leading.isEmpty ? String(trailing.drop(while: { $0 == "\n" })) : String(leading) + String(trailing)
+        return (prompt, "Renamed to “\(name)” by \(actor)")
+    }
+
+    /// A literal example followed by prose does not have the transport's tail.
+    private static func containsOnlyPromptReferences(_ trailing: Substring) -> Bool {
+        let text = String(trailing)
+        let afterBoards = BoardReferencePromptEnvelope.parse(text)?.text ?? text
+        let afterAgents = AgentReferencePromptEnvelope.parse(afterBoards)?.text ?? afterBoards
+        return afterAgents.split(separator: "\n").allSatisfy { $0.hasPrefix("@/") }
+    }
+}

@@ -147,7 +147,7 @@ extension WorkspaceAPIService {
             durability = .committed
         }
         if let label, target.displayName != label || target.displayNameSource != nameSource {
-            guard supervisor.rename(agentID: request.agentId, to: label, source: nameSource) else {
+            guard supervisor.rename(agentID: request.agentId, to: label, source: nameSource, by: agentId) else {
                 remember(agentId: agentId, WorkspaceRecentOperation(requestId: requestId, op: .agentUpdate, outcome: "durabilityFailed"))
                 let colour = durability == .committed ? " The colour change was saved." : ""
                 return .error(WorkspaceAPIError(code: .outcomeUnknown, message: "durability_failed: the name could not be saved.\(colour) Re-query before retrying."))

@@ -62,6 +62,9 @@ public struct AgentPrompt: Equatable, Sendable {
     public var fileReferences: [AgentPromptFileReference]
     public var agentReferences: [AgentPromptReference]
     public var boardReferences: [BoardPromptReference]
+    /// Host-supplied context for the provider, kept out of the prompt's visible
+    /// text and written after the transport adds its references.
+    public var titleChangeNotice: AgentTitleNotice? = nil
 
     public init(
         text: String = "",
@@ -86,6 +89,17 @@ public struct AgentPrompt: Equatable, Sendable {
     /// keyboard, composer, and supervisor routes agree on attachment-only sends.
     public var providerText: String {
         BoardReferencePromptEnvelope.text(AgentReferencePromptEnvelope.text(text, references: agentReferences), references: boardReferences)
+    }
+
+    /// Final prompt text for the Claude and Codex transports. The title line
+    /// sits outside the prompt's prose, reference envelopes and @path rows.
+    func serializedProviderText(pathReferences: [String]) -> String {
+        let prose = providerText
+        let segments = prose.isEmpty ? pathReferences : [prose] + pathReferences
+        let body = segments.joined(separator: "\n")
+        guard let titleChangeNotice else { return body }
+        let line = AgentMessageEnvelope.titleChangeLine(titleChangeNotice)
+        return body.isEmpty ? line : body + "\n\n" + line
     }
 
     public var isEmpty: Bool {

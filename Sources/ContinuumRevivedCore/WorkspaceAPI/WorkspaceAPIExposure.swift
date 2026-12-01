@@ -69,6 +69,7 @@ public enum WorkspaceAPIExposure {
         "agent.workspaceToolsEnabled": .notExposed("Only the user may grant workspace-tool access."),
         "agent.identityColor": .exposed(.agentUpdate),
         "agent.automaticCharacterIndex": .internal,
+        "agent.pendingTitleNotice": .internal,
         "agent.characterName": .exposed(.agentUpdate),
         "agent.parentRelativeOrdinal": .internal,
         "agent.supersededBy": .internal,
