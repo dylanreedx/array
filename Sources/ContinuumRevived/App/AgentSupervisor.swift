@@ -5689,7 +5689,9 @@ final class AgentSupervisor {
                     self.deliver(
                         .turnCompleted(
                             threadId: threadId,
-                            turnId: "no-result:\(threadId)",
+                            // The archive keys the error row by turn ID. A CLI
+                            // can exit this way more than once in the same thread.
+                            turnId: "no-result:\(threadId):\(UUID().uuidString)",
                             outcome: .interrupted,
                             errorMessage: message),
                         from: runner,

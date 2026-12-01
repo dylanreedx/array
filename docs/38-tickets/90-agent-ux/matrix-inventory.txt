@@ -28,6 +28,7 @@ check --agent-message-card-check
 check --agent-message-note-check
 check --agent-message-placement-check
 check --agent-native-menu-check
+check --agent-no-result-transcript-check
 check --agent-notice-order-check
 check --agent-notify-check
 check --agent-observer-independence-check
@@ -633,6 +634,7 @@ leg run_app_check .build/debug/Array --agent-message-card-check
 leg run_app_check .build/debug/Array --agent-message-note-check
 leg run_app_check .build/debug/Array --agent-message-placement-check
 leg run_app_check .build/debug/Array --agent-native-menu-check
+leg run_app_check .build/debug/Array --agent-no-result-transcript-check
 leg run_app_check .build/debug/Array --agent-notice-order-check
 leg run_app_check .build/debug/Array --agent-notify-check
 leg run_app_check .build/debug/Array --agent-observer-independence-check
