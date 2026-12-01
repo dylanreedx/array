@@ -118,8 +118,16 @@ enum SidebarRowRevealChecks {
             role: nil, prompt: nil, cwd: f.pbRoot, harness: .pi,
             model: WorkspaceAgentReportChecks.model, thinking: "high",
             projectId: f.projectPb, projectRoot: f.pbRoot, tileId: f.hiddenB)
-        let dormantName = "Unhydrated zone agent"
-        _ = supervisor.rename(agentID: dormantAgent, to: dormantName)
+        // A rename leaves a title-change row, which builds the transcript
+        // projection. The Command Center case needs the agent unprojected, as
+        // a restored agent is, so it searches for the name the agent has.
+        let dormantName: String
+        if commandCenterOnly {
+            dormantName = supervisor.records[dormantAgent]?.humanDisplayName ?? ""
+        } else {
+            dormantName = "Unhydrated zone agent"
+            _ = supervisor.rename(agentID: dormantAgent, to: dormantName)
+        }
         if priorityOnly {
             supervisor.seedRehydratedTranscript(ZoneHydrationStallChecks.longTranscript(for: dormantAgent, index: 0), for: dormantAgent)
             for (index, tileId) in siblingTiles.enumerated() {
