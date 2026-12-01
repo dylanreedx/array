@@ -352,9 +352,15 @@ enum WorkspaceAPIAgentsChecks {
                    "maxEvents bounds the item count: \(fewEvents)")
 
         // MISSING evidence is absent, not "did nothing".
+        // Docs was renamed for the tie above, and a rename leaves a transcript
+        // row; an agent that was never renamed is the one with no evidence.
+        let blank = supervisor.spawn(
+            role: nil, prompt: nil, cwd: f.pbRoot, harness: .pi, model: "openai-codex/gpt-5.6-sol",
+            thinking: "high", projectId: f.projectPb, projectRoot: f.pbRoot, displayName: "Blank Slate")
+        try expect(supervisor.transcriptDocumentProjection(for: blank) == nil, "the blank agent must have NO transcript evidence")
         decisions = [.allowForSession]
         before = baseline(f)
-        let empty = try result(inspect(f, docs), "inspect an agent with no transcript")
+        let empty = try result(inspect(f, blank), "inspect an agent with no transcript")
         try expectNoSideEffects(f, before, "agent.inspect (no evidence)")
         try expect(empty["transcriptAvailable"]?.bool == false && (empty["recentEvents"]?.array ?? []).isEmpty
                    && empty["evidenceSource"]?.string == "record",
