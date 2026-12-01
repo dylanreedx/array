@@ -62,8 +62,9 @@ func runHelperNamesChecks() async throws {
             store: store,
             makeRunner: { launch in
                 if launch.record.parentAgentID == nil, launch.record.harness == .codex {
-                    return CodexAgentRunner(config: .init(
-                        model: launch.record.model, cwd: root, codexHome: isolatedCodexHome))
+                    return AgentSupervisor.codexRunner(
+                        for: launch.record, codexHome: isolatedCodexHome,
+                        hostInstructions: HostLaunchInstructions(sources: []))
                 }
                 return ScriptedAgentRunner(script: [])
             },

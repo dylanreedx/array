@@ -385,7 +385,15 @@ private func runTmuxRealPathCheckAsync(tmuxPath: String) async {
         let paneCurrentCommand = try await control.paneCurrentCommand(paneTarget: paneId)
         expect(paneCurrentCommand == "zsh" || paneCurrentCommand.hasSuffix("/zsh"),
                "ProcessTmuxControl.paneCurrentCommand reports the shell command, got \(paneCurrentCommand)")
-        let classifiedKind = try await KindClassifier().classify(windowTarget: paneId, using: control)
+        // A user's shell startup files and prompt hooks can run a foreground
+        // helper (zoxide, direnv) for a moment, during which tmux reports that
+        // helper, not the shell. Poll the classifier itself; a pane that never
+        // classifies as a shell within five seconds still fails.
+        var classifiedKind = try await KindClassifier().classify(windowTarget: paneId, using: control)
+        for _ in 0..<100 where classifiedKind != .shell {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            classifiedKind = try await KindClassifier().classify(windowTarget: paneId, using: control)
+        }
         expect(classifiedKind == .shell, "KindClassifier classifies real tmux shell pane as shell, got \(classifiedKind.rawValue)")
 
         struct MissingSessionError: Error { let sessionName: String }

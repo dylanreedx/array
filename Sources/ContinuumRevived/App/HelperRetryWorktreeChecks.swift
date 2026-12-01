@@ -58,10 +58,14 @@ enum HelperRetryWorktreeChecks {
         return AgentID(rawValue: uuid)
     }
 
-    static func capture(_ b: Bench, _ id: AgentID) async throws -> [String: Any] {
+    private static func captureFile(_ b: Bench, _ id: AgentID) -> URL {
         let sid = AgentSupervisor.claudeRunnerConfig(for: b.supervisor.records[id]!).sessionId
-        let file = b.binDir.appendingPathComponent("capture-\(sid).json")
-        try await AgentPresenceChecks.eventually("script did not receive the first prompt", timeout: 15) {
+        return b.binDir.appendingPathComponent("capture-\(sid).json")
+    }
+
+    static func capture(_ b: Bench, _ id: AgentID, timeout: TimeInterval = 15) async throws -> [String: Any] {
+        let file = captureFile(b, id)
+        try await AgentPresenceChecks.eventually("Claude fixture did not receive a prompt", timeout: timeout) {
             (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) } != nil
         }
         return try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
@@ -143,8 +147,7 @@ enum HelperRetryWorktreeChecks {
         try "private".write(to: oneRoot.appendingPathComponent("resume-private.txt"), atomically: true, encoding: .utf8)
         try await finish(b, one)
         let countBeforeResume = try worktreeCount(root)
-        let sid = AgentSupervisor.claudeRunnerConfig(for: b.supervisor.records[one]!).sessionId
-        try FileManager.default.removeItem(at: b.binDir.appendingPathComponent("capture-\(sid).json"))
+        try FileManager.default.removeItem(at: captureFile(b, one))
         let resumed = try await WorkspaceAgentReportChecks.call(b.configuration(for: b.f.agentId), "array_message_agent", [
             "agentId": one.rawValue.uuidString, "text": "HOLD resumed isolated helper", "idempotencyKey": UUID().uuidString])
         try expect(!resumed.isError, "isolated helper resume refused while siblings work")
@@ -266,8 +269,10 @@ enum HelperRetryWorktreeChecks {
         let first = try child(await request(b, task: "HOLD first helper"))
         let firstCapture = try await capture(b, first)
         // A Managed lead's helper is told to file array_report; a Free one is not.
-        func firstPrompt(_ c: [String: Any]) throws -> String { String(decoding: try JSONSerialization.data(withJSONObject: c["prompt"]!), as: UTF8.self) }
-        let managedPrompt = try firstPrompt(firstCapture)
+        func promptText(_ capture: [String: Any]) throws -> String {
+            String(decoding: try JSONSerialization.data(withJSONObject: capture["prompt"]!), as: UTF8.self)
+        }
+        let managedPrompt = try promptText(firstCapture)
         try expect(managedPrompt.contains(ManagedLeadHookState.helperReportLine), "managed helper's first prompt lacks the report line")
         // The common case stays fast: the first helper shares the lead's
         // checkout and no worktree is made, so it never starts a cold build.
@@ -313,7 +318,7 @@ enum HelperRetryWorktreeChecks {
         try expect(b.supervisor.setMode(.free, for: b.f.agentId), "free mode refused")
         let free = try child(await request(b, task: "HOLD free helper"))
         let freeCapture = try await capture(b, free)
-        let freePrompt = try firstPrompt(freeCapture)
+        let freePrompt = try promptText(freeCapture)
         try expect(!freePrompt.contains(ManagedLeadHookState.helperReportLine), "free lead's helper got the managed report line")
         try expect(WorktreeManager.resolved(URL(fileURLWithPath: freeCapture["cwd"] as! String)) == WorktreeManager.resolved(root), "free delegation changed checkout")
         print("Helper worktree checks passed: real runner cwd, first shared with no worktree, concurrent distinct/title slugs, nested lead HEAD, dirty retention and free unchanged")
@@ -346,6 +351,8 @@ enum HelperRetryWorktreeChecks {
         let earlier = try child(await request(r, task: "HOLD earlier helper"))
         _ = try await capture(r, earlier)
         try await finish(r, earlier)
+        let earlierCapture = captureFile(r, earlier)
+        try FileManager.default.removeItem(at: earlierCapture)
         let later = try child(await request(r, task: "HOLD later helper"))
         let laterCapture = try await capture(r, later)
         try expect(WorktreeManager.resolved(URL(fileURLWithPath: laterCapture["cwd"] as! String)) == WorktreeManager.resolved(rRoot)
@@ -355,18 +362,21 @@ enum HelperRetryWorktreeChecks {
             try await WorkspaceAgentReportChecks.call(r.configuration(for: r.f.agentId), "array_message_agent", [
                 "agentId": earlier.rawValue.uuidString, "text": text, "idempotencyKey": UUID().uuidString])
         }
-        let refused = try await message("PLAIN pick the work up again")
+        let queuedText = "PLAIN pick the work up again"
+        let queued = try await message(queuedText)
         try await Task.sleep(nanoseconds: 300_000_000)
         // Never refused: queued, and not run while another helper writes the checkout.
-        try expect(!refused.isError && !r.supervisor.isRunning(earlier) && r.supervisor.isRunning(later),
-                   "a re-messaged helper was refused, or started writing the checkout another helper is writing: \(refused.reply)")
-        try expect(String(describing: refused.reply).contains("queued"), "the message was not reported queued: \(refused.reply)")
+        try expect(!queued.isError && !r.supervisor.isRunning(earlier) && r.supervisor.isRunning(later)
+                   && !FileManager.default.fileExists(atPath: earlierCapture.path),
+                   "a re-messaged helper was refused, or started writing the checkout another helper is writing: \(queued.reply)")
+        let delivery = (queued.reply["result"] as? [String: Any])?["delivery"] as? String
+        try expect(delivery == AgentMessageDelivery.queued.rawValue, "the message was not reported queued: \(queued.reply)")
         try await finish(r, later)
-        let earlierCwd = URL(fileURLWithPath: r.supervisor.records[earlier]!.cwd)
-        let ran = await waitUntil(timeout: 20, pollInterval: 0.05) {
-            ((try? String(contentsOf: earlierCwd.appendingPathComponent("prompts.log"), encoding: .utf8)) ?? "").contains("PLAIN pick the work up again")
-        }
-        try expect(ran, "the queued message did not run once the other helper finished")
+        // This bench runs Claude. Its per-session capture records the actual
+        // stdin message, including turns on an existing runner.
+        let resumedCapture = try await capture(r, earlier, timeout: 20)
+        let resumedPrompt = try promptText(resumedCapture)
+        try expect(resumedPrompt.contains(queuedText), "the queued message did not reach the earlier helper once the writer finished")
         // The rule itself: sharing a checkout handle is not writing the same directory.
         var apart = r.supervisor.records[earlier]!
         apart.cwd = rRoot.appendingPathComponent(".worktrees/elsewhere").path

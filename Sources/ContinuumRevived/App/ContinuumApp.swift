@@ -41757,6 +41757,11 @@ extension AppDelegate {
     let bystanderBeforeEvent = app.agentActivity.snapshot.byAgent[terminalAgentTile]
     try fm.removeItem(at: tempRoot)
     let sequenceBeforeEvent = app.agentActivity.snapshot.snapshotSequence
+    // The dock badge counts live human asks read from the supervisor's own turn
+    // facts (8001bd6dc), so the request must reach the supervisor as it does from
+    // a runner, not only the activity snapshot.
+    app.agentSupervisor.qaDeliver(
+        .requestOpened(threadId: "thread-1", requestId: "req-1", kind: .commandExecutionApproval), to: agentOne)
     app.recordManagedActivity(
         agentId: agentOne,
         tileId: nil,
@@ -48065,30 +48070,27 @@ static func checkRowStatusIsTurnState(
     }
     samples.append((phase: "mid-turn", row: midTurn, tile: tile.currentAgentStatus, running: true))
 
-    // MARK: 2.5 · the unconfirmed modifier at the production seam (P3.4)
+    // MARK: 2.5 · a working turn confirms itself (8001bd6dc)
     //
-    // Mid-turn is the one deterministic moment this check owns an agent with a
-    // LIVE elapsed, so the freeze is proved here, at the seam a surface refresh
-    // actually goes through: mark the agent unobserved, rebuild twice with the
-    // clock moved an hour, and the duration must not advance — a rebuild is
-    // exactly where the pre-P3.4 implementation recomputed it. Then the control:
-    // observed again, the modifier clears and the clock resumes ticking.
+    // `buildAgentInboxRows` drops an agent from the unobserved set whenever its
+    // own row is working and the supervisor holds a turn snapshot for it, so a
+    // surface that has not counted it cannot make a live turn "Unconfirmed".
+    // (The freeze itself is witnessed on the freeze value in the P3.4 section.)
+    // Mid-turn is the one moment this check owns an agent with a LIVE elapsed:
+    // marking it unobserved must leave the row confirmed, with a clock that
+    // keeps ticking across a rebuild an hour later.
     app.agentActivity.unobservedAgentIds.insert(agentId.rawValue)
-    let unconfirmedT0 = Date()
-    guard let frozenFirst = app.buildAgentInboxRows(now: unconfirmedT0).first(where: { $0.id == agentId.rawValue }),
-          frozenFirst.isUnconfirmed, let frozenElapsed = frozenFirst.elapsed else {
-        throw fail("row-status: an agent in unobservedAgentIds did not build an unconfirmed row with a last-known duration")
+    defer { app.agentActivity.unobservedAgentIds.remove(agentId.rawValue) }
+    let confirmT0 = Date()
+    guard let liveFirst = app.buildAgentInboxRows(now: confirmT0).first(where: { $0.id == agentId.rawValue }),
+          liveFirst.state == .working, liveFirst.isUnconfirmed == false, let liveElapsed = liveFirst.elapsed else {
+        throw fail("row-status: a working agent with a turn snapshot was marked unconfirmed although its own turn confirms it")
     }
-    guard let frozenSecond = app.buildAgentInboxRows(now: unconfirmedT0.addingTimeInterval(3600)).first(where: { $0.id == agentId.rawValue }),
-          frozenSecond.isUnconfirmed, frozenSecond.elapsed == frozenElapsed else {
-        throw fail("row-status: an unconfirmed duration advanced across a production rebuild — \(String(describing: frozenFirst.elapsed)) became \(String(describing: app.buildAgentInboxRows(now: unconfirmedT0.addingTimeInterval(3600)).first(where: { $0.id == agentId.rawValue })?.elapsed)) (P3.4: a rebuild must reapply the last-known fact, not recompute liveness)")
+    guard let liveLater = app.buildAgentInboxRows(now: confirmT0.addingTimeInterval(3600)).first(where: { $0.id == agentId.rawValue }),
+          liveLater.isUnconfirmed == false, let laterElapsed = liveLater.elapsed, laterElapsed > liveElapsed + 3000 else {
+        throw fail("row-status: a working agent's live clock did not keep ticking across a rebuild")
     }
     app.agentActivity.unobservedAgentIds.remove(agentId.rawValue)
-    guard let confirmedAgain = app.buildAgentInboxRows(now: unconfirmedT0.addingTimeInterval(3600)).first(where: { $0.id == agentId.rawValue }),
-          confirmedAgain.isUnconfirmed == false,
-          let tickingElapsed = confirmedAgain.elapsed, tickingElapsed > frozenElapsed + 3000 else {
-        throw fail("row-status: a re-observed agent must shed the unconfirmed modifier and resume the live clock (P3.4's confirmed control)")
-    }
 
     // MARK: 3 · after the turn — the reported bug
 

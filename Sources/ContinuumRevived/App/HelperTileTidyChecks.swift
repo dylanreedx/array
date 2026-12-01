@@ -98,14 +98,21 @@ func runHelperTileTidyChecks() async throws {
     var nextHelperFails = false
     // The next turn of an agent with no parent (the lead's wake) fails.
     var nextLeadTurnFails = false
+    var nextHeldTurnFor: AgentID?
     let supervisor = AgentSupervisor(
         store: AgentStore(applicationSupportDirectory: URL(fileURLWithPath: appSupportPath, isDirectory: true)
             .appendingPathComponent("helper-tile-tidy-check", isDirectory: true)),
         makeRunner: { launch -> AgentRunning in
+            let turn = UUID().uuidString
+            if nextHeldTurnFor == launch.record.id {
+                nextHeldTurnFor = nil
+                return ScriptedAgentRunner(script: [
+                    .turnStarted(threadId: "fixture", turnId: turn),
+                ], holdUntilStopped: true)
+            }
             var fails = launch.record.parentAgentID != nil && nextHelperFails
             if fails { nextHelperFails = false }
             if launch.record.parentAgentID == nil, nextLeadTurnFails { nextLeadTurnFails = false; fails = true }
-            let turn = UUID().uuidString
             return ScriptedAgentRunner(script: [
                 .turnStarted(threadId: "fixture", turnId: turn),
                 .turnCompleted(threadId: "fixture", turnId: turn, outcome: fails ? .failed : .completed,
@@ -292,10 +299,22 @@ func runHelperTileTidyChecks() async throws {
     try expect(middleRedecided, "child closed: the middle helper is decided again, got \(String(describing: delegate.qaHelperTileTidyRefusals[middle]))")
     print("PASS closing that helper's tile re-decides the middle helper (now: \(canvas.tileRecord(for: middleTile) == nil ? "tidied" : delegate.qaHelperTileTidyRefusals[middle] ?? "?"))")
 
-    // 8 · A RESULT THE LEAD HAS NOT RECEIVED keeps the tile. Stop pauses the
-    //     lead's queue: the helper's result is admitted there and waits.
-    supervisor.stop(lead)
-    try expect(supervisor.isQueuePaused(for: lead), "paused: setup — Stop pauses the lead's queue")
+    // 8 · A RESULT THE LEAD HAS NOT RECEIVED keeps the tile. Start a held turn
+    //     so the actual inbox Stop is available to pause the lead's queue.
+    let leadIdle = await waitUntil(timeout: 10, pollInterval: 0.02) { !supervisor.isRunning(lead) }
+    try expect(leadIdle, "paused: setup — the lead finished its previous turn")
+    let previousTurn = supervisor.records[lead]?.latestTurnAt
+    nextHeldTurnFor = lead
+    try expect(supervisor.send("Work until stopped", to: lead), "paused: setup — the lead accepts a held turn")
+    let leadStarted = await waitUntil(timeout: 10, pollInterval: 0.02) {
+        supervisor.isRunning(lead) && supervisor.records[lead]?.latestTurnAt != previousTurn
+    }
+    try expect(leadStarted, "paused: setup — the lead's held turn started")
+    try expect(delegate.performInboxRowAction(.stopAgent, on: [lead.rawValue]),
+               "paused: setup — the inbox accepts the user's Stop")
+    try expect(!supervisor.isRunning(lead) && supervisor.isQueuePaused(for: lead)
+               && supervisor.records[lead]?.latestTerminalEvent?.outcome == .interrupted,
+               "paused: the user's Stop interrupts the lead and pauses its queue")
     let (held, heldTile) = try await delegateAndDeliver("Held-result helper", expectDelivery: false)
     await settle(delegate.helperTileTidyGrace * 2.5)
     try expect(canvas.tileRecord(for: heldTile) != nil && supervisor.helperResultDeliveredAt[held] == nil,

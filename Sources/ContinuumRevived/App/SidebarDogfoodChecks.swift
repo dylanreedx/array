@@ -555,7 +555,7 @@ enum SidebarDogfoodChecks {
                    "after Show more, History is not newest first: \(describe(all))")
         try expect(!all.contains { $0.title == AgentName.defaultName }, "after Show more, an unused agent is in History")
         // Search still finds it.
-        inbox.setSearchForQA("New agent")
+        inbox.setSearchForQA(AgentName.defaultName)
         inbox.layoutForQA()
         try expect(unusedID.map { id in inbox.rowIdsForQA.contains(id.rawValue) } == true,
                    "Search no longer finds an agent opened and never used")

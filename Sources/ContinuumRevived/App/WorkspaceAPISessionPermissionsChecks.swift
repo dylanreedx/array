@@ -130,13 +130,30 @@ func runWorkspaceAPISessionPermissionsChecks() throws {
         }
     }
 
-    // Allow Once never populates the project session table.
+    // An immediate repeat hits the poll limiter before scope approval. Advance
+    // its clock to exercise the next eligible inspection of the same target.
+    var now = Date(timeIntervalSinceReferenceDate: 0)
+    api.pollNow = { now }
+    func inspectForeignAgent() -> WorkspaceAPIService.Reply {
+        api.dispatch(agentId: f.agentId, requestId: UUID().uuidString, op: "agent.inspect",
+            payload: ["agentId": foreign.rawValue.uuidString])
+    }
     api.approvalHandler = { _ in promptCount += 1; return .allowOnce }
-    let once = api.dispatch(agentId: f.agentId, requestId: UUID().uuidString, op: "agent.inspect",
-        payload: ["agentId": foreign.rawValue.uuidString])
-    try expect(succeeded(once), "Allow Once performs inspection")
+    try expect(succeeded(inspectForeignAgent()) && promptCount == 5,
+               "Allow Once prompts and performs inspection")
+
     api.approvalHandler = { _ in promptCount += 1; return .deny }
-    let again = api.dispatch(agentId: f.agentId, requestId: UUID().uuidString, op: "agent.inspect",
-        payload: ["agentId": foreign.rawValue.uuidString])
-    try expect(!succeeded(again) && promptCount == 6, "Allow Once asks again for the next inspection")
+    guard case let .error(poll) = inspectForeignAgent() else {
+        throw Failure(message: "an immediate repeat inspection should be refused as a poll")
+    }
+    try expect(poll.code == .unsupported && poll.message == AgentPollLimiter.refusal
+               && poll.approvalRequestId == nil && promptCount == 5,
+               "the poll limiter refuses the repeat before showing an approval")
+
+    now.addTimeInterval(AgentPollLimiter.window)
+    guard case let .error(denial) = inspectForeignAgent() else {
+        throw Failure(message: "the next eligible inspection should be denied by the user's new decision")
+    }
+    try expect(denial.code == .permissionDenied && denial.approvalRequestId != nil && promptCount == 6,
+               "Allow Once asks again for the next eligible inspection and honors the denial")
 }
