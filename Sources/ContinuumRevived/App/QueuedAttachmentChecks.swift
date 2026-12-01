@@ -1,4 +1,5 @@
 import AppKit
+import ContinuumRevivedAgentUI
 import ContinuumRevivedCore
 import Foundation
 
@@ -38,12 +39,22 @@ func runQueuedAttachmentChecks() async throws {
         var received: [(text: String, images: [Data])] { lock.withLock { seen } }
         var blocks = true
         var rejectsSteer = false
+        /// A prompt with this text is launched but never started by the provider.
+        var neverAccepts: String?
+        /// A prompt with this text dies before the provider starts it.
+        var diesOn: String?
         func release() { gate.signal() }
         var acceptsSteerNow: Bool { true }
         var hasBackgroundWork: Bool { false }
         func run(prompt: AgentPrompt, onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) throws {
             let images = prompt.imageAttachments.compactMap { try? Data(contentsOf: $0.fileURL) }
             let n = lock.withLock { started += 1; seen.append((prompt.text, images)); return started }
+            if prompt.text == neverAccepts { gate.wait(); return }
+            if prompt.text == diesOn {
+                diesOn = nil
+                onEvent(.turnCompleted(threadId: threadId, turnId: "turn-\(n)", outcome: .failed, errorMessage: "could not launch"))
+                return
+            }
             onEvent(.turnStarted(threadId: threadId, turnId: "turn-\(n)"))
             if blocks && n == 1 { gate.wait() }
             let wasStopped = lock.withLock { stopped }
@@ -95,7 +106,7 @@ func runQueuedAttachmentChecks() async throws {
         var warnings: Warnings
         var id: AgentID
     }
-    func makeRig(_ name: String, id: AgentID? = nil, blocks: Bool = true,
+    func makeRig(_ name: String, id: AgentID? = nil, blocks: Bool = true, transcripts: Bool = false,
                  duringRepair: (() async -> Void)? = nil) throws -> Rig {
         let dir = root.appendingPathComponent(name, isDirectory: true)
         let store = AgentStore(applicationSupportDirectory: dir.appendingPathComponent("agents"))
@@ -115,7 +126,8 @@ func runQueuedAttachmentChecks() async throws {
         provider.threadId = AgentSupervisor.threadId(for: id)
         let warnings = Warnings()
         let supervisor = AgentSupervisor(store: store, makeRunner: { _ in provider }, warn: { warnings.add($0) },
-            nameTitlerCommand: { _ in nil }, attachmentStore: attachments, submissionRecoveryStore: drafts)
+            nameTitlerCommand: { _ in nil }, attachmentStore: attachments, submissionRecoveryStore: drafts,
+            transcriptStore: transcripts ? AgentTranscriptStore(root: dir.appendingPathComponent("transcripts")) : nil)
         supervisor.qaAfterRestoreQueueSnapshot = duringRepair
         _ = supervisor.restore()
         return Rig(supervisor: supervisor, provider: provider, attachments: attachments, drafts: drafts,
@@ -165,6 +177,44 @@ func runQueuedAttachmentChecks() async throws {
         let result = await rig.supervisor.accept(.queue(prompt), for: rig.id)
         try require(result == .accepted, "message queues, got \(result)")
     }
+    /// The real rail showing this queue beside an ordinary follow-up: the
+    /// failed badge must be there, and only on the failed row.
+    func renderRail(_ rig: Rig) throws {
+        var state = rig.supervisor.queueRailState(for: rig.id)
+        state.queued.append(.init(id: UUID(), text: "then run the checks again", attachmentCount: 0, kind: .queued))
+        let rail = ComposerQueuedMessageRailView(frame: .zero)
+        rail.setState(state)
+        let size = NSSize(width: 460, height: rail.railHeight)
+        final class Surface: NSView {
+            override func draw(_ dirtyRect: NSRect) {
+                SurfaceToken.canvas.color.nsColor(for: effectiveTokenTheme).setFill()
+                bounds.fill()
+            }
+        }
+        let surface = Surface(frame: NSRect(origin: .zero, size: size))
+        rail.frame = surface.bounds
+        surface.addSubview(rail)
+        let window = NSWindow(contentRect: surface.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = surface
+        let shots = ProcessInfo.processInfo.environment["QUEUED_ATTACHMENT_SHOTS"].map { URL(fileURLWithPath: $0) }
+        for (label, name) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: name)
+            rail.applyTokens()
+            surface.layoutSubtreeIfNeeded()
+            for row in rail.qaItemRows { row.layoutSubtreeIfNeeded() }
+            try require(rail.qaItemRows.map(\.qaShowsFailedBadge) == [true, false],
+                "\(label): only the failed row is badged, got \(rail.qaItemRows.map(\.qaShowsFailedBadge))")
+            guard let shots else { continue }
+            try fm.createDirectory(at: shots, withIntermediateDirectories: true)
+            let bitmap = try require2(surface.bitmapImageRepForCachingDisplay(in: surface.bounds), "rail bitmap")
+            window.effectiveAppearance.performAsCurrentDrawingAppearance {
+                surface.cacheDisplay(in: surface.bounds, to: bitmap)
+            }
+            try require2(bitmap.representation(using: .png, properties: [:]), "rail png")
+                .write(to: shots.appendingPathComponent("rail-failed-\(label).png"))
+        }
+    }
+    func onDisk(_ rig: Rig) async -> [AgentComposerQueuedMessage] { await rig.drafts.allQueuedPrompts(for: rig.id) }
     let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] + (0..<64).map { UInt8($0) })
     let png2 = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] + (0..<64).map { UInt8(200 - $0) })
 
@@ -239,6 +289,7 @@ func runQueuedAttachmentChecks() async throws {
         try await waitFor("the queue holds instead of spinning") { rig.supervisor.isQueuePaused(for: rig.id) }
         try require(rig.provider.runs == 1, "nothing was sent for a message whose only image is gone (runs \(rig.provider.runs))")
         try require(rig.supervisor.queuedMessages(for: rig.id).count == 1, "the message is still queued")
+        try renderRail(rig)
         try Data(png).write(to: image.fileURL)   // the file comes back; Resume retries
         rig.supervisor.resumeQueue(for: rig.id)
         try await waitFor("Retry delivered it") { rig.provider.received.contains { $0.images == [png] } }
@@ -322,5 +373,94 @@ func runQueuedAttachmentChecks() async throws {
         try require(rig.supervisor.queuedMessages(for: rig.id).contains { !$0.imageAttachments.isEmpty },
             "the queue still shows the raced message")
     }
-    print("QueuedAttachment: through the real composer, an image-only queued message survives chip removal a minute later, leaves no send journal so a fresh draft survives a relaunch, and arrives byte-for-byte; a message whose only image is gone stays queued, is never sent empty, and Retry delivers it; an old draft-owned queued image is claimed at launch; a rejected image steer stays owned until Edit or Cancel returns it to the draft")
+    // MARK: 7. A crash between dequeue and acceptance: still there exactly once, image intact.
+    for reachedTranscript in [false, true] {
+        let name = reachedTranscript ? "s7-transcript" : "s7-lost"
+        let rig = try makeRig(name, transcripts: reachedTranscript)
+        rig.provider.neverAccepts = "crash me"
+        let image = try await importImage(rig, bytes: png, name: "Crash shot")
+        try await startBusyTurn(rig)
+        try await queue(rig, AgentPrompt(text: "crash me", imageAttachments: [image]))
+        rig.provider.release()
+        try await waitFor("the queued prompt was launched") { rig.provider.received.contains { $0.text == "crash me" } }
+        let during = await onDisk(rig)
+        try require(during.count == 1 && during[0].sendingAttempt != nil,
+            "the message stays on disk, marked sending, until the provider starts it: \(during.map(\.text))")
+        if reachedTranscript {
+            let store = AgentTranscriptStore(root: root.appendingPathComponent("\(name)/transcripts"))
+            let attempt = during[0].sendingAttempt!.uuidString
+            try await waitFor("the prompt reached the saved transcript") {
+                (try? await store.load(agentID: rig.id, sessionID: AgentTranscriptStore.canonicalSessionID(for: rig.id)))??
+                    .entries.contains { $0.id.rawValue.contains(attempt) } == true
+            }
+        }
+        // The app dies here; a new one loads the same stores.
+        let relaunched = try makeRig(name, id: rig.id, blocks: false, transcripts: reachedTranscript)
+        try await waitFor("launch repair finished") { relaunched.supervisor.qaQueueHydrated(rig.id) }
+        let after = await onDisk(relaunched)
+        if reachedTranscript {
+            try require(after.isEmpty, "a send that reached the transcript is dropped, never repeated: \(after.map(\.text))")
+            try require(relaunched.provider.runs == 0, "nothing is sent again")
+            let ownership = await state(relaunched, image)
+            try require(ownership == .sent, "its image stays with the transcript, was \(String(describing: ownership))")
+        } else {
+            try require(after.count == 1 && after[0].sendingAttempt == nil,
+                "an unfinished send is back in the queue exactly once: \(after.map(\.text))")
+            let ownership = await state(relaunched, image)
+            try require(ownership == .queued && (try? Data(contentsOf: image.fileURL)) == png,
+                "its image is intact and queue-owned, was \(String(describing: ownership))")
+            relaunched.supervisor.resumeQueue(for: rig.id)
+            try await waitFor("the recovered message is delivered") { relaunched.provider.received.contains { $0.images == [png] } }
+            try await waitFor("acceptance removes it from the queue") { await onDisk(relaunched).isEmpty }
+            try require(relaunched.provider.received.filter { $0.text == "crash me" }.count == 1, "delivered once")
+        }
+    }
+
+    // MARK: 8. A runner that dies before the provider starts the turn returns the message.
+    do {
+        let rig = try makeRig("s8")
+        rig.provider.diesOn = "dies"
+        let image = try await importImage(rig, bytes: png, name: "Dies")
+        try await startBusyTurn(rig)
+        try await queue(rig, AgentPrompt(text: "dies", imageAttachments: [image]))
+        rig.provider.release()
+        try await waitFor("the unaccepted message is back, held") {
+            rig.supervisor.isQueuePaused(for: rig.id)
+                && rig.supervisor.queuedMessages(for: rig.id).map(\.text) == ["dies"]
+        }
+        let ownership = await state(rig, image)
+        try require(ownership == .queued, "its image is still queue-owned, was \(String(describing: ownership))")
+    }
+
+    // MARK: 9. A failed Edit re-claims; deleting the agent removes its queued images.
+    do {
+        let rig = try makeRig("s9")
+        let image = try await importImage(rig, bytes: png, name: "Edit then delete")
+        try await startBusyTurn(rig)
+        try await queue(rig, AgentPrompt(text: "", imageAttachments: [image]))
+        let itemID = try require2(rig.supervisor.queuedMessages(for: rig.id).first?.id, "queued")
+        let taken = try require2(await rig.supervisor.takeQueuedItemForEditing(itemID, for: rig.id), "taken for edit")
+        let released = await state(rig, image)
+        try require(released == .draft, "Edit hands the image to the draft, was \(String(describing: released))")
+        await rig.supervisor.restoreQueuedItemAfterFailedEdit(taken, for: rig.id)
+        let reclaimed = await state(rig, image)
+        try require(reclaimed == .queued, "a failed Edit re-claims the image, was \(String(describing: reclaimed))")
+        _ = rig.supervisor.archive(rig.id)
+        try await waitFor("delete removes the queued image") {
+            await state(rig, image) == nil && !fm.fileExists(atPath: image.fileURL.path)
+        }
+    }
+
+    // MARK: 10. A claim the queue never recorded (a crash between the two writes) is released at launch.
+    do {
+        let rig = try makeRig("s10")
+        let stranded = try await importImage(rig, bytes: png, name: "Stranded")
+        try await rig.attachments.claimDraftAttachmentsForQueue(
+            for: rig.id, draftAttachments: [AgentComposerDraftImageAttachment(metadata: stranded.metadata)])
+        _ = await rig.drafts.enqueueMessage(text: "another follow-up", for: rig.id)
+        let relaunched = try makeRig("s10", id: rig.id, blocks: false)
+        try await waitFor("launch releases the stranded claim") { await state(relaunched, stranded) == .draft }
+    }
+
+    print("QueuedAttachment: through the real composer, an image-only queued message survives chip removal a minute later, leaves no send journal so a fresh draft survives a relaunch, and arrives byte-for-byte; a message whose only image is gone stays queued, is never sent empty, and Retry delivers it; an old draft-owned queued image is claimed at launch; a rejected image steer stays owned until Edit or Cancel returns it to the draft; a queued message stays on disk until the provider starts its turn, comes back exactly once with its image after a crash or a dead runner, and is not repeated once it reached the transcript; a failed Edit re-claims, delete removes queued images, and a stranded claim is released at launch")
 }

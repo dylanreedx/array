@@ -172,6 +172,11 @@ public struct AgentComposerQueuedMessage: Codable, Equatable, Sendable, Identifi
     /// Set when the queue could not deliver this message (an image it holds is
     /// gone). It stays queued with its text so the person can Edit or retry.
     public var deliveryFailure: String?
+    /// Set while the drain or Send Now is delivering this message: it stays in
+    /// the durable queue, hidden, until the provider starts the turn. One id
+    /// per attempt, also written into that attempt's transcript prompt, so a
+    /// launch can tell whether an unfinished send got that far.
+    public var sendingAttempt: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -197,7 +202,7 @@ public struct AgentComposerQueuedMessage: Codable, Equatable, Sendable, Identifi
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, imageAttachments, fileReferences, agentReferences, boardReferences, queuedAt, isSteer, agentMessageHops, agentMessageContext, deliveryFailure, steerInFlight, steerUncertain, helperCompletion, helperNote
+        case id, text, imageAttachments, fileReferences, agentReferences, boardReferences, queuedAt, isSteer, agentMessageHops, agentMessageContext, deliveryFailure, sendingAttempt, steerInFlight, steerUncertain, helperCompletion, helperNote
     }
 
     public init(from decoder: Decoder) throws {
@@ -217,6 +222,7 @@ public struct AgentComposerQueuedMessage: Codable, Equatable, Sendable, Identifi
         helperCompletion = try values.decodeIfPresent(Bool.self, forKey: .helperCompletion) ?? false
         helperNote = try values.decodeIfPresent(Bool.self, forKey: .helperNote) ?? false
         deliveryFailure = try values.decodeIfPresent(String.self, forKey: .deliveryFailure)
+        sendingAttempt = try values.decodeIfPresent(UUID.self, forKey: .sendingAttempt)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -236,6 +242,7 @@ public struct AgentComposerQueuedMessage: Codable, Equatable, Sendable, Identifi
         if helperCompletion { try values.encode(true, forKey: .helperCompletion) }
         if helperNote { try values.encode(true, forKey: .helperNote) }
         try values.encodeIfPresent(deliveryFailure, forKey: .deliveryFailure)
+        try values.encodeIfPresent(sendingAttempt, forKey: .sendingAttempt)
     }
 }
 
@@ -891,13 +898,13 @@ public actor AgentComposerDraftStore {
     /// Read-only, in submission order. Never mutates the queue.
     public func queuedMessages(for agentID: AgentID) -> [AgentComposerQueuedMessage] {
         loadQueue(for: agentID).compactMap {
-            guard case .prompt(let message) = $0, !message.steerInFlight else { return nil }
+            guard case .prompt(let message) = $0, !message.steerInFlight, message.sendingAttempt == nil else { return nil }
             return message
         }
     }
 
     public func queuedWorkItems(for agentID: AgentID) -> [AgentComposerQueuedWorkItem] {
-        loadQueue(for: agentID).filter { if case .prompt(let m) = $0 { return !m.steerInFlight }; return true }
+        loadQueue(for: agentID).filter { if case .prompt(let m) = $0 { return !m.steerInFlight && m.sendingAttempt == nil }; return true }
     }
 
     public func hasUncertainSteers(for agentID: AgentID) -> Bool {
@@ -912,6 +919,7 @@ public actor AgentComposerDraftStore {
         return current.prefix(Self.leadingSteerCount(current)).contains { item in
             guard case .prompt(let m) = item else { return false }
             return m.isSteer && !m.helperCompletion && !m.steerInFlight && !m.steerUncertain
+                && m.sendingAttempt == nil && m.deliveryFailure == nil
         }
     }
 
@@ -927,6 +935,7 @@ public actor AgentComposerDraftStore {
             if only == nil && index >= Self.leadingSteerCount(current) && !Self.isHelperItem(current[index]) { continue }
             guard case .prompt(var m) = current[index], m.isSteer || only == m.id,
                   !m.steerInFlight, (!m.steerUncertain || only != nil), !excluding.contains(m.id),
+                  m.sendingAttempt == nil, (m.deliveryFailure == nil || only != nil),
                   only == nil || only == m.id else { continue }
             m.steerInFlight = true
             current[index] = .prompt(m)
@@ -955,7 +964,46 @@ public actor AgentComposerDraftStore {
     }
 
     public func nextWorkItem(for agentID: AgentID) -> AgentComposerQueuedWorkItem? {
-        loadQueue(for: agentID).first
+        loadQueue(for: agentID).first { !Self.isSending($0) }
+    }
+
+    private static func isSending(_ item: AgentComposerQueuedWorkItem) -> Bool {
+        if case .prompt(let message) = item { return message.sendingAttempt != nil }
+        return false
+    }
+
+    /// Marks one queued prompt as being delivered, durably, without removing
+    /// it. nil when it is gone, already sending, or the write failed.
+    public func beginSend(id: UUID, attempt: UUID, for agentID: AgentID) -> AgentComposerQueuedMessage? {
+        var current = loadQueue(for: agentID)
+        guard let index = current.firstIndex(where: { $0.id == id }),
+              case .prompt(var message) = current[index], message.sendingAttempt == nil else { return nil }
+        message.sendingAttempt = attempt
+        current[index] = .prompt(message)
+        do { try writeQueueDurably(current, for: agentID) } catch { return nil }
+        return message
+    }
+
+    /// The provider took that attempt: only now does the message leave the queue.
+    public func completeSend(id: UUID, attempt: UUID, for agentID: AgentID) {
+        var current = loadQueue(for: agentID)
+        let before = current.count
+        current.removeAll { if case .prompt(let m) = $0 { return m.id == id && m.sendingAttempt == attempt }; return false }
+        if current.count != before { persistQueue(current, for: agentID) }
+    }
+
+    /// Every queued prompt, including those in a handoff or being delivered.
+    public func allQueuedPrompts(for agentID: AgentID) -> [AgentComposerQueuedMessage] {
+        loadQueue(for: agentID).compactMap { if case .prompt(let m) = $0 { return m }; return nil }
+    }
+
+    /// A held steer that could not be prepared stays queued, marked.
+    public func markDeliveryFailure(id: UUID, _ failure: String, for agentID: AgentID) {
+        var current = loadQueue(for: agentID)
+        guard let index = current.firstIndex(where: { $0.id == id }), case .prompt(var m) = current[index] else { return }
+        m.deliveryFailure = failure
+        current[index] = .prompt(m)
+        persistQueue(current, for: agentID)
     }
 
     @discardableResult
@@ -994,8 +1042,8 @@ public actor AgentComposerDraftStore {
         for agentID: AgentID
     ) -> AgentComposerQueuedWorkItem? {
         var current = loadQueue(for: agentID)
-        guard current.first?.id == expectedID else { return nil }
-        let next = current.removeFirst()
+        guard let index = current.firstIndex(where: { !Self.isSending($0) }), current[index].id == expectedID else { return nil }
+        let next = current.remove(at: index)
         do { try writeQueueDurably(current, for: agentID) }
         catch { return nil }
         return next
@@ -1003,7 +1051,11 @@ public actor AgentComposerDraftStore {
 
     public func requeueWorkItemAtFront(_ item: AgentComposerQueuedWorkItem, for agentID: AgentID) {
         var current = loadQueue(for: agentID)
-        current.insert(item, at: 0)
+        // An item still marked as sending is the same item coming back.
+        current.removeAll { $0.id == item.id }
+        var returned = item
+        if case .prompt(var message) = item { message.sendingAttempt = nil; returned = .prompt(message) }
+        current.insert(returned, at: 0)
         persistQueue(current, for: agentID)
     }
 
@@ -1107,7 +1159,7 @@ public actor AgentComposerDraftStore {
     /// send-now. nil when it is already gone.
     public func takeQueuedWorkItem(id: UUID, for agentID: AgentID) -> AgentComposerQueuedWorkItem? {
         var current = loadQueue(for: agentID)
-        guard let index = current.firstIndex(where: { $0.id == id }) else { return nil }
+        guard let index = current.firstIndex(where: { $0.id == id && !Self.isSending($0) }) else { return nil }
         let item = current.remove(at: index)
         persistQueue(current, for: agentID)
         return item
@@ -1118,12 +1170,15 @@ public actor AgentComposerDraftStore {
     @discardableResult
     public func moveQueuedWorkItem(id: UUID, toFollowUpIndex index: Int, for agentID: AgentID) -> Bool {
         var current = loadQueue(for: agentID)
+        // The caller counts only visible follow-ups.
+        let sending = current.filter(Self.isSending)
+        current.removeAll(where: Self.isSending)
         let steers = Self.leadingSteerCount(current)
         guard let from = current.firstIndex(where: { $0.id == id }), from >= steers else { return false }
         let item = current.remove(at: from)
         let target = steers + min(max(index, 0), current.count - steers)
         current.insert(item, at: target)
-        persistQueue(current, for: agentID)
+        persistQueue(sending + current, for: agentID)
         return true
     }
 
