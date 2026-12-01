@@ -22,6 +22,8 @@ struct ComposerQueueRailState: Equatable {
         let text: String
         let attachmentCount: Int
         let kind: ItemKind
+        /// Why this message could not be delivered; it stays queued, badged.
+        var failure: String? = nil
     }
 
     /// Why the queue is held instead of draining on its own.
@@ -575,6 +577,11 @@ final class QueueRailItemRow: NSView, QueueRailRow, TokenThemed {
     private let attachmentIcon = NSImageView(frame: .zero)
     private let attachmentLabel = NSTextField(labelWithString: "")
     private let stateLabel = NSTextField(labelWithString: "")
+    /// The failed badge: one even accent fill behind its word, nil otherwise.
+    private let failedFill = CALayer()
+    private let failedLabel = NSTextField(labelWithString: "")
+    private let failure: String?
+    private var failedSize = NSSize.zero
     private var sendNowButton: NSButton!
     private var editButton: NSButton!
     private var removeButton: NSButton!
@@ -591,10 +598,12 @@ final class QueueRailItemRow: NSView, QueueRailRow, TokenThemed {
     fileprivate init(item: ComposerQueueRailState.Item, number: Int?, rail: ComposerQueuedMessageRailView) {
         itemID = item.id
         kind = item.kind
+        failure = item.failure
         self.rail = rail
         super.init(frame: .zero)
         wantsLayer = true
         layer?.addSublayer(rule)
+        layer?.addSublayer(failedFill)
         // Preview the same authorship the delivered transcript recognizes.
         // The durable item stays verbatim for dispatch, editing and recovery.
         let displayText: String
@@ -625,7 +634,10 @@ final class QueueRailItemRow: NSView, QueueRailRow, TokenThemed {
         stateLabel.stringValue = item.kind == .deliveringSteer ? "Sending\u{2026}" : ""
         stateLabel.isHidden = item.kind != .deliveringSteer
         stateLabel.setAccessibilityElement(false)
-        for view in [textLabel, attachmentIcon, attachmentLabel, stateLabel] as [NSView] { addSubview(view) }
+        failedLabel.stringValue = item.failure == nil ? "" : "Failed"
+        failedLabel.isHidden = item.failure == nil
+        failedLabel.setAccessibilityElement(false)
+        for view in [textLabel, attachmentIcon, attachmentLabel, stateLabel, failedLabel] as [NSView] { addSubview(view) }
 
         let what: String
         switch item.kind {
@@ -655,10 +667,11 @@ final class QueueRailItemRow: NSView, QueueRailRow, TokenThemed {
             addSubview(button)
         }
 
-        toolTip = displayText.isEmpty ? preview : displayText
+        toolTip = item.failure.map { "Not sent: \($0) is unavailable. Edit it, or Resume to retry." }
+            ?? (displayText.isEmpty ? preview : displayText)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel("\(what): \(preview)\(attachments)")
+        setAccessibilityLabel("\(what): \(preview)\(attachments)" + (item.failure.map { ", failed, \($0) is unavailable" } ?? ""))
         if item.kind == .queued || item.kind == .compaction {
             setAccessibilityCustomActions([
                 NSAccessibilityCustomAction(name: "Move up") { [weak self] in
@@ -690,6 +703,9 @@ final class QueueRailItemRow: NSView, QueueRailRow, TokenThemed {
         textLabel.font = .token(.body, zoom: zoom)
         attachmentLabel.font = .token(.caption, zoom: zoom)
         stateLabel.font = .token(.caption, zoom: zoom)
+        failedLabel.font = .token(.caption, zoom: zoom)
+        // The cell's size, not the intrinsic one, which clips the last glyph.
+        failedSize = failedLabel.cell?.cellSize ?? failedLabel.intrinsicContentSize
         attachmentIcon.image = CanvasSymbolImage.image(named: "paperclip", pointSize: CGFloat(zoom.scaled(10)), weight: .regular)
         for (button, symbol) in zip(actionButtons, [Self.sendNowSymbol, Self.editSymbol, Self.removeSymbol]) {
             button.image = CanvasSymbolImage.image(named: symbol, pointSize: CGFloat(zoom.scaled(11)), weight: .regular)
@@ -710,6 +726,8 @@ final class QueueRailItemRow: NSView, QueueRailRow, TokenThemed {
         attachmentIcon.contentTintColor = secondary
         attachmentLabel.textColor = secondary
         stateLabel.textColor = secondary
+        failedFill.backgroundColor = failure == nil ? nil : AccentToken.accentFailed.color.cgColor(for: theme)
+        failedLabel.textColor = TextToken.textOnAccent.color.nsColor(for: theme)
         for button in actionButtons { button.contentTintColor = secondary }
     }
 
@@ -744,6 +762,20 @@ final class QueueRailItemRow: NSView, QueueRailRow, TokenThemed {
             trailing -= stateSize.width + gap
             stateLabel.place(NSRect(x: trailing, y: centered(stateSize.height), width: stateSize.width, height: stateSize.height))
         }
+        var badge = NSRect.zero
+        if !failedLabel.isHidden {
+            let width = failedSize.width + gap * 2
+            let height = min(bounds.height, failedSize.height + CGFloat(zoom.scaled(Space.xs)))
+            trailing -= width + gap
+            badge = NSRect(x: trailing, y: centered(height), width: width, height: height)
+            failedLabel.place(NSRect(x: trailing + gap, y: centered(failedSize.height),
+                                     width: failedSize.width, height: failedSize.height))
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        failedFill.frame = badge
+        failedFill.cornerRadius = badge.height / 2
+        CATransaction.commit()
         if !attachmentLabel.isHidden {
             trailing -= attachmentSize.width + gap
             attachmentLabel.place(NSRect(
@@ -805,6 +837,7 @@ final class QueueRailItemRow: NSView, QueueRailRow, TokenThemed {
     // MARK: - QA seams
 
     var qaText: String { textLabel.stringValue }
+    var qaShowsFailedBadge: Bool { !failedLabel.isHidden && failedFill.backgroundColor != nil && failedFill.frame.width > 0 }
     var qaOffersSendNow: Bool { !sendNowButton.isHidden }
     var qaOffersEdit: Bool { !editButton.isHidden }
     var qaOffersRemove: Bool { !removeButton.isHidden }
