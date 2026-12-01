@@ -5251,9 +5251,10 @@ final class TileSpawner {
         let browserEngine = BrowserEngineContext()
         defer { browserEngine.shutdown() }
         let canvas = CanvasNSView(canvasState: try store.loadCanvas())
-        canvas.setFrameSize(CGSize(width: 1000, height: 700))
+        // Tall enough for the 804 pt default: 80 columns by 39 rows (TileGeometry).
+        canvas.setFrameSize(CGSize(width: 1000, height: 840))
         let window = NSWindow(
-            contentRect: NSRect(x: 100, y: 100, width: 1000, height: 700),
+            contentRect: NSRect(x: 100, y: 100, width: 1000, height: 840),
             styleMask: [.titled],
             backing: .buffered,
             defer: false
@@ -5311,7 +5312,7 @@ final class TileSpawner {
         try expect(tile.frame.width == Double(expectedSize.width) && tile.frame.height == Double(expectedSize.height), "spawned shell should use terminal default size \(expectedSize), got \(tile.frame)")
         let screenFrame = CanvasEngine.tileScreenFrame(tile.frame, viewport: canvas.viewport)
         try expect(screenFrame.minX >= -0.001 && screenFrame.minY >= -0.001, "default shell should spawn in view at zoom 1, got \(screenFrame)")
-        try expect(screenFrame.maxX <= canvas.bounds.width + 0.001 && screenFrame.maxY <= canvas.bounds.height + 0.001, "default shell should fit a 1000×700 canvas at zoom 1, got \(screenFrame) in \(canvas.bounds)")
+        try expect(screenFrame.maxX <= canvas.bounds.width + 0.001 && screenFrame.maxY <= canvas.bounds.height + 0.001, "default shell should fit a 1000×840 canvas at zoom 1, got \(screenFrame) in \(canvas.bounds)")
         try expect(ReadabilityPolicy.editingReliable(for: .tile(.terminal), zoom: canvas.viewport.zoom), "spawned shell starts at editable terminal zoom, got \(canvas.viewport.zoom)")
 
         try pump(context, seconds: 0.8)
@@ -7699,7 +7700,7 @@ final class TileSpawner {
 
         let inspectorSource = try String(contentsOfFile: "Sources/ContinuumRevived/Canvas/BrowserInspectorTileNSView.swift", encoding: .utf8)
         let forbiddenNativeInspectorNeedles = [
-            "isInspectable = true",
+            "isInspectable = " + "true",
             "show" + "WebInspector",
             "inspect" + "Element",
             "developerExtras",

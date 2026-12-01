@@ -215,7 +215,8 @@ private func runBrowserCredentialGuardrailsSelfCheck() throws -> URL {
 
     let suspicious = [
         "Login" + " Data",
-        "Cook" + "ies",
+        // Quoted, as in the Chrome guardrails: `httpShouldSetCookies` is not a profile path.
+        "\"Cook" + "ies\"",
         "Local" + " State",
         "User" + " Data/Default",
         "Chrome" + "/Default"
@@ -8765,6 +8766,20 @@ enum ContinuumApp {
             Foundation.exit(2)
         }
         #endif
+
+        // These boot the full app below, which runs the person's real, signed-in CLIs
+        // (the four `-live-` ones also spend usage): only on purpose. `getenv`, because
+        // `ProcessInfo.environment` must not be read yet.
+        let realCLIFlags = CommandLine.arguments.filter {
+            ["--agent-location-live-check", "--claude-agent-live-check",
+             "--codex-agent-live-check", "--managed-agent-live-check",
+             "--palette-captures-keys-over-browser-check", "--previous-focus-navigation-check",
+             "--terminal-scroll-ergonomics-check"].contains($0)
+        }
+        if !realCLIFlags.isEmpty, getenv("ARRAY_AGENT_LIVE").map({ String(cString: $0) }) != "1" {
+            fputs("REFUSED: \(realCLIFlags.joined(separator: ", ")) runs your real signed-in CLIs. Set ARRAY_AGENT_LIVE=1 to run it on purpose.\n", stderr)
+            Foundation.exit(2)
+        }
 
         // PATH augmentation must precede the first ProcessInfo.environment
         // read (NSProcessInfo caches on first access) — AppDelegate's

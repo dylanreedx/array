@@ -677,7 +677,7 @@ matrix_run_app_now() {
   app_support=$(mktemp -d "${TMPDIR:-/tmp}/continuum-matrix-appsupport.XXXXXX")
 
   case " $* " in
-    *" --terminal-tmux-"*|*" --terminal-theme-fidelity-check"*|*" --shell-open-as-agent-check"*) ;;
+    *" --terminal-tmux-"*|*" --terminal-theme-fidelity-check"*|*" --terminal-default-readability-check"*|*" --shell-open-as-agent-check"*) ;;
     *) tmux_args=(-continuum.terminal.tmux.enabled NO -continuum.terminal.tmux.path "") ;;
   esac
 
@@ -727,7 +727,7 @@ MATRIX_QUEUED_LEGS=0
 MATRIX_JOB_JOIN=0
 matrix_awake_leg() {
   case "$*" in
-    *check-ios-preview-proof*|*CoreChecks*|*PaletteChecks*|*PerfChecks*|*check-app-bundle*|*multiplayer-journey*|*collaboration-pair*|*--ui-tour-check*|*--nav-mode-check*|*--agent-face-switch-check*|*--tile-surface-residency-check*|*--inbox-parent-fold-check*|*--share-agent-relay-check*|*--shell-open-as-agent-check*|*terminal*|*tmux*|*session-resume*|*focus*|*perf*|*gesture*|*pointer*|*browser*|*magnify*|*snapshot*|*appearance*|*pixel*|*geometry*|*outline*|*residency*) return 0 ;;
+    *check-ios-preview-proof*|*CoreChecks*|*PaletteChecks*|*PerfChecks*|*check-app-bundle*|*multiplayer-journey*|*collaboration-pair*|*--ui-tour-check*|*--nav-mode-check*|*--agent-face-switch-check*|*--tile-surface-residency-check*|*--inbox-parent-fold-check*|*--share-agent-relay-check*|*--shell-open-as-agent-check*|*--hitch-log-check*|*--idle-frames-check*|*--transcript-dormancy-check*|*--sidebar-row-grammar-check*|*--far-park-backing-check*|*terminal*|*tmux*|*session-resume*|*focus*|*perf*|*gesture*|*pointer*|*browser*|*magnify*|*snapshot*|*appearance*|*pixel*|*geometry*|*outline*|*residency*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -3206,7 +3206,7 @@ run_app_check .build/debug/Array --terminal-tmux-observer-wiring-check
 # visual gate — run the full matrix on a GUI host to cover them). Not fake-green:
 # they are deferred to where they can actually run, and the skip is printed loudly.
 if [[ "${CONTINUUM_SKIP_SURFACE_CHECKS:-0}" == "1" ]]; then
-  printf '\n==> SKIPPED (headless, CONTINUUM_SKIP_SURFACE_CHECKS=1): --terminal-tmux-live-integration-check, --terminal-theme-fidelity-check, --terminal-snapshot-tier-check, --terminal-fills-tile-check, --session-resume-check, --terminal-process-exit-event-check, --terminal-clipboard-check, --terminal-focus-grab-check, --terminal-cmd-w-check — surface-rendering checks deferred to the supervised GUI matrix pass.\n'
+  printf '\n==> SKIPPED (headless, CONTINUUM_SKIP_SURFACE_CHECKS=1): --terminal-tmux-live-integration-check, --terminal-theme-fidelity-check, --terminal-snapshot-tier-check, --terminal-fills-tile-check, --session-resume-check, --terminal-process-exit-event-check, --terminal-clipboard-check, --terminal-focus-grab-check, --terminal-cmd-w-check, --terminal-default-readability-check, --terminal-zoom-pan-stability-check — surface-rendering checks deferred to the supervised GUI matrix pass.\n'
 else
   run_app_check .build/debug/Array --terminal-tmux-live-integration-check
   run_app_check .build/debug/Array --terminal-theme-fidelity-check
@@ -3217,6 +3217,9 @@ else
   run_app_check .build/debug/Array --terminal-clipboard-check
   run_app_check .build/debug/Array --terminal-focus-grab-check
   run_app_check .build/debug/Array --terminal-cmd-w-check
+  # A default shell spawns at 80 columns, in view; zoom and pan keep its grid.
+  run_app_check .build/debug/Array --terminal-default-readability-check
+  run_app_check .build/debug/Array --terminal-zoom-pan-stability-check
 fi
 run_app_check .build/debug/Array --stray-window-audit-check
 run_app_check .build/debug/Array --update-channel-check
@@ -3235,6 +3238,35 @@ run_leg scripts/check-root-docs.sh
 run_leg git diff --check
 
 run_app_check .build/debug/Array --board-comments-check
+
+# Offline app checks that no script ran, so they guarded nothing.
+# Canvas, notes and sidebar.
+run_app_check .build/debug/Array --canvas-undo-check
+run_app_check .build/debug/Array --zone-framing-readability-check
+run_app_check .build/debug/Array --note-click-focus-check
+run_app_check .build/debug/Array --sidebar-row-grammar-check
+run_app_check .build/debug/Array --sidebar-click-cost-check
+# Responsiveness: the stall log, idle frames, released and parked tiles.
+run_app_check .build/debug/Array --hitch-log-check
+run_app_check .build/debug/Array --idle-frames-check
+run_app_check .build/debug/Array --transcript-dormancy-check
+run_app_check .build/debug/Array --far-park-backing-check
+# Agent runtime: ledger, scans, outbox, spawn limit, compaction, images, lead plan.
+run_app_check .build/debug/Array --ledger-batch-check
+run_app_check .build/debug/Array --ledger-recover-check
+run_app_check .build/debug/Array --rollout-scan-check
+run_app_check .build/debug/Array --subscription-scan-check
+run_app_check .build/debug/Array --outbox-drain-cost-check
+run_app_check .build/debug/Array --agent-spawn-limit-check
+run_app_check .build/debug/Array --compaction-stall-check
+run_app_check .build/debug/Array --image-supervisor-check
+run_app_check .build/debug/Array --lead-plan-popover-check
+# Browser tiles: tab model, restore, one live web view, credential and inspector rules.
+run_app_check .build/debug/Array --browser-tab-model-schema-check
+run_app_check .build/debug/Array --browser-tab-restore-check
+run_app_check .build/debug/Array --browser-tab-ui-single-live-check
+run_app_check .build/debug/Array --browser-credential-guardrails-check
+run_app_check .build/debug/Array --browser-inspection-policy-check
 
 matrix_finish_jobs
 
