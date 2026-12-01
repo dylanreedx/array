@@ -307,7 +307,11 @@ private func runSettingsPlainWordsChecks(sections: [SettingsSection]) {
     }
     expect(choices >= 10, "expected every settings choice to be checked, saw \(choices)")
     let terminalFont = sections.first { $0.id == "terminal" }?.rows.first { $0.field.key == TerminalDisplayConfig.fontSizeKey }
-    expect(terminalFont?.zeroTitle == "Default", "terminal font size at 0 must read Default")
+    // The row is a switch plus slider now: Off stores 0 (inherit Ghostty's size)
+    // and the slider spans the clamped range, so 0 never needs a "Default" title.
+    expect(terminalFont?.optionalNumber?.off == .double(0), "terminal font size switch off must store 0")
+    expect(terminalFont?.optionalNumber?.onValue == .double(TerminalDisplayConfig.defaultFontSize), "terminal font size switch on must restore the default size")
+    expect(terminalFont?.optionalNumber?.range == TerminalDisplayConfig.minFontSize...TerminalDisplayConfig.maxFontSize, "terminal font slider must span the clamped range")
 }
 
 /// The registry both search and rendering read, and the word-prefix search over it.
@@ -322,10 +326,22 @@ private func runSettingsRegistrySearchChecks(sections: [SettingsSection]) {
         expect(entries.contains { $0.id == "pane.\(section.id)" }, "registry must hold a pane entry for \(section.id)")
     }
     // Every keyed, rendered field is an entry anchored on its key.
-    for field in sections.flatMap(\.fields) {
+    for row in sections.flatMap(\.rows) {
+        let field = row.field
         guard let key = field.key else { continue }
-        if case .slider = field, !field.isVisible(in: defaults) { continue }
+        // A row whose condition or dependency gate is closed is hidden, so it is
+        // not an entry; the gated-row assertions below prove both directions.
+        if !row.isVisible(in: defaults) { continue }
         expect(entries.contains { $0.anchor == "field.\(key)" }, "registry is missing the row for \(key)")
+    }
+    let motionAnchor = "field.\(AgentCharacterConfig.motionKey)"
+    let charactersOff = !(defaults.object(forKey: AgentCharacterConfig.enabledKey) as? Bool ?? AgentCharacterConfig.defaultEnabled)
+    if charactersOff {
+        expect(!entries.contains { $0.anchor == motionAnchor }, "a gated row must not be an entry while its switch is off")
+        defaults.set(true, forKey: AgentCharacterConfig.enabledKey)
+        let opened = SettingsRegistry.entries(sections: sections, defaults: defaults)
+        expect(opened.contains { $0.anchor == motionAnchor }, "a gated row must become an entry once its switch is on")
+        defaults.removeObject(forKey: AgentCharacterConfig.enabledKey)
     }
     // A conditional row exists only while its condition holds.
     expect(!entries.contains { $0.anchor == "field.\(CommandCenterAppearanceConfig.customOpacityKey)" },

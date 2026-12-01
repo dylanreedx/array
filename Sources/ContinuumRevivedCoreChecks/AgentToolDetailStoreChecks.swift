@@ -1764,8 +1764,14 @@ private func runAgentToolDetailSupplyContractChecks() async {
 
 private func runAgentToolDetailCompileNegativeBoundaryCheck() throws {
     let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-    let modulePath = root.appendingPathComponent(".build/debug/Modules")
-    guard FileManager.default.fileExists(atPath: modulePath.path) else {
+    // Older SwiftPM layouts keep the swiftmodules under debug/Modules; the
+    // current toolchain writes them straight into debug/.
+    let nestedModules = root.appendingPathComponent(".build/debug/Modules")
+    let modulePath = FileManager.default.fileExists(atPath: nestedModules.path)
+        ? nestedModules : root.appendingPathComponent(".build/debug")
+    guard FileManager.default.fileExists(atPath: modulePath.appendingPathComponent("ContinuumRevivedCore.swiftmodule").path)
+            || FileManager.default.fileExists(atPath: modulePath.appendingPathComponent("ContinuumRevivedCore.swiftmodule/").path)
+            || modulePath == nestedModules else {
         fputs("FAIL: AgentToolDetailStore compile-negative boundary: Core modules are unavailable at \(modulePath.path)\n", stderr)
         Foundation.exit(1)
     }
