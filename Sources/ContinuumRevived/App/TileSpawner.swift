@@ -725,18 +725,27 @@ final class TileSpawner {
             return false
         case let .ready(plan, .query(query, finish)):
             let placeholder = canvasView?.tileView(for: tileId) as? DescriptorTileNSView
-            placeholder?.showRestoreStatus("reconnecting\u{2026}")
-            // One restore at a time: two queries racing for a session that does not
-            // exist yet (every project after a reboot) would both try to create it,
-            // and the loser's terminal would stay dead.
-            let previous = Self.parallelRestoresForQA ? nil : Self.deferredRestoreTail
-            Self.deferredRestoreTail = Task { @MainActor [weak self] in
+            placeholder?.showReconnecting()
+            // One restore at a time per session: two queries racing for a session
+            // that does not exist yet (every project after a reboot) would both try
+            // to create it, and the loser's terminal would stay dead. Other
+            // sessions do not wait; each tmux command has its own deadline.
+            let chain = Self.globalRestoreChainForQA ? "" : query.sessionName
+            let previous = Self.parallelRestoresForQA ? nil : Self.deferredRestoreTails[chain]
+            Self.deferredRestoreTails[chain] = Task { @MainActor [weak self] in
                 await previous?.value
                 // Left the scene while waiting its turn: create nothing.
                 guard stillWanted(), self?.canvasView?.tileView(for: tileId) is DescriptorTileNSView else { return }
+                // Says why, and lets the user ask again.
+                @MainActor func gaveUp(_ outcome: RestartOutcome) {
+                    placeholder?.showRestoreFailure(reason: Self.restoreFailureReason(outcome)) { [weak self] in
+                        ProcessTmuxControl.forgetUnansweredCommands()
+                        self?.restartTerminalTileDeferringTmux(tileId: tileId, stillWanted: stillWanted, completion: completion)
+                    }
+                }
                 let resolution: TmuxPaneQuery.Resolution
                 do { resolution = try await query.run() } catch {
-                    placeholder?.showRestoreStatus("could not reconnect")
+                    gaveUp(.failure(error))
                     completion(.failure(error))
                     return
                 }
@@ -752,13 +761,24 @@ final class TileSpawner {
                     // Swapping the placeholder for the terminal drops the focus it
                     // held; hand it to the terminal that replaced it.
                     let broker = self.canvasView?.focusBroker
-                    let held = broker?.activeSurface == .tile(tileId)
+                    let typing = placeholder.map { $0.window?.firstResponder === $0 } ?? false
+                    let held = typing || broker?.activeSurface == .tile(tileId)
+                    let keys = placeholder?.takeHeldKeys() ?? []
                     let outcome = self.finishTerminalRestart(plan, wrappedProfile: try finish(resolution))
-                    if held, !Self.dropsRestoreFocusForQA { broker?.requestFocus(.tile(tileId), reason: .appActivated) }
-                    if case .failure = outcome { placeholder?.showRestoreStatus("could not reconnect") }
+                    if held, !Self.dropsRestoreFocusForQA, case .restarted = outcome,
+                       let view = self.canvasView?.tileView(for: tileId) {
+                        if broker?.requestFocus(.tile(tileId), reason: .appActivated) != true {
+                            _ = view.acquireFocus(reason: .appActivated)
+                        }
+                        // What was typed while it was reconnecting, in order.
+                        if let terminal = view.window?.firstResponder as? GhosttyTerminalView {
+                            keys.forEach { terminal.keyDown(with: $0) }
+                        }
+                    }
+                    if case .failure = outcome { gaveUp(outcome) }
                     completion(outcome)
                 } catch {
-                    placeholder?.showRestoreStatus("could not reconnect")
+                    gaveUp(.failure(error))
                     completion(.failure(error))
                 }
             }
@@ -766,7 +786,16 @@ final class TileSpawner {
         }
     }
 
-    private static var deferredRestoreTail: Task<Void, Never>?
+    private static func restoreFailureReason(_ outcome: RestartOutcome) -> String {
+        guard case let .failure(error) = outcome, let tmux = error as? TmuxProcessError else {
+            return "The terminal could not be restored."
+        }
+        if tmux.awaitingConfig { return "Allow Array to read your tmux config in the macOS prompt, then retry." }
+        return tmux.timedOut ? "tmux did not answer." : "tmux reported an error."
+    }
+
+    private static var deferredRestoreTails: [String: Task<Void, Never>] = [:]
+    private static var globalRestoreChainForQA: Bool { ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_GLOBAL_RESTORE_CHAIN"] == "1" }
     /// RED arms of `--workspace-switch-confidence-check`.
     private static var parallelRestoresForQA: Bool { ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_PARALLEL_TMUX_RESTORE"] == "1" }
     private static var dropsRestoreFocusForQA: Bool { ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_RESTORE_FOCUS"] == "1" }

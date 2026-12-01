@@ -436,6 +436,7 @@ check --terminal-process-exit-event-check
 check --terminal-snapshot-tier-check
 check --terminal-theme-fidelity-check
 check --terminal-tmux-ambient-workspace-check
+check --terminal-tmux-config-gate-check
 check --terminal-tmux-delete-lifecycle-check
 check --terminal-tmux-live-integration-check
 check --terminal-tmux-no-mirror-check
@@ -1011,6 +1012,7 @@ leg run_app_check .build/debug/Array --terminal-process-exit-event-check
 leg run_app_check .build/debug/Array --terminal-snapshot-tier-check
 leg run_app_check .build/debug/Array --terminal-theme-fidelity-check
 leg run_app_check .build/debug/Array --terminal-tmux-ambient-workspace-check
+leg run_app_check .build/debug/Array --terminal-tmux-config-gate-check
 leg run_app_check .build/debug/Array --terminal-tmux-delete-lifecycle-check
 leg run_app_check .build/debug/Array --terminal-tmux-live-integration-check
 leg run_app_check .build/debug/Array --terminal-tmux-no-mirror-check
