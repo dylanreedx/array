@@ -8978,12 +8978,13 @@ enum ContinuumApp {
         }
         #endif
 
-        // These boot the full app below, which runs the person's real, signed-in CLIs
-        // (the four `-live-` ones also spend usage): only on purpose. `getenv`, because
-        // `ProcessInfo.environment` must not be read yet.
+        // These run the person's real, signed-in CLIs, so only on purpose: the four
+        // `-live-` ones spend usage, and the palette check's Cmd+1 opens a real Claude
+        // terminal. `getenv`, because `ProcessInfo.environment` must not be read yet.
         let realCLIFlags = CommandLine.arguments.filter {
             ["--agent-location-live-check", "--claude-agent-live-check",
-             "--codex-agent-live-check", "--managed-agent-live-check"].contains($0)
+             "--codex-agent-live-check", "--managed-agent-live-check",
+             "--palette-captures-keys-over-browser-check"].contains($0)
         }
         if !realCLIFlags.isEmpty, getenv("ARRAY_AGENT_LIVE").map({ String(cString: $0) }) != "1" {
             fputs("REFUSED: \(realCLIFlags.joined(separator: ", ")) runs your real signed-in CLIs. Set ARRAY_AGENT_LIVE=1 to run it on purpose.\n", stderr)

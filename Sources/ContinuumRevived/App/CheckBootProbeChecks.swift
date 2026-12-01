@@ -22,8 +22,9 @@ enum CheckBootProbeChecks {
         var booted = false
     }
 
+    /// The palette check is not here: its Cmd+1 opens a Claude terminal, which
+    /// `/usr/bin/login` runs on the real PATH, past these stand-ins.
     private static let bootingChecks = [
-        "--palette-captures-keys-over-browser-check",
         "--terminal-scroll-ergonomics-check",
         "--previous-focus-navigation-check",
     ]
