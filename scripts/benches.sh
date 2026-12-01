@@ -15,8 +15,17 @@
 # upstream log landed under a new sha. Subjects are how the work is actually
 # traced here, so that is what this checks.
 #
-#   scripts/benches.sh            # report
-#   scripts/benches.sh --safe     # print only the slugs safe to remove
+# WHY IN USE. On 2026-11-26 a cleanup stripped a release bench ~80s after its
+# build finished, with the release still unpublished: "no live process right now"
+# was the only test. A bench is IN USE, and neither mode below offers it, when
+# git has it locked, a process has its cwd or an open file inside it, the build
+# or matrix lock is held from inside it, it holds a release DMG whose version is
+# not in the appcast on origin/main (as last fetched), or a file in it changed in
+# the last 48h.
+#
+#   scripts/benches.sh               # report
+#   scripts/benches.sh --safe        # print only the paths safe to remove
+#   scripts/benches.sh --strippable  # print paths whose build output may be deleted
 #
 set -euo pipefail
 
@@ -26,10 +35,20 @@ cd "$ROOT_DIR"
 UPSTREAM=origin/array/integration
 git rev-parse --verify --quiet "$UPSTREAM" >/dev/null || UPSTREAM=array/integration
 
-SAFE_ONLY=0
-[[ "${1:-}" == "--safe" ]] && SAFE_ONLY=1
+MODE=report
+case "${1:-}" in
+  "") ;;
+  --safe) MODE=safe ;;
+  --strippable) MODE=strippable ;;
+  *) echo "benches: unknown argument: $1" >&2; exit 2 ;;
+esac
 
 HOME_DIR="$ROOT_DIR/.worktrees"
+BUILD_LOCK=${BENCHES_BUILD_LOCK:-$HOME/array-scratch/build.lock}
+MATRIX_LOCK=${ARRAY_MATRIX_LOCK:-/tmp/array-matrix.lock}
+
+# `git status` must not rewrite a clone's index: that would be a fresh mtime.
+export GIT_OPTIONAL_LOCKS=0
 
 # Did every commit unique to $ref reach $UPSTREAM, by sha or by subject?
 landed() {
@@ -47,20 +66,122 @@ landed() {
   return 0
 }
 
-safe=() review=()
+# Empty when the feed cannot be read, so every release then counts as unpublished.
+PUBLISHED=$(git show origin/main:website/public/appcast.xml 2>/dev/null \
+  | sed -n 's|.*<sparkle:shortVersionString>\(.*\)</sparkle:shortVersionString>.*|\1|p') || PUBLISHED=""
 
-while IFS= read -r line; do
-  path=${line%% *}
+# Why the files in a bench say it is still in use; empty if they do not.
+file_use() {
+  local path="$1" dir dmg name found recent
+  local reasons="" outputs=()
+  for dir in qa-runs releases release dist; do
+    [[ -d "$path/$dir" ]] && outputs+=("$path/$dir/")
+  done
+  if (( ${#outputs[@]} )); then
+    found=$(find "${outputs[@]}" -name '*.dmg' 2>/dev/null) || reasons="cannot scan release output"
+    while IFS= read -r dmg; do
+      [[ -z "$dmg" ]] && continue
+      name=$(basename "$dmg")
+      if [[ "$name" =~ ^Array-([0-9]+\.[0-9]+\.[0-9]+)\.dmg$ ]]; then
+        grep -Fxq -- "${BASH_REMATCH[1]}" <<<"$PUBLISHED" && continue
+      elif [[ "$name" == Array.dmg ]]; then
+        # The constant-name copy is judged by its versioned sibling.
+        compgen -G "$(dirname "$dmg")/Array-*.dmg" >/dev/null && continue
+      fi
+      reasons="unpublished release: $name"
+      break
+    done <<<"$found"
+  fi
+  # -quit stops at the first hit; a scan error with no hit proves nothing.
+  if ! recent=$(find "$path" ! -type d -mmin -2880 -print -quit 2>/dev/null) && [[ -z "$recent" ]]; then
+    reasons="${reasons:+$reasons; }cannot scan files"
+  elif [[ -n "$recent" ]]; then
+    reasons="${reasons:+$reasons; }modified in the last 48h"
+  fi
+  printf '%s' "$reasons"
+}
+
+lock_realpath() {
+  [[ -e "$1" ]] || return 0
+  printf '%s/%s' "$(cd "$(dirname "$1")" && pwd -P)" "$(basename "$1")"
+}
+
+# One pass over every open file and cwd, as pid / command / fd / path.
+OPEN_FILES=$(mktemp "${TMPDIR:-/tmp}/array-benches.XXXXXX")
+trap 'rm -f "$OPEN_FILES"' EXIT
+scan_processes() {
+  { lsof -n -P -w +c 0 -Fpcfn 2>/dev/null || true; } | awk '
+    /^p/ { pid = substr($0, 2) }
+    /^c/ { cmd = substr($0, 2) }
+    /^f/ { fd = substr($0, 2) }
+    /^n\// { printf "%s\t%s\t%s\t%s\n", pid, cmd, fd, substr($0, 2) }
+  ' >"$OPEN_FILES"
+  # A scan that cannot even see this shell proves nothing about any bench.
+  if ! awk -F'\t' -v self="$$" '$1 == self && $3 == "cwd" { seen = 1 } END { exit !seen }' "$OPEN_FILES"; then
+    echo "benches: lsof cannot list processes; refusing to call any bench free" >&2
+    exit 2
+  fi
+}
+
+# Why running processes say a bench is in use; empty if they do not.
+process_use() {
+  BENCH="$1" BUILD="$(lock_realpath "$BUILD_LOCK")" MATRIX="$(lock_realpath "$MATRIX_LOCK")" \
+    awk -F'\t' '
+    function inside(name) { return name == ENVIRON["BENCH"] || index(name, ENVIRON["BENCH"] "/") == 1 }
+    function add(text) { out = out (out == "" ? "" : "; ") text }
+    $4 == ENVIRON["BUILD"] { build[$1] = 1 }
+    $4 == ENVIRON["MATRIX"] { matrix[$1] = 1 }
+    inside($4) {
+      if (!($1 in user)) { users++; if (first == "") first = $2 "(" $1 ") " ($3 == "cwd" ? "cwd" : "open file") }
+      user[$1] = 1
+      if ($3 == "cwd") here[$1] = $2 "(" $1 ")"
+    }
+    END {
+      if (users) add("live process: " first (users > 1 ? " +" users - 1 " more" : ""))
+      for (p in build) if (p in here) { add("holds build.lock: " here[p]); break }
+      for (p in matrix) if (p in here) { add("holds matrix.lock: " here[p]); break }
+      printf "%s", out
+    }' "$OPEN_FILES"
+}
+
+WORKTREES=$(git worktree list --porcelain)
+
+# `git worktree lock` marks a bench as deliberately kept; empty if unlocked.
+lock_use() {
+  BENCH="$1" awk '
+    /^worktree / { here = substr($0, 10) == ENVIRON["BENCH"] }
+    here && /^locked( |$)/ {
+      why = substr($0, 8)
+      gsub(/\|/, "/", why)  # "|" separates the fields of a bench record
+      if (why == "") why = "(no reason given)"
+      printf "git-locked: %s", why
+    }' <<<"$WORKTREES"
+}
+
+benches=() safe=() review=() busy=() strippable=()
+
+# The first entry is the main checkout, which is never strippable.
+MAIN_DIR=""
+while IFS= read -r path; do
+  [[ -z "$MAIN_DIR" ]] && MAIN_DIR=$path
   [[ "$path" == "$ROOT_DIR" ]] && continue
   slug=$(basename "$path")
+
+  if [[ ! -d "$path" ]]; then
+    review+=("$slug|missing directory (git worktree prune)|$path")
+    continue
+  fi
 
   # An independent clone keeps its own object store, so its commits exist
   # nowhere else. Never a candidate for removal from this script.
   if [[ -d "$path/.git" ]]; then
-    review+=("$slug|CLONE — isolated history, not a worktree|$path")
+    benches+=("$slug|CLONE — isolated history, not a worktree|$(file_use "$path")|$path")
     continue
   fi
 
+  files=$(file_use "$path")
+  locked=$(lock_use "$path")
+  [[ -n "$locked" ]] && files="$locked${files:+; $files}"
   dirty=$(git -C "$path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
   ref=$(git -C "$path" rev-parse HEAD 2>/dev/null || echo "")
   branch=$(git -C "$path" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "detached")
@@ -73,12 +194,8 @@ while IFS= read -r line; do
   fi
   [[ "$path" != "$HOME_DIR"/* ]] && reason="${reason:+$reason; }off-home"
 
-  if [[ -z "$reason" ]]; then
-    safe+=("$slug|$branch|$path")
-  else
-    review+=("$slug|$reason|$path")
-  fi
-done < <(git worktree list)
+  benches+=("$slug|$reason|$files|$path|$branch")
+done < <(sed -n 's/^worktree //p' <<<"$WORKTREES")
 
 # A clone under .worktrees/ never appears in `git worktree list`, which is
 # precisely why six of them sat there unnoticed until a full-disk audit. Scan
@@ -88,21 +205,55 @@ if [[ -d "$HOME_DIR" ]]; then
     path=${path%/}
     [[ -d "$path/.git" ]] || continue
     slug=$(basename "$path")
+    files=$(file_use "$path")
     head=$(git -C "$path" rev-parse HEAD 2>/dev/null || echo "")
     if [[ -n "$head" ]] && git cat-file -e "$head^{commit}" 2>/dev/null; then
-      review+=("$slug|CLONE — history also in canonical repo|$path")
+      benches+=("$slug|CLONE — history also in canonical repo|$files|$path")
     else
-      review+=("$slug|CLONE — history EXISTS NOWHERE ELSE|$path")
+      benches+=("$slug|CLONE — history EXISTS NOWHERE ELSE|$files|$path")
     fi
   done
 fi
 
-if (( SAFE_ONLY )); then
-  printf '%s\n' "${safe[@]+"${safe[@]}"}" | cut -d'|' -f3
+# Processes are read last, after the slow file scans, so the answer is fresh.
+scan_processes
+for e in ${benches[@]+"${benches[@]}"}; do
+  IFS='|' read -r slug reason files path branch <<<"$e"
+  use=$(process_use "$(cd "$path" && pwd -P)")
+  [[ -n "$files" ]] && use="${use:+$use; }$files"
+  if [[ -n "$use" ]]; then
+    busy+=("$slug|$use${reason:+ [$reason]}|$path")
+    continue
+  fi
+  [[ "$path" != "$MAIN_DIR" ]] && strippable+=("$path")
+  if [[ -z "$reason" ]]; then
+    safe+=("$slug|$branch|$path")
+  else
+    review+=("$slug|$reason|$path")
+  fi
+done
+
+if [[ "$MODE" == safe ]]; then
+  for e in ${safe[@]+"${safe[@]}"}; do
+    IFS='|' read -r slug branch path <<<"$e"
+    printf '%s\n' "$path"
+  done
+  exit 0
+fi
+if [[ "$MODE" == strippable ]]; then
+  for path in ${strippable[@]+"${strippable[@]}"}; do
+    printf '%s\n' "$path"
+  done
   exit 0
 fi
 
-printf '\n=== SAFE TO RETURN (%d) — landed upstream, clean ===\n' "${#safe[@]}"
+printf '\n=== IN USE (%d) — do not remove or strip ===\n' "${#busy[@]}"
+for e in ${busy[@]+"${busy[@]}"}; do
+  IFS='|' read -r slug reason path <<<"$e"
+  printf '  %-32s %s\n' "$slug" "$reason"
+done
+
+printf '\n=== SAFE TO RETURN (%d) — landed upstream, clean, idle ===\n' "${#safe[@]}"
 for e in ${safe[@]+"${safe[@]}"}; do
   IFS='|' read -r slug branch path <<<"$e"
   printf '  %-32s %s\n' "$slug" "$branch"
