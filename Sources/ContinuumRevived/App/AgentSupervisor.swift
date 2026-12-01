@@ -93,6 +93,8 @@ protocol AgentRunning: AnyObject, Sendable {
     /// Rechecked at the reuse boundary so a child that exited while idle is
     /// discarded instead of failing the user's next prompt.
     var canAcceptAnotherTurn: Bool { get }
+    /// When the provider process last wrote to stdout, if the runner knows.
+    var lastProviderOutputAt: Date? { get }
 }
 
 extension AgentRunning {
@@ -103,6 +105,7 @@ extension AgentRunning {
 
     var keepsSessionAliveBetweenTurns: Bool { false }
     var canAcceptAnotherTurn: Bool { false }
+    var lastProviderOutputAt: Date? { nil }
 }
 
 /// B2.2 — a REFINEMENT, deliberately not a wider `AgentRunning`.
@@ -2783,6 +2786,7 @@ final class AgentSupervisor {
         self.maximumActiveManagedChildren = maximumActiveManagedChildren
         self.codexRestoredContextSnapshot = codexRestoredContextSnapshot
         startHelperWatchdog()
+        startTurnStallTimer()
         startHelperTileSweep()
         if submissionRecoveryStore != nil {
             do {
@@ -3528,12 +3532,7 @@ final class AgentSupervisor {
         for id in agentsFinishingOnPreviousAccount(harness) {
             guard !stopRequestedAgents.contains(id), !interruptingAgents.contains(id),
                   pendingForceSends[id] == nil else { continue }
-            let prompt: PreparedAgentPrompt
-            if turnPresence(for: id)?.phase == .starting, let original = liveTurnPrompts[id] {
-                prompt = original
-            } else {
-                prompt = PreparedAgentPrompt(prompt: AgentPrompt(Self.usageContinuationPrompt), expectedAgentID: id)
-            }
+            let prompt = replacementPrompt(for: id, continuation: Self.usageContinuationPrompt)
             if !forceSend(prompt, to: id) { refused.append(records[id]?.humanDisplayName ?? "An agent") }
         }
         if !refused.isEmpty {
@@ -8255,6 +8254,75 @@ final class AgentSupervisor {
         }
     }
 
+    // MARK: - Stalled turns
+
+    /// Live turns that have been silent past their window. In memory.
+    private(set) var turnStalls: [AgentID: AgentTurnStall] = [:]
+    var turnStallWindows = AgentStallWindows()
+    var turnStallSweepInterval: TimeInterval = 15 { didSet { startTurnStallTimer() } }
+    private var turnStallTimer: Timer?
+
+    private func startTurnStallTimer() {
+        turnStallTimer?.invalidate()
+        turnStallTimer = Timer.scheduledTimer(withTimeInterval: turnStallSweepInterval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.sweepTurnStalls() }
+        }
+    }
+
+    /// Marks and unmarks. It never stops, interrupts or messages anything.
+    func sweepTurnStalls(now: Date = Date()) {
+        for id in Set(runners.keys).union(turnStalls.keys) {
+            let stall = turnStall(for: id, now: now)
+            guard turnStalls[id] != stall else { continue }
+            turnStalls[id] = stall
+            notifyTurnCapabilitiesChanged(id)
+        }
+    }
+
+    private func turnStall(for id: AgentID, now: Date) -> AgentTurnStall? {
+        guard let runner = runners[id], let record = records[id], record.capabilities.locallyManaged,
+              let facts = turnFacts[id], facts.presence.isLive,
+              // Waiting on a person is not silence, and a Stop under way ends it.
+              facts.pendingRequests.isEmpty,
+              !stopRequestedAgents.contains(id), !interruptingAgents.contains(id) else { return nil }
+        let presence = facts.presence
+        guard var since = presence.lastProviderActivityAt ?? presence.turnStartedAt ?? presence.submittedAt else { return nil }
+        if let output = runner.lastProviderOutputAt { since = max(since, output) }
+        // An announced retry is silent on purpose until its delay is up.
+        if let retry = presence.retry { since = max(since, retry.observedAt.addingTimeInterval(retry.delay ?? 0)) }
+        let turnStart = presence.startedAt
+        let jobs = (processTracker?.jobs(for: id) ?? []).contains { job in
+            turnStart.map { job.startedAt >= $0.addingTimeInterval(-1) } ?? true
+        }
+        var toolPhase = false
+        if case .tool = presence.phase { toolPhase = true }
+        let openWork = toolPhase || jobs || compactingAgents.contains(id) || !(openToolItems[id] ?? []).isEmpty
+        let quiet = now.timeIntervalSince(since)
+        guard quiet >= turnStallWindows.window(harness: record.harness ?? .pi, starting: presence.phase == .starting,
+                                               openWork: openWork) else { return nil }
+        // What `forceSend` refuses, so Retry is not offered where it cannot act.
+        let canRetry = sharedAgentControlGates[id]?.isEmpty != false && !activeCompactionOperations.contains(id)
+        return AgentTurnStall(quietSince: since, minutes: max(1, Int(quiet / 60)), openWork: openWork, canRetry: canRetry)
+    }
+
+    /// Retry for a stalled turn: the user's interrupt-then-send, through the
+    /// same admission. Refused (false) once the turn is no longer stalled.
+    @discardableResult
+    func retryStalledTurn(_ id: AgentID) -> Bool {
+        guard turnStalls[id] != nil, turnStall(for: id, now: Date()) != nil, pendingForceSends[id] == nil else { return false }
+        return forceSend(replacementPrompt(for: id, continuation: Self.stalledContinuationPrompt), to: id)
+    }
+
+    static let stalledContinuationPrompt = "Continue the task. The last turn stopped producing output and was restarted. Check what already happened before repeating any step."
+
+    /// What replaces a turn that is about to be interrupted: the original
+    /// message if the provider never started on it, else a continuation.
+    private func replacementPrompt(for id: AgentID, continuation: String) -> PreparedAgentPrompt {
+        if turnPresence(for: id)?.phase == .starting, let original = liveTurnPrompts[id] { return original }
+        return PreparedAgentPrompt(prompt: AgentPrompt(continuation), expectedAgentID: id)
+    }
+
     private func noteHelperProgress(_ id: AgentID, last: String) {
         guard !helperParents(id).isEmpty else { return }
         let now = helperWatchdogNow()
@@ -12354,7 +12422,7 @@ final class AgentSupervisor {
         // that is the same reason it gets no composer and no Stop.
         let responder = mirrored ? nil : (runners[id] as? AgentRequestResponding)
         let canRespond = responder?.canRespondToRequests ?? false
-        return AgentTileTurnSnapshot(
+        var snapshot = AgentTileTurnSnapshot(
             state: state,
             capabilities: AgentTurnCapabilities(
                 canSend: !mirrored && !occupied && heldForReadiness[id] == nil
@@ -12383,6 +12451,8 @@ final class AgentSupervisor {
             isMirrored: mirrored,
             presence: facts.presence
         )
+        snapshot.stall = turnStalls[id]
+        return snapshot
     }
 
     /// The one turn-presence owner for `id` (`AgentTurnPresence`): what every
@@ -17033,6 +17103,11 @@ final class AgentSupervisor {
         // The presence owner reduces EVERY event first; the record stamps below
         // are side effects of the same transitions, never a second state.
         facts.presence.reduce(event, at: now)
+        // Output resumed (or the turn ended): the stall is over at once.
+        if turnStalls.removeValue(forKey: id) != nil {
+            turnFacts[id] = facts
+            notifyTurnCapabilitiesChanged(id)
+        }
         switch event {
         case let .turnStarted(_, turnID):
             if qaRunLedgerRecording {

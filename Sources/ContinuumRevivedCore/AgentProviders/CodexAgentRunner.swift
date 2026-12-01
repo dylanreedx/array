@@ -485,6 +485,7 @@ public final class CodexAgentRunner: @unchecked Sendable {
         var signaled = false
         let transport = CodexAppServerTransport(child: spawned) { [weak self] line in
             guard let self else { return }
+            self.outputClock.mark()
             self.queue.sync {
                 for event in self.appServerTranslator.translate(line: line) {
                     switch event {
@@ -688,6 +689,7 @@ public final class CodexAgentRunner: @unchecked Sendable {
 
         let transport = CodexAppServerTransport(child: spawned) { [weak self] line in
             guard let self else { return }
+            self.outputClock.mark()
             self.queue.sync {
                 let providerThreadID = Self.appServerThreadID(in: line)
                 // The turn is over and `run` has returned: only the primary
@@ -1211,7 +1213,11 @@ public final class CodexAgentRunner: @unchecked Sendable {
 
     // MARK: - queue-confined line assembly
 
+    private let outputClock = AgentOutputClock()
+    public var lastProviderOutputAt: Date? { outputClock.lastOutputAt }
+
     private func consume(_ chunk: Data, onEvent: @Sendable (AgentRuntimeEvent) -> Void) {
+        outputClock.mark()
         buffer.append(chunk)
         while let newline = buffer.firstIndex(of: 0x0A) {
             let lineData = buffer[buffer.startIndex..<newline]

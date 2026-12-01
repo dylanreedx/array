@@ -1,6 +1,7 @@
 import AppKit
 import ContinuumRevivedAgentContent
 import ContinuumRevivedAgentUI
+import ContinuumRevivedCore
 
 /// The chips a settled turn's question offers, sitting above the editor.
 ///
@@ -49,6 +50,16 @@ final class ComposerReplyOptionRailView: NSView, TokenThemed, AgentPageZoomScala
     static let noticeMessage = "Context is long"
     private let noticeLabel = NSTextField(labelWithString: ComposerReplyOptionRailView.noticeMessage)
 
+    /// A stalled turn: "No output for 3 min · Retry · Stop". Shown in place of
+    /// the compaction offer, which cannot act while a turn is live.
+    private var stall: AgentTurnStall?
+    static let stallRetryTitle = "Retry"
+    static let stallStopTitle = "Stop"
+    private static let stallChip = "agent.composer.stallNotice"
+    var onRetryStall: (() -> Void)?
+    var onStopStall: (() -> Void)?
+    private var hasNotice: Bool { noticeShown || stall != nil }
+
     var onSelect: ((String) -> Void)?
     var onCompactNotice: (() -> Void)?
     var onDismissNotice: (() -> Void)?
@@ -63,7 +74,7 @@ final class ComposerReplyOptionRailView: NSView, TokenThemed, AgentPageZoomScala
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: NSView.noIntrinsicMetric, height: options.isEmpty && !noticeShown ? 0 : railHeight)
+        NSSize(width: NSView.noIntrinsicMetric, height: options.isEmpty && !hasNotice ? 0 : railHeight)
     }
 
     func setOptions(_ newOptions: [AgentReplyOption]) {
@@ -78,6 +89,13 @@ final class ComposerReplyOptionRailView: NSView, TokenThemed, AgentPageZoomScala
         rebuild()
     }
 
+    func setStall(_ next: AgentTurnStall?) {
+        guard next != stall else { return }
+        stall = next
+        rebuild()
+        invalidateIntrinsicContentSize()
+    }
+
     private func rebuild() {
         let newOptions = options
         for view in stack.arrangedSubviews {
@@ -85,7 +103,24 @@ final class ComposerReplyOptionRailView: NSView, TokenThemed, AgentPageZoomScala
             view.removeFromSuperview()
         }
         let theme = effectiveTokenTheme
-        if noticeShown {
+        if let stall {
+            noticeLabel.stringValue = stall.message
+            noticeLabel.font = NSFont.token(.caption, zoom: pageZoom)
+            noticeLabel.textColor = TextToken.textSecondary.color.nsColor(for: theme)
+            stack.addArrangedSubview(noticeLabel)
+            for title in stall.canRetry ? [Self.stallRetryTitle, Self.stallStopTitle] : [Self.stallStopTitle] {
+                let retry = title == Self.stallRetryTitle
+                let chip = ComposerReplyOptionChipButton(option: AgentReplyOption(label: title), zoom: pageZoom)
+                chip.target = self
+                chip.action = #selector(chipPressed(_:))
+                chip.applyTokens(theme: theme)
+                chip.toolTip = retry ? "Stop this turn and ask the agent to carry on" : "Stop this turn"
+                chip.setAccessibilityLabel(retry ? "Retry the stalled turn" : "Stop the stalled turn")
+                chip.identifier = NSUserInterfaceItemIdentifier(Self.stallChip)
+                stack.addArrangedSubview(chip)
+            }
+        } else if noticeShown {
+            noticeLabel.stringValue = Self.noticeMessage
             noticeLabel.font = NSFont.token(.caption, zoom: pageZoom)
             noticeLabel.textColor = TextToken.textSecondary.color.nsColor(for: theme)
             stack.addArrangedSubview(noticeLabel)
@@ -111,7 +146,7 @@ final class ComposerReplyOptionRailView: NSView, TokenThemed, AgentPageZoomScala
             chip.applyTokens(theme: theme)
             stack.addArrangedSubview(chip)
         }
-        isHidden = newOptions.isEmpty && !noticeShown
+        isHidden = newOptions.isEmpty && !hasNotice
         invalidateIntrinsicContentSize()
         needsLayout = true
     }
@@ -121,6 +156,7 @@ final class ComposerReplyOptionRailView: NSView, TokenThemed, AgentPageZoomScala
         // would register as an unadopted literal in the appearance census.
         layer?.backgroundColor = nil
         let theme = effectiveTokenTheme
+        if hasNotice { noticeLabel.textColor = TextToken.textSecondary.color.nsColor(for: theme) }
         for case let chip as ComposerReplyOptionChipButton in stack.arrangedSubviews {
             chip.applyTokens(theme: theme)
         }
@@ -203,6 +239,10 @@ final class ComposerReplyOptionRailView: NSView, TokenThemed, AgentPageZoomScala
     }
 
     @objc private func chipPressed(_ sender: NSButton) {
+        if stall != nil, let chip = sender as? ComposerReplyOptionChipButton, chip.identifier?.rawValue == Self.stallChip {
+            if chip.optionValue == Self.stallRetryTitle { onRetryStall?() } else { onStopStall?() }
+            return
+        }
         if noticeShown, let chip = sender as? ComposerReplyOptionChipButton,
            chip.identifier?.rawValue == "agent.composer.compactOffer" {
             if chip.optionValue == Self.noticeCompactTitle { onCompactNotice?() } else { onDismissNotice?() }
@@ -217,6 +257,20 @@ final class ComposerReplyOptionRailView: NSView, TokenThemed, AgentPageZoomScala
 
     var qaOptions: [String] { options.map(\.label) }
     var qaNoticeShown: Bool { noticeShown }
+    /// The stall notice as drawn: its words, then its chips.
+    var qaStallNotice: [String] {
+        guard stall != nil else { return [] }
+        return [noticeLabel.stringValue] + stack.arrangedSubviews.compactMap {
+            ($0 as? ComposerReplyOptionChipButton).flatMap { $0.identifier?.rawValue == Self.stallChip ? $0.optionValue : nil }
+        }
+    }
+    @discardableResult
+    func qaPressStall(_ title: String) -> Bool {
+        guard let chip = stack.arrangedSubviews.compactMap({ $0 as? ComposerReplyOptionChipButton })
+            .first(where: { $0.optionValue == title && $0.identifier?.rawValue == Self.stallChip }) else { return false }
+        chip.performClick(nil)
+        return true
+    }
     @discardableResult
     func qaPressNotice(_ title: String) -> Bool {
         guard noticeShown, let chip = stack.arrangedSubviews

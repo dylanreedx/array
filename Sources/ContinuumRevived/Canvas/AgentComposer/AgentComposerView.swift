@@ -301,6 +301,8 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         }
         replyOptionRail.onCompactNotice = { [weak self] in self?.onCompactContext?() }
         replyOptionRail.onDismissNotice = { [weak self] in self?.onDismissCompactOffer?() }
+        replyOptionRail.onRetryStall = { [weak self] in self?.onRetryStalledTurn?() }
+        replyOptionRail.onStopStall = { [weak self] in self?.requestStop() }
         queuedMessageRail.onRemove = { [weak self] messageID in
             self?.onCancelQueuedMessage?(messageID)
         }
@@ -605,11 +607,23 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         draftAgentID = agentID
         turnSnapshot = snapshot
         updateKeyHint()
+        updateStallNotice()
     }
 
     func updateTurnSnapshot(_ snapshot: AgentTileTurnSnapshot) {
         turnSnapshot = snapshot
         updateKeyHint()
+        updateStallNotice()
+    }
+
+    /// Set by the tile: Retry on a stalled turn's notice.
+    var onRetryStalledTurn: (() -> Void)?
+    private var shownStall: AgentTurnStall?
+
+    private func updateStallNotice() {
+        guard shownStall != turnSnapshot?.stall else { return }
+        shownStall = turnSnapshot?.stall
+        updateReplyOptionRail()
     }
 
     /// T5b — the steering/queue rail, from `AgentSupervisor.queueRailState(for:)`.
@@ -724,6 +738,7 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         turnSnapshot = nil
         updateQueueRail(.empty)
         updateKeyHint()
+        updateStallNotice()
     }
 
     private func cancelActionTaskForRebind() {
@@ -1847,8 +1862,9 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
             ? replyOptions : []
         replyOptionRail.setOptions(visible)
         replyOptionRail.setNotice(compactOfferShown)
+        replyOptionRail.setStall(shownStall)
         replyOptionRailHeightConstraint.constant =
-            visible.isEmpty && !compactOfferShown ? 0 : ComposerReplyOptionRailView.railHeight(zoom: pageZoom)
+            visible.isEmpty && !compactOfferShown && shownStall == nil ? 0 : ComposerReplyOptionRailView.railHeight(zoom: pageZoom)
         invalidateIntrinsicContentSize()
         needsLayout = true
     }
@@ -2029,6 +2045,8 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     var qaCompactOfferShown: Bool { replyOptionRail.qaNoticeShown }
     @discardableResult
     func qaPressCompactOffer(_ title: String) -> Bool { replyOptionRail.qaPressNotice(title) }
+    var qaStallNotice: [String] { replyOptionRail.qaStallNotice }
+    func qaPressStallNotice(_ title: String) -> Bool { replyOptionRail.qaPressStall(title) }
     var qaReplyOptionChipsAcceptFocus: Bool { replyOptionRail.qaChipsAcceptFocus }
     var qaReplyOptionChipAccessibilityLabels: [String] { replyOptionRail.qaChipAccessibilityLabels }
     var qaDraftText: String { draft.text }

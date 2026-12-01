@@ -1971,6 +1971,9 @@ run_app_check .build/debug/Array --usage-pause-account-switch-check
 # An account switch always ends: it redraws, moves blocked turns, says what is
 # left after its deadline, and can be finished or switched back (0.7.64 stuck).
 run_app_check .build/debug/Array --account-switch-stuck-check
+# A live turn that goes silent reads "No output for N min" with Stop and Retry,
+# clears when output resumes, and is never stopped by Array.
+run_app_check .build/debug/Array --turn-stall-check
 run_app_check .build/debug/Array --usage-account-fallback-check
 run_app_check .build/debug/Array --helper-retry-session-check
 # A usage stop holds a queue for usage (never as a Stop) and the reset releases it.

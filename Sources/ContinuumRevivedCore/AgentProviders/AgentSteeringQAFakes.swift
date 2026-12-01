@@ -202,7 +202,7 @@ def delay_start(text):
         time.sleep(1.2)
 
 def shape(text):
-    for word in ("TOOLFAIL", "TOOL", "SLOW", "HOLD", "BACKGROUND", "PLAIN", "CRASH", "LONG", "APIERROR", "VANISH", "RETRYSTUCK", "STUCK", "RETRY", "EXITIDLE", "REPLAY"):
+    for word in ("TOOLFAIL", "TOOL", "SLOW", "HOLD", "BACKGROUND", "PLAIN", "CRASH", "LONG", "APIERROR", "VANISH", "RETRYSTUCK", "STUCK", "RETRY", "EXITIDLE", "REPLAY", "QUIET", "ARGS"):
         if word in text:
             return word
     return "TEXT"
@@ -355,6 +355,19 @@ def run_turn(msg):
                  "error_status": 429, "error": "rate_limit_error", "session_id": SID})
         while True:
             time.sleep(0.05)
+    if kind in ("QUIET", "ARGS"):
+        # QUIET writes nothing until `quiet-release` appears beside the fake;
+        # ARGS streams tool arguments (frames Array turns into no event).
+        # Neither takes an interrupt while it waits.
+        out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "working "}}, "parent_tool_use_id": None, "session_id": SID})
+        release = os.path.join(HERE, "quiet-release")
+        while not os.path.exists(release):
+            if kind == "ARGS":
+                out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "x"}}, "parent_tool_use_id": None, "session_id": SID})
+            time.sleep(0.2)
+        say("back")
+        result()
+        return
     if kind == "RETRY":
         out({"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 5, "retry_delay_ms": 3000,
              "error_status": 529, "error": "overloaded_error", "session_id": SID})

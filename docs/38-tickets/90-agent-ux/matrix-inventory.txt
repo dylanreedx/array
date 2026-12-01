@@ -476,6 +476,7 @@ check --transcript-rhythm-check
 check --transcript-save-perf-check
 check --transcript-turn-cards-check
 check --transcript-viewport-clipping-check
+check --turn-stall-check
 check --ui-contrast-check
 check --ui-geometry-check
 check --ui-pixel-check
@@ -1044,6 +1045,7 @@ leg run_app_check .build/debug/Array --transcript-rhythm-check
 leg run_app_check .build/debug/Array --transcript-save-perf-check
 leg run_app_check .build/debug/Array --transcript-turn-cards-check
 leg run_app_check .build/debug/Array --transcript-viewport-clipping-check
+leg run_app_check .build/debug/Array --turn-stall-check
 leg run_app_check .build/debug/Array --ui-contrast-check
 leg run_app_check .build/debug/Array --ui-geometry-check
 leg run_app_check .build/debug/Array --ui-pixel-check
