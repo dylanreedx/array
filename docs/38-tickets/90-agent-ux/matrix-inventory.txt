@@ -134,6 +134,7 @@ check --cli-update-settings-check
 check --codex-agent-backend-check
 check --codex-appserver-runner-check
 check --codex-hook-bridge-check
+check --cold-file-callback-reveal-check
 check --collaboration-cursor-motion-check
 check --collaboration-full-access-check
 check --collaboration-native-check
@@ -276,6 +277,8 @@ check --nav-mode-check
 check --nav-overlay-visible-check
 check --new-tile-cwd-check
 check --note-conversion-writer-check
+check --note-delete-canvas-fault-check
+check --note-delete-recovery-check
 check --note-file-tile-spawn-check
 check --note-split-edit-check
 check --observer-sweep-badge-check
@@ -487,6 +490,7 @@ check --ui-test-support-check
 check --ui-tour-check
 check --undo-toast-placement-check
 check --unified-model-boot-check
+check --unloaded-file-reuse-check
 check --untrusted-input-check
 check --update-channel-check
 check --usage-account-fallback-check
@@ -496,6 +500,7 @@ check --usage-resume-herd-check
 check --usage-stop-queue-check
 check --uuid-string-order-check
 check --viewport-sanitize-check
+check --visible-tile-delete-check
 check --web-link-open-check
 check --window-chrome-check
 check --workspace-agent-report-check
@@ -728,6 +733,7 @@ leg run_app_check .build/debug/Array --child-crash-isolation-check
 leg run_app_check .build/debug/Array --choice-geometry-check
 leg run_app_check .build/debug/Array --claude-adopted-turn-check
 leg run_app_check .build/debug/Array --cli-update-settings-check
+leg run_app_check .build/debug/Array --cold-file-callback-reveal-check
 leg run_app_check .build/debug/Array --collaboration-cursor-motion-check
 leg run_app_check .build/debug/Array --collaboration-full-access-check
 leg run_app_check .build/debug/Array --collaboration-native-check
@@ -860,6 +866,8 @@ leg run_app_check .build/debug/Array --nav-mode-check
 leg run_app_check .build/debug/Array --nav-overlay-visible-check
 leg run_app_check .build/debug/Array --new-tile-cwd-check
 leg run_app_check .build/debug/Array --note-conversion-writer-check
+leg run_app_check .build/debug/Array --note-delete-canvas-fault-check
+leg run_app_check .build/debug/Array --note-delete-recovery-check
 leg run_app_check .build/debug/Array --note-file-tile-spawn-check
 leg run_app_check .build/debug/Array --note-split-edit-check
 leg run_app_check .build/debug/Array --observer-sweep-badge-check
@@ -1059,6 +1067,7 @@ leg run_app_check .build/debug/Array --ui-test-support-check
 leg run_app_check .build/debug/Array --ui-tour-check || ui_tour_status=$?
 leg run_app_check .build/debug/Array --undo-toast-placement-check
 leg run_app_check .build/debug/Array --unified-model-boot-check
+leg run_app_check .build/debug/Array --unloaded-file-reuse-check
 leg run_app_check .build/debug/Array --update-channel-check
 leg run_app_check .build/debug/Array --usage-account-fallback-check
 leg run_app_check .build/debug/Array --usage-hold-truth-check
@@ -1066,6 +1075,7 @@ leg run_app_check .build/debug/Array --usage-pause-account-switch-check
 leg run_app_check .build/debug/Array --usage-resume-herd-check
 leg run_app_check .build/debug/Array --usage-stop-queue-check
 leg run_app_check .build/debug/Array --viewport-sanitize-check
+leg run_app_check .build/debug/Array --visible-tile-delete-check
 leg run_app_check .build/debug/Array --web-link-open-check
 leg run_app_check .build/debug/Array --window-chrome-check
 leg run_app_check .build/debug/Array --workspace-agent-report-check

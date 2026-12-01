@@ -190,12 +190,7 @@ final class TileSpawner {
         self.browserProfiles = browserProfiles
         WorkspaceSwitchCounters.spawnersBuilt += 1
         canvasView.onFileURLDrop = { [weak self] path, worldPoint in
-            guard let self else { return }
-            if let fileOpenHandler {
-                fileOpenHandler(path, worldPoint)
-            } else {
-                _ = spawnFile(path: path, at: worldPoint)
-            }
+            self?.openFileFromCanvasAction(path: path, at: worldPoint)
         }
     }
 
@@ -980,8 +975,8 @@ final class TileSpawner {
 
     enum FileOutcome {
         case spawned(tileId: UUID)
-        /// A tile for this exact file is already on the canvas; it is not moved.
-        case alreadyOpen(tileId: UUID)
+        /// A tile for this exact file already exists. A cold match names the zone to load.
+        case alreadyOpen(ExistingDocumentTile)
         case invalidPath
         case failure(Error)
     }
@@ -2802,16 +2797,24 @@ final class TileSpawner {
             knownRoots: [DocumentLocationRoot(rootURL: URL(fileURLWithPath: project.rootPath, isDirectory: true), projectId: project.id)]
         )
         let canonical = location.path
-        let existing = canvasView.allWorkspaceTiles().first {
-            $0.id != tileId && $0.kind == .file && ($0.metadata.documentLocation?.path ?? $0.metadata.filePath) == canonical
+        let existing: Tile?
+        do {
+            let match = try existingDocumentTiles(at: canonical, includesBrowserPreviews: false).first
+            guard match?.zoneToHydrate == nil else {
+                return .failure("That document is open in an unloaded zone. Open it before saving over it.")
+            }
+            existing = match?.tile
+        } catch {
+            return .failure(error.localizedDescription)
         }
         if let existing,
            let existingView = canvasView.tileView(for: existing.id) as? FileTileNSView,
            existingView.isDirty {
             return .failure("That document is already open with unsaved changes.")
         }
+        let exportedFile = URL(fileURLWithPath: canonical)
         do {
-            try noteView.textView.string.write(to: URL(fileURLWithPath: canonical), atomically: true, encoding: .utf8)
+            try noteView.textView.string.write(to: exportedFile, atomically: true, encoding: .utf8)
         } catch {
             return .failure(error.localizedDescription)
         }
@@ -2827,13 +2830,13 @@ final class TileSpawner {
                 )
                 return .failure("The file was written, but the note could not be converted: \(error.localizedDescription)")
             }
-            cleanupNote(noteId: noteId, tileId: tileId)
+            cleanupConvertedNote(noteId: noteId, tileId: tileId, exportedTo: exportedFile)
             return .reusedExisting(tileId: existing.id)
         }
 
         var converted = originalTile
         converted.kind = .file
-        converted.title = URL(fileURLWithPath: canonical).lastPathComponent
+        converted.title = exportedFile.lastPathComponent
         converted.metadata = TileMetadata(
             filePath: canonical,
             documentLocation: location,
@@ -2850,7 +2853,7 @@ final class TileSpawner {
             )
             return .failure("The file was written, but the tile could not be converted: \(error.localizedDescription)")
         }
-        cleanupNote(noteId: noteId, tileId: tileId)
+        cleanupConvertedNote(noteId: noteId, tileId: tileId, exportedTo: exportedFile)
         return .converted(tileId: tileId)
     }
 
@@ -2867,12 +2870,12 @@ final class TileSpawner {
         _ = canvasView.materializeProjectTile(tileView: restored, for: tile)
     }
 
-    private func cleanupNote(noteId: UUID, tileId: UUID) {
+    private func cleanupConvertedNote(noteId: UUID, tileId: UUID, exportedTo destination: URL) {
         if var state = try? projectStore.tryLoadNoteState() {
             state.tiles.removeAll { $0.id == noteId || $0.tileId == tileId }
             try? projectStore.saveNoteState(state)
         }
-        try? projectStore.deleteNoteBody(id: noteId)
+        try? projectStore.deleteNoteBody(id: noteId, keeping: destination)
         noteConvertedHandler?(noteId, tileId)
     }
 
@@ -2952,11 +2955,66 @@ final class TileSpawner {
 
     // MARK: - File tiles
 
+    struct ExistingDocumentTile {
+        let tile: Tile
+        let zoneToHydrate: UUID?
+    }
+
+    /// A mounted workspace supplies durable coverage across its projects.
+    var existingDocumentTilesProvider: ((String, Bool) throws -> [ExistingDocumentTile])?
+    var prepareExistingDocumentForUserReveal: ((ExistingDocumentTile) throws -> Void)?
+
+    private func existingDocumentTiles(at canonicalPath: String, includesBrowserPreviews: Bool = true) throws -> [ExistingDocumentTile] {
+        guard let canvasView else { throw SpawnError.canvasUnavailable }
+        if let provider = existingDocumentTilesProvider {
+            return try provider(canonicalPath, includesBrowserPreviews)
+        }
+        return Self.matchingDocumentTiles(
+            in: canvasView.allWorkspaceTiles(), canonicalPath: canonicalPath, includesBrowserPreviews: includesBrowserPreviews
+        ).map { ExistingDocumentTile(tile: $0, zoneToHydrate: nil) }
+    }
+
+    /// Paths from DocumentLocation are already canonical. Local web previews
+    /// represent the same document through their browser URL.
+    static func matchingDocumentTiles(
+        in tiles: [Tile], canonicalPath: String, includesBrowserPreviews: Bool = true
+    ) -> [Tile] {
+        let url = URL(fileURLWithPath: canonicalPath)
+        let localPreviewURL = Self.browserFileExtensions.contains(url.pathExtension.lowercased()) ? url.absoluteString : nil
+        return tiles.filter { tile in
+            switch tile.kind {
+            case .file: return (tile.metadata.documentLocation?.path ?? tile.metadata.filePath) == canonicalPath
+            case .browser: return includesBrowserPreviews && (localPreviewURL.map { tile.metadata.url == $0 } ?? false)
+            default: return false
+            }
+        }
+    }
+
+    /// Keep the file editor as the preferred occurrence if a legacy canvas
+    /// already contains both a file tile and a browser preview.
+    static func preferredDocumentTile(_ matches: [ExistingDocumentTile]) -> ExistingDocumentTile? {
+        matches.first(where: { $0.tile.kind == .file }) ?? matches.first
+    }
+
     /// Set by `AppDelegate` so a file-tree activation or a canvas drop routes
     /// through the one active-context open action (`WorkspaceRuntime.openProjectFile`)
     /// instead of calling back into whichever spawner instance happened to wire the
     /// tile. Nil in checks that drive a spawner directly.
     var fileOpenHandler: ((String, CGPoint?) -> Void)?
+
+    private func openFileFromCanvasAction(path: String, title: String? = nil, at worldPoint: CGPoint? = nil) {
+        if let fileOpenHandler {
+            fileOpenHandler(path, worldPoint)
+            return
+        }
+        guard case let .alreadyOpen(existing) = spawnFile(path: path, title: title, at: worldPoint) else { return }
+        do {
+            try prepareExistingDocumentForUserReveal?(existing)
+            revealTile(existing.tile.id)
+        } catch {
+            fputs("Could not reveal the document: \(error.localizedDescription)\n", stderr)
+        }
+    }
 
     /// Spawns a read-only file preview tile and persists the canvas state.
     func spawnFile(path: String, title: String? = nil, at worldPoint: CGPoint? = nil) -> FileOutcome {
@@ -2989,11 +3047,13 @@ final class TileSpawner {
         spawnFileImpl(location: location, title: title, at: worldPoint, beside: anchorTileId, targetZoneId: targetZoneId)
     }
 
+    private static let browserFileExtensions = ["html", "htm", "svg"]
+
     /// Local web pages and SVGs that exist on disk. A missing file stays a file
     /// tile so it can say "File not found".
     static func opensInBrowserTile(path: String) -> Bool {
         let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
-        guard ["html", "htm", "svg"].contains(ext) else { return false }
+        guard browserFileExtensions.contains(ext) else { return false }
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue
     }
@@ -3030,17 +3090,19 @@ final class TileSpawner {
         let targetZoneId = targetZoneId
             ?? anchorTileId.flatMap { id in worldSiblings.first(where: { $0.id == id })?.zoneId }
             ?? canvasView.activeProjectZonePlacement?.zoneId
-        if let existing = canvasView.allWorkspaceTiles().first(where: { $0.kind == .file && ($0.metadata.documentLocation?.path ?? $0.metadata.filePath) == canonicalPath }) {
-            return .alreadyOpen(tileId: existing.id)
+        do {
+            let matches = try existingDocumentTiles(at: canonicalPath)
+            if let existing = Self.preferredDocumentTile(matches) {
+                return .alreadyOpen(existing)
+            }
+        } catch {
+            return .failure(error)
         }
 
         // A web page is meant to be seen, not read as source: html and svg open
         // in a browser tile on the file's URL, placed exactly as a file tile would be.
         if Self.opensInBrowserTile(path: canonicalPath) {
             let fileURL = URL(fileURLWithPath: canonicalPath).absoluteString
-            if let existing = canvasView.allWorkspaceTiles().first(where: { $0.kind == .browser && $0.metadata.url == fileURL }) {
-                return .alreadyOpen(tileId: existing.id)
-            }
             switch spawnBrowser(url: fileURL, at: worldPoint, beside: anchorTileId, targetZoneId: targetZoneId) {
             case .spawned(let runtime): return .spawned(tileId: runtime.tileId)
             case .invalidURL: return .invalidPath
@@ -4556,7 +4618,8 @@ final class TileSpawner {
         switch spawner.spawnFile(path: sampleFile.path, title: nil) {
         case let .spawned(createdTileId):
             fileTileId = createdTileId
-        case let .alreadyOpen(existingTileId):
+        case let .alreadyOpen(existing):
+            let existingTileId = existing.tile.id
             fileTileId = existingTileId
         case .invalidPath:
             throw CheckError.failed("spawnFile rejected valid path")
@@ -4696,7 +4759,7 @@ final class TileSpawner {
         let tileId: UUID
         switch spawner.spawnRunArtifacts(runDirectoryPath: runDir.path) {
         case let .spawned(createdTileId): tileId = createdTileId
-        case let .alreadyOpen(existingTileId): tileId = existingTileId
+        case let .alreadyOpen(existing): tileId = existing.tile.id
         case .invalidPath: throw CheckError.failed("spawnRunArtifacts rejected valid path")
         case let .failure(error): throw CheckError.failed("spawnRunArtifacts failed: \(error)")
         }
@@ -5060,7 +5123,7 @@ final class TileSpawner {
         let anchoredFileId: UUID
         switch layerFixture.spawner.spawnFile(path: anchoredFilePath.path, beside: layerNoteId) {
         case let .spawned(tileId): anchoredFileId = tileId
-        case let .alreadyOpen(tileId): anchoredFileId = tileId
+        case let .alreadyOpen(existing): anchoredFileId = existing.tile.id
         case .invalidPath: throw CheckError.failed("spawnFile rejected a valid anchored path")
         case let .failure(error): throw CheckError.failed("spawnFile beside anchor failed: \(error)")
         }
@@ -5082,7 +5145,7 @@ final class TileSpawner {
         let autoFileId: UUID
         switch layerFixture.spawner.spawnFile(path: autoFilePath.path) {
         case let .spawned(tileId): autoFileId = tileId
-        case let .alreadyOpen(tileId): autoFileId = tileId
+        case let .alreadyOpen(existing): autoFileId = existing.tile.id
         case .invalidPath: throw CheckError.failed("spawnFile rejected a valid automatic path")
         case let .failure(error): throw CheckError.failed("spawnFile automatic failed: \(error)")
         }
@@ -5800,7 +5863,9 @@ final class TileSpawner {
             func saveNoteBody(id: UUID, text: String) throws { try base.saveNoteBody(id: id, text: text) }
             func loadNoteBody(id: UUID) throws -> String { try base.loadNoteBody(id: id) }
             func tryLoadNoteBody(id: UUID) -> String? { base.tryLoadNoteBody(id: id) }
-            func deleteNoteBody(id: UUID) throws { try base.deleteNoteBody(id: id) }
+            func deleteNoteBody(id: UUID, keeping exportedFile: URL?) throws {
+                try base.deleteNoteBody(id: id, keeping: exportedFile)
+            }
             func saveReviewCommentState(_ state: ReviewCommentState) throws { try base.saveReviewCommentState(state) }
             func loadReviewCommentState(reviewId: UUID) throws -> ReviewCommentState { try base.loadReviewCommentState(reviewId: reviewId) }
             func tryLoadReviewCommentState(reviewId: UUID) throws -> ReviewCommentState? { try base.tryLoadReviewCommentState(reviewId: reviewId) }
@@ -7077,12 +7142,7 @@ final class TileSpawner {
             fileTreePersistenceHandler?()
         }
         view.onSpawnFile = { [weak self] path in
-            guard let self else { return }
-            if let fileOpenHandler {
-                fileOpenHandler(path, nil)
-            } else {
-                _ = spawnFile(path: path, title: URL(fileURLWithPath: path).lastPathComponent)
-            }
+            self?.openFileFromCanvasAction(path: path, title: URL(fileURLWithPath: path).lastPathComponent)
         }
         view.onOpenFile = { [weak self] path in
             self?.openFileInPreferredEditor(path: path)

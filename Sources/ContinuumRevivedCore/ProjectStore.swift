@@ -228,11 +228,27 @@ public struct ProjectStore: Sendable {
         FileManager.default.fileExists(atPath: layout.fileTreeIndexFile.path)
     }
 
-    public func deleteNoteBody(id: UUID) throws {
-        let url = layout.noteFile(id: id)
-        if FileManager.default.fileExists(atPath: url.path) {
-            try gatedRemove(url)
+    public func deleteNoteBody(id: UUID, keeping exportedFile: URL?) throws {
+        let source = layout.noteFile(id: id)
+        guard FileManager.default.fileExists(atPath: source.path) else { return }
+        if let exportedFile, try Self.refersToSameFile(source, exportedFile) { return }
+        try gatedRemove(source)
+    }
+
+    private static func refersToSameFile(_ source: URL, _ destination: URL) throws -> Bool {
+        let source = source.standardizedFileURL.resolvingSymlinksInPath()
+        let destination = destination.standardizedFileURL.resolvingSymlinksInPath()
+        if source.path == destination.path { return true }
+
+        // The atomic export separates a destination previously backed by a hard
+        // link. Query the file identifiers afterward to detect case aliases.
+        let identifiers: Set<URLResourceKey> = [.fileResourceIdentifierKey]
+        let sourceIdentity = try source.resourceValues(forKeys: identifiers).fileResourceIdentifier
+        let destinationIdentity = try destination.resourceValues(forKeys: identifiers).fileResourceIdentifier
+        if let sourceIdentity, let destinationIdentity {
+            return sourceIdentity.isEqual(destinationIdentity)
         }
+        return source.path.caseInsensitiveCompare(destination.path) == .orderedSame
     }
 
     public func deleteReviewCommentState(reviewId: UUID) throws {

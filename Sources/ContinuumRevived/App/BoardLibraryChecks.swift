@@ -421,7 +421,9 @@ enum BoardLibraryChecks {
         func saveNoteBody(id: UUID, text: String) throws { try base.saveNoteBody(id: id, text: text) }
         func loadNoteBody(id: UUID) throws -> String { try base.loadNoteBody(id: id) }
         func tryLoadNoteBody(id: UUID) -> String? { base.tryLoadNoteBody(id: id) }
-        func deleteNoteBody(id: UUID) throws { try base.deleteNoteBody(id: id) }
+        func deleteNoteBody(id: UUID, keeping exportedFile: URL?) throws {
+            try base.deleteNoteBody(id: id, keeping: exportedFile)
+        }
         func saveReviewCommentState(_ state: ReviewCommentState) throws { try base.saveReviewCommentState(state) }
         func loadReviewCommentState(reviewId: UUID) throws -> ReviewCommentState { try base.loadReviewCommentState(reviewId: reviewId) }
         func tryLoadReviewCommentState(reviewId: UUID) throws -> ReviewCommentState? { try base.tryLoadReviewCommentState(reviewId: reviewId) }
