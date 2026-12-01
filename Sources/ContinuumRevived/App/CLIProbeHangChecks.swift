@@ -36,6 +36,19 @@ func runCLIProbeHangChecks() throws {
     try install("codex", "if [ \"$1\" = login ]; then\n\(helper)\necho 'Logged in using ChatGPT' >&2\nexit 0\nfi\nexit 1")
     try install("pi", "trap '' TERM\n\(record)\n\(helper)\nwait\nwhile :; do sleep 1; done")
 
+    // A Mac asleep mid-probe: wall time passes, awake time does not, and a
+    // CLI that takes longer than the timeout by the wall clock is not killed.
+    let awake = AgentModelCatalog.probeUptime
+    AgentModelCatalog.probeUptime = { 1_000 }
+    try install("codex-slept", "sleep 1.5\necho 'Logged in using ChatGPT' >&2")
+    let slept = AgentModelCatalog()
+    slept.probeCodexBackend(command: .init(executable: bin.appendingPathComponent("codex-slept").path, prefixArgs: []), timeout: 0.4)
+    AgentModelCatalog.probeUptime = awake
+    guard slept.snapshot(for: .codex).readiness == .ready else {
+        throw Failure(description: "a probe that slept through its deadline reads as \(slept.snapshot(for: .codex).readiness)")
+    }
+    print("cli-probe-hang-check: time asleep does not end a probe: PASS")
+
     let catalog = AgentModelCatalog()
     func readiness() -> [HarnessReadiness] { [AgentHarness.claudeCode, .codex, .pi].map { catalog.snapshot(for: $0).readiness } }
     func waitFor(_ message: @autoclosure () -> String, timeout: TimeInterval, _ condition: () -> Bool) throws {

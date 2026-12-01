@@ -716,6 +716,10 @@ public final class AgentModelCatalog: @unchecked Sendable {
         return cacheRoot.appendingPathComponent("models_cache.json")
     }
 
+    /// The probe deadline's clock: seconds the Mac has been awake, so a sleep
+    /// in the middle of a probe is not the CLI being slow. A check replaces it.
+    nonisolated(unsafe) public static var probeUptime: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
     /// How long a CLI that has exited may leave its output open (a helper it
     /// started can hold the pipe) before what arrived is taken as the answer.
     private static let probeDrainGrace: TimeInterval = 0.5
@@ -747,13 +751,14 @@ public final class AgentModelCatalog: @unchecked Sendable {
         var output = [Data(), Data()]
         var open = [true, true]
         var buffer = [UInt8](repeating: 0, count: 16_384)
-        var deadline = Date().addingTimeInterval(timeout)
+        let clock = probeUptime
+        var deadline = clock() + timeout
         var status: Int32?
         while true {
             // Reaped before the read, so a read after an exit sees all it wrote.
             if status == nil, let raw = child.pollExitRaw() {
                 status = raw
-                deadline = min(deadline, Date().addingTimeInterval(probeDrainGrace))
+                deadline = min(deadline, clock() + probeDrainGrace)
             }
             for (index, descriptor) in descriptors.enumerated() where open[index] {
                 // One read per pass: a CLI that never stops writing must not
@@ -762,7 +767,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
                 if count > 0 { output[index].append(contentsOf: buffer.prefix(count)) }
                 if count == 0 { open[index] = false }
             }
-            if (status != nil && !open.contains(true)) || deadline.timeIntervalSinceNow <= 0 { break }
+            if (status != nil && !open.contains(true)) || deadline <= clock() { break }
             var fds = zip(descriptors, open).filter(\.1).map { pollfd(fd: $0.0, events: Int16(POLLIN), revents: 0) }
             if fds.isEmpty {
                 Thread.sleep(forTimeInterval: 0.01)
