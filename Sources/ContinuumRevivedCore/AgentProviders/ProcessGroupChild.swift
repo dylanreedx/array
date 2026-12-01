@@ -91,7 +91,10 @@ public final class ProcessGroupChild: @unchecked Sendable {
         /// `argv[0]`, when it must differ from the executable path. `Process` always
         /// passes the path; `AgentNameOneShot` passes a bare `sh` and a login shell's
         /// own basename, and argv[0] is not cosmetic for a shell.
-        argv0: String? = nil
+        argv0: String? = nil,
+        /// The agent runners set this, so a later launch can stop exactly this
+        /// process if an unclean exit leaves it behind (`OrphanedAgentReaper`).
+        recordsAgentLaunch: Bool = false
     ) throws -> ProcessGroupChild {
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
@@ -203,6 +206,8 @@ public final class ProcessGroupChild: @unchecked Sendable {
         guard result == 0 else {
             throw SpawnError.spawnFailed(errnoCode: result, executable: executable)
         }
+
+        if recordsAgentLaunch { AgentLaunchLedger.record(pid: pid, executable: executable, arguments: arguments) }
 
         // The parent closes the child's ends, for the same reason in reverse.
         try? stdoutPipe.fileHandleForWriting.close()

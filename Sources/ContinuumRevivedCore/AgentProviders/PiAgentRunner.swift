@@ -325,8 +325,8 @@ public final class PiAgentRunner: @unchecked Sendable {
                 environment: Self.childEnvironment(processOwner: config.processOwner, projectStandards: config.projectStandards),
                 currentDirectory: config.cwd,
                 // pi inherits the app's stdin, exactly as it did under `Process`.
-                standardInput: .inherit
-            )
+                standardInput: .inherit,
+                recordsAgentLaunch: true)
         } catch {
             throw RunError.launchFailed(String(describing: error))
         }

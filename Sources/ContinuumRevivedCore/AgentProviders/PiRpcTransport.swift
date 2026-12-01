@@ -144,8 +144,8 @@ public final class PiRpcTransport: @unchecked Sendable {
                 arguments: arguments,
                 environment: environment,
                 currentDirectory: currentDirectory,
-                standardInput: .pipe
-            )
+                standardInput: .pipe,
+                recordsAgentLaunch: true)
         } catch {
             throw TransportError.launchFailed(String(describing: error))
         }
