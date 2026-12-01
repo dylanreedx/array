@@ -154,6 +154,13 @@ enum VisibleTileDeleteChecks {
 
         func select(_ id: UUID) throws {
             showAnnex()
+            // Zone hydration builds a shown tile's real view over the next run
+            // loop turns; until then the canvas holds its loading placeholder.
+            let hydrated = Date().addingTimeInterval(10)
+            while canvas.tileView(for: id) is DescriptorTileNSView, Date() < hydrated {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                canvas.layoutSubtreeIfNeeded()
+            }
             guard let view = canvas.tileView(for: id),
                   canvas.bounds.intersects(view.convert(view.bounds, to: canvas)) else {
                 throw Failure(description: "camera did not hydrate and show the note in the Annex")
