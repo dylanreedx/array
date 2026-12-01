@@ -39,6 +39,7 @@ check --agent-queue-drain-check
 check --agent-record-archive-check
 check --agent-report-contract-check
 check --agent-restore-check
+check --agent-spawn-limit-check
 check --agent-status-check
 check --agent-steering-recovery-check
 check --agent-stop-outcome-check
@@ -77,11 +78,13 @@ check --browser-auth-challenge-check
 check --browser-automation-engine-check
 check --browser-background-scheduling-check
 check --browser-click-recency-check
+check --browser-credential-guardrails-check
 check --browser-download-check
 check --browser-durable-takeover-check
 check --browser-element-context-check
 check --browser-focus-restoration-check
 check --browser-handback-check
+check --browser-inspection-policy-check
 check --browser-inspector-actions-check
 check --browser-inspector-console-check
 check --browser-inspector-dom-tree-check
@@ -98,6 +101,9 @@ check --browser-profile-persistence-check
 check --browser-ref-identity-check
 check --browser-restore-state-check
 check --browser-select-check
+check --browser-tab-model-schema-check
+check --browser-tab-restore-check
+check --browser-tab-ui-single-live-check
 check --browser-target-blank-check
 check --browser-ui-delegate-check
 check --browser-unrelated-input-check
@@ -113,6 +119,7 @@ check --canvas-native-pacing-check
 check --canvas-persistence-model-check
 check --canvas-pointer-path-check
 check --canvas-save-receipt-check
+check --canvas-undo-check
 check --canvas-unreadable-check
 check --canvas-visibility-index-check
 check --canvas-zoom-invalidation-probe-check
@@ -140,6 +147,7 @@ check --collaboration-native-check
 check --collaboration-usage-telemetry-check
 check --command-center-check
 check --compact-status-row-skip-check
+check --compaction-stall-check
 check --companion-agent-destination-check
 check --companion-command-check
 check --companion-sync-health-check
@@ -174,6 +182,7 @@ check --external-session-watch-check
 check --external-sessions-sidebar-check
 check --fake-cli-leak-probe-check
 check --fake-cli-lifecycle-check
+check --far-park-backing-check
 check --file-card-check
 check --file-data-grid-check
 check --file-formats-scene-check
@@ -222,7 +231,10 @@ check --helper-watchdog-check
 check --helper-worktree-check
 check --hidden-agent-ingest-check
 check --hide-external-rows-check
+check --hitch-log-check
+check --idle-frames-check
 check --idle-waker-check
+check --image-supervisor-check
 check --inbox-parent-fold-check
 check --inbox-reveal-project-check
 check --input-gate-check
@@ -238,6 +250,7 @@ check --lead-character-check
 check --lead-checkout-ledger-check
 check --lead-helper-files-check
 check --lead-plan-model-check
+check --lead-plan-popover-check
 check --lead-plan-steady-check
 check --leader-activation-check
 check --leader-composer-hold-check
@@ -248,6 +261,8 @@ check --leader-modal-recovery-check
 check --leader-return-focus-check
 check --leader-snap-check
 check --leader-zone-jump-check
+check --ledger-batch-check
+check --ledger-recover-check
 check --live-compaction-replay-check
 check --location-action-surface-check
 check --long-session-memory-check
@@ -275,6 +290,7 @@ check --multi-zone-render-check
 check --nav-mode-check
 check --nav-overlay-visible-check
 check --new-tile-cwd-check
+check --note-click-focus-check
 check --note-conversion-writer-check
 check --note-file-tile-spawn-check
 check --note-split-edit-check
@@ -283,6 +299,7 @@ check --onboarding-panel-check
 check --orchestration-plan-check
 check --orchestration-request-lifecycle-check
 check --orchestration-request-policy-check
+check --outbox-drain-cost-check
 check --palette-agent-harness-check
 check --palette-browser-spawn-check
 check --palette-duplicate-root-check
@@ -337,6 +354,7 @@ check --restored-bash-title-check
 check --retired-flat-write-check
 check --reveal-in-finder-check
 check --role-registry-check
+check --rollout-scan-check
 check --run-artifacts-tile-check
 check --run-ledger-gaps-check
 check --runner-signal-kill-check
@@ -372,6 +390,7 @@ check --sidebar-agent-status-line-check
 check --sidebar-bulk-hide-check
 check --sidebar-character-check
 check --sidebar-clear-tiles-check
+check --sidebar-click-cost-check
 check --sidebar-dogfood-check
 check --sidebar-event-cost-check
 check --sidebar-family-cap-check
@@ -396,6 +415,7 @@ check --sidebar-production-corpus-check
 check --sidebar-push-coalescing-check
 check --sidebar-quiet-inbox-check
 check --sidebar-realtime-check
+check --sidebar-row-grammar-check
 check --sidebar-row-presentation-check
 check --sidebar-row-reveal-check
 check --sidebar-scope-popover-check
@@ -425,9 +445,11 @@ check --streaming-ingest-check
 check --strict-agent-harness-check
 check --subagent-sidebar-open-check
 check --subagent-tile-zone-check
+check --subscription-scan-check
 check --symbol-raster-cache-check
 check --terminal-clipboard-check
 check --terminal-cmd-w-check
+check --terminal-default-readability-check
 check --terminal-fills-tile-check
 check --terminal-focus-grab-check
 check --terminal-process-exit-event-check
@@ -443,6 +465,7 @@ check --terminal-tmux-persistence-check
 check --terminal-tmux-unresponsive-check
 check --terminal-viewport-visibility-check
 check --terminal-wheel-scroll-check
+check --terminal-zoom-pan-stability-check
 check --throbber-timeline-check
 check --ticket-queue-tile-check
 check --tidy-camera-check
@@ -472,6 +495,7 @@ check --topology-migration-check
 check --transcript-canvas-check
 check --transcript-character-check
 check --transcript-delta-index-oracle-check
+check --transcript-dormancy-check
 check --transcript-file-strip-check
 check --transcript-provider-parity-check
 check --transcript-retention-check
@@ -558,6 +582,7 @@ check --zone-close-keep-delete-check
 check --zone-close-strand-check
 check --zone-create-encloses-check
 check --zone-create-gesture-check
+check --zone-framing-readability-check
 check --zone-hydration-lifecycle-check
 check --zone-layer-move-check
 check --zone-lazy-resume-check
@@ -641,6 +666,7 @@ leg run_app_check .build/debug/Array --agent-process-tracker-check
 leg run_app_check .build/debug/Array --agent-queue-drain-check
 leg run_app_check .build/debug/Array --agent-record-archive-check
 leg run_app_check .build/debug/Array --agent-restore-check
+leg run_app_check .build/debug/Array --agent-spawn-limit-check
 leg run_app_check .build/debug/Array --agent-status-check
 leg run_app_check .build/debug/Array --agent-steering-recovery-check
 leg run_app_check .build/debug/Array --agent-stop-outcome-check
@@ -675,11 +701,13 @@ leg run_app_check .build/debug/Array --browser-auth-challenge-check
 leg run_app_check .build/debug/Array --browser-automation-engine-check
 leg run_app_check .build/debug/Array --browser-background-scheduling-check
 leg run_app_check .build/debug/Array --browser-click-recency-check
+leg run_app_check .build/debug/Array --browser-credential-guardrails-check
 leg run_app_check .build/debug/Array --browser-download-check
 leg run_app_check .build/debug/Array --browser-durable-takeover-check
 leg run_app_check .build/debug/Array --browser-element-context-check
 leg run_app_check .build/debug/Array --browser-focus-restoration-check
 leg run_app_check .build/debug/Array --browser-handback-check
+leg run_app_check .build/debug/Array --browser-inspection-policy-check
 leg run_app_check .build/debug/Array --browser-inspector-actions-check
 leg run_app_check .build/debug/Array --browser-inspector-console-check
 leg run_app_check .build/debug/Array --browser-inspector-dom-tree-check
@@ -696,6 +724,9 @@ leg run_app_check .build/debug/Array --browser-profile-persistence-check
 leg run_app_check .build/debug/Array --browser-ref-identity-check
 leg run_app_check .build/debug/Array --browser-restore-state-check
 leg run_app_check .build/debug/Array --browser-select-check
+leg run_app_check .build/debug/Array --browser-tab-model-schema-check
+leg run_app_check .build/debug/Array --browser-tab-restore-check
+leg run_app_check .build/debug/Array --browser-tab-ui-single-live-check
 leg run_app_check .build/debug/Array --browser-target-blank-check
 leg run_app_check .build/debug/Array --browser-ui-delegate-check
 leg run_app_check .build/debug/Array --browser-unrelated-input-check
@@ -711,6 +742,7 @@ leg run_app_check .build/debug/Array --canvas-native-pacing-check
 leg run_app_check .build/debug/Array --canvas-persistence-model-check
 leg run_app_check .build/debug/Array --canvas-pointer-path-check
 leg run_app_check .build/debug/Array --canvas-save-receipt-check
+leg run_app_check .build/debug/Array --canvas-undo-check
 leg run_app_check .build/debug/Array --canvas-unreadable-check
 leg run_app_check .build/debug/Array --canvas-visibility-index-check
 leg run_app_check .build/debug/Array --canvas-zoom-invalidation-probe-check
@@ -731,6 +763,7 @@ leg run_app_check .build/debug/Array --collaboration-cursor-motion-check
 leg run_app_check .build/debug/Array --collaboration-full-access-check
 leg run_app_check .build/debug/Array --collaboration-native-check
 leg run_app_check .build/debug/Array --compact-status-row-skip-check
+leg run_app_check .build/debug/Array --compaction-stall-check
 leg run_app_check .build/debug/Array --companion-command-check
 leg run_app_check .build/debug/Array --companion-sync-health-check
 leg run_app_check .build/debug/Array --companion-task-host-check
@@ -760,6 +793,7 @@ leg run_app_check .build/debug/Array --external-session-watch-check
 leg run_app_check .build/debug/Array --external-sessions-sidebar-check
 leg run_app_check .build/debug/Array --fake-cli-leak-probe-check
 leg run_app_check .build/debug/Array --fake-cli-lifecycle-check
+leg run_app_check .build/debug/Array --far-park-backing-check
 leg run_app_check .build/debug/Array --file-card-check
 leg run_app_check .build/debug/Array --file-data-grid-check
 leg run_app_check .build/debug/Array --file-formats-scene-check
@@ -808,7 +842,10 @@ leg run_app_check .build/debug/Array --helper-watchdog-check
 leg run_app_check .build/debug/Array --helper-worktree-check
 leg run_app_check .build/debug/Array --hidden-agent-ingest-check
 leg run_app_check .build/debug/Array --hide-external-rows-check
+leg run_app_check .build/debug/Array --hitch-log-check
+leg run_app_check .build/debug/Array --idle-frames-check
 leg run_app_check .build/debug/Array --idle-waker-check
+leg run_app_check .build/debug/Array --image-supervisor-check
 leg run_app_check .build/debug/Array --inbox-parent-fold-check
 leg run_app_check .build/debug/Array --inbox-reveal-project-check
 leg run_app_check .build/debug/Array --input-gate-check
@@ -823,6 +860,7 @@ leg run_app_check .build/debug/Array --lead-character-check
 leg run_app_check .build/debug/Array --lead-checkout-ledger-check
 leg run_app_check .build/debug/Array --lead-helper-files-check
 leg run_app_check .build/debug/Array --lead-plan-model-check
+leg run_app_check .build/debug/Array --lead-plan-popover-check
 leg run_app_check .build/debug/Array --lead-plan-steady-check
 leg run_app_check .build/debug/Array --leader-activation-check
 leg run_app_check .build/debug/Array --leader-composer-hold-check
@@ -833,6 +871,8 @@ leg run_app_check .build/debug/Array --leader-modal-recovery-check
 leg run_app_check .build/debug/Array --leader-return-focus-check
 leg run_app_check .build/debug/Array --leader-snap-check
 leg run_app_check .build/debug/Array --leader-zone-jump-check
+leg run_app_check .build/debug/Array --ledger-batch-check
+leg run_app_check .build/debug/Array --ledger-recover-check
 leg run_app_check .build/debug/Array --live-compaction-replay-check
 leg run_app_check .build/debug/Array --location-action-surface-check
 leg run_app_check .build/debug/Array --long-session-memory-check
@@ -858,6 +898,7 @@ leg run_app_check .build/debug/Array --multi-zone-render-check
 leg run_app_check .build/debug/Array --nav-mode-check
 leg run_app_check .build/debug/Array --nav-overlay-visible-check
 leg run_app_check .build/debug/Array --new-tile-cwd-check
+leg run_app_check .build/debug/Array --note-click-focus-check
 leg run_app_check .build/debug/Array --note-conversion-writer-check
 leg run_app_check .build/debug/Array --note-file-tile-spawn-check
 leg run_app_check .build/debug/Array --note-split-edit-check
@@ -866,6 +907,7 @@ leg run_app_check .build/debug/Array --onboarding-panel-check
 leg run_app_check .build/debug/Array --orchestration-plan-check
 leg run_app_check .build/debug/Array --orchestration-request-lifecycle-check
 leg run_app_check .build/debug/Array --orchestration-request-policy-check
+leg run_app_check .build/debug/Array --outbox-drain-cost-check
 leg run_app_check .build/debug/Array --palette-agent-harness-check
 leg run_app_check .build/debug/Array --palette-browser-spawn-check
 leg run_app_check .build/debug/Array --palette-duplicate-root-check
@@ -911,6 +953,7 @@ leg run_app_check .build/debug/Array --restore-delivery-scaling-check
 leg run_app_check .build/debug/Array --restore-scaling-check
 leg run_app_check .build/debug/Array --retired-flat-write-check
 leg run_app_check .build/debug/Array --reveal-in-finder-check
+leg run_app_check .build/debug/Array --rollout-scan-check
 leg run_app_check .build/debug/Array --run-artifacts-tile-check
 leg run_app_check .build/debug/Array --run-ledger-gaps-check
 leg run_app_check .build/debug/Array --runner-signal-kill-check
@@ -945,6 +988,7 @@ leg run_app_check .build/debug/Array --sidebar-agent-status-line-check
 leg run_app_check .build/debug/Array --sidebar-bulk-hide-check
 leg run_app_check .build/debug/Array --sidebar-character-check
 leg run_app_check .build/debug/Array --sidebar-clear-tiles-check
+leg run_app_check .build/debug/Array --sidebar-click-cost-check
 leg run_app_check .build/debug/Array --sidebar-dogfood-check
 leg run_app_check .build/debug/Array --sidebar-event-cost-check
 leg run_app_check .build/debug/Array --sidebar-family-cap-check
@@ -968,6 +1012,7 @@ leg run_app_check .build/debug/Array --sidebar-production-corpus-check
 leg run_app_check .build/debug/Array --sidebar-push-coalescing-check
 leg run_app_check .build/debug/Array --sidebar-quiet-inbox-check
 leg run_app_check .build/debug/Array --sidebar-realtime-check
+leg run_app_check .build/debug/Array --sidebar-row-grammar-check
 leg run_app_check .build/debug/Array --sidebar-row-presentation-check
 leg run_app_check .build/debug/Array --sidebar-row-reveal-check
 leg run_app_check .build/debug/Array --sidebar-scope-popover-check
@@ -997,9 +1042,11 @@ leg run_app_check .build/debug/Array --streaming-ingest-check
 leg run_app_check .build/debug/Array --strict-agent-harness-check
 leg run_app_check .build/debug/Array --subagent-sidebar-open-check
 leg run_app_check .build/debug/Array --subagent-tile-zone-check
+leg run_app_check .build/debug/Array --subscription-scan-check
 leg run_app_check .build/debug/Array --symbol-raster-cache-check
 leg run_app_check .build/debug/Array --terminal-clipboard-check
 leg run_app_check .build/debug/Array --terminal-cmd-w-check
+leg run_app_check .build/debug/Array --terminal-default-readability-check
 leg run_app_check .build/debug/Array --terminal-fills-tile-check
 leg run_app_check .build/debug/Array --terminal-focus-grab-check
 leg run_app_check .build/debug/Array --terminal-process-exit-event-check
@@ -1015,6 +1062,7 @@ leg run_app_check .build/debug/Array --terminal-tmux-persistence-check
 leg run_app_check .build/debug/Array --terminal-tmux-unresponsive-check
 leg run_app_check .build/debug/Array --terminal-viewport-visibility-check
 leg run_app_check .build/debug/Array --terminal-wheel-scroll-check
+leg run_app_check .build/debug/Array --terminal-zoom-pan-stability-check
 leg run_app_check .build/debug/Array --throbber-timeline-check
 leg run_app_check .build/debug/Array --ticket-queue-tile-check
 leg run_app_check .build/debug/Array --tidy-camera-check
@@ -1043,6 +1091,7 @@ leg run_app_check .build/debug/Array --topology-migration-check
 leg run_app_check .build/debug/Array --transcript-canvas-check
 leg run_app_check .build/debug/Array --transcript-character-check
 leg run_app_check .build/debug/Array --transcript-delta-index-oracle-check
+leg run_app_check .build/debug/Array --transcript-dormancy-check
 leg run_app_check .build/debug/Array --transcript-file-strip-check
 leg run_app_check .build/debug/Array --transcript-provider-parity-check
 leg run_app_check .build/debug/Array --transcript-retention-check
@@ -1121,6 +1170,7 @@ leg run_app_check .build/debug/Array --zone-close-keep-delete-check
 leg run_app_check .build/debug/Array --zone-close-strand-check
 leg run_app_check .build/debug/Array --zone-create-encloses-check
 leg run_app_check .build/debug/Array --zone-create-gesture-check
+leg run_app_check .build/debug/Array --zone-framing-readability-check
 leg run_app_check .build/debug/Array --zone-hydration-lifecycle-check
 leg run_app_check .build/debug/Array --zone-layer-move-check
 leg run_app_check .build/debug/Array --zone-lazy-resume-check

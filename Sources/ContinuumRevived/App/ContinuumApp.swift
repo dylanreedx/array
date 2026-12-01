@@ -215,7 +215,8 @@ private func runBrowserCredentialGuardrailsSelfCheck() throws -> URL {
 
     let suspicious = [
         "Login" + " Data",
-        "Cook" + "ies",
+        // Quoted, as in the Chrome guardrails: `httpShouldSetCookies` is not a profile path.
+        "\"Cook" + "ies\"",
         "Local" + " State",
         "User" + " Data/Default",
         "Chrome" + "/Default"

@@ -403,6 +403,9 @@ final class NoteTileNSView: TileNSView, NSTextViewDelegate {
             // self-check deadlock.
             NSApplication.shared.postEvent(up, atStart: false)
             window.sendEvent(down)
+            // A view that did not track leaves the mouseUp queued, where the next
+            // click's tracking loop would read it as its own release.
+            while NSApplication.shared.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true) != nil {}
         }
 
         func dispatchKey(_ characters: String, in window: NSWindow) throws {
@@ -439,7 +442,18 @@ final class NoteTileNSView: TileNSView, NSTextViewDelegate {
         canvas.focusBroker = focusBroker
         canvas.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
 
-        let window = NSWindow(contentRect: canvas.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        // A check app is never active, and a borderless window cannot be key; typing
+        // reaches a text view only in a key window.
+        final class KeyWindow: NSWindow {
+            override var canBecomeKey: Bool { true }
+            override var isKeyWindow: Bool { true }
+        }
+        // The same inactive app would spend a press on a control as an activation
+        // click; the user's app is active when they pick a mode.
+        let acceptFirstMouse: @convention(block) (NSView, NSEvent?) -> Bool = { _, _ in true }
+        class_replaceMethod(ModeSegmentedControl.self, #selector(NSView.acceptsFirstMouse(for:)),
+                            imp_implementationWithBlock(acceptFirstMouse), "c@:@")
+        let window = KeyWindow(contentRect: canvas.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = canvas
         window.orderFrontRegardless()
 
