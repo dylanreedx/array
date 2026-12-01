@@ -1144,6 +1144,18 @@ enum ContinuumApp {
                 }
             }
         }
+        if let index = CommandLine.arguments.firstIndex(of: "--delete-guards-check") {
+            do {
+                let next = CommandLine.arguments.dropFirst(index + 1).first
+                try DeleteGuardChecks.run(only: next?.hasPrefix("-") == true ? nil : next)
+                print("delete guard checks passed")
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: delete guards: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+
         if CommandLine.arguments.contains("--sidebar-bulk-hide-check") {
             _ = NSApplication.shared
             MainActor.assumeIsolated {

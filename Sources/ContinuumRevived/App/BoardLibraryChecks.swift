@@ -290,7 +290,7 @@ enum BoardLibraryChecks {
     }
 
     @MainActor
-    private final class Fixture {
+    final class Fixture {
         let root: URL
         let support: URL
         let projectRoot: URL
