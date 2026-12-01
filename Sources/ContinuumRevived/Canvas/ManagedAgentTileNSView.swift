@@ -4663,7 +4663,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     ) -> Bool {
         guard stored.manifest.ownership.agentID == agentID else { return false }
         switch stored.manifest.ownership.state {
-        case .draft, .sent: return true
+        case .draft, .queued, .sent: return true
         }
     }
 

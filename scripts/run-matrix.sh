@@ -2034,6 +2034,8 @@ run_app_check .build/debug/Array --usage-resume-herd-check
 run_app_check .build/debug/Array --runner-signal-kill-check
 # A paused queue logs why, and agent messages cannot be stranded in one.
 run_app_check .build/debug/Array --agent-queue-drain-check
+# A queued message's images survive draft cleanup and a restart; a missing one never drops it.
+run_app_check .build/debug/Array --queued-attachment-check
 # A usage pause ends when the account in use becomes one with room; retryOf
 # continues the same session and a spawned replacement supersedes its helper.
 run_app_check .build/debug/Array --usage-pause-account-switch-check
