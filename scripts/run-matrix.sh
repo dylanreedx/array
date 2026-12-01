@@ -942,6 +942,21 @@ if [[ "${CONTINUUM_FAKE_CLI_LIFECYCLE_ONLY:-0}" == "1" ]]; then
   exit $?
 fi
 
+# Already-built zone hydration gate. Build separately under the shared lock.
+if [[ "${CONTINUUM_ZONE_HYDRATION_ONLY:-0}" == "1" ]]; then
+  run_app_check .build/debug/Array --sidebar-row-reveal-check
+  run_app_check .build/debug/Array --zone-hydration-stall-check
+  run_app_check .build/debug/Array --agent-jump-composer-check
+  run_app_check .build/debug/Array --workspace-api-open-check
+  run_app_check .build/debug/Array --workspace-api-grants-check
+  run_app_check .build/debug/Array --zone-hydration-lifecycle-check
+  run_app_check .build/debug/Array --zone-tile-hydration-check
+  run_app_check .build/debug/Array --workspace-api-agent-camera-check
+  matrix_finish_jobs
+  matrix_report "Zone hydration matrix (targeted; already built)"
+  exit $?
+fi
+
 # Already-built host instruction gate; caller admits each build separately.
 if [[ "${CONTINUUM_PI_ROLE_CONTEXT_ONLY:-0}" == "1" ]]; then
   run_leg scripts/check-matrix-inventory.sh
@@ -2382,6 +2397,7 @@ run_app_check .build/debug/Array --workspace-switch-check
 # resulting view, which is why every tile becoming a dead placeholder after the
 # first in-process switch has been green this whole time.
 run_app_check .build/debug/Array --zone-tile-hydration-check
+run_app_check .build/debug/Array --zone-hydration-stall-check
 run_app_check .build/debug/Array --collaboration-native-check
 run_app_check .build/debug/Array --collaboration-full-access-check
 run_app_check .build/debug/Array --shared-host-idle-check

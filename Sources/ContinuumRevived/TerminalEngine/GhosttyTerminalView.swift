@@ -645,7 +645,7 @@ final class GhosttyTerminalView: NSView {
             commandLine.withCString { commandPointer in
                 config.working_directory = cwdPointer
                 config.command = commandPointer
-                surface = ghostty_surface_new(app, &config)
+                surface = ZoneHydrationStageClock.measure("ghostty.surface") { ghostty_surface_new(app, &config) }
             }
         }
 

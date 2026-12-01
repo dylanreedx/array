@@ -8276,6 +8276,19 @@ enum ContinuumApp {
             }
         }
 
+        // This fixture constructs terminal surfaces through the initialized Ghostty runtime.
+        if CommandLine.arguments.contains("--zone-hydration-stall-check") {
+            do {
+                _ = NSApplication.shared
+                print(try ZoneHydrationStallChecks.run())
+                print("ContinuumRevivedZoneHydrationStallChecks passed: a dormant zone hydrates without blocking the main thread past its budget")
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+
         // A real terminal spawn needs `GhosttyRuntimeContext`, so below `ghostty_init()`.
         if CommandLine.arguments.contains("--spawn-arrange-commit-check") {
             do {
@@ -15218,7 +15231,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         })
         let workspaceName = rows.workspaces.first(where: { $0.id == workspaceRuntime?.workspaceId })?.name
         let projectName = activeController?.project.name
-        let jumpTiles = (canvasView?.navigationTileSnapshots() ?? []).map { tile in
+        let liveTiles = canvasView?.navigationTileSnapshots() ?? []
+        var offeredTileIds = Set(liveTiles.map(\.tileId))
+        var jumpTargets = liveTiles.map { (tileId: $0.tileId, title: $0.title, kind: $0.kind, zoneId: $0.zoneId) }
+        let sidebarInputs = currentSidebarModelInputs()
+        if let workspaceId = workspaceRuntime?.workspaceId,
+           let workspace = (try? buildWorkspaceSidebarTree(inputs: sidebarInputs))?.workspaces.first(where: { $0.workspaceId == workspaceId }) {
+            for zone in workspace.zones where !zone.collapsed {
+                for tile in zone.tiles where offeredTileIds.insert(tile.tileId).inserted {
+                    jumpTargets.append((tile.tileId, tile.title, tile.kind, zone.zoneId))
+                }
+            }
+        }
+        let jumpTiles = jumpTargets.map { tile in
             let agentID = agentSupervisor.agent(forTile: tile.tileId)
             let record = agentID.flatMap { agentSupervisor.records[$0] }
             let snapshot = agentID.flatMap { agentSupervisor.turnSnapshot(for: $0) }
@@ -15250,22 +15275,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         let jumpZones = (canvasView?.navZoneRenderModels ?? []).map { model in
             JumpZoneRow(id: model.placement.zoneId, title: model.displayName)
         }
-        // Every agent with NO canvas tile. `jumpTiles` above is built from tiles on
-        // the canvas, so it cannot represent any of them, and "closed" is not the
-        // only tile-less lifecycle: an agent is also tile-less while headless,
-        // snoozed or settled. Without this the command center can only reach agents
-        // that happen to be on screen, which is why deleting the sidebar's inbox
-        // would strand the rest (.plans/10-command-center-absorbs-sidebar.md).
+        // Agents without a jump row include tileless agents and those in other
+        // workspaces. These rows reveal through the inbox's workspace switch path.
         //
         // Membership is asked of InboxSort, never re-derived here, so the palette
         // and the inbox cannot disagree about what closed means
         // (.plans/05-close-to-history.md).
         let tilelessNow = Date()
         // Exclude anything jumpTiles already offers — one agent, one row.
-        let tiledAgentIDs = Set((canvasView?.navigationTileSnapshots() ?? []).compactMap {
+        let tiledAgentIDs = Set(jumpTargets.compactMap {
             agentSupervisor.agent(forTile: $0.tileId)?.rawValue
         })
-        let tilelessAgents = buildAgentInboxRows(now: tilelessNow)
+        let tilelessAgents = buildAgentInboxRows(now: tilelessNow, inputs: sidebarInputs)
             .filter { !tiledAgentIDs.contains($0.id) }
             .map { row -> TilelessAgentPaletteRow in
                 let state = agentSupervisor.turnSnapshot(for: AgentID(rawValue: row.id))
@@ -18319,7 +18340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             }
         case let .tile(workspaceId, zoneId, tileId):
             guard switchWorkspaceFromSidebarIfNeeded(workspaceId) else { return }
-            if focusTileFromSidebar(tileId) {
+            if focusTileFromSidebar(tileId, inZone: zoneId) {
                 workspaceSidebarView?.select(workspaceId: workspaceId, zoneId: zoneId, tileId: tileId)
             } else {
                 workspaceSidebarView?.select(workspaceId: workspaceId)
@@ -18378,10 +18399,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     }
 
     @discardableResult
-    private func focusTileFromSidebar(_ tileId: UUID) -> Bool {
+    private func focusTileFromSidebar(_ tileId: UUID, inZone zoneId: UUID?) -> Bool {
         guard let canvasView,
-              canvasView.navigationTileSnapshot(for: tileId) != nil else { return false }
-        jumpToTileFromPalette(tileId)
+              revealTileForWork(tileId, historyReason: .paletteJump, scopeReason: .tileSpawned,
+                                preferredZoneId: zoneId) else { return false }
         navSelectedZoneId = zoneContainingTile(tileId)
         return focusBroker.activeSurface == .tile(tileId) || canvasView.canvasState.lastActiveTileId == tileId
     }
@@ -18507,7 +18528,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
            agentSupervisor.records[lead]?.mode == .managed {
             if let leadTile = agentSupervisor.records[lead]?.tileId,
                canvasView?.navigationTileSnapshot(for: leadTile) == nil,
-               let leadWorkspace = workspaceContainingTile(leadTile) {
+               let leadWorkspace = sidebarPlacement(of: leadTile)?.workspaceId {
                 _ = switchWorkspaceFromSidebarIfNeeded(leadWorkspace)
             }
             do {
@@ -18521,7 +18542,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 helperPopOutRefused = true
             }
         }
-        let boundTileId = record.tileId.flatMap { tileIsReachable($0) ? $0 : nil }
+        // Resolve once: the same placement establishes reachability and
+        // tells the reveal which workspace and zone hold the bound tile.
+        let placement = record.tileId.flatMap { sidebarPlacement(of: $0) }
+        let boundTileId = record.tileId.flatMap { id in
+            placement != nil || canvasView?.navigationTileSnapshot(for: id) != nil ? id : nil
+        }
         if record.tileId != nil, boundTileId == nil {
             fputs("Reveal from inbox: \(agentId.rawValue.uuidString) names tile \(record.tileId!.uuidString), which no canvas holds; giving it a new one\n", stderr)
             agentSupervisor.detachView(agentID: agentId)
@@ -18542,7 +18568,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         settledAgentTiles[agentId] = nil
         guard let tileId = boundTileId
                 ?? attachTileToAgentFromInbox(agentId, popsOutHelper: !helperPopOutRefused) else { return false }
-        guard revealTileFromInbox(tileId) else { return false }
+        let destination = boundTileId == nil ? sidebarPlacement(of: tileId) : placement
+        let revealed = revealTileFromInbox(tileId, placement: destination)
+        guard revealed else { return false }
         // Out of History: reopening a closed agent is asking for it back, and its
         // row must not stay in a section whose promise is "no tile"
         // (.plans/05-close-to-history.md). After the reveal landed, for the same
@@ -19118,34 +19146,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// carried.
     @discardableResult
     private func revealTileFromInbox(_ tileId: UUID) -> Bool {
-        if let workspaceId = workspaceContainingTile(tileId),
-           !switchWorkspaceFromSidebarIfNeeded(workspaceId) { return false }
-        return focusTileFromSidebar(tileId)
+        revealTileFromInbox(tileId, placement: sidebarPlacement(of: tileId))
     }
 
-    /// Whether anything can still show this tile — the same two places
-    /// `revealTileFromInbox` looks, in the same order: the live canvas first (a
-    /// tile just spawned is there before the tree is re-read), then the workspace
-    /// tree. False means the id names a tile that no longer exists anywhere, which
-    /// is a stale binding rather than a tile in another workspace.
-    private func tileIsReachable(_ tileId: UUID) -> Bool {
-        if canvasView?.navigationTileSnapshot(for: tileId) != nil { return true }
-        return workspaceContainingTile(tileId) != nil
+    private func revealTileFromInbox(_ tileId: UUID, placement: (workspaceId: UUID, zoneId: UUID)?) -> Bool {
+        if let placement, !switchWorkspaceFromSidebarIfNeeded(placement.workspaceId) { return false }
+        return focusTileFromSidebar(tileId, inZone: placement?.zoneId)
     }
 
-    /// Which workspace holds this tile, from the same fold the sidebar draws
-    /// (`buildWorkspaceSidebarTree`) — so "where is this tile" has one answer on the
-    /// desktop, and a tile reachable from two workspaces resolves to the first, as
-    /// `AgentContextIndex.tilePlacements` already decided for the row's own chip.
-    ///
-    /// nil for a tile the tree does not mention — a tile just spawned into the live
-    /// canvas, before its project's canvas has been re-read — and the caller then
-    /// focuses it where it is rather than refusing.
-    private func workspaceContainingTile(_ tileId: UUID) -> UUID? {
+    private func sidebarPlacement(of tileId: UUID, inWorkspace workspaceId: UUID? = nil)
+        -> (workspaceId: UUID, zoneId: UUID)? {
         guard let tree = try? buildWorkspaceSidebarTree() else { return nil }
-        return tree.workspaces.first { workspace in
-            workspace.zones.contains { $0.tiles.contains { $0.tileId == tileId } }
-        }?.workspaceId
+        for workspace in tree.workspaces where workspaceId == nil || workspace.workspaceId == workspaceId {
+            if let zone = workspace.zones.first(where: { $0.tiles.contains { $0.tileId == tileId } }) {
+                return (workspace.workspaceId, zone.zoneId)
+            }
+        }
+        return nil
     }
 
     /// Gives a headless agent (P2A.6) a view, so there is something to reveal.
@@ -23489,6 +23506,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         _ = Self.restorePreviousSession(
             supervisor: supervisor, agentId: agentId, view: view,
             stillCurrent: { [weak self] in self?.agentSupervisor === supervisor },
+            preparePresentation: view.usesIncrementalHydration,
             read: { ManagedTranscriptRehydrator.rehydrate(inputs) })
     }
 
@@ -23502,11 +23520,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     static func restorePreviousSession(
         supervisor: AgentSupervisor, agentId: AgentID, view: ManagedAgentTileNSView,
         stillCurrent: @escaping @MainActor () -> Bool,
+        preparePresentation: Bool = false,
         read: @escaping @Sendable () -> RehydratedTranscript?
     ) -> Task<Void, Never>? {
         guard let readToken = supervisor.beginProviderHistoryRead(for: agentId) else { return nil }
         return Task.detached(priority: .userInitiated) { [weak view] in
             let transcript = read()
+            let prepared: ManagedAgentTileNSView.PreparedHydrationHistory?
+            if preparePresentation, let transcript {
+                prepared = await ManagedAgentTileNSView.hydrationHistoryPreparer.prepare(transcript)
+            } else {
+                prepared = nil
+            }
             await MainActor.run {
                 defer { supervisor.endProviderHistoryRead(readToken, for: agentId) }
                 guard stillCurrent(), supervisor.isProviderHistoryReadActive(readToken, for: agentId) else { return }
@@ -23517,7 +23542,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 let attached = view?.attachedAgentID == agentId ? view : nil
                 if let transcript {
                     supervisor.seedRehydratedTranscript(transcript, for: agentId)
-                    attached?.renderRehydratedPreviousSession(transcript)
+                    if let prepared { attached?.installPreparedHydrationHistory(prepared) }
+                    else { attached?.renderRehydratedPreviousSession(transcript) }
                 } else {
                     attached?.showPreviousSessionNotice()
                 }
@@ -24391,9 +24417,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         _ tileId: UUID,
         historyReason: FocusHistoryEventReason,
         scopeReason: FocusRequest,
-        viewportOverride: CanvasViewport? = nil
+        viewportOverride: CanvasViewport? = nil,
+        preferredZoneId: UUID? = nil
     ) -> Bool {
-        guard let canvasView, canvasView.navigationTileSnapshot(for: tileId) != nil else { return false }
+        guard let canvasView else { return false }
+        let isNavigable = canvasView.navigationTileSnapshot(for: tileId) != nil
+        if let workspaceRuntime,
+           !isNavigable || (canvasView.tileView(for: tileId) as? DescriptorTileNSView)?.isLoading == true {
+            let zoneId = preferredZoneId ?? canvasView.zoneId(containing: tileId)
+                ?? sidebarPlacement(of: tileId, inWorkspace: workspaceRuntime.workspaceId)?.zoneId
+            if let zoneId { workspaceRuntime.prepareTileForReveal(tileId, inZone: zoneId) }
+        }
+        guard isNavigable || canvasView.navigationTileSnapshot(for: tileId) != nil else { return false }
         // CX-01: every route here (⌘K, leader, hold-⌥ Return, previous tile) is
         // the user's own jump — newer intent than any pending API presentation.
         // `setViewport` cannot tell, because an API reveal drives it too.
@@ -24411,8 +24446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             #endif
         }
         focusHistory.recordTileFocus(tileId, zoneId: zoneContainingTile(tileId), reason: historyReason)
-        focusBroker.enterScope(.tile(tileId), reason: scopeReason)
-        return true
+        return focusBroker.enterScope(.tile(tileId), reason: scopeReason)
     }
 
     /// Focus a tile with as much of it on screen as possible
@@ -24475,7 +24509,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         if landingInputOnCanvas {
             focusBroker.enterScope(.canvas, reason: .tileSpawned)
         }
-        guard let canvasView, let tileId = currentTileForZone(zoneId) else { return }
+        if let canvasView, canvasView.installedZonePlacement(for: zoneId) == nil,
+           let workspaceRuntime {
+            if canvasView.canvasState.lastActiveTileId != nil { canvasView.markActive(tileId: nil) }
+            workspaceRuntime.queueZoneJumpHydration(zoneId)
+        }
+        markCurrentTileAfterZoneJump(zoneId)
+    }
+
+    private func markCurrentTileAfterZoneJump(_ zoneId: UUID) {
+        guard navSelectedZoneId == zoneId, let canvasView, let tileId = currentTileForZone(zoneId) else { return }
         canvasView.markActive(tileId: tileId)
         focusHistory.recordTileFocus(tileId, zoneId: zoneId, reason: .completedZoneJump)
     }
@@ -27241,6 +27284,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             guard let self, let agentId = agentSupervisor.agent(forTile: tileId) else { return nil }
             return agentSupervisor.records[agentId]?.projectId
         }
+        workspaceRuntime?.onZoneJumpHydrated = { [weak self] zoneId in
+            self?.markCurrentTileAfterZoneJump(zoneId)
+        }
         workspaceRuntime?.hydrateZoneLayerTiles = { [weak self] canvas, layers, phase in
             self?.hydrateZoneLayerTiles(canvas, layers, phase: phase)
         }
@@ -27317,6 +27363,121 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
 
     // MARK: - Zone tile hydration (M1.2, `.plans/46`)
 
+    private var pendingZoneTileHydrations: ArraySlice<@MainActor () -> Void> = []
+    private var pendingZoneTileHydrationEpoch: UInt64?
+    private var zoneTileHydrationScheduled = false
+
+    private func scheduleZoneTileHydration() {
+        guard !zoneTileHydrationScheduled, !pendingZoneTileHydrations.isEmpty else { return }
+        zoneTileHydrationScheduled = true
+        // AppKit view creation stays on main. Leave a frame between tiles so
+        // camera input and layout can run during a large zone's restore.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+            guard let self else { return }
+            self.zoneTileHydrationScheduled = false
+            // The workspace switch may pump the run loop while it flushes editors.
+            // Wait for the commit or failure before touching the departing scene.
+            if self.workspaceRuntime?.isSwitching != true {
+                self.pendingZoneTileHydrations.popFirst()?()
+            }
+            if self.pendingZoneTileHydrations.isEmpty { self.pendingZoneTileHydrations = [] }
+            self.scheduleZoneTileHydration()
+        }
+    }
+
+    private func queueZoneTileHydration(
+        _ descriptor: DescriptorTileNSView, controller: ZoneRuntimeController, canvas: CanvasNSView, epoch: UInt64
+    ) {
+        guard descriptor.queueHydration(for: epoch) else { return }
+        if pendingZoneTileHydrationEpoch != epoch {
+            pendingZoneTileHydrationEpoch = epoch
+            pendingZoneTileHydrations = []
+        }
+        pendingZoneTileHydrations.append { [weak self, weak descriptor, weak controller, weak canvas] in
+            guard let self, let descriptor, let controller, let canvas else { return }
+            self.hydrateInstalledZoneTile(descriptor, controller: controller, canvas: canvas, epoch: epoch)
+        }
+    }
+
+    private func hydrateInstalledZoneTile(
+        _ descriptor: DescriptorTileNSView, controller: ZoneRuntimeController, canvas: CanvasNSView,
+        epoch: UInt64, prioritizing: Bool = false
+    ) {
+        let tileId = descriptor.tile.id
+        let stillWanted: @MainActor () -> Bool = { [weak self, weak canvas, weak descriptor] in
+            guard let descriptor else { return false }
+            return self?.workspaceRuntime?.mountEpoch == epoch && canvas?.tileView(for: tileId) === descriptor
+        }
+        guard stillWanted(), let tile = canvas.tileRecord(for: tileId) else { return }
+        if tile.kind == .browser, !prioritizing, workspaceRuntime?.canStartQueuedBrowser(tileId) == false {
+            descriptor.waitForLiveZone(for: epoch)
+            return
+        }
+        // Reveal also serves actions that need this agent's composer or share
+        // anchor immediately. Finish the selected view on this turn. Any queued
+        // work for that tile will see that its descriptor has been replaced.
+        let needsAgentViewNow = prioritizing && tile.kind == .managedAgent
+        guard descriptor.beginHydration(for: epoch, takingPriority: needsAgentViewNow) else { return }
+        if !needsAgentViewNow, tile.kind == .managedAgent, let agentID = agentSupervisor.agent(forTile: tileId),
+           let history = agentSupervisor.providerHistoryForInitialProjection(for: agentID) {
+            let preparation = Task.detached(priority: .utility) {
+                await ManagedAgentTileNSView.hydrationHistoryPreparer.prepare(history)
+            }
+            Task { @MainActor [weak self, weak descriptor, weak controller, weak canvas] in
+                let prepared = await preparation.value
+                guard stillWanted(), let self, let descriptor, let controller, let canvas else { return }
+                self.pendingZoneTileHydrations.append { [weak self, weak descriptor, weak controller, weak canvas] in
+                    guard let self, let descriptor, let controller, let canvas, stillWanted() else { return }
+                    self.buildHydratingZoneTile(tile, descriptor: descriptor, controller: controller, canvas: canvas,
+                                                epoch: epoch, prioritizing: prioritizing, preparedHistory: prepared,
+                                                stillWanted: stillWanted)
+                }
+                self.scheduleZoneTileHydration()
+            }
+        } else {
+            buildHydratingZoneTile(tile, descriptor: descriptor, controller: controller, canvas: canvas,
+                                    epoch: epoch, prioritizing: prioritizing, preparedHistory: nil, stillWanted: stillWanted)
+        }
+    }
+
+    private func buildHydratingZoneTile(
+        _ tile: Tile, descriptor: DescriptorTileNSView, controller: ZoneRuntimeController, canvas: CanvasNSView,
+        epoch: UInt64, prioritizing: Bool, preparedHistory: ManagedAgentTileNSView.PreparedHydrationHistory?,
+        stillWanted: @escaping @MainActor () -> Bool
+    ) {
+        let hitchTag = MainThreadActivity.begin("zone-hydration")
+        defer { hitchTag.end() }
+        let view = ZoneHydrationStageClock.measure("view.\(tile.kind.rawValue)") {
+            makeHydratedTileView(tile, controller: controller, incremental: true)
+        }
+        if let agent = view as? ManagedAgentTileNSView {
+            agent.preparedHydrationHistory = preparedHistory
+            agent.defersInitialHydrationHistory = prioritizing
+        }
+        let install: @MainActor () -> Void = { [weak self, weak descriptor, weak controller, weak canvas] in
+            guard let self, let descriptor, let controller, let canvas, stillWanted(),
+                  let current = canvas.tileRecord(for: tile.id) else { return }
+            if let view { canvas.materializeProjectTile(tileView: view, for: current) }
+            self.hydrateRuntimeBackedTile(current, controller: controller, canvas: canvas, deferTmux: true,
+                                           stillWanted: stillWanted,
+                                           completion: { [weak descriptor] in descriptor?.finishHydration(for: epoch) })
+            if let agentView = view as? ManagedAgentTileNSView {
+                self.pendingZoneTileHydrations.append { [weak self, weak canvas, weak agentView] in
+                    guard self?.workspaceRuntime?.mountEpoch == epoch, let agentView,
+                          canvas?.tileView(for: tile.id) === agentView else { return }
+                    agentView.restChromeAfterIncrementalHydration()
+                }
+                self.scheduleZoneTileHydration()
+            }
+            if current.kind == .browser { self.workspaceRuntime?.enforceBrowserRuntimeBudget() }
+        }
+        if tile.kind == .managedAgent, !prioritizing {
+            pendingZoneTileHydrations.append(install)
+        } else {
+            install()
+        }
+    }
+
     /// Replace a ZoneLayer's `DescriptorTileNSView` placeholders with real tiles.
     ///
     /// `WorkspaceRuntime` builds every layer's views as placeholders, and real views
@@ -27350,15 +27511,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             case .beforeInstall:
                 for tile in layer.tiles {
                     guard layer.tileViews[tile.id] is DescriptorTileNSView || layer.tileViews[tile.id] == nil,
-                          let view = makeHydratedTileView(tile, controller: controller) else { continue }
+                          let view = ZoneHydrationStageClock.measure("view.\(tile.kind.rawValue)", {
+                              makeHydratedTileView(tile, controller: controller) }) else { continue }
                     layer.tileViews[tile.id] = view
                 }
             case .afterInstall:
                 hydrateRuntimeBackedTiles(in: layer, controller: controller, canvas: canvas)
-            case .afterRemount:
-                hydrateRuntimeBackedTiles(in: layer, controller: controller, canvas: canvas, wiresAgents: false)
+            case .afterIncrementalInstall, .afterRemount:
+                guard let epoch = workspaceRuntime?.mountEpoch else { continue }
+                for tile in layer.tiles {
+                    guard let descriptor = canvas.tileView(for: tile.id) as? DescriptorTileNSView else { continue }
+                    if case .afterRemount = phase, !descriptor.isLoading { continue }
+                    queueZoneTileHydration(descriptor, controller: controller, canvas: canvas, epoch: epoch)
+                }
+                if case .afterRemount = phase {
+                    hydrateRuntimeBackedTiles(in: layer, controller: controller, canvas: canvas, wiresAgents: false)
+                }
+            case .resumeBrowsers:
+                guard let epoch = workspaceRuntime?.mountEpoch else { continue }
+                for tile in layer.tiles where tile.kind == .browser {
+                    guard let descriptor = canvas.tileView(for: tile.id) as? DescriptorTileNSView,
+                          descriptor.waitsForLiveZone else { continue }
+                    queueZoneTileHydration(descriptor, controller: controller, canvas: canvas, epoch: epoch)
+                }
+            case let .prioritizeTile(tileId):
+                guard let epoch = workspaceRuntime?.mountEpoch, let descriptor = layer.tileViews[tileId] as? DescriptorTileNSView else { continue }
+                hydrateInstalledZoneTile(descriptor, controller: controller, canvas: canvas, epoch: epoch, prioritizing: true)
             }
         }
+        scheduleZoneTileHydration()
     }
 
     /// A real view for every tile kind that can be built from the persisted `Tile`
@@ -27374,7 +27555,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// through boot already and always carries its metadata.
     private func makeHydratedTileView(
         _ tile: Tile,
-        controller: ZoneRuntimeController
+        controller: ZoneRuntimeController,
+        incremental: Bool = false
     ) -> TileNSView? {
         switch tile.kind {
         case .terminal, .browser, .browserInspector, .fileTree, .iosPreview:
@@ -27462,7 +27644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             return view
 
         case .managedAgent:
-            let view = ManagedAgentTileNSView(tile: tile)
+            let view = ManagedAgentTileNSView(tile: tile, usesIncrementalHydration: incremental)
             // M1.2b: wired in Phase B (`hydrateRuntimeBackedTiles`), never here.
             // `wireManagedAgentTile` mints only for a tile this process created;
             // a hydrated tile with no record gets the explicit unbound state, and
@@ -27486,81 +27668,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     ) {
         let hitchTag = MainThreadActivity.begin("agent-restore")
         defer { hitchTag.end() }
-        // Managed agents are BUILT in Phase A but WIRED here: `wireManagedAgentTile`
-        // resolves the view through `canvasView.tileView(for:)`, so the layer has to
-        // be installed before it can find anything.
-        // An unbound or unavailable tile is wired too: `wireManagedAgentTile` gives
-        // it its explicit state and never mints for a tile this process did not
-        // create (hazard 10).
-        // A warm re-attach wires only the agent tiles that let go of their agent
-        // when they were parked; a cold hydration wires them all.
+        let epoch = workspaceRuntime?.mountEpoch
+        // Keep the boot and workspace-switch order: wire agents, then attach
+        // runtime-backed views once their descriptor adapters are installed.
         for tile in layer.tiles where tile.kind == .managedAgent {
             if !wiresAgents, (canvas.tileView(for: tile.id) as? ManagedAgentTileNSView)?.isAttachedToAgent != false {
                 continue
             }
-            wireManagedAgentTile(tile.id)
+            ZoneHydrationStageClock.measure("agent.wire") { wireManagedAgentTile(tile.id) }
         }
+        for tile in layer.tiles where tile.kind != .managedAgent {
+            guard let descriptor = canvas.tileView(for: tile.id) as? DescriptorTileNSView,
+                  !descriptor.isLoading else { continue }
+            hydrateRuntimeBackedTile(tile, controller: controller, canvas: canvas,
+                                     deferTmux: workspaceRuntime?.isSwitching == true,
+                                     stillWanted: { [weak self] in self?.workspaceRuntime?.mountEpoch == epoch })
+        }
+        workspaceRuntime?.enforceBrowserRuntimeBudget()
+    }
 
-        guard let spawner = controller.tileSpawner else { return }
-        let candidates = layer.tiles.filter { tile in
-            switch tile.kind {
-            case .terminal, .browser, .fileTree, .iosPreview: return true
-            default: return false
+    private func hydrateRuntimeBackedTile(
+        _ tile: Tile, controller: ZoneRuntimeController, canvas: CanvasNSView, deferTmux: Bool,
+        stillWanted: @escaping @MainActor () -> Bool, completion: @escaping @MainActor () -> Void = {}
+    ) {
+        if tile.kind == .managedAgent {
+            // A hydrated tile without a record stays unbound until the person
+            // sends a prompt. wireManagedAgentTile enforces that rule.
+            ZoneHydrationStageClock.measure("agent.wire") { wireManagedAgentTile(tile.id) }
+            completion()
+            return
+        }
+        guard let spawner = controller.tileSpawner else { completion(); return }
+        switch tile.kind {
+        case .terminal:
+            retireOrphanedRuntimes(forTile: tile.id, controller: controller)
+            let adopt: @MainActor (TileSpawner.RestartOutcome) -> Void = { [weak self, weak controller] outcome in
+                defer { completion() }
+                guard case let .restarted(runtime) = outcome, let controller else { return }
+                self?.wireRuntimeExitHandler(runtime)
+                controller.runtimes.append(runtime)
             }
-        }
-        guard !candidates.isEmpty else { return }
-
-        for tile in candidates {
-            guard canvas.tileView(for: tile.id) is DescriptorTileNSView else { continue }
-            switch tile.kind {
-            case .terminal:
-                // M1.3: the controller may already hold a runtime for this tile
-                // — it survives a switch whenever the project is shared between
-                // the two workspaces, which `switchWorkspace` is explicitly
-                // written for. Retire it first; see `retireOrphanedRuntimes`.
-                retireOrphanedRuntimes(forTile: tile.id, controller: controller)
-                // Wired like a boot or a spawned terminal: without it a shell's
-                // `exit` left a dead tile with no Restart and no `lastExit`.
-                let adopt: @MainActor (TileSpawner.RestartOutcome) -> Void = { [weak self, weak controller] outcome in
-                    guard case let .restarted(runtime) = outcome, let controller else { return }
-                    self?.wireRuntimeExitHandler(runtime)
-                    controller.runtimes.append(runtime)
-                }
-                if workspaceRuntime?.isSwitching == true {
-                    // `.plans/70` S5: on a switch the tmux round trips run off the
-                    // main thread and the terminal comes live a moment later. The
-                    // restore is dropped if its scene has been left by then.
-                    let epoch = workspaceRuntime?.mountEpoch
-                    spawner.restartTerminalTileDeferringTmux(
-                        tileId: tile.id,
-                        stillWanted: { [weak self] in self?.workspaceRuntime?.mountEpoch == epoch },
-                        completion: adopt)
+            ZoneHydrationStageClock.measure("terminal.restart") {
+                if deferTmux {
+                    spawner.restartTerminalTileDeferringTmux(tileId: tile.id, stillWanted: stillWanted, completion: adopt)
                 } else {
                     adopt(spawner.restartTerminalTile(tileId: tile.id))
                 }
-            case .browser:
-                retireOrphanedRuntimes(forTile: tile.id, controller: controller)
-                if case let .restarted(runtime) = spawner.restartBrowserTile(tileId: tile.id) {
-                    controller.browserRuntimes.append(runtime)
-                    wireContentProcessTerminationHandler(runtime)
-                    workspaceRuntime?.registerLiveBrowser(tileId: runtime.tileId)
-                    workspaceAPI.trackHydratedOwnedBrowser(runtime)
-                }
-            case .fileTree:
-                if case .restarted = spawner.restartFileTreeTile(tileId: tile.id),
-                   let view = canvas.tileView(for: tile.id) as? FileTreeTileNSView {
-                    controller.fileTreeViews[tile.id] = view
-                }
-            case .iosPreview:
-                retireOrphanedRuntimes(forTile: tile.id, controller: controller)
-                if let runtime = spawner.restoreIOSPreviewTile(tileID: tile.id) {
-                    controller.iosPreviewRuntimes[tile.id] = runtime
-                }
-            default:
-                continue
             }
+            return
+        case .browser:
+            retireOrphanedRuntimes(forTile: tile.id, controller: controller)
+            if case let .restarted(runtime) = ZoneHydrationStageClock.measure("browser.restart", { spawner.restartBrowserTile(tileId: tile.id) }) {
+                controller.browserRuntimes.append(runtime)
+                wireContentProcessTerminationHandler(runtime)
+                workspaceRuntime?.registerLiveBrowser(tileId: runtime.tileId)
+                workspaceAPI.trackHydratedOwnedBrowser(runtime)
+            }
+        case .fileTree:
+            if case .restarted = spawner.restartFileTreeTile(tileId: tile.id),
+               let view = canvas.tileView(for: tile.id) as? FileTreeTileNSView {
+                controller.fileTreeViews[tile.id] = view
+            }
+        case .iosPreview:
+            retireOrphanedRuntimes(forTile: tile.id, controller: controller)
+            if let runtime = spawner.restoreIOSPreviewTile(tileID: tile.id) {
+                controller.iosPreviewRuntimes[tile.id] = runtime
+            }
+        default:
+            break
         }
-        workspaceRuntime?.enforceBrowserRuntimeBudget()
+        completion()
     }
 
     /// Drop any runtime this controller still holds for `tileId`, before Phase B

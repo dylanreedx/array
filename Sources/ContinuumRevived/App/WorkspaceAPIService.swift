@@ -1092,7 +1092,9 @@ final class WorkspaceAPIService {
 
     func present(
         tileId: UUID, policy: WorkspacePresentationPolicy, generationAtDispatch: UInt64,
-        runtime: WorkspaceRuntime, canvas: CanvasNSView
+        runtime: WorkspaceRuntime, canvas: CanvasNSView,
+        dormantViewport: CanvasViewport? = nil,
+        prepareTile: (() -> Void)? = nil
     ) -> (ArtifactOpenResult.Presentation, WorkspacePresentationEffects) {
         canvas.trackAgentResult(tileId)
         var effects = WorkspacePresentationEffects.allPreserved
@@ -1113,29 +1115,34 @@ final class WorkspaceAPIService {
         if policy.workspace != .preserve { effects.workspace = .unavailable }
         if policy.armedZone != .preserve { effects.armedZone = .unavailable }
 
+        var cameraTarget: CanvasViewport?
+        if policy.camera == .revealResult,
+           let framed = canvas.framedViewportForTileJump(tileId) ?? dormantViewport {
+            let visible = CGSize(
+                width: canvas.bounds.width > 0 ? canvas.bounds.width : 1280,
+                height: canvas.bounds.height > 0 ? canvas.bounds.height : 720)
+            // Work out where the camera would arm before mounting the dormant
+            // layer. An unavailable camera request must not acquire its project.
+            let wouldArm = CanvasEngine.cameraArmedZone(
+                zones: canvas.renderedZonesInZOrder, viewport: framed, visibleSize: visible)
+            if policy.armedZone != .preserve || wouldArm == nil || wouldArm == runtime.document.lastActiveZoneId {
+                cameraTarget = framed
+            }
+        }
+        if cameraTarget != nil || policy.keyboardFocus == .enterResult {
+            prepareTile?()
+        }
+
         var navigated = false
         if policy.camera == .revealResult {
-            if let framed = canvas.framedViewportForTileJump(tileId) {
-                let visible = CGSize(
-                    width: canvas.bounds.width > 0 ? canvas.bounds.width : 1280,
-                    height: canvas.bounds.height > 0 ? canvas.bounds.height : 720)
-                // Revealing into an unarmed zone would re-arm it through the
-                // debounced camera rule (`reconcileHydration` → `.camera`). Targeting
-                // is not arming (§16), so that reveal is unavailable unless the
-                // policy permits the arming.
-                let wouldArm = CanvasEngine.cameraArmedZone(
-                    zones: canvas.renderedZonesInZOrder, viewport: framed, visibleSize: visible)
-                if policy.armedZone == .preserve, let wouldArm, wouldArm != runtime.document.lastActiveZoneId {
-                    effects.camera = .unavailable
-                } else {
-                    #if ARRAY_FILM
-                    if let filmRevealCamera { filmRevealCamera(framed) } else { canvas.setViewport(framed) }
-                    #else
-                    canvas.setViewport(framed)
-                    #endif
-                    effects.camera = .changed
-                    navigated = true
-                }
+            if let cameraTarget, canvas.navigationTileSnapshot(for: tileId) != nil {
+                #if ARRAY_FILM
+                if let filmRevealCamera { filmRevealCamera(cameraTarget) } else { canvas.setViewport(cameraTarget) }
+                #else
+                canvas.setViewport(cameraTarget)
+                #endif
+                effects.camera = .changed
+                navigated = true
             } else {
                 effects.camera = .unavailable
             }

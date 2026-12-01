@@ -80,7 +80,7 @@ enum AgentJumpComposerChecks {
                 state.tiles.append(tile)
             }
             try store.saveCanvas(state)
-        })
+        }, hiddenBKind: .managedAgent, includeColdProjectInWorkspace: true)
         defer { f.delegate.qaAgentSupervisor.stopAll(); f.tearDown() }
         guard let tallAgent, let shortAgent else { throw Failure(description: "precondition: agents were not spawned") }
         let delegate = f.delegate
@@ -218,6 +218,69 @@ enum AgentJumpComposerChecks {
                 throw Failure(description: "the reveal did not move the camera: \(reply)")
             }
         }, expect: composerFirstOutcome(tall, startZoom: 0.5, takesKeyboard: false))
+
+        // An authorized reveal can reach an armed zone even if its tile layer
+        // is dormant. Stale intent must neither move the camera nor mount it.
+        do {
+            let dormantAgent = delegate.qaAgentSupervisor.spawn(
+                role: nil, prompt: nil, cwd: f.pbRoot, harness: .codex, mode: .managed,
+                model: AgentCatalogQAFixture.codex.models[0], thinking: "medium",
+                projectId: f.projectPb, projectRoot: f.pbRoot, tileId: f.hiddenB)
+            _ = f.runtime.setActiveZone(f.zoneB2, reason: .click)
+            let idleUptime = ProcessInfo.processInfo.systemUptime + 4
+            f.runtime.engagementClock = { idleUptime }
+            defer {
+                f.runtime.engagementClock = { ProcessInfo.processInfo.systemUptime }
+                _ = f.runtime.setActiveZone(f.zoneB, reason: .click)
+            }
+            let focus = delegate.qaFocusBroker.activeSurface
+            let viewport = canvas.viewport
+            let generation = f.runtime.interactionGeneration
+            func request(_ expected: UInt64) -> WorkspaceAPIService.Reply {
+                f.api.dispatch(agentId: dormantAgent, requestId: "jump-reveal-\(UUID().uuidString)", op: "agent.reveal", payload: [
+                    "agentId": dormantAgent.rawValue.uuidString,
+                    "presentation": ["camera": "revealResult", "expectedInteractionGeneration": expected],
+                ])
+            }
+            let coldAgent = delegate.qaAgentSupervisor.spawn(
+                role: nil, prompt: nil, cwd: f.pcRoot, harness: .codex, mode: .managed,
+                model: AgentCatalogQAFixture.codex.models[0], thinking: "medium",
+                projectId: f.projectPc, projectRoot: f.pcRoot, tileId: f.tileC)
+            let lockPath = f.pcRoot.appendingPathComponent(".array/lock").path
+            let lockExisted = FileManager.default.fileExists(atPath: lockPath)
+            let refused = f.api.dispatch(agentId: coldAgent, requestId: "unarmed-\(UUID().uuidString)", op: "agent.reveal", payload: [
+                "agentId": coldAgent.rawValue.uuidString,
+                "presentation": ["camera": "revealResult"],
+            ])
+            if case let .result(result) = refused,
+               result["presentationEffects"]?.object?["camera"]?.string == "unavailable",
+               canvas.installedZonePlacement(for: f.zoneC) == nil,
+               f.runtime.controller(for: f.projectPc) == nil, !lockExisted,
+               !FileManager.default.fileExists(atPath: lockPath), canvas.viewport == viewport {
+                report.append("  API agent.reveal: refused the unarmed dormant target before taking its project lock")
+            } else {
+                failures.append("[unarmed dormant API reveal] changed the scene or acquired the project's lock: \(refused)")
+            }
+            let stale = request(generation - 1)
+            let deferred: Bool
+            if case let .result(result) = stale { deferred = result["presentation"]?.string == "deferred" }
+            else { deferred = false }
+            if !deferred || canvas.installedZonePlacement(for: f.zoneB2) != nil || canvas.viewport != viewport {
+                failures.append("[dormant API reveal] stale intent installed a layer, moved the camera or did not defer: \(stale)")
+            }
+            let reply = request(generation)
+            if case let .result(result) = reply,
+               result["presentation"]?.string == "navigated",
+               canvas.installedZonePlacement(for: f.zoneB2) != nil,
+               (canvas.tileView(for: f.hiddenB) as? ManagedAgentTileNSView)?.isAttachedToAgent == true,
+               canvas.viewport == canvas.framedViewportForTileJump(f.hiddenB),
+               delegate.qaFocusBroker.activeSurface == focus,
+               f.runtime.interactionGeneration == generation {
+                report.append("  API agent.reveal: stale intent deferred, current intent hydrated the dormant zone and framed the agent")
+            } else {
+                failures.append("[dormant API reveal] did not frame a live agent while preserving input and generation: \(reply)")
+            }
+        }
 
         // The pinned head is pressed like a header, through the window.
         func landOnTall() throws {

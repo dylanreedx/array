@@ -3908,12 +3908,13 @@ final class CanvasNSView: NSView, TokenThemed {
         if began { _ = commitGeometryEdit() }
     }
 
-    func markActive(tileId: UUID) {
-        focusIsNewerThanCamera = true
+    func markActive(tileId: UUID?) {
+        if tileId != nil { focusIsNewerThanCamera = true }
         canvasState.lastActiveTileId = tileId
         updateFocusBorder(borderedTileId: tileId)
         updateDocumentRelationshipOverlay()
-        delegate?.canvasDidChange(self, tileId: tileId)
+        if let tileId { delegate?.canvasDidChange(self, tileId: tileId) }
+        else { delegate?.canvasDidChange(self) }
     }
 
     /// Tile currently wearing the marching-ants focus border. Exactly one tile
@@ -6954,12 +6955,15 @@ final class CanvasNSView: NSView, TokenThemed {
     /// tiles are both framed in true world coordinates.
     func framedViewportForTileJump(_ tileId: UUID) -> CanvasViewport? {
         guard let snapshot = navigationTileSnapshot(for: tileId) else { return nil }
-        let frame = snapshot.worldFrame
+        return framedViewportForTileJump(worldFrame: snapshot.worldFrame, kind: snapshot.kind)
+    }
+
+    /// Also used to check presentation policy from a saved world frame before
+    /// obtaining a dormant project's controller or creating its views.
+    func framedViewportForTileJump(worldFrame frame: TileFrame, kind: TileKind) -> CanvasViewport {
         let rect = CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
-        if snapshot.kind == .managedAgent, AgentJumpConfig.composerFirst(defaults: agentJumpDefaults) {
-            return framedWorkViewport(for: rect, kind: snapshot.kind, composerFirst: true)
-        }
-        return framedWorkViewport(for: rect, kind: snapshot.kind)
+        let composerFirst = kind == .managedAgent && AgentJumpConfig.composerFirst(defaults: agentJumpDefaults)
+        return framedWorkViewport(for: rect, kind: kind, composerFirst: composerFirst)
     }
 
     /// Where `AgentJumpConfig` is read: Settings writes `.standard`; a check
@@ -8669,7 +8673,7 @@ final class CanvasNSView: NSView, TokenThemed {
         // installs the layer and then arms it, and `setActiveProjectZone` is a
         // no-op until the layer is there. Re-apply once the chrome is built.
         applyArmedZoneChrome()
-        layoutAllTiles()
+        ZoneHydrationStageClock.measure("layer.layout") { layoutAllTiles() }
         reorderTileSubviewsByZIndex()
     }
 
@@ -9607,9 +9611,10 @@ final class CanvasNSView: NSView, TokenThemed {
             install(tileView: tileView, for: record)
             return .flatCanvasState
         }
-        if let existing = layer.tileViews[tile.id], existing !== tileView {
-            retireTileView(existing)
-        }
+        let existing = layer.tileViews[tile.id]
+        let replacesLoadingTile = (existing as? DescriptorTileNSView)?.isLoading == true && existing !== tileView
+        let restoresLoadingFocus = replacesLoadingTile && focusBroker?.activeSurface == .tile(tile.id)
+        if let existing, existing !== tileView { retireTileView(existing) }
         // Read AFTER the retirement: a leaving file view writes its editor state
         // back into the record.
         let installed = layer.tiles[index]
@@ -9620,9 +9625,16 @@ final class CanvasNSView: NSView, TokenThemed {
         layer.tiles[index] = record
         layer.tileViews[tile.id] = tileView
         adoptTileView(tileView, tileId: tile.id)
-        _layoutLayerTile(record, in: layer)
+        ZoneHydrationStageClock.measure("tile.layout") { _layoutLayerTile(record, in: layer) }
         reorderTileSubviewsByZIndex()
-        delegate?.canvasSidebarModelDidChange(self)
+        if replacesLoadingTile, let tracked = agentResultIndicators[tile.id] {
+            agentResultIndicators[tile.id] = (tracked.0, tileView)
+            repositionAgentResultIndicators()
+        }
+        if restoresLoadingFocus { _ = focusBroker?.enterScope(.tile(tile.id), reason: .recovery) }
+        // The loading adapter already published this record when the layer was
+        // installed. A view-only swap needs no new sidebar model fold.
+        if !replacesLoadingTile || record != installed { delegate?.canvasSidebarModelDidChange(self) }
         return .zoneLayer(layer.placement.zoneId)
     }
 

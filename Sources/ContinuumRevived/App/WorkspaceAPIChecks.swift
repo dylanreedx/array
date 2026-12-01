@@ -49,6 +49,8 @@ enum WorkspaceAPIChecks {
         let zoneA: UUID
         let zoneB: UUID
         let zoneB2: UUID
+        let zoneC: UUID
+        let tileC: UUID
         let agentTileB: UUID
         let fileTileB: UUID
         let hiddenB: UUID
@@ -90,7 +92,10 @@ enum WorkspaceAPIChecks {
         ghostty: GhosttyRuntimeContext? = nil,
         configureRuntime: ((WorkspaceRuntime) -> Void)? = nil,
         configureDelegate: ((AppDelegate) -> Void)? = nil,
-        beforeMount: ((_ delegate: AppDelegate, _ tempRoot: URL) throws -> Void)? = nil
+        beforeMount: ((_ delegate: AppDelegate, _ tempRoot: URL) throws -> Void)? = nil,
+        zoneB2Size: ZoneSize = ZoneSize(width: 900, height: 700),
+        hiddenBKind: TileKind = .note,
+        includeColdProjectInWorkspace: Bool = false
     ) throws -> Fixture {
         let fileManager = FileManager.default
         let now = Date(timeIntervalSince1970: 1_900_000_000)
@@ -180,12 +185,17 @@ enum WorkspaceAPIChecks {
                 fileTile(fileTileB, zone: zoneB, root: pbRoot, projectId: projectPb, relative: "notes.md", x: 3300, y: 500),
                 fileTile(dupTile1, zone: zoneB, root: pbRoot, projectId: projectPb, relative: "dup.md", x: 3040, y: 900),
                 fileTile(dupTile2, zone: zoneB, root: pbRoot, projectId: projectPb, relative: "dup.md", x: 3600, y: 900),
-                note(hiddenB, zone: zoneB2, x: 9040, y: 9040),
+                {
+                    var tile = note(hiddenB, zone: zoneB2, x: 9040, y: 9040)
+                    tile.kind = hiddenBKind
+                    return tile
+                }(),
             ], groups: [], lastActiveTileId: agentTileB))
         try storePc.saveProject(projectPcObj)
         try storePc.saveCanvas(CanvasState(
             viewport: CanvasViewport(x: 0, y: 0, zoom: 1),
-            tiles: [note(noteC, zone: zoneC, x: 40, y: 40)], groups: [], lastActiveTileId: noteC))
+            tiles: [note(noteC, zone: zoneC, x: includeColdProjectInWorkspace ? 18_140 : 40,
+                         y: includeColdProjectInWorkspace ? 9_180 : 40)], groups: [], lastActiveTileId: noteC))
 
         func placement(_ zone: UUID, project: UUID, x: Double, y: Double, w: Double, h: Double, color: String, policy: ZoneHydrationPolicy) -> ZonePlacement {
             ZonePlacement(zoneId: zone, projectId: project, origin: ZonePoint(x: x, y: y),
@@ -193,13 +203,23 @@ enum WorkspaceAPIChecks {
         }
         // zoneA armed and on camera; zoneB pinned live but NOT armed and off
         // camera at a non-zero origin; zoneB2 far away with no layer.
-        let docA = WorkspaceDocument(
+        var docA = WorkspaceDocument(
             viewport: CanvasViewport(x: 0, y: 0, zoom: 1),
             zones: [placement(zoneA, project: projectPa, x: 600, y: 200, w: 900, h: 700, color: "blue", policy: .automatic),
                     placement(zoneB, project: projectPb, x: 3000, y: 400, w: 1400, h: 1000, color: "red", policy: .pinnedLive),
-                    placement(zoneB2, project: projectPb, x: 9000, y: 9000, w: 900, h: 700, color: "green", policy: .automatic)],
+                    placement(zoneB2, project: projectPb, x: 9000, y: 9000, w: zoneB2Size.width, h: zoneB2Size.height, color: "green", policy: .automatic)],
             zoneZOrder: [zoneA, zoneB, zoneB2],
             lastActiveZoneId: zoneA)
+        if includeColdProjectInWorkspace {
+            docA.zones.append(placement(zoneC, project: projectPc, x: 18_000, y: 9_000, w: 900, h: 700, color: "purple", policy: .automatic))
+            docA.bringZoneToFront(zoneC)
+            if let index = docA.zones.firstIndex(where: { $0.zoneId == zoneB2 }) {
+                docA.zones[index].name = "Dormant West"
+            }
+            if let index = docA.zones.firstIndex(where: { $0.zoneId == zoneC }) {
+                docA.zones[index].name = "Dormant East"
+            }
+        }
         let docB = WorkspaceDocument(
             viewport: CanvasViewport(x: 0, y: 0, zoom: 1),
             zones: [placement(zoneC, project: projectPc, x: 0, y: 0, w: 900, h: 700, color: "purple", policy: .automatic)],
@@ -211,13 +231,13 @@ enum WorkspaceAPIChecks {
         var appRegistry = Registry.empty()
         appRegistry.lastActiveWorkspaceId = workspaceWA
         appRegistry.workspaces = [
-            WorkspaceEntry(id: workspaceWA, name: "A", projectIds: [projectPa, projectPb], createdAt: now, updatedAt: now),
+            WorkspaceEntry(id: workspaceWA, name: "A", projectIds: includeColdProjectInWorkspace ? [projectPa, projectPb, projectPc] : [projectPa, projectPb], createdAt: now, updatedAt: now),
             WorkspaceEntry(id: workspaceWB, name: "B", projectIds: [projectPc], createdAt: now, updatedAt: now),
         ]
         appRegistry.projects = [
             ProjectEntry(id: projectPa, name: "Pa", rootPath: paRoot.path, workspaceId: workspaceWA, lastOpenedAt: now, pinned: false, missing: false),
             ProjectEntry(id: projectPb, name: "Pb", rootPath: pbRoot.path, workspaceId: workspaceWA, lastOpenedAt: now, pinned: false, missing: false),
-            ProjectEntry(id: projectPc, name: "Pc", rootPath: pcRoot.path, workspaceId: workspaceWB, lastOpenedAt: now, pinned: false, missing: false),
+            ProjectEntry(id: projectPc, name: "Pc", rootPath: pcRoot.path, workspaceId: includeColdProjectInWorkspace ? workspaceWA : workspaceWB, lastOpenedAt: now, pinned: false, missing: false),
         ]
         let registryStore = RegistryStore(applicationSupportDirectory: appSupport)
         try registryStore.save(appRegistry)
@@ -280,7 +300,7 @@ enum WorkspaceAPIChecks {
             tempRoot: tempRoot, delegate: delegate, runtime: runtime, canvas: canvas, browserEngine: browserEngine,
             agentId: agentId, workspaceWA: workspaceWA, workspaceWB: workspaceWB,
             projectPa: projectPa, projectPb: projectPb, projectPc: projectPc,
-            zoneA: zoneA, zoneB: zoneB, zoneB2: zoneB2,
+            zoneA: zoneA, zoneB: zoneB, zoneB2: zoneB2, zoneC: zoneC, tileC: noteC,
             agentTileB: agentTileB, fileTileB: fileTileB, hiddenB: hiddenB,
             paRoot: paRoot, pbRoot: pbRoot, pcRoot: pcRoot,
             storePa: storePa, storePb: storePb, storePc: storePc,

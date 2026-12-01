@@ -776,6 +776,23 @@ final class WorkspaceRuntime {
         var bare: [Tile]
     }
 
+    /// Read the placement of an existing tile for agent.reveal. A dormant
+    /// project's controller is acquired only if presentation is permitted.
+    func dormantTile(_ tileId: UUID, projectId: UUID) -> (zoneId: UUID, tile: Tile)? {
+        let projectZones = document.zones.filter { $0.projectId == projectId && !foreignZoneIds.contains($0.zoneId) }
+        guard let first = projectZones.first,
+              let project = (try? registryStore.loadOrEmpty())?.projects.first(where: { $0.id == projectId && !$0.missing }),
+              let persisted = try? ProjectStore(projectRoot: URL(fileURLWithPath: project.rootPath)).tryLoadCanvas()
+        else { return nil }
+        let matches = persisted.tiles.filter { $0.id == tileId }
+        guard matches.count == 1 else { return nil }
+        let resolved = CanvasEngine.resolveZoneMembership(
+            tiles: matches, projectZones: projectZones, documentZoneIds: Set(document.zones.map(\.zoneId)),
+            homeZoneId: document.lastActiveZoneId ?? first.zoneId, keepsBare: true)
+        guard let zone = resolved.byZone.first, let tile = zone.value.first else { return nil }
+        return (zone.key, tile)
+    }
+
     private func membership(
         forProject projectId: UUID,
         controller: ZoneRuntimeController,
@@ -1640,6 +1657,9 @@ final class WorkspaceRuntime {
     enum TileHydrationPhase {
         case beforeInstall
         case afterInstall
+        case afterIncrementalInstall
+        case prioritizeTile(UUID)
+        case resumeBrowsers
         /// A warm scene re-attached: its views are real and its agents wired, so
         /// only a runtime-backed placeholder still waiting for its restore — one
         /// that was in flight when the scene was parked — is restored.
@@ -1783,7 +1803,30 @@ final class WorkspaceRuntime {
         installZoneLayerIfMissing(zone)
     }
 
-    private func installZoneLayerIfMissing(_ zone: ZonePlacement) {
+    /// Start loading an explicit navigation destination. Acquire the
+    /// project's lock without changing the workspace's armed zone.
+    func prepareZoneForReveal(_ zoneId: UUID, reportUnavailable: Bool = true) {
+        guard let canvasView, canvasView.installedZonePlacement(for: zoneId) == nil,
+              let zone = document.zones.first(where: { $0.zoneId == zoneId }),
+              !zone.collapsed, !foreignZoneIds.contains(zoneId),
+              let projectId = zone.projectId else { return }
+        do { _ = try ensureSpawner(forProjectId: projectId) }
+        catch {
+            if reportUnavailable { onZoneProjectUnavailable?(projectId, error) }
+            return
+        }
+        installZoneLayerIfMissing(zone, incrementally: true)
+    }
+
+    func prepareTileForReveal(_ tileId: UUID, inZone zoneId: UUID, reportUnavailable: Bool = true) {
+        prepareZoneForReveal(zoneId, reportUnavailable: reportUnavailable)
+        if let canvasView, (canvasView.tileView(for: tileId) as? DescriptorTileNSView)?.isLoading == true,
+           let layer = installedLayers.first(where: { $0.placement.zoneId == zoneId }) {
+            hydrateZoneLayerTiles?(canvasView, [layer], .prioritizeTile(tileId))
+        }
+    }
+
+    private func installZoneLayerIfMissing(_ zone: ZonePlacement, incrementally: Bool = false) {
         guard let canvasView,
               // The boot-only flat scene owns its project's tiles itself; a layer
               // over it would draw every one of them twice.
@@ -1797,38 +1840,41 @@ final class WorkspaceRuntime {
         // The zone as DRAWN: auto-layout grows a zone on the canvas ahead of the
         // document, and the layer must not shrink it back.
         let placement = canvasView.zonePlacement(for: zone.zoneId) ?? zone
-        // A zone becoming live builds every tile view on the main thread; Dylan saw
-        // zones fill in seconds late and the canvas lag while they did (2026-10-24).
+        // Log the layer install separately from incremental tile construction.
         let installStart = ProcessInfo.processInfo.systemUptime
         defer {
             if let layer = installedLayers.last, layer.placement.zoneId == zone.zoneId {
                 let ms = (ProcessInfo.processInfo.systemUptime - installStart) * 1_000
-                let line = "zone install: \(zone.zoneId.uuidString.prefix(8)) \(layer.tiles.count) tiles in "
+                let line = "zone layer install: \(zone.zoneId.uuidString.prefix(8)) \(layer.tiles.count) tiles in "
                     + String(format: "%.1f ms", ms)
                 Logger(subsystem: "continuum.canvas", category: "hydration").notice("\(line, privacy: .public)")
             }
         }
         var membershipCache: [UUID: ProjectMembership] = [:]
-        guard let layer = makeProjectZoneLayer(
+        guard let layer = ZoneHydrationStageClock.measure("layer.build", { makeProjectZoneLayer(
             zone: placement, projectId: projectId, controller: controller,
-            document: document, registry: appRegistry, membershipCache: &membershipCache) else { return }
+            document: document, registry: appRegistry, membershipCache: &membershipCache) }) else { return }
         var newLayers = [layer]
         if !canvasView.hasResolvedBareLayer(forProjectId: projectId),
            let bare = makeProjectBareLayer(projectId: projectId, controller: controller,
                                            document: document, membershipCache: &membershipCache) {
             newLayers.append(bare)
         }
-        hydrateZoneLayerTiles?(canvasView, newLayers, .beforeInstall)
-        for installing in newLayers { canvasView.upsertZoneLayer(installing) }
+        if !incrementally { hydrateZoneLayerTiles?(canvasView, newLayers, .beforeInstall) }
+        ZoneHydrationStageClock.measure("layer.upsert") {
+            for installing in newLayers { canvasView.upsertZoneLayer(installing) }
+        }
         installedLayers.append(contentsOf: newLayers)
         // Phase B needs this controller's spawner. Build one only if it has none:
         // `attachActiveControllerUI` replaces EVERY spawner, and this runs inside a
         // spawn's scope lookup, so the spawn's own managed-agent memo would land on
         // a spawner already discarded and the agent would lose its Home.
         if controller.tileSpawner == nil {
-            controller.attachSpawner(makeSpawner(for: controller, canvasView: canvasView), canvasView: canvasView)
+            ZoneHydrationStageClock.measure("spawner.build") {
+                controller.attachSpawner(makeSpawner(for: controller, canvasView: canvasView), canvasView: canvasView)
+            }
         }
-        hydrateZoneLayerTiles?(canvasView, newLayers, .afterInstall)
+        hydrateZoneLayerTiles?(canvasView, newLayers, incrementally ? .afterIncrementalInstall : .afterInstall)
     }
 
     private func makeSpawner(for controller: ZoneRuntimeController, canvasView: CanvasNSView) -> TileSpawner {
@@ -3119,6 +3165,38 @@ final class WorkspaceRuntime {
     // MARK: - Viewport-driven tier transitions (T10)
 
     private var hydrationReconcileTimer: Timer?
+    private var pendingZoneJump: (zoneId: UUID, viewport: CanvasViewport, epoch: UInt64, generation: UInt64)?
+    private var lastHydrationPlan: (epoch: UInt64, live: Set<UUID>)?
+    var onZoneJumpHydrated: ((UUID) -> Void)?
+
+    func queueZoneJumpHydration(_ zoneId: UUID) {
+        guard let canvasView else { return }
+        pendingZoneJump = (zoneId, canvasView.navigationViewport, mountEpoch, interactionGeneration)
+        onViewportChanged()
+    }
+
+    private func hydrationMargin(for viewport: CanvasViewport, retained: Bool) -> Double {
+        min(retained ? 1536 : 1024, (retained ? 480 : 320) / max(0.1, viewport.zoom))
+    }
+
+    /// A queued browser can run before the camera's next debounced plan. Check
+    /// the current viewport as well as the previous plan's budget admission.
+    func canStartQueuedBrowser(_ tileId: UUID) -> Bool {
+        guard let canvasView, let zoneId = canvasView.zoneId(containing: tileId) else { return true }
+        guard let zone = canvasView.zonePlacement(for: zoneId), !zone.collapsed else { return false }
+        let live = lastHydrationPlan.flatMap { $0.epoch == mountEpoch ? $0.live : nil }
+        if zone.hydrationPolicy == .pinnedLive || canvasView.canvasState.lastActiveTileId.flatMap({ canvasView.zoneId(containing: $0) }) == zoneId {
+            return true
+        }
+        guard live?.contains(zoneId) != false else { return false }
+        let viewport = canvasView.viewport
+        let margin = hydrationMargin(for: viewport, retained: live?.contains(zoneId) == true)
+        let area = CGRect(x: viewport.x - margin, y: viewport.y - margin,
+                          width: Double(canvasView.bounds.width) / viewport.zoom + 2 * margin,
+                          height: Double(canvasView.bounds.height) / viewport.zoom + 2 * margin)
+        let frame = CanvasEngine.zoneWorldFrame(zone)
+        return area.intersects(CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height))
+    }
 
     /// Counter bumped each time `reconcileHydration()` runs; exposed for check assertions.
     private(set) var reconcileCount: Int = 0
@@ -3132,10 +3210,10 @@ final class WorkspaceRuntime {
         guard !isSwitching else { return }
         let intervalMs = ZoneHydrationReconcileConfig.intervalMs()
         hydrationReconcileTimer?.invalidate()
-        if intervalMs == 0 {
+        if intervalMs == 0, pendingZoneJump == nil, canvasView?.cameraDriver.isFlightActive != true {
             reconcileHydration()
         } else {
-            let interval = Double(intervalMs) / 1000.0
+            let interval = Double(max(intervalMs, 16)) / 1000.0
             hydrationReconcileTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
                 Task { @MainActor in self?.reconcileHydration() }
             }
@@ -3152,22 +3230,26 @@ final class WorkspaceRuntime {
 
     /// Re-plan + apply hydration tiers across the registry based on the current viewport.
     func reconcileHydration(rearmForCamera: Bool = true) {
+        guard !isSwitching else { return }
         reconcileCount += 1
         guard let canvasView else { return }
-        let mountedZones = document.zones.filter { !foreignZoneIds.contains($0.zoneId) }
+        if canvasView.cameraDriver.isFlightActive {
+            onViewportChanged()
+            return
+        }
         let viewport = canvasView.viewport
+        let settledJump = pendingZoneJump.flatMap { pending in
+            pending.epoch == mountEpoch && pending.generation == interactionGeneration && pending.viewport == viewport
+                ? pending.zoneId : nil
+        }
+        pendingZoneJump = nil
+        let mountedZones = document.zones.filter { !foreignZoneIds.contains($0.zoneId) }
+            .map { canvasView.zonePlacement(for: $0.zoneId) ?? $0 }
         let visibleSize = CGSize(
             width: canvasView.bounds.width > 0 ? canvasView.bounds.width : 1280,
             height: canvasView.bounds.height > 0 ? canvasView.bounds.height : 720
         )
-        let focusedTileZone: UUID? = {
-            guard let activeTileId = canvasView.canvasState.lastActiveTileId else { return nil }
-            return mountedZones.first(where: { zone in
-                guard let projectId = zone.projectId,
-                      let controller = registry.controller(for: projectId) else { return false }
-                return controller.canvasView?.canvasState.tiles.contains { $0.id == activeTileId } ?? false
-            })?.zoneId
-        }()
+        let focusedTileZone = settledJump ?? canvasView.canvasState.lastActiveTileId.flatMap { canvasView.zoneId(containing: $0) }
         let runningZones = Set((browserLeaseRunningTileIdsProvider?() ?? []).flatMap { canvasView.installedZoneIds(containing: $0) })
         let planningZones = mountedZones.map { zone in
             var copy = zone
@@ -3179,8 +3261,14 @@ final class WorkspaceRuntime {
             viewport: viewport,
             visibleSize: visibleSize,
             focusedTileZone: focusedTileZone,
-            maxLiveZones: ZoneHydrationBudgetConfig.maxLiveZones()
+            maxLiveZones: ZoneHydrationBudgetConfig.maxLiveZones(),
+            // A completed overview jump admits its destination. Ordinary
+            // camera movement can also prewarm nearby zones.
+            prewarmMargin: settledJump == nil ? hydrationMargin(for: viewport, retained: false) : 0,
+            retainedLiveZones: lastHydrationPlan.flatMap { $0.epoch == mountEpoch ? $0.live : nil } ?? [],
+            prewarmRetentionMargin: hydrationMargin(for: viewport, retained: true)
         )
+        lastHydrationPlan = (mountEpoch, Set(plan.order.filter { plan.tier(for: $0) == .live }))
         // A CONTROLLER and a LIVE TIER are different things, and conflating them
         // is what made this bug unreachable by any amount of panning or clicking.
         // The armed zone must always own a controller, because creation resolves
@@ -3203,7 +3291,7 @@ final class WorkspaceRuntime {
                     let acquired = try registry.acquire(projectId: projectId)
                     if !acquiredProjectIds.contains(projectId) { acquiredProjectIds.append(projectId) }
                     try? acquired.setTier(plannedTier, allowDehydratingFocusedZone: false)
-                    if plannedTier == .live { installZoneLayerIfMissing(zone) }
+                    if plannedTier == .live { installZoneLayerIfMissing(zone, incrementally: true) }
                 } catch {
                     // Its `.array/` is held by another install (hazard 10), or the
                     // root is gone. Leave it unacquired: creation refuses and asks
@@ -3215,7 +3303,12 @@ final class WorkspaceRuntime {
             }
             // A second zone of a project another zone already acquired has a
             // controller and still no layer.
-            if plannedTier == .live { installZoneLayerIfMissing(zone) }
+            if plannedTier == .live {
+                installZoneLayerIfMissing(zone, incrementally: true)
+                if let layer = installedLayers.first(where: { $0.placement.zoneId == zone.zoneId }) {
+                    hydrateZoneLayerTiles?(canvasView, [layer], .resumeBrowsers)
+                }
+            }
             guard plannedTier != controller.hydrationTier else { continue }
             try? controller.setTier(plannedTier, allowDehydratingFocusedZone: false)
         }
@@ -3240,6 +3333,9 @@ final class WorkspaceRuntime {
             visibleSize: visibleSize
         ) {
             setActiveZone(armed, reason: .camera)
+        }
+        if let settledJump, canvasView.installedZonePlacement(for: settledJump) != nil {
+            onZoneJumpHydrated?(settledJump)
         }
     }
 
