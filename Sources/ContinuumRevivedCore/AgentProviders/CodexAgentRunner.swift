@@ -362,6 +362,9 @@ public final class CodexAgentRunner: @unchecked Sendable {
     private var providerSubagentActivityHandler: (@Sendable (ProviderSubagentActivity) -> Void)?
     /// Child threads with a turn open, by provider thread id → turn id.
     private var appServerChildTurns: [String: String] = [:]
+    /// Monotonic seconds, so a sleeping Mac does not read as silence.
+    private var appServerChildHeardAt: [String: TimeInterval] = [:]
+    private var appServerParentEndedAt: TimeInterval?
     private var steerReceipts = CodexSteerReceiptTracker()
     private var steerDispositionHandler: (@Sendable (UUID, AgentSteerDisposition) -> Void)?
     /// Queue-confined. Usage the primary thread reports after its turn ended
@@ -371,6 +374,12 @@ public final class CodexAgentRunner: @unchecked Sendable {
     /// How long a finished turn's app-server may keep sending frames after
     /// its main `turn/completed`, off every request path.
     public static let trailingFrameBound: TimeInterval = 2
+
+    /// How long a finished turn still waits for a child thread that sends
+    /// nothing: one with no turn open (announced, never started), and one with
+    /// a turn open (which may be inside a long command). Any frame from the
+    /// child starts its wait again. Mutable for checks only.
+    nonisolated(unsafe) public static var silentChildBounds: (unstarted: TimeInterval, started: TimeInterval) = (120, 1800)
 
     public init(config: Config) {
         self.config = config
@@ -653,6 +662,8 @@ public final class CodexAgentRunner: @unchecked Sendable {
             appServerPrimaryThreadID = nil
             appServerLiveChildThreads.removeAll()
             appServerChildTurns.removeAll()
+            appServerChildHeardAt.removeAll()
+            appServerParentEndedAt = nil
             appServerTurnAccepted = false
             appServerTurnOutcome = nil
             appServerTranslator.onSubagentAnnouncement = { [weak self] parent, child, item, label in
@@ -712,6 +723,7 @@ public final class CodexAgentRunner: @unchecked Sendable {
                                 self.steerDispositionHandler?(id, .uncertain)
                             }
                             self.appServerTurnOutcome = event
+                            self.appServerParentEndedAt = Self.uptime()
                         } else {
                             self.appServerLiveChildThreads.remove(eventThreadId)
                         }
@@ -719,6 +731,7 @@ public final class CodexAgentRunner: @unchecked Sendable {
                     if let providerThreadID,
                        let primary = self.appServerPrimaryThreadID,
                        providerThreadID != primary {
+                        self.appServerChildHeardAt[providerThreadID] = Self.uptime()
                         switch event {
                         case let .turnStarted(_, childTurnId):
                             self.appServerChildTurns[providerThreadID] = childTurnId
@@ -746,6 +759,8 @@ public final class CodexAgentRunner: @unchecked Sendable {
                         onEvent(event)
                     }
                 }
+                self.outputClock.awaitsChildThreads = self.appServerTurnOutcome != nil
+                    && !self.appServerLiveChildThreads.isEmpty
                 if let expected = self.appServerTurnCompletion,
                    self.appServerTurnOutcome != nil,
                    self.appServerLiveChildThreads.isEmpty {
@@ -789,6 +804,7 @@ public final class CodexAgentRunner: @unchecked Sendable {
                 self.appServerTurnCompletion = nil
                 self.appServerPrimaryThreadID = nil
                 self.appServerLiveChildThreads.removeAll()
+                self.outputClock.awaitsChildThreads = false
             }
         }
 
@@ -883,12 +899,15 @@ public final class CodexAgentRunner: @unchecked Sendable {
             }
         }
 
-        // No timeout on the wait itself: matches `spawned.wait()`'s unbounded
+        // No limit on the turn itself: matches `spawned.wait()`'s unbounded
         // block on the exec path, and does NOT gate notification forwarding —
         // every method still translates and forwards independently of this
         // wait, exactly as `CodexAppServerEventTranslator` has no gate. An
         // announced child keeps this wait unresolved after the primary's
-        // completion until that child's own terminal event arrives. `stop()`
+        // completion until that child's own terminal event arrives, or until
+        // every child still open has been silent past `silentChildBounds`: a
+        // child that never reports would otherwise hold the parent for good,
+        // and the teardown below settles it as interrupted. `stop()`
         // unblocks it two ways: `turn/interrupt` over the live connection
         // produces a `turn/completed(status: interrupted)` notification
         // (measured live) which resolves it normally, OR — if that races
@@ -908,7 +927,11 @@ public final class CodexAgentRunner: @unchecked Sendable {
             semaphore.signal()
         }
         exitWatcher.start()
-        semaphore.wait()
+        let bounds = Self.silentChildBounds
+        let tick = min(1, bounds.unstarted / 4)
+        while semaphore.wait(timeout: .now() + tick) == .timedOut {
+            if queue.sync(execute: { openChildrenAreSilent(bounds) }) { break }
+        }
         try throwStoppedIfRequested(stderr: "")
         let outcome = queue.sync { self.appServerTurnOutcome }
         guard case .turnCompleted(_, _, let turnOutcome, let errorMessage) = outcome else {
@@ -920,6 +943,19 @@ public final class CodexAgentRunner: @unchecked Sendable {
             throw RunError.appServerFailed(errorMessage ?? "turn failed")
         }
         finished = (resolvedThreadId, turnId)
+    }
+
+    private static func uptime() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Queue-confined. True once the primary turn is over and each child thread
+    /// still open has been silent past its bound.
+    private func openChildrenAreSilent(_ bounds: (unstarted: TimeInterval, started: TimeInterval)) -> Bool {
+        guard appServerTurnOutcome != nil, let ended = appServerParentEndedAt else { return false }
+        let now = Self.uptime()
+        return appServerLiveChildThreads.allSatisfy { child in
+            let bound = appServerChildTurns[child] == nil ? bounds.unstarted : bounds.started
+            return now - max(ended, appServerChildHeardAt[child] ?? ended) >= bound
+        }
     }
 
     /// The finished turn's app-server: stdin is closed, which makes it exit,
@@ -1215,6 +1251,7 @@ public final class CodexAgentRunner: @unchecked Sendable {
 
     private let outputClock = AgentOutputClock()
     public var lastProviderOutputAt: Date? { outputClock.lastOutputAt }
+    public var isAwaitingChildThreads: Bool { outputClock.awaitsChildThreads }
 
     private func consume(_ chunk: Data, onEvent: @Sendable (AgentRuntimeEvent) -> Void) {
         outputClock.mark()

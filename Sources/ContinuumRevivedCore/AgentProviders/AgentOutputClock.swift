@@ -10,4 +10,11 @@ public final class AgentOutputClock: @unchecked Sendable {
     public init() {}
     public func mark() { lock.withLock { last = Date() } }
     public var lastOutputAt: Date? { lock.withLock { last } }
+
+    private var waitingOnChildren = false
+    /// The turn is over and the process is still held for sub-agent threads.
+    public var awaitsChildThreads: Bool {
+        get { lock.withLock { waitingOnChildren } }
+        set { lock.withLock { waitingOnChildren = newValue } }
+    }
 }

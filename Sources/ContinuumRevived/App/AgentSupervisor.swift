@@ -95,6 +95,8 @@ protocol AgentRunning: AnyObject, Sendable {
     var canAcceptAnotherTurn: Bool { get }
     /// When the provider process last wrote to stdout, if the runner knows.
     var lastProviderOutputAt: Date? { get }
+    /// The turn has completed but `run` still waits on sub-agent threads.
+    var isAwaitingChildThreads: Bool { get }
 }
 
 extension AgentRunning {
@@ -106,6 +108,7 @@ extension AgentRunning {
     var keepsSessionAliveBetweenTurns: Bool { false }
     var canAcceptAnotherTurn: Bool { false }
     var lastProviderOutputAt: Date? { nil }
+    var isAwaitingChildThreads: Bool { false }
 }
 
 /// B2.2 — a REFINEMENT, deliberately not a wider `AgentRunning`.
@@ -6394,6 +6397,9 @@ final class AgentSupervisor {
         // directories afterwards would poll files nothing will ever write again.
         stopObservedRuns(for: id)
         interruptWorkingClaudeMirroredChildren(of: id)
+        // Codex sub-agents live in the app-server just stopped, whose own
+        // settlement of them arrives after the runner is retired.
+        interruptWorkingCodexDescendants(of: id)
         notifyTurnCapabilitiesChanged(id)
         deliver(.sessionStateChanged(.stopped), to: id)
         if hadRunner {
@@ -8274,9 +8280,16 @@ final class AgentSupervisor {
     var turnStallWindows = AgentStallWindows()
     var turnStallSweepInterval: TimeInterval = 15 { didSet { startTurnStallTimer() } }
     private var turnStallTimer: Timer?
+    /// Time the Mac is awake. Silence is measured in it: a turn is not silent
+    /// for the hour the Mac slept through.
+    var turnStallUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private var turnStallClock: (wall: Date, awake: TimeInterval)?
+    /// Recent sleeps, found as wall time that passed with no awake time.
+    private var turnStallSleeps: [(from: Date, length: TimeInterval)] = []
 
     private func startTurnStallTimer() {
         turnStallTimer?.invalidate()
+        turnStallClock = (Date(), turnStallUptime())
         turnStallTimer = Timer.scheduledTimer(withTimeInterval: turnStallSweepInterval, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             MainActor.assumeIsolated { self.sweepTurnStalls() }
@@ -8285,6 +8298,12 @@ final class AgentSupervisor {
 
     /// Marks and unmarks. It never stops, interrupts or messages anything.
     func sweepTurnStalls(now: Date = Date()) {
+        let awake = turnStallUptime()
+        if let last = turnStallClock {
+            let slept = now.timeIntervalSince(last.wall) - (awake - last.awake)
+            if slept > 5 { turnStallSleeps = turnStallSleeps.suffix(31) + [(last.wall, slept)] }
+        }
+        turnStallClock = (now, awake)
         for id in Set(runners.keys).union(turnStalls.keys) {
             let stall = turnStall(for: id, now: now)
             guard turnStalls[id] != stall else { continue }
@@ -8295,12 +8314,17 @@ final class AgentSupervisor {
 
     private func turnStall(for id: AgentID, now: Date) -> AgentTurnStall? {
         guard let runner = runners[id], let record = records[id], record.capabilities.locallyManaged,
-              let facts = turnFacts[id], facts.presence.isLive,
+              let facts = turnFacts[id],
               // Waiting on a person is not silence, and a Stop under way ends it.
               facts.pendingRequests.isEmpty,
               !stopRequestedAgents.contains(id), !interruptingAgents.contains(id) else { return nil }
         let presence = facts.presence
-        guard var since = presence.lastProviderActivityAt ?? presence.turnStartedAt ?? presence.submittedAt else { return nil }
+        // A completed turn whose process is held for silent sub-agents is as
+        // stuck as a live one: the queue waits on it.
+        let draining = !presence.isLive && runner.isAwaitingChildThreads
+        guard presence.isLive || draining else { return nil }
+        guard var since = presence.lastProviderActivityAt ?? presence.turnStartedAt ?? presence.submittedAt
+                ?? runner.lastProviderOutputAt else { return nil }
         if let output = runner.lastProviderOutputAt { since = max(since, output) }
         // An announced retry is silent on purpose until its delay is up.
         if let retry = presence.retry { since = max(since, retry.observedAt.addingTimeInterval(retry.delay ?? 0)) }
@@ -8310,12 +8334,18 @@ final class AgentSupervisor {
         }
         var toolPhase = false
         if case .tool = presence.phase { toolPhase = true }
-        let openWork = toolPhase || jobs || compactingAgents.contains(id) || !(openToolItems[id] ?? []).isEmpty
-        let quiet = now.timeIntervalSince(since)
-        guard quiet >= turnStallWindows.window(harness: record.harness ?? .pi, starting: presence.phase == .starting,
-                                               openWork: openWork) else { return nil }
-        // What `forceSend` refuses, so Retry is not offered where it cannot act.
-        let canRetry = sharedAgentControlGates[id]?.isEmpty != false && !activeCompactionOperations.contains(id)
+        let openWork = !draining
+            && (toolPhase || jobs || compactingAgents.contains(id) || !(openToolItems[id] ?? []).isEmpty)
+        let slept = turnStallSleeps.reduce(0) { $0 + max(0, $1.length - max(0, since.timeIntervalSince($1.from))) }
+        let quiet = now.timeIntervalSince(since) - slept
+        // A launch hung: the CLI has not written anything at all.
+        let launching = presence.phase == .starting && runner.lastProviderOutputAt == nil
+            && presence.lastProviderActivityAt == nil
+        guard quiet >= turnStallWindows.window(launching: launching, openWork: openWork) else { return nil }
+        // What `forceSend` refuses, so Retry is not offered where it cannot
+        // act; a completed turn has nothing to send again.
+        let canRetry = !draining && sharedAgentControlGates[id]?.isEmpty != false
+            && !activeCompactionOperations.contains(id)
         return AgentTurnStall(quietSince: since, minutes: max(1, Int(quiet / 60)), openWork: openWork, canRetry: canRetry)
     }
 
@@ -8323,7 +8353,8 @@ final class AgentSupervisor {
     /// same admission. Refused (false) once the turn is no longer stalled.
     @discardableResult
     func retryStalledTurn(_ id: AgentID) -> Bool {
-        guard turnStalls[id] != nil, turnStall(for: id, now: Date()) != nil, pendingForceSends[id] == nil else { return false }
+        guard turnStalls[id] != nil, turnStall(for: id, now: Date())?.canRetry == true,
+              pendingForceSends[id] == nil else { return false }
         return forceSend(replacementPrompt(for: id, continuation: Self.stalledContinuationPrompt), to: id)
     }
 

@@ -1974,6 +1974,9 @@ run_app_check .build/debug/Array --account-switch-stuck-check
 # A live turn that goes silent reads "No output for N min" with Stop and Retry,
 # clears when output resumes, and is never stopped by Array.
 run_app_check .build/debug/Array --turn-stall-check
+# A Codex sub-agent that never reports finishing releases its parent; one still
+# writing is left to finish.
+run_app_check .build/debug/Array --codex-silent-child-check
 # A CLI that ignores SIGTERM, or leaves a helper holding its output, still lets
 # readiness settle, and the next probe runs.
 run_app_check .build/debug/Array --cli-probe-hang-check

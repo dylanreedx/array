@@ -11,6 +11,7 @@ private final class MuteRunner: AgentRunning, @unchecked Sendable {
     private var received: [String] = []
     private var stops = 0
     private let opening: [AgentRuntimeEvent]
+    private var observe: (@Sendable (AgentRuntimeObservation) -> Void)?
     init(_ opening: [AgentRuntimeEvent] = [.turnStarted(threadId: "t", turnId: "long")]) { self.opening = opening }
 
     func run(prompt: AgentPrompt, onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) throws {
@@ -22,7 +23,10 @@ private final class MuteRunner: AgentRunning, @unchecked Sendable {
     func send(_ event: AgentRuntimeEvent) { lock.withLock { sink }?(event) }
     func stop() { lock.withLock { stops += 1 }; gate.signal() }
     func observeSpawnRequests(_ handler: @escaping @Sendable (SpawnRequest) -> Void) {}
-    func observeRuntimeObservations(_ handler: @escaping @Sendable (AgentRuntimeObservation) -> Void) {}
+    func observeRuntimeObservations(_ handler: @escaping @Sendable (AgentRuntimeObservation) -> Void) {
+        lock.withLock { observe = handler }
+    }
+    func report(_ observation: AgentRuntimeObservation) { lock.withLock { observe }?(observation) }
     var prompts: [String] { lock.withLock { received } }
     var stopCount: Int { lock.withLock { stops } }
 }
@@ -65,6 +69,7 @@ func runTurnStallChecks() async throws {
     let bin = root.appendingPathComponent("bin", isDirectory: true)
     try fileManager.createDirectory(at: root.appendingPathComponent("support"), withIntermediateDirectories: true)
     _ = try AgentSteeringQAFakes.install(.claude, in: bin)
+    _ = try AgentSteeringQAFakes.install(.codex, in: bin)
     let saved = ["PATH", "CONTINUUM_APP_SUPPORT", "CLAUDE_CONFIG_DIR", "CODEX_HOME"].map { ($0, ProcessInfo.processInfo.environment[$0]) }
     setenv("PATH", "\(bin.path):\(ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin")", 1)
     setenv("CONTINUUM_APP_SUPPORT", root.appendingPathComponent("support").path, 1)
@@ -93,7 +98,7 @@ func runTurnStallChecks() async throws {
                          thinking: AgentModelConfig.resolvedFromDefaults(harness: harness).thinking)
     }
     func quicken(_ supervisor: AgentSupervisor) {
-        supervisor.turnStallWindows = AgentStallWindows(streaming: 1.2, silentModel: 3, openWork: 4.5)
+        supervisor.turnStallWindows = AgentStallWindows(launch: 1.2, silentModel: 3, openWork: 4.5)
         supervisor.turnStallSweepInterval = 0.1
         supervisor.interruptGrace = 0.4
     }
@@ -125,7 +130,7 @@ func runTurnStallChecks() async throws {
         try await waitFor("the turn runs") { production.turnPresence(for: id)?.isWorking == true }
         try require(production.turnStalls[id] == nil, "flagged at once")
         try await waitFor("a silent live turn was never marked stalled") { production.turnStalls[id] != nil }
-        try require((production.turnPresence(for: id)?.quietInterval(now: Date()) ?? 0) >= 1.2, "flagged before the window")
+        try require((production.turnPresence(for: id)?.quietInterval(now: Date()) ?? 0) >= 3, "flagged before the window")
         return (id, tile)
     }
 
@@ -226,11 +231,13 @@ func runTurnStallChecks() async throws {
         }
     }
 
-    await run("6 a model that streams nothing gets the longer window") {
-        let runner = MuteRunner()
-        try await scripted("codex", runner, harness: .codex) { supervisor, id in
-            try await holds(2.2, "a quiet Codex model was flagged at Claude's window") { supervisor.turnStalls[id] == nil }
-            try await waitFor("a Codex turn silent past its window was never flagged") { supervisor.turnStalls[id] != nil }
+    await run("6 a CLI that has answered gets the long window, Claude and Codex alike") {
+        for (name, harness) in [("answered-claude", AgentHarness.claudeCode), ("answered-codex", .codex)] {
+            let runner = MuteRunner()
+            try await scripted(name, runner, harness: harness) { supervisor, id in
+                try await holds(2.2, "a quiet \(harness) model was flagged at the launch window") { supervisor.turnStalls[id] == nil }
+                try await waitFor("a \(harness) turn silent past its window was never flagged") { supervisor.turnStalls[id] != nil }
+            }
         }
     }
 
@@ -253,6 +260,69 @@ func runTurnStallChecks() async throws {
             try require(runner.stopCount == 1, "stops: \(runner.stopCount)")
             try require(!supervisor.retryStalledTurn(id), "Retry acted on a turn that is not stalled")
         }
+    }
+
+    await run("9 time the Mac slept is not silence") {
+        let runner = MuteRunner()
+        try await scripted("sleep", runner) { supervisor, id in
+            var awake: TimeInterval = 1_000
+            supervisor.turnStallUptime = { awake }
+            supervisor.turnStallSweepInterval = 1_000
+            // An hour of wall time, a moment of it awake.
+            var now = Date().addingTimeInterval(3_600)
+            awake += 0.2
+            supervisor.sweepTurnStalls(now: now)
+            try require(supervisor.turnStalls[id] == nil, "flagged on wake: \(supervisor.turnStalls[id]?.message ?? "")")
+            now.addTimeInterval(4)
+            awake += 4
+            supervisor.sweepTurnStalls(now: now)
+            try require(supervisor.turnStalls[id]?.message == "No output for 1 min",
+                        "awake silence after the wake reads: \(supervisor.turnStalls[id]?.message ?? "not stalled")")
+        }
+    }
+
+    await run("10 a shared agent is offered Stop and no Retry") {
+        let runner = MuteRunner()
+        try await scripted("shared", runner) { supervisor, id in
+            let tile = AgentContextCompactionTileFixture.makeAttachedTile(
+                supervisor: supervisor, id: id, tileID: UUID(), scratch: root.appendingPathComponent(UUID().uuidString))
+            defer { tile.window.orderOut(nil); tile.tile.detach() }
+            supervisor.installSharedAgentControlGate(for: id, scope: "witness", gate: .init(
+                validate: { _ in true }, rememberQueued: { _, _ in }, queuedCommand: { _ in nil }))
+            try await waitFor("the shared turn was never flagged") { supervisor.turnStalls[id] != nil }
+            try await waitFor("the tile offers: \(tile.tile.qaStallNotice)") {
+                tile.tile.qaStallNotice == ["No output for 1 min", "Stop"]
+            }
+            try require(!supervisor.retryStalledTurn(id) && runner.stopCount == 0, "Retry acted on a shared agent")
+        }
+    }
+
+    await run("11 an announced retry's delay is not silence") {
+        let runner = MuteRunner()
+        try await scripted("retry", runner) { supervisor, id in
+            runner.report(.providerRetry(.init(attempt: 2, maxAttempts: 5, delay: 4, observedAt: Date())))
+            try await waitFor("the retry was not noted") { supervisor.turnPresence(for: id)?.retry != nil }
+            try await holds(5.5, "an announced retry delay was counted as silence") { supervisor.turnStalls[id] == nil }
+            try await waitFor("silence past the delay and the window was never flagged") { supervisor.turnStalls[id] != nil }
+        }
+    }
+
+    await run("12 Codex output that becomes no event keeps its turn unflagged") {
+        try? fileManager.removeItem(at: release)
+        let id = spawn(production, .codex)
+        try require(production.send("ARGS please", to: id), "send refused")
+        try await waitFor("the turn runs") { production.turnPresence(for: id)?.isWorking == true }
+        try await holds(5, "a Codex process writing to stdout was marked stalled") {
+            production.isRunning(id) && production.turnStalls[id] == nil
+        }
+        try Data().write(to: release)
+        try await waitFor("the turn finishes") { !production.isRunning(id) }
+        try fileManager.removeItem(at: release)
+        let silent = spawn(production, .codex)
+        try require(production.send("QUIET please", to: silent), "send refused")
+        try await waitFor("a silent Codex process was never flagged") { production.turnStalls[silent] != nil }
+        try Data().write(to: release)
+        try await waitFor("the silent turn finishes") { !production.isRunning(silent) && production.turnStalls[silent] == nil }
     }
 
     try require(failures.isEmpty, "turn-stall-check failed:\n" + failures.joined(separator: "\n"))

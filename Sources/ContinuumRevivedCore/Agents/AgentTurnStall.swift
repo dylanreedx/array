@@ -24,31 +24,31 @@ public struct AgentTurnStall: Equatable, Sendable {
     public var message: String { "No output for \(minutes) min" }
 }
 
-/// How long a silent turn may be before it reads as stalled.
+/// How long a silent turn may be before it reads as stalled. The figures are
+/// cautious choices, not measurements.
 ///
-/// - `streaming` (2 min): Claude with partial messages writes frames while it
-///   thinks, writes and builds a tool call's arguments; the recorded fixtures
-///   show gaps of under 2 s between them. Also a turn that never started.
-/// - `silentModel` (10 min): Codex and Pi write nothing the host can read while
-///   the model reasons (`HelperLiveness.reasoningStreams(for:)`). The figure is
-///   a choice, not a measurement.
+/// - `launch` (2 min): the CLI was started and has written nothing at all, so
+///   the launch itself is hung.
+/// - `silentModel` (10 min): the CLI answered and nothing is open. Codex and Pi
+///   write nothing the host can read while the model reasons, and nothing
+///   recorded shows how long Claude can think without writing (the longest
+///   recorded thinking block is under 1 s).
 /// - `openWork` (30 min): while a tool call is open neither CLI has to write
 ///   anything. In the Claude fixtures the gap equals the tool's whole duration,
 ///   so silence says nothing about health until it is far past a long build.
 public struct AgentStallWindows: Equatable, Sendable {
-    public var streaming: TimeInterval
+    public var launch: TimeInterval
     public var silentModel: TimeInterval
     public var openWork: TimeInterval
 
-    public init(streaming: TimeInterval = HelperLiveness.defaultQuietAfter,
-                silentModel: TimeInterval = 10 * 60, openWork: TimeInterval = 30 * 60) {
-        self.streaming = streaming
+    public init(launch: TimeInterval = 2 * 60, silentModel: TimeInterval = 10 * 60, openWork: TimeInterval = 30 * 60) {
+        self.launch = launch
         self.silentModel = silentModel
         self.openWork = openWork
     }
 
-    public func window(harness: AgentHarness, starting: Bool, openWork hasOpenWork: Bool) -> TimeInterval {
+    public func window(launching: Bool, openWork hasOpenWork: Bool) -> TimeInterval {
         if hasOpenWork { return openWork }
-        return starting || HelperLiveness.reasoningStreams(for: harness) ? streaming : silentModel
+        return launching ? launch : silentModel
     }
 }
