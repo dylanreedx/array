@@ -237,11 +237,19 @@ enum HelperLivenessChecks {
             progress(claude)
             return gained
         }
+        // The alert names a helper by the first three words of its title.
+        func alertName(_ id: AgentID) -> String {
+            let title = supervisor.records[id]?.humanDisplayName ?? "?"
+            return String(title.split(whereSeparator: \.isWhitespace).prefix(3).joined(separator: " ").prefix(40))
+        }
+        let claudeTitle = alertName(claude)
+        let helperTitle = alertName(helper)
         await section("switch off") {
             let inert = try await offTimeline(classify: false)
             let off = try await offTimeline(classify: true)
-            check(off.count == 2 && off.contains { $0.contains("Helper HOLD-claude: check the \(todayAlertSuffix)") }
-                  && off.contains { $0.contains("Helper HOLD-liveness: check the \(todayAlertSuffix)") },
+            // A helper is named from its brief, so quote each helper's own title.
+            check(off.count == 2 && off.contains { $0.contains("Helper \(claudeTitle) \(todayAlertSuffix)") }
+                  && off.contains { $0.contains("Helper \(helperTitle) \(todayAlertSuffix)") },
                   "switch off: expected today's one alert, got \(off)")
             check(off == inert, "switch off: the lead's stream differs from the inert run:\ninert \(inert)\noff   \(off)")
         }
@@ -435,6 +443,7 @@ enum HelperLivenessChecks {
         // between stalled and waiting does not restart it. One alert per stall.
         await section("stall") {
             progress(claude)
+            let queuedBeforeStall = queue(claude)
             let t = now, before = alerts(about: claude).count
             now = t.addingTimeInterval(150)
             try await sweep()
@@ -463,7 +472,10 @@ enum HelperLivenessChecks {
                 try await sweep()
             }
             check(alerts(about: claude).count == before + 1, "stall: one stall alerted \(alerts(about: claude).count - before) times")
-            check(supervisor.isRunning(claude) && supervisor.queuedMessages(for: claude).isEmpty, "stall: the alert stopped or messaged the helper")
+            // The check's own restart of this helper can sit queued behind a
+            // running sibling that shares its checkout (79751a9b6); the alert
+            // must add nothing to what was queued before the stall began.
+            check(supervisor.isRunning(claude) && queue(claude) == queuedBeforeStall, "stall: the alert stopped or messaged the helper (running \(supervisor.isRunning(claude)), queued \(queue(claude)))")
 
             // Recovery before the threshold: no alert.
             progress(claude)
@@ -570,7 +582,7 @@ enum HelperLivenessChecks {
                 try await sweep()
             }
             let fired = Array(alerts(about: sub).dropFirst(before))
-            check(fired.count == 1 && fired[0].contains("(a helper of HOLD-liveness: check") && fired[0].contains("is stalled:"),
+            check(fired.count == 1 && fired[0].contains("(a helper of \(helperTitle))") && fired[0].contains("is stalled:"),
                   "chain: the top lead expected one alert for the chain, got \(fired)")
             check(alerts(about: sub, in: helper).isEmpty, "chain: the alert queued behind the waiting parent's turn: \(alerts(about: sub, in: helper))")
             check(alerts(about: helper).count == beforeMid, "chain: the waiting parent alerted too: \(alerts(about: helper).dropFirst(beforeMid))")
