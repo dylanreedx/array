@@ -202,7 +202,7 @@ def delay_start(text):
         time.sleep(1.2)
 
 def shape(text):
-    for word in ("TOOLFAIL", "TOOL", "SLOW", "HOLD", "BACKGROUND", "PLAIN", "CRASH", "LONG", "APIERROR", "VANISH", "RETRY", "EXITIDLE", "REPLAY"):
+    for word in ("TOOLFAIL", "TOOL", "SLOW", "HOLD", "BACKGROUND", "PLAIN", "CRASH", "LONG", "APIERROR", "VANISH", "RETRYSTUCK", "STUCK", "RETRY", "EXITIDLE", "REPLAY"):
         if word in text:
             return word
     return "TEXT"
@@ -348,6 +348,13 @@ def run_turn(msg):
         out({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_fail", "name": "Bash", "input": {"command": "false"}}]}, "parent_tool_use_id": None, "session_id": SID})
         out({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_fail", "is_error": True, "content": "exit 1"}]}, "parent_tool_use_id": None, "session_id": SID})
         time.sleep(1.5)
+    if kind in ("STUCK", "RETRYSTUCK"):
+        # A turn that never ends and takes no interrupt: only a kill ends it.
+        if kind == "RETRYSTUCK":
+            out({"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 10, "retry_delay_ms": 600000,
+                 "error_status": 429, "error": "rate_limit_error", "session_id": SID})
+        while True:
+            time.sleep(0.05)
     if kind == "RETRY":
         out({"type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 5, "retry_delay_ms": 3000,
              "error_status": 529, "error": "overloaded_error", "session_id": SID})

@@ -697,9 +697,13 @@ struct SettingsAccountRow: Equatable {
     /// Another saved account of this CLI holds the SAME login (organisation):
     /// its label. A switch between the two would change nothing.
     var sameLoginAs: String? = nil
+    /// The switch has waited past its deadline: offer "Move now".
+    var switchStalled = false
+    /// The account being left while turns finish on it: switching back is allowed.
+    var leaving = false
     /// Offer the CLI's own sign-in for this account.
     var canSignIn: Bool { signedOut || sameLoginAs != nil }
-    var canSwitch: Bool { !canSignIn && !isActive && switchingDetail == nil }
+    var canSwitch: Bool { !canSignIn && (!isActive || leaving) && switchingDetail == nil }
 }
 
 /// Settings ▸ Agents ▸ Accounts: per CLI, the account in use first, then the
@@ -805,12 +809,15 @@ private struct SettingsAccountRows: View {
 
     private func actionTitle(_ row: SettingsAccountRow) -> String? {
         if row.canSignIn { return model.onSignInAccount != nil ? "Sign In…" : nil }
+        if row.switchStalled { return model.onFinishAccountSwitch != nil ? "Move now" : nil }
         guard row.canSwitch, model.onSwitchAccount != nil else { return nil }
         return "Switch to \(row.title)"
     }
 
     private func action(_ row: SettingsAccountRow) {
-        if row.canSignIn { model.onSignInAccount?(row.id) } else { model.onSwitchAccount?(row.id) }
+        if row.canSignIn { model.onSignInAccount?(row.id) }
+        else if row.switchStalled { model.onFinishAccountSwitch?(row.harness) }
+        else { model.onSwitchAccount?(row.id) }
     }
 }
 

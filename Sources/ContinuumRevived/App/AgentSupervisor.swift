@@ -3262,6 +3262,8 @@ final class AgentSupervisor {
         if case let .providerRetry(retry) = observation {
             if let retry {
                 turnFacts[id]?.presence.noteRetry(retry)
+                // A retrying turn is a rejected request: a pending switch moves it now.
+                if !accountSwitchStartedAt.isEmpty { reconcileAccountSwitches() }
             } else {
                 turnFacts[id]?.presence.clearRetry(at: Date())
             }
@@ -3471,10 +3473,59 @@ final class AgentSupervisor {
     /// Agents of `harness` still on another account than the one in use: their
     /// running turn finishes there, then their next turn moves.
     func agentsFinishingOnPreviousAccount(_ harness: AgentHarness) -> [AgentID] {
-        let active = activeAccount(for: harness)
-        return records.keys.filter { id in
-            records[id]?.harness == harness && hasLiveRunner(id) && runnerAccounts[id].map { $0.id != active.id } == true
+        records.keys.filter { id in
+            records[id]?.harness == harness && hasLiveRunner(id)
+                && runnerAccounts[id].map { $0.id != effectiveAccount(for: id, harness: harness).id } == true
+                && !waitsOnPerson(id)
         }
+    }
+
+    /// How long a switch may wait on a turn before Settings says it is stuck
+    /// and offers "Move now" (a healthy long turn is never killed by this).
+    var accountSwitchDeadline: TimeInterval = 90
+    /// When each CLI's switch began waiting on turns to finish; nil = none.
+    private var accountSwitchStartedAt: [AgentHarness: Date] = [:]
+
+    /// A turn that waits on a person's answer is not "finishing": it holds
+    /// nothing up and must not be stopped.
+    private func waitsOnPerson(_ id: AgentID) -> Bool {
+        if case .needsAction? = turnSnapshot(for: id)?.state { return true }
+        return false
+    }
+
+    /// A turn that cannot finish on its own: the provider is retrying a
+    /// rejected request, or the agent is paused for usage with its process
+    /// still bound. Both are at a boundary, so a switch moves them at once.
+    private func turnBlockedOnOldAccount(_ id: AgentID) -> Bool {
+        usagePauses[id] != nil || turnPresence(for: id)?.retry != nil
+    }
+
+    /// Ends the old account's turn now and continues the same session on the
+    /// account in use. A usage-paused agent resumes through its pause instead.
+    private func moveTurnToCurrentAccount(_ id: AgentID) {
+        guard runners[id] != nil else { return }
+        let paused = usagePauses[id] != nil
+        killRunner(id)
+        if !paused { _ = send(Self.usageContinuationPrompt, to: id) }
+    }
+
+    /// Settings' "Move now": every turn still finishing on the previous
+    /// account ends and continues on this one.
+    func finishAccountSwitch(_ harness: AgentHarness) {
+        for id in agentsFinishingOnPreviousAccount(harness) { moveTurnToCurrentAccount(id) }
+        reconcileAccountSwitches()
+    }
+
+    /// Called whenever a turn's state may have changed: moves blocked turns,
+    /// ends a switch nothing waits on, and tells Settings either way.
+    private func reconcileAccountSwitches() {
+        for harness in Array(accountSwitchStartedAt.keys) {
+            for id in agentsFinishingOnPreviousAccount(harness) where turnBlockedOnOldAccount(id) {
+                moveTurnToCurrentAccount(id)
+            }
+            if agentsFinishingOnPreviousAccount(harness).isEmpty { accountSwitchStartedAt[harness] = nil }
+        }
+        NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
     }
 
     enum AccountSwitchOutcome: Equatable {
@@ -3519,14 +3570,25 @@ final class AgentSupervisor {
         var finishing = 0
         for (id, record) in records where record.harness == harness {
             if runners[id] != nil {
+                // A turn already on this account (a switch back) keeps its process.
+                guard runnerAccounts[id]?.id != account.id else { continue }
                 retireSessionAfterTurn.insert(id)
-                finishing += 1
+                if !waitsOnPerson(id) { finishing += 1 }
             } else if let idle = idleSessionRunners.removeValue(forKey: id) {
                 idleReapTokens[id] = nil
                 idle.stop()
             }
         }
-        NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
+        accountSwitchStartedAt[harness] = finishing > 0 ? Date() : nil
+        reconcileAccountSwitches()
+        finishing = agentsFinishingOnPreviousAccount(harness).count
+        if finishing > 0 {
+            // Redraw once the deadline passes so Settings can say it is stuck.
+            DispatchQueue.main.asyncAfter(deadline: .now() + accountSwitchDeadline + 0.05) { [weak self] in
+                guard let self, self.accountSwitchStartedAt[harness] != nil else { return }
+                NotificationCenter.default.post(name: Self.accountUsageDidChangeNotification, object: self)
+            }
+        }
         refreshAccountUsage(account: account, minimumInterval: 30)
         // Pauses held on the account just left are due on this one.
         if !usagePauses.isEmpty { DispatchQueue.main.async { [weak self] in self?.runUsageResumeTick() } }
@@ -3692,16 +3754,22 @@ final class AgentSupervisor {
                 let signedOut = signedOutAccounts.contains(account.id)
                 let detail = identity.map(\.summary) ?? (signedOut ? "Not signed in" : "Checking…")
                 let from = previousLabel ?? "the previous account"
+                let stalled = account.id == active.id && !finishing.isEmpty
+                    && accountSwitchStartedAt[harness].map { Date().timeIntervalSince($0) >= accountSwitchDeadline } == true
                 let switching: String? = account.id == active.id && !finishing.isEmpty
-                    ? (finishing.count == 1
-                        ? "1 agent finishes its turn on \(from), then moves here"
-                        : "\(finishing.count) agents finish their turn on \(from), then move here")
+                    ? (stalled
+                        ? "\(finishing.count) turn\(finishing.count == 1 ? " is" : "s are") still running on \(from). Move \(finishing.count == 1 ? "it" : "them") here now, or switch back to \(from)."
+                        : finishing.count == 1
+                            ? "1 agent finishes its turn on \(from), then moves here"
+                            : "\(finishing.count) agents finish their turn on \(from), then move here")
                     : nil
                 return SettingsAccountRow(
                     id: account.id, harness: harness, title: account.label, detail: detail,
                     isActive: account.id == active.id || finishingOn.contains(account.id),
                     switchingDetail: switching, signedOut: signedOut,
-                    sameLoginAs: sameLogin(as: account)?.label)
+                    sameLoginAs: sameLogin(as: account)?.label,
+                    switchStalled: stalled,
+                    leaving: account.id != active.id && finishingOn.contains(account.id))
             }
         }
     }
@@ -8706,6 +8774,7 @@ final class AgentSupervisor {
     }
 
     private func notifyTurnCapabilitiesChanged(_ id: AgentID) {
+        if !accountSwitchStartedAt.isEmpty { reconcileAccountSwitches() }
         updateCompanionTasks { ledger in
             try ledger.reconcileQueued(agentID: id.rawValue, itemIDs: (queuedWorkItemsCache[id] ?? []).map(\.id))
         }

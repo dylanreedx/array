@@ -4652,6 +4652,21 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        // A switch always ends: switched, or "not finished" with a way out.
+        if CommandLine.arguments.contains("--account-switch-stuck-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runAccountSwitchStuckChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--helper-retry-check") {
             _ = NSApplication.shared
             Task { @MainActor in
@@ -17102,6 +17117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             guard let self, case let .refused(reason) = self.agentSupervisor.switchAccount(to: accountId) else { return }
             self.setWorkspaceManagementMessage(reason, kind: .error)
         }
+        model.onFinishAccountSwitch = { [weak self] harness in self?.agentSupervisor.finishAccountSwitch(harness) }
         model.accountFallbackEnabled = { [weak self] in self?.agentSupervisor.accountFallbackOn ?? true }
         model.onSetAccountFallback = { [weak self] on in self?.agentSupervisor.setAccountFallback(on) }
         model.onAddAccount = { [weak self] harness in self?.addAccountAndSignIn(harness) }

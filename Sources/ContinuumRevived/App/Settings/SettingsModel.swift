@@ -31,6 +31,7 @@ final class SettingsModel {
     /// do: switch the whole CLI to one, and add one through the CLI's own login.
     @ObservationIgnored var accountRows: (() -> [SettingsAccountRow])?
     @ObservationIgnored var onSwitchAccount: ((String) -> Void)?
+    @ObservationIgnored var onFinishAccountSwitch: ((AgentHarness) -> Void)?
     /// "Move to another account when one runs out": read, and set.
     @ObservationIgnored var accountFallbackEnabled: (() -> Bool)?
     @ObservationIgnored private var onSetAccountFallbackRaw: ((Bool) -> Void)?
