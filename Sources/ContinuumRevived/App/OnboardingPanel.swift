@@ -53,6 +53,15 @@ final class OnboardingPanel {
         self.probes = probes
     }
 
+    /// The panel's auth probes for this launch: none in a check or QA run.
+    static func appProbes(
+        arguments: [String] = CommandLine.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [Probe] {
+        guard LiveCheckGate.allowsLiveProviders(arguments: arguments, environment: environment) else { return [] }
+        return liveProbes(environment: { ToolEnvironment.shared.environment() })
+    }
+
     /// The real environment: claude/codex/pi through the augmented PATH
     /// (ToolEnvironment), tmux through its locator, git through the CLT
     /// presence check that does NOT trigger the Xcode CLT install dialog, and
