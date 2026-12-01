@@ -1985,6 +1985,8 @@ run_app_check .build/debug/Array --agent-display-name-check
 # their identity/model/role intact, the tiled one re-resolved from its tileId and
 # carrying a previous-session notice — and a prompt is what starts them again.
 run_app_check .build/debug/Array --restore-scaling-check
+# A launch lists each helper journal and reads each Codex rollout once, not per agent.
+run_app_check .build/debug/Array --boot-read-budget-check
 run_app_check .build/debug/Array --startup-branch-warm-check
 run_leg .build/debug/ContinuumRevivedCoreChecks --worktree-pipe-lifecycle-check
 run_app_check .build/debug/Array --restore-delivery-scaling-check

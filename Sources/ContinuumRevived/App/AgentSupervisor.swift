@@ -3972,12 +3972,14 @@ final class AgentSupervisor {
                 warn("AgentSupervisor.restore: could not persist migrated agent \(record.id.rawValue.uuidString): \(error)")
             }
         }
+        LaunchTimeline.shared.mark("restore.records")
         // One snapshot for the entire restore, including asynchronous queue hydration.
         // Keep the existing all-or-nothing corrupt-entry fallback.
         let restoredOutboxRead: [AgentMessageOutbox.Entry]? = submissionRecoveryStore == nil ? [] : (try? agentMessageOutbox.entries())
         let restoredOutbox = restoredOutboxRead ?? []
         let outboxByRecipient = Dictionary(grouping: restoredOutbox, by: \.context.recipient)
         let queuedOutboxRecipients = Set(restoredOutbox.filter { $0.phase == .queued }.map(\.context.recipient))
+        LaunchTimeline.shared.mark("restore.outbox")
         let rolloutIndex = codexRestoredContextSnapshot == nil ? CodexRolloutTelemetry.RestoreIndex(
             threadIds: Set(stored.filter { records[$0.id] == nil }.compactMap(\.codexThreadId)),
             codexHome: codexRestoreHomeForQA) : nil
@@ -3987,6 +3989,7 @@ final class AgentSupervisor {
             return CodexRolloutTelemetry.latestSnapshot(in: url, afterOffset: 0, freshness: .stale)
         }
 
+        LaunchTimeline.shared.mark("restore.rolloutIndex")
         for storedRecord in stored {
             // An agent this session already owns wins over the stored copy: `records`
             // is the live one and the store trails it by at most one persist. This is
@@ -4102,6 +4105,7 @@ final class AgentSupervisor {
             restoredIDs.insert(record.id)
             report.restored.append(record.id)
         }
+        LaunchTimeline.shared.mark("restore.adopt")
         // T6.6: every observed pi child restored above may have a delegated run
         // that died with the previous session. Settle each one's fate from its
         // `run.json` — one read, never `events.jsonl`, and never a watcher — so a
@@ -4122,19 +4126,23 @@ final class AgentSupervisor {
         } else {
             reconcileObservedRunsAfterRestore()
         }
+        LaunchTimeline.shared.mark("restore.observedRuns")
         reconcileManagedMode()
         restoreHelperMessageSubscriptions()
+        LaunchTimeline.shared.mark("restore.subscriptions")
         settleHelpersCutOffByRestart()
         if AgentRecordArchiveConfig.enabled(defaults: recordArchiveDefaults) {
             archiveMayHoldRecords = true
             scheduleRecordArchivePass(stored: stored, skipped: Set(report.skipped), readFiles: restoreReadFiles)
         }
+        LaunchTimeline.shared.mark("restore.settle")
         for root in Set(records.values.map(\.checkoutRoot)) {
             ProjectStandardsPresence.shared.refresh(checkoutRoot: URL(fileURLWithPath: root, isDirectory: true))
         }
         // The first flush reads each lead's journal once: staged and held rows
         // from the previous launch are rebuilt there.
         Task { @MainActor [weak self] in await self?.flushHelperCompletions() }
+        LaunchTimeline.shared.mark("restore.standards")
         publishCharacterPacks()
         return report
     }
@@ -4202,15 +4210,16 @@ final class AgentSupervisor {
                 && heldHelperCompletions[id] == nil && helperCompletionBatches[id] == nil
         }.map(\.id))
         // A parent's journal row not yet delivered still names its helper. One
-        // read per parent; an unreadable journal keeps all of its helpers.
+        // listing per journal; an unreadable journal keeps all of its helpers.
         let parents = Set(eligible.compactMap { current[$0]?.parentAgentID })
+        let journals = SpawnResultFile.deliveries(leads: parents.compactMap { parent in
+            (records[parent] ?? current[parent]).map { ($0.cwd, parent.rawValue) }
+        })
         for parent in parents {
-            guard let cwd = (records[parent] ?? current[parent])?.cwd else { continue }
-            let pending: Set<UUID>?
-            do {
-                pending = Set(try SpawnResultFile.deliveries(parentCwd: cwd, recipient: parent.rawValue)
-                    .filter { $0.phase != .delivered }.map(\.helper))
-            } catch { pending = nil }
+            guard let journal = journals[parent.rawValue] else { continue }
+            let pending = (try? journal.get()).map { rows in
+                Set(rows.filter { $0.phase != .delivered }.map(\.helper))
+            }
             for id in eligible where current[id]?.parentAgentID == parent {
                 if pending?.contains(id.rawValue) ?? true { eligible.remove(id) }
             }
@@ -11390,6 +11399,7 @@ final class AgentSupervisor {
 
     private func recoverHelperCompletionBatches(for leads: [AgentID]) {
         var prunedJournals: Set<String> = []
+        var journals: [UUID: Result<[SpawnResultFile.Delivery], Error>] = [:]
         for parent in leads {
             guard let cwd = records[parent]?.cwd else { continue }
             autoreleasepool {
@@ -11398,12 +11408,18 @@ final class AgentSupervisor {
                     .standardizedFileURL.resolvingSymlinksInPath().path
                 if prunedJournals.insert(journal).inserted {
                     // All leads in this checkout share the journal. Prune it once
-                    // per recovery pass, while still reading each lead's rows.
+                    // per recovery pass, before any of its leads' rows are read.
                     SpawnResultFile.pruneDeliveredRows(parentCwd: cwd,
                         before: helperCompletionNow().addingTimeInterval(-Self.deliveredRowRetention))
                 }
+            }
+        }
+        autoreleasepool { journals = deliveryJournals(for: leads) }
+        for parent in leads {
+            guard let cwd = records[parent]?.cwd else { continue }
+            autoreleasepool {
                 do {
-                    let states = try SpawnResultFile.deliveries(parentCwd: cwd, recipient: parent.rawValue)
+                    let states = try journals[parent.rawValue]?.get() ?? []
                     for state in states.sorted(by: { $0.completedAt < $1.completedAt }) where state.phase != .delivered {
                         guard let wakeID = state.wakeID, let text = state.text else { continue }
                         // Held here and now: its release delivers it. A relaunch,
@@ -11417,6 +11433,10 @@ final class AgentSupervisor {
                 } catch { warn("Helper completion journal unreadable; retry remains available") }
             }
         }
+    }
+
+    private func deliveryJournals(for leads: [AgentID]) -> [UUID: Result<[SpawnResultFile.Delivery], Error>] {
+        SpawnResultFile.deliveries(leads: leads.compactMap { id in records[id].map { ($0.cwd, id.rawValue) } })
     }
 
     /// Witness counters: flushes run and steer handoff passes begun.
@@ -11534,11 +11554,12 @@ final class AgentSupervisor {
         // Crash after commit but before queue release: resume only queue ids
         // whose entire journal group committed, using the existing relaunch gate.
         // Once per lead per launch, like the recovery read above.
+        // Read after every batch above has committed, once for all of them.
+        let committedJournals = autoreleasepool { deliveryJournals(for: recovering) }
         for parent in recovering {
             helperDeliveryJournalsRead.insert(parent)
             let ids: Set<UUID> = autoreleasepool {
-                guard let cwd = records[parent]?.cwd,
-                      let states = try? SpawnResultFile.deliveries(parentCwd: cwd, recipient: parent.rawValue) else { return [] }
+                guard let states = try? committedJournals[parent.rawValue]?.get() else { return [] }
                 return Set(states.compactMap(\.wakeID)).filter { id in
                     states.filter { $0.wakeID == id }.allSatisfy { $0.phase == .delivered }
                 }

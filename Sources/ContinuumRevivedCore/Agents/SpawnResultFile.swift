@@ -296,16 +296,61 @@ public struct SpawnResultFile: Codable, Equatable, Sendable {
         try? FileManager.default.removeItem(at: url)
     }
     public static func deliveries(parentCwd: String, recipient: UUID) throws -> [Delivery] {
-        let dir = directory(parentCwd: parentCwd).appendingPathComponent(".deliveries")
-        let urls: [URL]
-        do { urls = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+        let urls = try journalFiles(parentCwd: parentCwd)
         // The file name ends in the recipient (deliveryURL). Every lead in the
         // project shares this directory; decode only this lead's own records.
         let suffix = "-\(recipient.uuidString).json"
         return try urls.filter { $0.lastPathComponent.hasSuffix(suffix) }.map {
             try JSONCodec.makeDecoder().decode(Delivery.self, from: Data(contentsOf: $0))
         }.filter { $0.recipient == recipient }
+    }
+    /// `CONTINUUM_LEGACY_DELIVERY_SCAN=1` restores one directory listing per
+    /// lead. The RED arm of `--boot-read-budget-check`.
+    nonisolated(unsafe) public static var legacyDeliveryScan =
+        ProcessInfo.processInfo.environment["CONTINUUM_LEGACY_DELIVERY_SCAN"] != nil
+    private static let deliveryListings = QACounter()
+    public static var deliveryListingsForQA: Int { deliveryListings.value }
+
+    /// Many leads' deliveries at once, each lead's answer its own: leads of one
+    /// checkout share a journal, and asking each of them to list and search it
+    /// held the main thread for most of a minute after a launch (365 leads,
+    /// 1,100 rows). One listing per journal; the recipient is read out of the
+    /// file name (`<helper>-<hash>-<recipient>.json`).
+    public static func deliveries(leads: [(cwd: String, id: UUID)]) -> [UUID: Result<[Delivery], Error>] {
+        var result: [UUID: Result<[Delivery], Error>] = [:]
+        if legacyDeliveryScan {
+            for lead in leads {
+                result[lead.id] = Result { try deliveries(parentCwd: lead.cwd, recipient: lead.id) }
+            }
+            return result
+        }
+        for (cwd, group) in Dictionary(grouping: leads, by: \.cwd) {
+            let urls: [URL]
+            do { urls = try journalFiles(parentCwd: cwd) }
+            catch {
+                for lead in group { result[lead.id] = .failure(error) }
+                continue
+            }
+            let wanted = Dictionary(group.map { ($0.id.uuidString, $0.id) }, uniquingKeysWith: { first, _ in first })
+            for lead in group { result[lead.id] = .success([]) }
+            for url in urls {
+                let name = url.lastPathComponent
+                guard name.hasSuffix(".json"), name.count > 42,
+                      let lead = wanted[String(name.dropLast(5).suffix(36))],
+                      case var .success(rows) = result[lead] else { continue }
+                do {
+                    let row = try JSONCodec.makeDecoder().decode(Delivery.self, from: Data(contentsOf: url))
+                    if row.recipient == lead { rows.append(row); result[lead] = .success(rows) }
+                } catch { result[lead] = .failure(error) }
+            }
+        }
+        return result
+    }
+    private static func journalFiles(parentCwd: String) throws -> [URL] {
+        deliveryListings.increment()
+        let dir = directory(parentCwd: parentCwd).appendingPathComponent(".deliveries")
+        do { return try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
     }
     public static func markDelivered(_ delivery: Delivery, parentCwd: String,
                                      onCourierRead: ((String) -> Void)? = nil) {
