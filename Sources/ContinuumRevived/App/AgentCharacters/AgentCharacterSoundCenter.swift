@@ -117,7 +117,7 @@ extension AgentCharacterSoundCenter {
             let characters = AgentCharacterController.shared
             guard characters.isEnabled, let theme = characters.theme else { return nil }
             let name = characters.characterIndex(for: id, name: records(id)?.characterName)
-                .flatMap { $0 < theme.characters.count ? theme.characters[$0].name : nil }
+                .flatMap { $0 < theme.characterCount ? theme.characterNames[$0] : nil }
             let folder: URL?
             if AgentCharacterBundled.isBuiltIn(theme.id) {
                 folder = AgentCharacterBundled.packFolderURL(id: theme.id)

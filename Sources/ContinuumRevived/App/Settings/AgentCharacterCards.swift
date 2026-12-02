@@ -33,7 +33,7 @@ final class AgentCharacterCardArt: @unchecked Sendable {
            let picture = AgentCharacterSpriteAtlas(theme: lead, character: 0, appearance: appearance) {
             cells.append(Cell(picture: picture, size: size(lead), plan: plan(.run)))
         }
-        let helpers = min(cells.isEmpty ? Self.loops.count : Self.leadHelpers, theme.characters.count)
+        let helpers = min(cells.isEmpty ? Self.loops.count : Self.leadHelpers, theme.characterCount)
         for character in 0..<helpers {
             guard let picture = AgentCharacterSpriteAtlas(theme: theme, character: character, appearance: appearance) else { continue }
             cells.append(Cell(picture: picture, size: size(theme), plan: plan(Self.loops[character])))

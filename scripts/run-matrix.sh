@@ -3097,6 +3097,14 @@ run_app_check .build/debug/Array --character-sounds-check
 # Plan 110: agent-made sets in the themes folder reach the row and the tile header
 # live (new, edited, half-written, removed), and the validator binary's verdicts.
 run_app_check .build/debug/Array --character-themes-live-check
+# Plan 118: a 1,025-character image roster is one set; import, list and select decode no image; one
+# agent loads one character off the main thread; the real row draws it.
+run_app_check .build/debug/Array --character-roster-check
+# Any-size sets: a 1,025-character roster loads as an index (0 decoded), N agents
+# decode N characters off the main thread, Duckherd JSON keeps the reference corpus
+# verdicts with no helper count cap.
+run_leg .build/debug/ContinuumRevivedCoreChecks --agent-character-roster-check
+run_leg .build/debug/ContinuumRevivedCoreChecks --agent-character-theme-check
 # Plan 110, slice 8: characters on vs off at 80 agent tiles + 60 sidebar rows,
 # idle / pan / zoom through window dispatch: equal bar and card layout and draw
 # counts, no sprite install during gestures (times printed, not gated).

@@ -2063,12 +2063,26 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         automatic.state = current == nil ? .on : .off
         menu.addItem(automatic)
         menu.addItem(.separator())
-        for (index, character) in theme.characters.enumerated() {
-            let item = NSMenuItem(title: character.name, action: #selector(selectCharacter(_:)), keyEquivalent: "")
+        func item(_ index: Int, _ name: String) -> NSMenuItem {
+            let item = NSMenuItem(title: name, action: #selector(selectCharacter(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = character.name
+            item.representedObject = name
             item.state = current == index ? .on : .off
-            menu.addItem(item)
+            return item
+        }
+        // A big set (a roster can hold a thousand) is grouped by first letter, so
+        // no menu is longer than a letter's share of it.
+        for group in AgentCharacterMenuGroups.groups(theme.characterNames) {
+            guard let title = group.title else {
+                for index in group.indices { menu.addItem(item(index, theme.characterNames[index])) }
+                continue
+            }
+            let letter = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let sub = NSMenu(title: title)
+            for index in group.indices { sub.addItem(item(index, theme.characterNames[index])) }
+            letter.submenu = sub
+            letter.state = group.indices.contains { $0 == current } ? .mixed : .off
+            menu.addItem(letter)
         }
         root.submenu = menu
         return [root]

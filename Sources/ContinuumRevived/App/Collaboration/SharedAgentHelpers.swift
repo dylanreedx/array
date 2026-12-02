@@ -62,7 +62,7 @@ enum SharedAgentHelpers {
         let id = record.id.rawValue
         let assignment = controller.assignment(for: id, name: record.characterName)
         let resolved = controller.characterIndex(for: id, name: record.characterName)
-            .flatMap { theme.characters.indices.contains($0) ? theme.characters[$0].name : nil }
+            .flatMap { theme.characterNames.indices.contains($0) ? theme.characterNames[$0] : nil }
         let activity = AgentCharacterActivityProjection.activity(
             presence: turn?.presence, terminalEvent: record.latestTerminalEvent, latestPromptAt: record.latestPromptAt)
         return .init(theme: theme.id, assignment: assignment, pick: record.characterName, resolvedName: resolved,

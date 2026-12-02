@@ -1493,8 +1493,8 @@ final class AgentSupervisor {
     /// Allocate once from the least-used slots among live roots.
     private func assignAutomaticCharacter(to record: inout AgentRecord) {
         guard record.parentAgentID == nil, record.automaticCharacterIndex == nil,
-              let theme = AgentCharacterController.shared.selectedTheme, !theme.characters.isEmpty else { return }
-        let count = theme.characters.count
+              let theme = AgentCharacterController.shared.selectedTheme, theme.characterCount > 0 else { return }
+        let count = theme.characterCount
         var usage = Array(repeating: 0, count: count)
         for other in records.values where other.id != record.id && other.parentAgentID == nil && other.archivedAt == nil {
             let manual = other.characterName.flatMap { AgentCharacterController.index(of: $0, in: theme) }

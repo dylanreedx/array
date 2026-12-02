@@ -24,10 +24,11 @@ extension WorkspaceAPIService {
         if request.setsCharacter, let wanted = request.character {
             guard let theme = AgentCharacterController.shared.selectedTheme,
                   let index = AgentCharacterController.index(of: wanted, in: theme) else {
-                let names = AgentCharacterController.shared.selectedTheme?.characters.map(\.name) ?? []
-                return .error(WorkspaceAPIError(code: .invalidRequest, message: "character must name an icon in the selected agent icon pack, or be null. Allowed: \(names.joined(separator: ", "))."))
+                let names = AgentCharacterController.shared.selectedTheme?.characterNames ?? []
+                return .error(WorkspaceAPIError(code: .invalidRequest,
+                    message: AgentCharacterCopy.unknownCharacterMessage(wanted: wanted, names: names)))
             }
-            characterName = theme.characters[index].name
+            characterName = theme.characterNames[index]
         }
         if request.setsIdentityColor, let color = request.identityColor, !ZoneColorConfig.palette.contains(color) {
             return .error(WorkspaceAPIError(code: .invalidRequest, message: "identityColor must be a palette name or null. Allowed: \(ZoneColorConfig.palette.joined(separator: ", "))."))

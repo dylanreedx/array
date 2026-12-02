@@ -62,6 +62,11 @@ if CommandLine.arguments.contains("--agent-character-theme-check") {
     runAgentCharacterThemeChecks()
     Foundation.exit(0)
 }
+// Plan 118: image rosters (any number of characters, loaded one at a time).
+if CommandLine.arguments.contains("--agent-character-roster-check") {
+    runAgentCharacterRosterChecks()
+    Foundation.exit(0)
+}
 // Plan 110, slice 2: the pose state machine and the step-to-action projection.
 if CommandLine.arguments.contains("--agent-character-pose-check") {
     runAgentCharacterPoseChecks()

@@ -164,6 +164,52 @@ public enum AgentCharacterCopy {
     public static let sounds = "Sounds from agent icons"
 
     public static func count(_ count: Int) -> String { "\(count) \(count == 1 ? one : many)" }
+
+    /// Names an `agent.update` refusal lists in full; a bigger set is described.
+    public static let maximumListedNames = 40
+
+    /// `agent.update`'s refusal of a `character` the selected set does not have.
+    /// A small set lists every name; a big one (a roster can hold a thousand)
+    /// says how many there are and offers the names that contain what was asked,
+    /// so the message stays a few lines whatever the set's size.
+    public static func unknownCharacterMessage(wanted: String, names: [String]) -> String {
+        let lead = "character must name an icon in the selected agent icon pack, or be null."
+        if names.isEmpty { return lead + " The selected pack has no icons." }
+        if names.count <= maximumListedNames { return lead + " Allowed: \(names.joined(separator: ", "))." }
+        let query = wanted.trimmingCharacters(in: .whitespacesAndNewlines)
+        let close = query.isEmpty ? [] : names.filter { $0.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+        let shown = (close.isEmpty ? Array(names.prefix(10)) : Array(close.prefix(10)))
+        let more = (close.isEmpty ? names.count : close.count) - shown.count
+        let list = shown.joined(separator: ", ") + (more > 0 ? ", and \(more) more" : "")
+        return lead + " The pack has \(names.count) icons; names match without regard to case. "
+            + (close.isEmpty ? "None contains \"\(query)\"; the first are: \(list)." : "Names containing \"\(query)\": \(list).")
+            + " Send a part of a name to list the icons that contain it."
+    }
+}
+
+/// How the tile's per-agent icon menu lays a set out: a small set flat, in its
+/// own order; a set bigger than `flatLimit` grouped by first letter (each group
+/// in the set's order), so a thousand names never make one thousand-row menu.
+public enum AgentCharacterMenuGroups {
+    public static let flatLimit = 40
+
+    public struct Group: Equatable, Sendable {
+        /// nil for the flat list; else the letter ("A"), or "#" for the rest.
+        public let title: String?
+        public let indices: [Int]
+    }
+
+    public static func groups(_ names: [String]) -> [Group] {
+        guard names.count > flatLimit else { return [Group(title: nil, indices: Array(names.indices))] }
+        var byKey: [String: [Int]] = [:]
+        for (index, name) in names.enumerated() {
+            let first = name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).uppercased().first
+            let key = first.map { $0.isASCII && $0.isLetter ? String($0) : "#" } ?? "#"
+            byKey[key, default: []].append(index)
+        }
+        return byKey.keys.sorted { ($0 == "#" ? "~" : $0) < ($1 == "#" ? "~" : $1) }
+            .map { Group(title: $0, indices: byKey[$0]!) }
+    }
 }
 
 /// Settings › Agent Icons. Off by default.
@@ -415,11 +461,11 @@ public struct AgentCharacterAssignment: Codable, Equatable, Hashable, Sendable {
     /// set is exhausted.
     public static func resolve(agentID: UUID, name: String?, role: AgentCharacterPacks.Role?,
                                theme: AgentCharacterTheme) -> AgentCharacterAssignment? {
-        let count = theme.characters.count
+        let count = theme.characterCount
         guard count > 0 else { return nil }
         func named(_ name: String?) -> Int? {
             guard let name else { return nil }
-            return theme.characters.firstIndex { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+            return theme.characterNames.firstIndex { $0.caseInsensitiveCompare(name) == .orderedSame }
         }
         if let index = named(name) { return .init(kind: .helper, index: index) }
         switch role {
@@ -465,19 +511,50 @@ public enum AgentCharacterImports {
             var isFolder: ObjCBool = false
             guard fm.fileExists(atPath: url.path, isDirectory: &isFolder) else { continue }
             if isFolder.boolValue {
+                // An image roster's index, else an imported Duckherd copy.
+                let roster = url.appendingPathComponent(AgentCharacterRoster.manifestFileName)
                 let copy = url.appendingPathComponent(fileName)
-                if fm.fileExists(atPath: copy.path) { files.append(copy) }
+                if fm.fileExists(atPath: roster.path) { files.append(roster) }
+                else if fm.fileExists(atPath: copy.path) { files.append(copy) }
             } else if name.hasSuffix(themeSuffix) {
                 files.append(url)
             }
         }
-        return files.prefix(maximumCandidates * 2).map { url in
-            guard let data = try? Data(contentsOf: url) else {
-                return UserThemeFile(url: url, result: .failure(.init(messages: ["the file could not be read"])))
+        // A reload costs only what changed: a file whose size and modification
+        // time match the last scan keeps its last verdict, unread.
+        let previous = scanLock.withLock { scanMemo }
+        var next: [String: (stamp: String, result: Result<AgentCharacterTheme, AgentCharacterThemeProblems>)] = [:]
+        let result = files.prefix(maximumCandidates * 2).map { url -> UserThemeFile in
+            let attributes = try? fm.attributesOfItem(atPath: url.path)
+            let stamp = "\((attributes?[.size] as? NSNumber)?.intValue ?? -1):\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+            if let known = previous[url.path], known.stamp == stamp, attributes != nil {
+                next[url.path] = known
+                return UserThemeFile(url: url, result: known.result)
             }
-            return UserThemeFile(url: url, result: AgentCharacterValidator.validate(data: data))
+            scanLock.withLock { scanReads += 1 }
+            let verdict: Result<AgentCharacterTheme, AgentCharacterThemeProblems>
+            if let data = try? Data(contentsOf: url) {
+                verdict = url.lastPathComponent == AgentCharacterRoster.manifestFileName
+                    ? AgentCharacterRoster.parseIndex(data: data, folder: url.deletingLastPathComponent())
+                        .flatMap { problems(of: $0).isEmpty ? .success($0) : .failure(.init(messages: problems(of: $0))) }
+                    : AgentCharacterValidator.validate(data: data)
+            } else {
+                verdict = .failure(.init(messages: ["the file could not be read"]))
+            }
+            next[url.path] = (stamp, verdict)
+            return UserThemeFile(url: url, result: verdict)
         }
+        scanLock.withLock { scanMemo = next }
+        return result
     }
+
+    private static let scanLock = NSLock()
+    nonisolated(unsafe) private static var scanReads = 0
+    /// Files `scan` actually read and judged since launch; one served from the
+    /// last scan's verdict does not count. What a witness reads.
+    public static var filesRead: Int { scanLock.withLock { scanReads } }
+    nonisolated(unsafe) private static var scanMemo: [String: (stamp: String, result: Result<AgentCharacterTheme, AgentCharacterThemeProblems>)] = [:]
+    private static func problems(of theme: AgentCharacterTheme) -> [String] { AgentCharacterValidator.problems(of: theme) }
 
     /// The valid sets in the folder, one per id (the first file by path wins),
     /// never a built-in id.
@@ -515,7 +592,7 @@ public enum AgentCharacterImports {
     ) -> ImportResult {
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? 0
         guard size <= AgentCharacterThemeParser.maximumFileBytes else {
-            return .invalid(file: file, problems: ["the file is over 3 MB"])
+            return .invalid(file: file, problems: [AgentCharacterThemeParser.oversizedFileProblem])
         }
         guard let data = try? Data(contentsOf: file) else {
             return .unreadable(file: file, reason: "Array could not read this file.")
@@ -562,7 +639,36 @@ public enum AgentCharacterImports {
             return [.unreadable(file: url, reason: "The file is gone.")]
         }
         guard isFolder.boolValue else { return [importTheme(from: url, into: directory, audioDuration: audioDuration)] }
+        // A folder of sprite characters (or a roster) is one set, copied by the roster importer.
+        if candidates(inFolder: url).isEmpty, AgentCharacterRoster.isRosterSource(url) {
+            return [importRoster(from: url, into: directory)]
+        }
         return candidates(inFolder: url).map { importTheme(from: $0, into: directory, audioDuration: audioDuration) }
+    }
+
+    /// Import a roster folder as one set. Blocking (it copies every character's
+    /// images): Settings runs it off the main thread.
+    public static func importRoster(from folder: URL, into directory: URL) -> ImportResult {
+        let manifest = folder.appendingPathComponent(AgentCharacterRoster.manifestFileName)
+        var id: String?, title: String?
+        if let data = try? Data(contentsOf: manifest),
+           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            id = object["id"] as? String
+            title = object["title"] as? String
+        }
+        switch AgentCharacterRoster.importFolder(from: folder, into: directory, id: id, title: title) {
+        case let .failed(reason):
+            return .invalid(file: folder, problems: [reason])
+        case let .imported(id, _, _, skipped):
+            let copy = directory.appendingPathComponent(id).appendingPathComponent(AgentCharacterRoster.manifestFileName)
+            guard let data = try? Data(contentsOf: copy),
+                  case let .success(theme) = AgentCharacterRoster.parseIndex(data: data, folder: copy.deletingLastPathComponent()) else {
+                return .unreadable(file: folder, reason: "Array could not read its copy of the roster.")
+            }
+            var audio = AgentCharacterAudioImport.Report()
+            audio.dropped = skipped.map { (file: $0, reason: "left out") }
+            return .imported(theme, audio: audio)
+        }
     }
 
     /// Remove a user set: its imported copy's folder, or the file it was written as.
@@ -570,7 +676,8 @@ public enum AgentCharacterImports {
         guard AgentCharacterThemeParser.isThemeID(id) else { return }
         for file in scan(directory) {
             guard case let .success(theme) = file.result, theme.id == id else { continue }
-            let target = file.url.lastPathComponent == fileName ? file.url.deletingLastPathComponent() : file.url
+            let isCopy = file.url.lastPathComponent == fileName || file.url.lastPathComponent == AgentCharacterRoster.manifestFileName
+            let target = isCopy ? file.url.deletingLastPathComponent() : file.url
             try? FileManager.default.removeItem(at: target)
         }
     }
@@ -691,7 +798,7 @@ public enum AgentCharacterImports {
         public var detail: String {
             var parts: [String] = []
             if let theme {
-                let helpers = theme.characters.count
+                let helpers = theme.characterCount
                 parts.append(theme.hasLead
                     ? "Lead + \(helpers) helper\(helpers == 1 ? "" : "s")"
                     : AgentCharacterCopy.count(helpers))
@@ -792,7 +899,7 @@ public enum AgentCharacterImports {
 public enum AgentCharacterValidator {
     public static let flag = "--validate-agent-character-theme"
 
-    static let oversizedProblem = "the file is over 3 MB"
+    static let oversizedProblem = AgentCharacterThemeParser.oversizedFileProblem
 
     /// What makes a set that parses still not a user set: today, only taking
     /// a built-in set's id.
@@ -840,7 +947,11 @@ public enum AgentCharacterValidator {
                 let result: Result<AgentCharacterTheme, AgentCharacterThemeProblems> =
                     size > AgentCharacterThemeParser.maximumFileBytes
                     ? .failure(.init(messages: [Self.oversizedProblem]))
-                    : (try? Data(contentsOf: file)).map(AgentCharacterThemeParser.parse(data:))
+                    : (try? Data(contentsOf: file)).map { data in
+                        file.lastPathComponent == AgentCharacterRoster.manifestFileName
+                            ? AgentCharacterRoster.parseIndex(data: data, folder: file.deletingLastPathComponent())
+                            : AgentCharacterThemeParser.parse(data: data)
+                    }
                         ?? .failure(.init(messages: ["the file could not be read"]))
                 switch result {
                 case let .success(theme):
@@ -848,7 +959,11 @@ public enum AgentCharacterValidator {
                     entries.append([
                         "file": file.path, "valid": problems.isEmpty, "id": theme.id, "title": theme.title,
                         "scale": theme.scale, "frameSize": [theme.frameWidth, theme.frameHeight],
-                        "characters": theme.characters.map { character -> [String: Any] in
+                        "characters": theme.characterNames.indices.map { index -> [String: Any] in
+                            // A roster's art is not decoded to report it: its names only.
+                            guard let character = theme.isLazy ? nil : theme.characters[index] else {
+                                return ["name": theme.characterNames[index]]
+                            }
                             let frames = AgentCharacterLoop.allCases.reduce(0) { $0 + character.frames(of: $1).count }
                                 + 2 + AgentCharacterClip.allCases.reduce(0) { $0 + (character.clips[$1]?.count ?? 0) }
                             return ["name": character.name, "frames": frames]

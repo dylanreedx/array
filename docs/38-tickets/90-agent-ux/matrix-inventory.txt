@@ -4,6 +4,8 @@ check --agent-account-manage-check
 check --agent-account-usage-check
 check --agent-awareness-check
 check --agent-browser-spawn-check
+check --agent-character-roster-check
+check --agent-character-theme-check
 check --agent-compaction-ui-check
 check --agent-completion-semantic-check
 check --agent-composer-draft-store-check
@@ -119,6 +121,7 @@ check --canvas-zoom-invalidation-probe-check
 check --canvas-zoom-momentum-check
 check --canvas-zoom-step-cost-check
 check --character-perf-check
+check --character-roster-check
 check --character-settings-check
 check --character-size-check
 check --character-sounds-check
@@ -717,6 +720,7 @@ leg run_app_check .build/debug/Array --canvas-zoom-invalidation-probe-check
 leg run_app_check .build/debug/Array --canvas-zoom-momentum-check
 leg run_app_check .build/debug/Array --canvas-zoom-step-cost-check
 leg run_app_check .build/debug/Array --character-perf-check
+leg run_app_check .build/debug/Array --character-roster-check
 leg run_app_check .build/debug/Array --character-settings-check
 leg run_app_check .build/debug/Array --character-size-check
 leg run_app_check .build/debug/Array --character-sounds-check
@@ -1150,6 +1154,8 @@ leg run_leg .build/debug/ContinuumRevivedCollaborationChecks --terminal-stream-o
 leg run_leg .build/debug/ContinuumRevivedCollaborationServiceChecks
 leg run_leg .build/debug/ContinuumRevivedCoreChecks
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --activity-snapshot-scaling-check
+leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-character-roster-check
+leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-character-theme-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-composer-draft-store-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-prompt-image-contract-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-report-contract-check
@@ -1265,7 +1271,7 @@ count ContinuumRevivedAgentContentChecks 25
 count ContinuumRevivedAgentUIChecks 24
 count ContinuumRevivedCollaborationChecks 25
 count ContinuumRevivedCollaborationServiceChecks 29
-count ContinuumRevivedCoreChecks 220
+count ContinuumRevivedCoreChecks 221
 count ContinuumRevivedFileTreeChecks 0
 count ContinuumRevivedPaletteChecks 0
 count ContinuumRevivedPerfChecks 0

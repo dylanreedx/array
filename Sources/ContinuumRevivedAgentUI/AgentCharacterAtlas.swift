@@ -67,7 +67,12 @@ public struct AgentCharacterAtlas: Equatable, Sendable {
     }
 
     public init(theme: AgentCharacterTheme, character index: Int, appearance: Appearance) {
-        let character = theme.characters[index]
+        self.init(theme: theme, art: theme.characters[index], appearance: appearance)
+    }
+
+    /// An atlas for `art`, a character loaded from `theme` (a lazy set's, so no
+    /// `characters[index]` is read here).
+    public init(theme: AgentCharacterTheme, art character: AgentCharacter, appearance: Appearance) {
         let fw = theme.frameWidth, fh = theme.frameHeight
         var unique: [AgentCharacterFrame] = []
         var lookup: [AgentCharacterFrame: Int] = [:]

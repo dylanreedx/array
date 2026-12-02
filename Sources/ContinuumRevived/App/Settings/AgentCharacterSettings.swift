@@ -187,7 +187,25 @@ final class AgentCharacterSettingsModel {
         problemFile = nil
         message = nil
         droppedSounds = []
-        let results = AgentCharacterImports.importAll(from: url, into: importsDirectory)
+        // A roster copies thousands of images: never on the main thread.
+        var isFolder: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder), isFolder.boolValue,
+           AgentCharacterImports.candidates(inFolder: url).isEmpty, AgentCharacterRoster.isRosterSource(url) {
+            message = "Importing \(url.lastPathComponent)…"
+            let directory = importsDirectory
+            Task { [weak self] in
+                let result = await Task.detached(priority: .userInitiated) {
+                    AgentCharacterImports.importRoster(from: url, into: directory)
+                }.value
+                self?.finishImport([result])
+            }
+            return
+        }
+        finishImport(AgentCharacterImports.importAll(from: url, into: importsDirectory))
+    }
+
+    private func finishImport(_ results: [AgentCharacterImports.ImportResult]) {
+        message = nil
         var added: [AgentCharacterTheme] = []
         var sounds = 0
         for result in results {
@@ -207,7 +225,7 @@ final class AgentCharacterSettingsModel {
         if let first = added.first {
             let withSounds = sounds == 0 ? "" : sounds == 1 ? ", 1 sound" : ", \(sounds) sounds"
             message = added.count == 1
-                ? "Imported \(first.title): \(AgentCharacterCopy.count(first.characters.count))\(withSounds)."
+                ? "Imported \(first.title): \(AgentCharacterCopy.count(first.characterCount))\(withSounds)."
                 : "Imported \(added.count) \(AgentCharacterCopy.packs)\(withSounds)."
             select(id: first.id)
         }
@@ -236,7 +254,7 @@ final class AgentCharacterSettingsModel {
     /// The picker's cards: every built-in set, then each imported set.
     var cards: [SetCard] {
         AgentCharacterBundled.summaries().map { SetCard(id: $0.id, title: $0.title, detail: AgentCharacterCopy.count($0.characters)) }
-            + imported.map { SetCard(id: $0.id, title: $0.title, detail: "\(AgentCharacterCopy.count($0.characters.count)) · imported") }
+            + imported.map { SetCard(id: $0.id, title: $0.title, detail: "\(AgentCharacterCopy.count($0.characterCount)) · imported") }
     }
 
     /// A found row's button: Import, Update, Imported (disabled), or none for an
@@ -444,6 +462,11 @@ struct AgentCharacterSections: View {
             Section {
                 PreviewGrid(theme: theme)
                     .id(theme.id)
+                if theme.characterCount > AgentCharacterPreviewGridView.maximumRows {
+                    // A big set draws its first rows; every one is assignable.
+                    InfoRow(text: "Showing the first \(AgentCharacterPreviewGridView.maximumRows) of \(AgentCharacterCopy.count(theme.characterCount)). Every one can be chosen with \(AgentCharacterCopy.menu) in an agent's tile ⋯ menu.")
+                        .accessibilityIdentifier("ArrayAgentCharacterGridMore")
+                }
             } header: {
                 Text("\(theme.title) in every state")
                     .settingsRenderedText("ArrayAgentCharacterGridTitle", "\(theme.title) in every state", model: settings)
@@ -463,7 +486,7 @@ struct AgentCharacterSections: View {
             }
         } else if let set = model.imported.first(where: { $0.id == model.selectedID }) {
             HStack {
-                InfoRow(text: "\(set.title) · \(AgentCharacterCopy.count(set.characters.count))")
+                InfoRow(text: "\(set.title) · \(AgentCharacterCopy.count(set.characterCount))")
                 Spacer()
                 Button("Remove") { model.remove(id: set.id) }
             }
@@ -492,8 +515,14 @@ final class AgentCharacterPreviewGridView: NSView {
     static let gap: CGFloat = 8
     static let header: CGFloat = 18
 
+    /// Rows a preview draws: a roster can list a thousand characters, and the
+    /// grid shows the first of them, each decoded off the main thread.
+    nonisolated static let maximumRows = 16
+
+    nonisolated static func rows(of theme: AgentCharacterTheme) -> Int { min(theme.characterCount, maximumRows) }
+
     static func height(for theme: AgentCharacterTheme) -> CGFloat {
-        header + CGFloat(theme.characters.count) * (CGFloat(theme.frameHeight / theme.scale) * pointsPerPixel + gap)
+        header + CGFloat(rows(of: theme)) * (CGFloat(theme.frameHeight / theme.scale) * pointsPerPixel + gap)
     }
 
     private(set) var sprites: [CharacterSpriteLayer] = []
@@ -519,7 +548,7 @@ final class AgentCharacterPreviewGridView: NSView {
             addSubview(label)
             labels.append(label)
         }
-        for _ in theme.characters {
+        for _ in 0..<Self.rows(of: theme) {
             for _ in Self.columns {
                 let sprite = CharacterSpriteLayer()
                 sprite.hostIsFlipped = isFlipped
@@ -585,7 +614,7 @@ final class AgentCharacterPreviewGridView: NSView {
         let theme = theme
         Task { [weak self] in
             let pictures = await Task.detached(priority: .userInitiated) {
-                theme.characters.indices.compactMap { AgentCharacterSpriteAtlas(theme: theme, character: $0, appearance: appearance) }
+                (0..<AgentCharacterPreviewGridView.rows(of: theme)).compactMap { AgentCharacterSpriteAtlas(theme: theme, character: $0, appearance: appearance) }
             }.value
             guard let self else { return }
             self.atlases[appearance] = pictures
@@ -614,7 +643,7 @@ final class AgentCharacterRestStripView: NSView {
             NSSize(width: CGFloat(set.frameWidth / set.scale) * points, height: CGFloat(set.frameHeight / set.scale) * points)
         }
         if let lead = theme.leadSet { cells.append((lead, 0, size(lead))) }
-        for character in 0..<min(Self.helpers, theme.characters.count) { cells.append((theme, character, size(theme))) }
+        for character in 0..<min(Self.helpers, theme.characterCount) { cells.append((theme, character, size(theme))) }
         let width = cells.map(\.size.width).reduce(0, +) + CGFloat(max(cells.count - 1, 0)) * AgentCharacterPreviewGridView.gap
         naturalSize = NSSize(width: width, height: cells.map(\.size.height).max() ?? 0)
         super.init(frame: NSRect(origin: .zero, size: naturalSize))

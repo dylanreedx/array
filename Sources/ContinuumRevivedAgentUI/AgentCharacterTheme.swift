@@ -14,7 +14,7 @@ import Foundation
 // the published parser (0.4.10 caps a set at 12 helpers and lead frames at the
 // lead box). Both follow the Bleach set Duckherd users share (plan 110 ›
 // "Duckherd themes as they ship"):
-//  - up to `maximumHelpers` (16) helpers;
+//  - any number of helpers (`maximumHelpers` only guards a hostile file);
 //  - lead frames as stored sprites: rows may stop early and a frame may have
 //    fewer rows, the rest clear, anchored top-left; with no `leadSize`, the lead
 //    box grows to the largest frame, in whole cells, up to the format's 40 x 8
@@ -82,6 +82,23 @@ public struct AgentCharacter: Equatable, Sendable {
         /// The theme's own pace, 50…5000 ms per frame.
         public let frameMs: Double
         public let frames: [AgentCharacterFrame]
+
+        public init(frameMs: Double, frames: [AgentCharacterFrame]) {
+            self.frameMs = frameMs
+            self.frames = frames
+        }
+    }
+
+    public init(name: String, names: [String], colours: [Character: AgentCharacterColour],
+                loops: [AgentCharacterLoop: Loop], done: AgentCharacterFrame, failed: AgentCharacterFrame,
+                clips: [AgentCharacterClip: [AgentCharacterFrame]]) {
+        self.name = name
+        self.names = names
+        self.colours = colours
+        self.loops = loops
+        self.done = done
+        self.failed = failed
+        self.clips = clips
     }
 
     public let name: String
@@ -111,7 +128,22 @@ public struct AgentCharacter: Equatable, Sendable {
     }
 }
 
-/// A parsed, valid theme.
+/// Where a set's per-character art comes from when it is not held in memory.
+/// An image roster is one: its index is read at scan time and one character's
+/// art is decoded only when an agent is assigned it.
+public protocol AgentCharacterArtSource: Sendable {
+    /// One character's art. Blocking: decodes images, so never on the main thread.
+    func loadCharacter(at index: Int) -> AgentCharacter?
+    /// The character if it is already decoded and held; never reads a file.
+    func cachedCharacter(at index: Int) -> AgentCharacter?
+    /// What the art is, for equality: a changed folder reads as a changed set.
+    var fingerprint: String { get }
+}
+
+/// A parsed, valid set, in one model for every kind of set: a light index (id,
+/// title, sizes, character names) plus the art of each character, either held
+/// (a Duckherd file, which holds its art as text) or loaded one character at a
+/// time from an `AgentCharacterArtSource` (an image roster).
 public struct AgentCharacterTheme: Equatable, Sendable {
     public let id: String
     public let title: String
@@ -121,11 +153,73 @@ public struct AgentCharacterTheme: Equatable, Sendable {
     public let frameWidth: Int
     public let frameHeight: Int
     public let palette: [Character: AgentCharacterColour]
+    /// The art held in memory; empty for a set whose art is loaded on demand.
+    /// Anything that must work for every set uses `characterNames` and `character(at:)`.
     public let characters: [AgentCharacter]
+    /// Every character's name, in order: the index, known without loading art.
+    public let characterNames: [String]
+    /// Loads art on demand; nil for a set that holds its art.
+    public let artSource: AgentCharacterArtSource?
     /// The file's art for an orchestrating lead, at its own (larger) size.
     public let lead: AgentCharacterLead?
     /// Whether the file has art for an orchestrating lead.
     public var hasLead: Bool { lead != nil }
+    public var characterCount: Int { characterNames.count }
+    /// True when no character's art is held: it loads one at a time.
+    public var isLazy: Bool { artSource != nil }
+
+    /// A set holding its art.
+    public init(id: String, title: String, scale: Int, frameWidth: Int, frameHeight: Int,
+                palette: [Character: AgentCharacterColour], characters: [AgentCharacter], lead: AgentCharacterLead?) {
+        self.id = id
+        self.title = title
+        self.scale = scale
+        self.frameWidth = frameWidth
+        self.frameHeight = frameHeight
+        self.palette = palette
+        self.characters = characters
+        characterNames = characters.map(\.name)
+        artSource = nil
+        self.lead = lead
+    }
+
+    /// A set whose art loads on demand: the index only.
+    public init(id: String, title: String, scale: Int, frameWidth: Int, frameHeight: Int,
+                characterNames: [String], source: AgentCharacterArtSource) {
+        self.id = id
+        self.title = title
+        self.scale = scale
+        self.frameWidth = frameWidth
+        self.frameHeight = frameHeight
+        palette = [:]
+        characters = []
+        self.characterNames = characterNames
+        artSource = source
+        lead = nil
+    }
+
+    /// Character `index`'s art. A held set returns it at once; a lazy set LOADS it
+    /// here, blocking, so call that off the main thread.
+    public func character(at index: Int) -> AgentCharacter? {
+        guard index >= 0, index < characterCount else { return nil }
+        if let artSource { return artSource.loadCharacter(at: index) }
+        return characters[index]
+    }
+
+    /// The art of `index` only if it is in memory now: a held set's, or a lazy
+    /// set's decoded character. Never reads a file, so any thread may call it.
+    public func residentCharacter(at index: Int) -> AgentCharacter? {
+        guard index >= 0, index < characterCount else { return nil }
+        if let artSource { return artSource.cachedCharacter(at: index) }
+        return characters[index]
+    }
+
+    public static func == (a: AgentCharacterTheme, b: AgentCharacterTheme) -> Bool {
+        a.id == b.id && a.title == b.title && a.scale == b.scale && a.frameWidth == b.frameWidth
+            && a.frameHeight == b.frameHeight && a.palette == b.palette && a.characters == b.characters
+            && a.characterNames == b.characterNames && a.artSource?.fingerprint == b.artSource?.fingerprint
+            && a.lead == b.lead
+    }
 
     /// The lead art as a set the atlas draws: one character per power level,
     /// each at the lead's size, posed as a helper is (plan 110 › lead). nil when
@@ -190,10 +284,16 @@ public enum AgentCharacterThemeParser {
     public static let maximumTextLength = 3_000_000
     /// The reference runtime's read cap; a larger file is refused unread.
     public static let maximumFileBytes = 4 * 1024 * 1024
+    /// What a file over `maximumFileBytes` is told. The text cap keeps the
+    /// reference parser's own "over 3 MB" words.
+    public static let oversizedFileProblem = "the file is over 4 MB"
     public static let maximumProblems = 8
-    /// Helpers in one set: the published parser's 12, widened to the 16 that
-    /// Duckherd sets ship with (the Bleach set has 16).
-    public static let maximumHelpers = 16
+    /// Helpers in one set. The published parser caps a set at 12 and Duckherd
+    /// sets ship with up to 16; Array holds a set of any size, so this is only a
+    /// guard on a hostile file, the same as an image roster's. What bounds a
+    /// text-art set's memory is `maximumFileBytes`: a set bigger than that is an
+    /// image roster (`AgentCharacterRoster`), whose art loads per character.
+    public static let maximumHelpers = 5000
     public static let reservedID = "ducks"
 
     private static let actions = AgentCharacterLoop.allCases
@@ -202,7 +302,7 @@ public enum AgentCharacterThemeParser {
 
     public static func parse(data: Data) -> Result<AgentCharacterTheme, AgentCharacterThemeProblems> {
         guard data.count <= maximumFileBytes else {
-            return .failure(.init(messages: ["the file is over 3 MB"]))
+            return .failure(.init(messages: [oversizedFileProblem]))
         }
         guard let text = String(data: data, encoding: .utf8) else {
             return .failure(.init(messages: ["not valid JSON"]))
