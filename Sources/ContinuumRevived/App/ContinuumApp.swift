@@ -11419,8 +11419,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                     viewport: CanvasViewport(x: 0, y: 0, zoom: 1), tiles: [], groups: [], lastActiveTileId: nil))
                 canvas.frame = bounds
                 let terminalWindow = NSWindow(
-                    contentRect: bounds, styleMask: [.titled], backing: .buffered, defer: false)
-                terminalWindow.contentView = canvas
+                    contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+                // Match the workspace's unflipped content root. AppKit takes
+                // hit-test points in the receiving view's superview coordinates.
+                let content = NSView(frame: bounds)
+                content.addSubview(canvas)
+                terminalWindow.contentView = content
                 terminalWindow.orderFrontOffscreenForChecks()
                 defer { terminalWindow.orderOut(nil) }
                 let tile = Tile(
@@ -11468,8 +11472,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 guard let defaultSample, let tunedSample else {
                     throw Failure(description: "a scroll event did not reach Ghostty")
                 }
-                guard terminalPointTargetsScrollableContent, !viewportChanged else {
-                    throw Failure(description: "terminal scrolling was not scoped to the terminal")
+                guard terminalPointTargetsScrollableContent else {
+                    throw Failure(description: "the terminal body at \(terminalCenterInWindow) did not win the scroll hit test")
+                }
+                guard !viewportChanged else {
+                    throw Failure(description: "scrolling the terminal moved the canvas viewport")
                 }
                 guard defaultSample.deliveredViaProductionScrollWheel, tunedSample.deliveredViaProductionScrollWheel,
                       callCount == 2 else {
