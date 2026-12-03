@@ -1146,13 +1146,19 @@ enum UIProbeAppearance {
         // hover-only actions paint nothing at rest or under the pointer; the
         // drag drop line paints only mid-drag.
         "QueueRailItemRow",
-        // 2026-10-13: the busy send choice's chevron — the composer's own fill
-        // and a control boundary, so the accent stays on the default action.
-        "ComposerMenuChevronButton",
-        // DI-01: the composer's microphone beside Send — the chevron's shape and
-        // fill; the input accent on its outline and glyph only while live.
+        // (`ComposerMenuChevronButton` left this list on 2026-12-01: inside the
+        // split Steer capsule it paints no colour of its own at all, only the
+        // shared focus ring while it has keyboard focus, which no probed
+        // surface gives it.)
+        // DI-01, then 2026-12-01 "Inside": the composer's microphone in Send's
+        // slot. No fill at rest, the row hover under the pointer; the input
+        // accent on its outline and glyph only while live.
         "ComposerDictationButton",
         "ComposerDictationPillView",
+        // 2026-12-01 "Inside": the composer box around the editor and its
+        // controls. One tile-body fill; the focus ring while the editor is
+        // focused; a contact shadow (not a slot).
+        "ComposerInsideCardView",
         // A6 (`.plans/45`): the approval/question dock's one fill,
         // `AgentSurfaceRole.artifact`, painted unconditionally in
         // `applyTokens()` — an open request is always an artifact surface,
@@ -1304,12 +1310,8 @@ enum UIProbeAppearance {
             values.insert(hex(AgentLineRole.decorativeHairline.color.cgColor(for: theme)))
             // The "Failed" badge on a message that could not be delivered.
             values.insert(hex(AccentToken.accentFailed.color.cgColor(for: theme)))
-        case "ComposerMenuChevronButton":
-            values.insert(hex(AgentSurfaceRole.composer.color.cgColor(for: theme)))
         case "ComposerDictationButton":
-            // The mic paints the composer fill at rest and the row hover under
-            // the pointer, like the composer's choice buttons.
-            values.insert(hex(AgentSurfaceRole.composer.color.cgColor(for: theme)))
+            // The mic paints nothing at rest and the row hover under the pointer.
             values.insert(hex(AgentSurfaceRole.rowHover.color.cgColor(for: theme)))
         case "ComposerDictationPillView":
             values.insert(hex(AgentSurfaceRole.composer.color.cgColor(for: theme)))
@@ -1329,10 +1331,13 @@ enum UIProbeAppearance {
             values.insert(hex(AgentSurfaceRole.composer.color.cgColor(for: theme)))
         case "ComposerActionButton":
             // Quiet composer fill when no operation is offered; exactly the two
-            // production accents otherwise (send/stop — P4.6's resolver).
+            // production accents otherwise (send/stop — P4.6's resolver). Inside
+            // the composer box (2026-12-01) Stop and a disabled Send are the
+            // neutral selected-row fill: stopping is not an error.
             values.insert(hex(AgentSurfaceRole.composer.color.cgColor(for: theme)))
             values.insert(hex(AccentToken.accentInput.color.cgColor(for: theme)))
             values.insert(hex(AccentToken.accentFailed.color.cgColor(for: theme)))
+            values.insert(hex(AgentSurfaceRole.rowSelected.color.cgColor(for: theme)))
         case "AgentRequestView":
             // A6: the dock's sole fill is the `artifact` role — distinct from
             // the `SurfaceToken` family `legalValues(for:)` already admits,
@@ -1571,6 +1576,7 @@ enum UIProbeAppearance {
                 composerFill,
                 hex(AccentToken.accentInput.color.cgColor(for: theme)),
                 hex(AccentToken.accentFailed.color.cgColor(for: theme)),
+                hex(AgentSurfaceRole.rowSelected.color.cgColor(for: theme)),
             ]
             // 94/P1.2: the row card's admission is the sidebar ladder's three
             // EMPHASES and nothing else — pinned here so a later packet cannot
@@ -1876,6 +1882,10 @@ enum UIProbeAppearance {
             // DI-01: the dictation pill only exists while a session is
             // live, so grow it here or the census never sees it paint.
             tile.qaShowLiveDictationPill()
+            // One composer everywhere (2026-12-01 "Inside"): the pickers paint
+            // no fill at rest, only under the pointer, so the census sees the
+            // model trigger hovered.
+            tile.qaProviderFooterForChecks.modelButton.qaShowHoverForChecks()
             // ST-01: hazard 8 wants a new TokenThemed view painting in an
             // ADOPTED surface as well as the appearance sweep, and the Lab
             // tile has no supervisor to deliver a quota observation. Drive
@@ -1948,6 +1958,12 @@ enum UIProbeAppearance {
                 },
                 prepare: prepareManagedAgentTile
             ),
+            // Inside a composer box the editor leaves the shell to the box, so
+            // it paints its own shell only where it stands alone: a shared
+            // agent's live view without the host's chrome.
+            AdoptedSurface(id: "sharedAgentLiveComposer", size: NSSize(width: 420, height: 56), make: {
+                AgentComposerView(frame: NSRect(x: 0, y: 0, width: 420, height: 56), variant: .compactFreeform)
+            }),
             AdoptedSurface(id: "composerSendChoice", size: NSSize(width: 160, height: 32), make: {
                 Self.sendChoiceFixture()
             }),

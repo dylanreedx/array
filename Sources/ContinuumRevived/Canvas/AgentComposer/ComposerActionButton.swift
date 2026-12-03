@@ -30,11 +30,39 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
     var isCompact = false {
         didSet {
             guard isCompact != oldValue else { return }
-            titleLabel.isHidden = isCompact
+            titleLabel.isHidden = isCompact || insideShape == .circle
             invalidateIntrinsicContentSize()
             needsLayout = true
         }
     }
+
+    /// Inside the managed agent tile's composer box (`ComposerInsideCardView`).
+    /// nil is every other caller.
+    enum InsideShape: Equatable {
+        /// Send and Stop: a round icon button. The word moves to the tooltip
+        /// and the accessibility label.
+        case circle
+        /// The busy Steer/Queue default, which keeps its word: a bare arrow
+        /// would not say which one Return does.
+        case labelledCapsule
+    }
+    var insideShape: InsideShape? {
+        didSet {
+            guard insideShape != oldValue else { return }
+            titleLabel.isHidden = insideShape == .circle || isCompact
+            invalidateIntrinsicContentSize(); needsLayout = true; applyTokens()
+        }
+    }
+    /// Room kept clear at the trailing end of a labelled capsule, for the
+    /// split Steer control's menu chevron that sits inside it.
+    var insideTrailingReserve: CGFloat = 0 {
+        didSet { if insideTrailingReserve != oldValue { invalidateIntrinsicContentSize(); needsLayout = true } }
+    }
+    private var insideIconOnly: Bool { insideShape == .circle || isCompact }
+    private var insideSide: CGFloat { ComposerInside.controlHeight(zoom: pageZoom) }
+    private var insideGlyphSide: CGFloat { CGFloat(pageZoom.scaled(12)) }
+    private var insideTitleGap: CGFloat { CGFloat(pageZoom.scaled(6)) }
+    private var insideCapsulePadding: CGFloat { CGFloat(pageZoom.scaled(Space.l)) }
 
     static let controlHeight: CGFloat = 32
     static let horizontalPadding = CGFloat(Space.m)
@@ -89,6 +117,13 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
     }
 
     override var intrinsicContentSize: NSSize {
+        if insideShape != nil {
+            layer?.applyCapsule()
+            if insideIconOnly { return NSSize(width: insideSide, height: insideSide) }
+            return NSSize(
+                width: insideCapsulePadding * 2 + insideGlyphSide + insideTitleGap + measuredTitleWidth + insideTrailingReserve,
+                height: insideSide)
+        }
         if isCompact { return NSSize(width: scaledControlHeight, height: scaledControlHeight) }
         return NSSize(
             width: scaledHorizontalPadding * 2 + scaledIconSide + scaledItemSpacing + measuredTitleWidth,
@@ -98,7 +133,22 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
 
     override func layout() {
         super.layout()
-        let iconSize = scaledIconSide
+        let iconSize = insideShape != nil ? insideGlyphSide : scaledIconSide
+        if insideShape != nil {
+            layer?.applyCapsule()
+            if insideIconOnly {
+                iconView.frame = NSRect(x: floor((bounds.width - iconSize) / 2), y: floor((bounds.height - iconSize) / 2),
+                                        width: iconSize, height: iconSize)
+                return
+            }
+            let titleWidth = measuredTitleWidth
+            let gap = insideTitleGap
+            let start = floor((bounds.width - insideTrailingReserve - iconSize - gap - titleWidth) / 2)
+            iconView.frame = NSRect(x: start, y: floor((bounds.height - iconSize) / 2), width: iconSize, height: iconSize)
+            let titleHeight = scaledTitleHeight
+            titleLabel.frame = NSRect(x: iconView.frame.maxX + gap, y: floor((bounds.height - titleHeight) / 2), width: titleWidth, height: titleHeight)
+            return
+        }
         if isCompact {
             iconView.frame = NSRect(
                 x: floor((bounds.width - iconSize) / 2), y: floor((bounds.height - iconSize) / 2),
@@ -159,6 +209,10 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
     }
 
     func applyTokens() {
+        if insideShape != nil {
+            applyInsideTokens()
+            return
+        }
         layer?.applyCorner(.card, zoom: pageZoom)
         let theme = effectiveTokenTheme
         let active = isEnabled && presentation.primaryAction != .unavailable
@@ -176,6 +230,29 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
         iconView.contentTintColor = foreground.nsColor(for: theme)
         alphaValue = isPressed ? 0.78 : (dimsWhenDisabled && !isEnabled ? Self.disabledAlpha : 1)
     }
+    /// Inside the composer box, Send is the one accent on the row; Stop is a
+    /// calm neutral circle with a square (stopping is not an error, so never
+    /// the failed red); a disabled Send is the same quiet neutral.
+    private func applyInsideTokens() {
+        let theme = effectiveTokenTheme
+        layer?.applyCapsule()
+        let active = isEnabled && presentation.primaryAction != .unavailable
+        let isStop = presentation.primaryAction == .stop
+        let accentFill = active && !isStop
+        let fill: TokenColor = accentFill ? AccentToken.accentInput.color : AgentSurfaceRole.rowSelected.color
+        layer?.backgroundColor = fill.cgColor(for: theme)
+        let focused = window?.firstResponder === self
+        layer?.borderWidth = focused ? CGFloat(LineWidth.hairline) : 0
+        layer?.borderColor = AgentLineRole.focusRing.color.cgColor(for: theme)
+        let foreground: TokenColor = accentFill ? TextToken.textOnAccent.color
+            : (active ? TextToken.textPrimary.color : TextToken.textSecondary.color)
+        titleLabel.textColor = foreground.nsColor(for: theme)
+        iconView.contentTintColor = foreground.nsColor(for: theme)
+        let symbol = isStop ? "stop.fill" : presentation.symbolName
+        iconView.image = CanvasSymbolImage.image(named: symbol, pointSize: CGFloat(pageZoom.scaled(isStop ? 9 : 11)), weight: .semibold)
+        alphaValue = isPressed ? 0.78 : (dimsWhenDisabled && !isEnabled ? Self.disabledAlpha : 1)
+    }
+
     /// A disabled `ChoiceButton`'s fade.
     static let disabledAlpha: CGFloat = 0.58
 
@@ -187,7 +264,7 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
     /// on a button already showing a presentation — same contract as `applyTokens`.
     func applyPageZoom(_ zoom: AgentPageZoom) {
         pageZoom = zoom
-        layer?.applyCorner(.card, zoom: pageZoom)
+        if insideShape == nil { layer?.applyCorner(.card, zoom: pageZoom) }
         titleLabel.font = .token(.label, zoom: pageZoom)
         invalidateIntrinsicContentSize()
         needsLayout = true

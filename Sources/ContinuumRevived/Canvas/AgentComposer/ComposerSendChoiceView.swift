@@ -49,20 +49,26 @@ final class ComposerSendChoiceView: NSView, AgentPageZoomScalable {
     private(set) var pageZoom: AgentPageZoom = .default
     let primaryButton: ComposerActionButton
     let menuButton = ComposerMenuChevronButton(frame: .zero)
-    private let choiceMenu = NSMenu()
+    /// The other ways in, in Array's own choice menu (never a stock NSMenu).
+    private let menuPopover = ChoicePopoverController()
+    /// Checks present the menu inside their own off-screen window.
+    var presentsOffscreenForQA = false
     /// Called with the Return the user picked; the owner submits the draft.
     var onChoose: ((AgentComposerSubmitModifier) -> Void)?
 
     override init(frame frameRect: NSRect) {
         primaryButton = ComposerActionButton(presentation: Self.presentation(for: nil))
         super.init(frame: frameRect)
+        // One split control: the default is the accent capsule, and the menu
+        // chevron sits inside its trailing end rather than beside it as a
+        // third shape (2026-12-01 round, flagged for the build).
+        primaryButton.insideShape = .labelledCapsule
         primaryButton.target = self
         primaryButton.action = #selector(primaryPressed(_:))
         primaryButton.setContentHuggingPriority(.required, for: .horizontal)
         primaryButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         menuButton.target = self
         menuButton.action = #selector(menuPressed(_:))
-        choiceMenu.autoenablesItems = false
         addSubview(primaryButton)
         addSubview(menuButton)
         setAccessibilityElement(false)
@@ -78,19 +84,11 @@ final class ComposerSendChoiceView: NSView, AgentPageZoomScalable {
         if let first = newChoices.first {
             primaryButton.toolTip = "\(first.menuTitle) (\(first.chord))"
         }
-        choiceMenu.removeAllItems()
-        for (index, choice) in newChoices.enumerated() {
-            let item = NSMenuItem(title: choice.menuTitle, action: #selector(menuItemChosen(_:)), keyEquivalent: "\r")
-            item.keyEquivalentModifierMask = switch choice.chord {
-            case "\u{2325}\u{21A9}": [.option]
-            case "\u{2318}\u{21A9}": [.command]
-            default: []
-            }
-            item.target = self
-            item.tag = index
-            choiceMenu.addItem(item)
-        }
         menuButton.isHidden = newChoices.count < 2
+        primaryButton.insideTrailingReserve = menuButton.isHidden ? 0 : ComposerMenuChevronButton.width(zoom: pageZoom)
+        if menuPopover.isPresented {
+            if newChoices.count < 2 { menuPopover.dismiss() } else { menuPopover.update(items: menuItems) }
+        }
         invalidateIntrinsicContentSize()
         needsLayout = true
     }
@@ -106,26 +104,32 @@ final class ComposerSendChoiceView: NSView, AgentPageZoomScalable {
             secondaryActions: [])
     }
 
-    private var gap: CGFloat { CGFloat(pageZoom.scaled(Space.xs)) }
-
-    override var intrinsicContentSize: NSSize {
-        let primary = primaryButton.intrinsicContentSize
-        let menuWidth = menuButton.isHidden ? 0 : menuButton.intrinsicContentSize.width + gap
-        return NSSize(width: primary.width + menuWidth, height: primary.height)
+    /// Each way in as a menu row, its chord as the trailing caption.
+    private var menuItems: [ChoiceItem] {
+        choices.enumerated().map { index, choice in
+            var item = ChoiceItem(id: String(index), title: choice.menuTitle)
+            item.trailing = choice.chord
+            return item
+        }
     }
 
-    /// No measurement here (performance.md): the chevron is a square of the
-    /// row height and the primary takes the rest of the width Auto Layout gave.
+    override var intrinsicContentSize: NSSize {
+        primaryButton.intrinsicContentSize
+    }
+
+    /// No measurement here (performance.md): the capsule takes the width Auto
+    /// Layout gave, and the chevron covers its trailing reserve.
     override func layout() {
         super.layout()
-        let menuWidth = menuButton.isHidden ? 0 : bounds.height
-        let primaryWidth = max(0, bounds.width - (menuButton.isHidden ? 0 : menuWidth + gap))
-        primaryButton.frame = NSRect(x: 0, y: 0, width: primaryWidth, height: bounds.height)
-        menuButton.frame = NSRect(x: primaryWidth + gap, y: 0, width: menuWidth, height: bounds.height)
+        primaryButton.frame = bounds
+        let menuWidth = menuButton.isHidden ? 0 : ComposerMenuChevronButton.width(zoom: pageZoom)
+        menuButton.frame = NSRect(x: bounds.width - menuWidth, y: 0, width: menuWidth, height: bounds.height)
     }
 
     func applyPageZoom(_ zoom: AgentPageZoom) {
         pageZoom = zoom
+        primaryButton.insideTrailingReserve = menuButton.isHidden ? 0 : ComposerMenuChevronButton.width(zoom: zoom)
+        menuPopover.pageZoom = zoom
         invalidateIntrinsicContentSize()
         needsLayout = true
     }
@@ -137,39 +141,65 @@ final class ComposerSendChoiceView: NSView, AgentPageZoomScalable {
 
     @objc private func menuPressed(_ sender: Any?) {
         guard choices.count > 1 else { return }
-        choiceMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: menuButton.bounds.height + gap), in: menuButton)
+        if menuPopover.isPresented {
+            menuPopover.dismiss()
+            return
+        }
+        presentMenu()
     }
 
-    @objc private func menuItemChosen(_ sender: NSMenuItem) {
-        guard choices.indices.contains(sender.tag) else { return }
-        onChoose?(choices[sender.tag].modifier)
+    private func presentMenu() {
+        menuPopover.pageZoom = pageZoom
+        // Closing hands the keyboard back to whoever had it when the menu
+        // opened: the editor after a pointer click (the next keystrokes belong
+        // in the draft, as they did with the old stock menu), the chevron when
+        // a keyboard user tabbed to it.
+        let opener = window?.firstResponder as? NSView
+        let focusReturn = opener.flatMap { $0.window === window ? $0 : nil } ?? menuButton
+        menuPopover.present(
+            items: menuItems, selectedID: nil, presentation: .menu,
+            layout: .commands(CommandPopoverLayout(maximumVisibleRows: 6, minimumWidth: 220, maximumWidth: 360)),
+            anchor: bounds, relativeTo: self,
+            placementFrame: presentsOffscreenForQA ? window?.frame : nil,
+            takesFocus: !presentsOffscreenForQA,
+            accessibilityLabel: "Ways to send",
+            onSelection: { [weak self] item in
+                guard let self, let index = Int(item.id), self.choices.indices.contains(index) else { return }
+                self.onChoose?(self.choices[index].modifier)
+            },
+            focusReturnView: focusReturn)
     }
 
     // MARK: - QA seams
 
     /// The primary's title and each menu row as "title  chord".
     var qaPrimaryTitle: String { primaryButton.presentation.title }
-    var qaMenuRows: [String] {
-        choiceMenu.items.enumerated().map { index, item in
-            "\(item.title)  \(choices.indices.contains(index) ? choices[index].chord : "?")"
-        }
+    var qaMenuRows: [String] { choices.map { "\($0.menuTitle)  \($0.chord)" } }
+    var qaMenuIsPresented: Bool { menuPopover.isPresented }
+    var qaPresentedMenuRows: [String] {
+        menuPopover.listView?.qaItems.map { "\($0.title)  \($0.trailing ?? "")" } ?? []
     }
 
     /// Picks `modifier` through the real control: the primary button's own
-    /// action when it is the default, else the menu item's own action.
+    /// action when it is the default, else the chevron's own action opening
+    /// the shared choice menu and that menu's row.
     func qaChoose(_ modifier: AgentComposerSubmitModifier) -> Bool {
         if choices.first?.modifier == modifier {
             return primaryButton.sendAction(primaryButton.action, to: primaryButton.target)
         }
-        guard let index = choices.firstIndex(where: { $0.modifier == modifier }),
-              index < choiceMenu.items.count else { return false }
-        choiceMenu.performActionForItem(at: index)
+        guard let index = choices.firstIndex(where: { $0.modifier == modifier }) else { return false }
+        presentsOffscreenForQA = true
+        defer { presentsOffscreenForQA = false }
+        guard menuButton.sendAction(menuButton.action, to: menuButton.target),
+              menuPopover.isPresented, let list = menuPopover.listView else { return false }
+        list.choose(id: String(index))
         return true
     }
 }
 
-/// The chevron half of the busy send choice: a quiet square in the composer's
-/// own fill and control boundary, so the accent stays on the default action.
+/// The chevron half of the split Steer control: it sits inside the trailing
+/// end of the accent capsule, in the on-accent ink, and opens the other ways
+/// to send. No fill of its own; keyboard focus draws the focus ring.
 @MainActor
 final class ComposerMenuChevronButton: NSControl, TokenThemed, AgentPageZoomScalable {
     private let iconView = NSImageView(frame: .zero)
@@ -195,16 +225,20 @@ final class ComposerMenuChevronButton: NSControl, TokenThemed, AgentPageZoomScal
 
     override var acceptsFirstResponder: Bool { true }
 
+    static func width(zoom: AgentPageZoom) -> CGFloat { CGFloat(zoom.scaled(26)) }
+
     override var intrinsicContentSize: NSSize {
-        let side = ComposerActionButton.controlHeight(zoom: pageZoom)
-        return NSSize(width: side, height: side)
+        NSSize(width: Self.width(zoom: pageZoom), height: ComposerInside.controlHeight(zoom: pageZoom))
     }
 
     override func layout() {
         super.layout()
-        let side = CGFloat(pageZoom.scaled(12))
+        layer?.applyCapsule()
+        // Nudged toward the capsule's end so it reads as the control's tail.
+        let side = CGFloat(pageZoom.scaled(10))
         iconView.frame = NSRect(
-            x: floor((bounds.width - side) / 2), y: floor((bounds.height - side) / 2), width: side, height: side)
+            x: floor((bounds.width - side) / 2) - CGFloat(pageZoom.scaled(2)), y: floor((bounds.height - side) / 2),
+            width: side, height: side)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -243,21 +277,19 @@ final class ComposerMenuChevronButton: NSControl, TokenThemed, AgentPageZoomScal
     }
 
     func applyTokens() {
-        layer?.applyCorner(.card, zoom: pageZoom)
+        layer?.applyCapsule()
         let theme = effectiveTokenTheme
         let focused = window?.firstResponder === self
-        layer?.backgroundColor = AgentSurfaceRole.composer.color.cgColor(for: theme)
-        // One hairline in both states; keyboard focus is the focus-ring colour.
-        layer?.borderWidth = CGFloat(LineWidth.hairline)
-        layer?.borderColor = (focused ? AgentLineRole.focusRing : .controlBoundary).color.cgColor(for: theme)
-        iconView.contentTintColor = TextToken.textSecondary.color.nsColor(for: theme)
+        layer?.backgroundColor = nil
+        layer?.borderWidth = focused ? CGFloat(LineWidth.hairline) : 0
+        layer?.borderColor = AgentLineRole.focusRing.color.cgColor(for: theme)
+        iconView.contentTintColor = TextToken.textOnAccent.color.nsColor(for: theme)
         alphaValue = isPressed ? 0.78 : 1
     }
 
     func applyPageZoom(_ zoom: AgentPageZoom) {
         pageZoom = zoom
-        layer?.applyCorner(.card, zoom: zoom)
-        iconView.image = CanvasSymbolImage.image(named: "chevron.down", pointSize: CGFloat(zoom.scaled(10)), weight: .regular)
+        iconView.image = CanvasSymbolImage.image(named: "chevron.down", pointSize: CGFloat(zoom.scaled(10)), weight: .semibold)
         invalidateIntrinsicContentSize()
         needsLayout = true
     }

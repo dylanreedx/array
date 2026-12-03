@@ -89,7 +89,9 @@ enum SharedAgentChromePresenter {
 
 /// The host tile's compose strip, on the guest: its status row, its composer
 /// and its provider row with the primary action, in the host's arrangement
-/// (`ManagedAgentTileNSView.makeV2ContentView`, status above the composer).
+/// (`ManagedAgentTileNSView.makeV2ContentView`, status above the composer):
+/// one composer everywhere, so the row sits inside the composer box
+/// (`ComposerInsideCardView`) exactly as on the host.
 /// The provider controls show the host's harness, model and effort and are
 /// never enabled: they belong to the agent on the host's Mac.
 @MainActor
@@ -101,6 +103,7 @@ final class SharedAgentComposeStrip: NSView {
         state: .ready, capabilities: .init(canSend: false, canStop: false, canSteer: false, canQueue: false), hasDraft: false))
     private let column = NSStackView()
     private let footerRow = NSStackView()
+    let composerBox = ComposerInsideCardView(frame: .zero)
     private var lastSelection: AgentLaunchSelection?
     override var isFlipped: Bool { true }
 
@@ -115,10 +118,12 @@ final class SharedAgentComposeStrip: NSView {
         footerRow.setViews([footer, action], in: .leading)
         footerRow.orientation = .horizontal
         footerRow.alignment = .centerY
-        footerRow.spacing = CGFloat(zoom.scaled(Space.m))
+        footerRow.spacing = ComposerInside.controlGap(zoom: zoom)
+        action.insideShape = .circle
         action.setContentHuggingPriority(.required, for: .horizontal)
         action.setContentCompressionResistancePriority(.required, for: .horizontal)
-        column.setViews([statusRow, composer, footerRow], in: .leading)
+        column.setViews([statusRow, composerBox], in: .leading)
+        composerBox.install(composer: composer, row: footerRow)
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = CGFloat(zoom.scaled(Space.m))
@@ -134,11 +139,12 @@ final class SharedAgentComposeStrip: NSView {
             column.topAnchor.constraint(equalTo: topAnchor),
             column.bottomAnchor.constraint(equalTo: bottomAnchor),
             statusRow.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -inset),
-            composer.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -inset),
-            footerRow.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -inset),
+            composerBox.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -inset),
+            footerRow.widthAnchor.constraint(equalTo: composerBox.widthAnchor,
+                                             constant: -ComposerInside.rowHorizontalInset(zoom: zoom)),
             statusRow.heightAnchor.constraint(equalToConstant: AgentCompactStatusRowView.preferredHeight(zoom: zoom)),
-            footer.heightAnchor.constraint(equalToConstant: AgentComposerFooterView.height(zoom: zoom)),
-            action.heightAnchor.constraint(equalToConstant: ComposerActionButton.controlHeight(zoom: zoom)),
+            footer.heightAnchor.constraint(equalToConstant: ComposerInside.controlHeight(zoom: zoom)),
+            action.heightAnchor.constraint(equalToConstant: ComposerInside.controlHeight(zoom: zoom)),
         ])
         identifier = NSUserInterfaceItemIdentifier("sharedAgent.composeStrip")
         applyTokens()
@@ -163,8 +169,9 @@ final class SharedAgentComposeStrip: NSView {
         }
         // Array only mirrors this agent: the host shows no composer and no
         // provider row, and neither does this.
+        // The composer's own flag is what the live view reads as "may prompt".
         composer.isHidden = chrome.turn.isMirrored
-        footerRow.isHidden = chrome.turn.isMirrored
+        composerBox.isHidden = chrome.turn.isMirrored
         if composer.readOnlyReason != readOnlyReason { composer.readOnlyReason = readOnlyReason }
         let draft = !composer.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let presentation = SharedAgentChromePresenter.action(chrome, mayPrompt: mayPrompt, hasDraft: draft, sending: sending)
@@ -181,7 +188,7 @@ final class SharedAgentComposeStrip: NSView {
         layer?.backgroundColor = SurfaceToken.tileChrome.color.cgColor(for: effectiveTokenTheme)
         statusRow.applyTokens()
         composer.applyTokens()
-        composer.layer?.borderColor = AgentLineRole.controlBoundary.color.cgColor(for: effectiveTokenTheme)
+        composerBox.applyTokens()
         footer.applyTokens()
         action.applyTokens()
     }

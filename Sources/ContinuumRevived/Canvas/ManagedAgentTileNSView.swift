@@ -226,6 +226,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// DI-01 — the composer's microphone, beside Send. Absent below macOS 26
     /// and when dictation is turned off in Settings.
     private let v2DictationButton = ComposerDictationButton(frame: .zero)
+    /// The composer box: editor and controls row as one object.
+    private var v2ComposerBox: ComposerInsideCardView?
     /// What the mic grows into while a session is live, over the provider
     /// controls. Not an arranged view: it moves by frame, so its spring never
     /// reflows the row or re-runs the footer's measured fit.
@@ -234,6 +236,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// False at tile widths where the mic would squeeze the provider controls
     /// below their condensed tier (the 320 pt floor). ⇧⌘D still works there.
     private var dictationFitsFooter = true
+    /// What the mic/Send slot last saw of the draft (`applyMicSendSlot`).
+    private var slotHasDraft = false
     /// Where the composer's pending steer/queue rail is docked: under the
     /// transcript, above the compose strip.
     private weak var v2PendingDock: PendingMessageDockView?
@@ -1435,16 +1439,20 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         leadPlanView.zoom = zoom
         setUnderBarAccessoryHeight(AgentTileHeaderView.preferredHeight(zoom: zoom))
         compactStatusRowHeight?.constant = AgentCompactStatusRowView.preferredHeight(zoom: zoom)
-        providerFooterHeight?.constant = AgentComposerFooterView.height(zoom: zoom)
-        actionButtonHeight?.constant = ComposerActionButton.controlHeight(zoom: zoom)
+        providerFooterHeight?.constant = ComposerInside.controlHeight(zoom: zoom)
+        actionButtonHeight?.constant = ComposerInside.controlHeight(zoom: zoom)
         let horizontalInset = -CGFloat(zoom.scaled(Inset.row).horizontal)
         composerWidthInset?.constant = horizontalInset
         footerRowWidthInset?.constant = horizontalInset
+            - ComposerInside.rowHorizontalInset(zoom: zoom)
         compactStatusWidthInset?.constant = horizontalInset
         statusProviderSpacerHeight?.constant = CGFloat(zoom.scaled(Space.l))
         v2ComposeColumn?.spacing = CGFloat(zoom.scaled(Space.m))
         v2ComposeColumn?.edgeInsets = NSEdgeInsets(Inset.row, zoom: zoom)
-        v2FooterRow?.spacing = CGFloat(zoom.scaled(Space.m))
+        v2FooterRow?.spacing = ComposerInside.controlGap(zoom: zoom)
+        if let actionButton = v2ActionButton {
+            v2FooterRow?.setCustomSpacing(ComposerInside.stopSteerGap(zoom: zoom), after: actionButton)
+        }
         qaPageZoomScaledViewCount = AgentPageZoomScaling.apply(zoom, in: contentBackdrop)
             + AgentPageZoomScaling.apply(zoom, in: agentHeader)
         // The transcript is not on the scalable walk: it is a renderer host, and
@@ -4260,8 +4268,13 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         v2FooterRow = footerRow
         footerRow.orientation = .horizontal
         footerRow.alignment = .centerY
-        footerRow.spacing = CGFloat(pageZoom.scaled(Space.m))
+        footerRow.spacing = ComposerInside.controlGap(zoom: pageZoom)
+        // Stop and the busy Steer control sit closer than the other controls,
+        // so they read as one group.
+        footerRow.setCustomSpacing(ComposerInside.stopSteerGap(zoom: pageZoom), after: actionButton)
         footerRow.translatesAutoresizingMaskIntoConstraints = false
+        // 2026-12-01 composer round, "Inside": the row lives inside the box.
+        actionButton.insideShape = .circle
         actionButton.setContentHuggingPriority(.required, for: .horizontal)
         actionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         v2DictationButton.translatesAutoresizingMaskIntoConstraints = false
@@ -4278,7 +4291,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         let statusSpacer = NSView()
         statusSpacer.identifier = NSUserInterfaceItemIdentifier("agentTile.statusProviderSpacing")
         statusSpacer.translatesAutoresizingMaskIntoConstraints = false
-        let composeViews: [NSView]
+        var composeViews: [NSView]
         switch statusRowPlacement {
         case .aboveComposer:
             composeViews = [compactStatusRow, composer, footerRow]
@@ -4289,7 +4302,13 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             spacerHeight.isActive = true
             statusProviderSpacerHeight = spacerHeight
         }
+        // The editor and its controls are one object: the box takes the
+        // composer's place in the column and holds the row along its foot.
+        let composerBox = ComposerInsideCardView(frame: .zero)
+        composeViews = composeViews.compactMap { $0 === composer ? composerBox : ($0 === footerRow ? nil : $0) }
         let composeColumn = NSStackView(views: composeViews)
+        composerBox.install(composer: composer, row: footerRow)
+        v2ComposerBox = composerBox
         composeColumn.identifier = NSUserInterfaceItemIdentifier("agentTile.composeColumn")
         v2ComposeColumn = composeColumn
         composeColumn.orientation = .vertical
@@ -4353,15 +4372,16 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         let statusHeight = compactStatusRow.heightAnchor.constraint(
             equalToConstant: AgentCompactStatusRowView.preferredHeight(zoom: pageZoom))
         let footerHeight = providerFooter.heightAnchor.constraint(
-            equalToConstant: AgentComposerFooterView.height(zoom: pageZoom))
+            equalToConstant: ComposerInside.controlHeight(zoom: pageZoom))
         let actionHeight = actionButton.heightAnchor.constraint(
-            equalToConstant: ComposerActionButton.controlHeight(zoom: pageZoom))
+            equalToConstant: ComposerInside.controlHeight(zoom: pageZoom))
         let composerWidth = composer.widthAnchor.constraint(
             equalTo: composeColumn.widthAnchor,
             constant: -CGFloat(pageZoom.scaled(Inset.row).horizontal))
         let footerWidth = footerRow.widthAnchor.constraint(
             equalTo: composeColumn.widthAnchor,
-            constant: -CGFloat(pageZoom.scaled(Inset.row).horizontal))
+            constant: -CGFloat(pageZoom.scaled(Inset.row).horizontal)
+                - ComposerInside.rowHorizontalInset(zoom: pageZoom))
         let statusWidth = compactStatusRow.widthAnchor.constraint(
             equalTo: composeColumn.widthAnchor,
             constant: -CGFloat(pageZoom.scaled(Inset.row).horizontal))
@@ -5219,6 +5239,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     private func dictationStateDidChange(_ state: DictationState) {
         defer { chromeDidChange() }
         v2DictationButton.apply(state)
+        applyMicSendSlot()
         switch state {
         case .preparing, .listening:
             v2DictationPill.setMode(state == .listening ? .listening : .preparing(downloadingModel: false))
@@ -5235,10 +5256,12 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// grown over the provider controls to the row's leading edge.
     private func placeDictationPill() {
         guard let actionButton = v2ActionButton, let row = v2FooterRow else { return }
-        let height = ComposerActionButton.controlHeight(zoom: pageZoom)
+        let height = ComposerInside.controlHeight(zoom: pageZoom)
         let maxX = v2DictationButton.isHidden ? actionButton.frame.minX - row.spacing : v2DictationButton.frame.maxX
+        // A hidden view's frame is stale in a stack; read the shown one.
+        let midY = v2DictationButton.isHidden ? actionButton.frame.midY : v2DictationButton.frame.midY
         v2DictationPill.place(.init(
-            maxX: maxX, midY: actionButton.frame.midY, height: height,
+            maxX: maxX, midY: midY, height: height,
             expandedWidth: maxX - providerFooter.frame.minX))
     }
 
@@ -5246,8 +5269,29 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         defer { chromeDidChange() }
         let offered = ComposerDictationController.isOffered
         if !offered { v2Composer?.cancelDictation() }
-        let shown = offered && dictationFitsFooter
-        if v2DictationButton.isHidden == shown { v2DictationButton.isHidden = !shown }
+        applyMicSendSlot()
+    }
+
+    /// N4 (Dylan's 11-19 reference), "one button with two jobs": the mic and
+    /// Send share one slot inside the composer box. While the draft is empty
+    /// the slot is the mic; once there is text it is Send; while a turn works
+    /// Stop shows, with the mic beside it only while the draft is empty. A live
+    /// session keeps the mic (its pill grows out of it) and so does a failed
+    /// one (the mic says what to fix and opens the setting); Send still shows
+    /// beside it whenever there is a draft. Dictation stays on ⇧⌘D whenever the
+    /// mic is not shown, and each control keeps its own tooltip and VoiceOver
+    /// label.
+    private func applyMicSendSlot() {
+        guard let button = v2ActionButton else { return }
+        let keepsMic: Bool
+        switch v2DictationButton.dictationState {
+        case .preparing, .listening, .finalizing, .error: keepsMic = true
+        case .idle: keepsMic = false
+        }
+        let micShown = ComposerDictationController.isOffered && dictationFitsFooter && (!slotHasDraft || keepsMic)
+        let actionShown = button.presentation.primaryAction != .send || slotHasDraft || !micShown
+        if v2DictationButton.isHidden == micShown { v2DictationButton.isHidden = !micShown }
+        if button.isHidden == actionShown { button.isHidden = !actionShown }
     }
 
     /// Decided from the row's width and the other controls' fixed widths, never
@@ -5270,6 +5314,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// through its own spring, so the census sees it paint.
     func qaShowLiveDictationPill() {
         layoutSubtreeIfNeeded()
+        // The mic a live session leaves under the pill wears the input accent.
+        v2DictationButton.apply(.listening)
         v2DictationPill.setMode(.listening)
         placeDictationPill()
         v2DictationPill.setExpanded(true)
@@ -5352,6 +5398,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         let workingNow = snapshot?.executionState == .working
         applyWorkingSendChoices(
             workingNow && hasDraft ? ComposerSendChoiceView.choices(for: capabilities) : [], to: button)
+        slotHasDraft = hasDraft
+        applyMicSendSlot()
         // In flight, not merely working (P5.5 consolidation): the pickers must
         // stay dark from send until the runner slot frees, or they flash
         // re-enabled during the spawn and drain windows a mid-turn pick still
@@ -5897,6 +5945,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// T5b — the installed composer itself, so a check drives its real rail,
     /// key path and hint line rather than a copy.
     var qaComposerForChecks: AgentComposerView? { v2Composer }
+    var qaComposerBoxForChecks: ComposerInsideCardView? { v2ComposerBox }
+    var qaSendChoiceForChecks: ComposerSendChoiceView { v2SendChoice }
 
     /// The person edited the composer draft (model applies never echo here).
     var onUserDraftEdited: (() -> Void)?

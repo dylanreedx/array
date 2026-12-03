@@ -63,6 +63,15 @@ enum ComposerMountedContainmentChecks {
                                 tile.wakeChrome()
                                 tile.qaSetComposerDraftForChecks(draft)
                                 AgentTileFitChecks.pump(0.015)
+                                // The boot hydration can still write the stored draft
+                                // over the first samples' (base loses one too). The
+                                // sample is only meaningful with its draft in place.
+                                var landing = 0
+                                while tile.qaComposerForChecks?.qaDraftText != draft, landing < 20 {
+                                    tile.qaSetComposerDraftForChecks(draft)
+                                    AgentTileFitChecks.pump(0.015)
+                                    landing += 1
+                                }
                                 f.canvas.layoutSubtreeIfNeeded()
                                 tile.wakeChrome()
                                 tile.layoutSubtreeIfNeeded()
@@ -90,9 +99,18 @@ enum ComposerMountedContainmentChecks {
                                     }
                                     chromeFacts = ["screenFont": screenFont, "screenRowHeight": under.height * CGFloat(zoom)]
                                 }
+                                if tile.qaComposerForChecks?.qaDraftText != draft {
+                                    failures.append("\(label): the sample's draft never landed in the composer"); continue
+                                }
                                 let nodes = tile.qaMountedComposerContainment
-                                for required in ["prompt", "send", "model"] where !nodes.contains(where: { $0.name == required }) {
+                                for required in ["prompt", "model"] + (draft.isEmpty ? [] : ["send"])
+                                where !nodes.contains(where: { $0.name == required }) {
                                     failures.append("\(label): missing visible \(required)")
+                                }
+                                // One slot, two jobs: an empty draft's slot is the mic
+                                // when dictation is offered and fits, Send otherwise.
+                                if draft.isEmpty, !nodes.contains(where: { $0.name == "send" || $0.name == "mic" }) {
+                                    failures.append("\(label): missing visible send or mic")
                                 }
                                 var children: [[String: String]] = []
                                 for node in nodes {
