@@ -104,7 +104,6 @@ enum SidebarQuietInboxChecks {
         if let support = ProcessInfo.processInfo.environment["ARRAY_QUIET_STILLS_SUPPORT"] {
             return try runStills(support: URL(fileURLWithPath: support))
         }
-        try checkHistoryFootnote()
         Q.acceptFirstMouseEverywhere()
         guard let suite = QAIsolatedDefaults(isolatedSuiteName: "dev.arrayapp.qa.quiet-inbox.\(UUID().uuidString)") else {
             throw Failure(description: "no isolated defaults suite")
@@ -433,7 +432,7 @@ enum SidebarQuietInboxChecks {
         return "Quiet inbox: live layout switching, shared working and done summaries, one mounted lead request with Respond, reconciled fold counts and incremental count-row cache, Clear and Undo preserved private usage holds"
     }
 
-    private static func checkHistoryFootnote() throws {
+    static func checkHistoryFootnote() throws {
         let suiteName = "dev.arrayapp.qa.history-footnote.\(UUID().uuidString)"
         guard let suite = QAIsolatedDefaults(isolatedSuiteName: suiteName) else {
             throw Failure(description: "could not isolate the History footnote settings")

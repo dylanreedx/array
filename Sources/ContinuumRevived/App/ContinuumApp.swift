@@ -1207,6 +1207,18 @@ enum ContinuumApp {
                 }
             }
         }
+        if CommandLine.arguments.contains("--sidebar-history-footnote-check") {
+            _ = NSApplication.shared
+            MainActor.assumeIsolated {
+                do {
+                    try SidebarQuietInboxChecks.checkHistoryFootnote()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+        }
         if CommandLine.arguments.contains("--agent-bulk-delete-check") {
             _ = NSApplication.shared
             Task { @MainActor in
