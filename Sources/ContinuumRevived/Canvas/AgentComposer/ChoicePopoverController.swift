@@ -442,10 +442,6 @@ final class ChoicePopoverController {
     /// forwards its rung here before presenting.
     var pageZoom: AgentPageZoom = .default
 
-    /// Film only: the level a panel opens at instead of `.popUpMenu`, so a
-    /// filmed panel sits under every other window on the user's screen.
-    static var qaPanelLevelOverride: NSWindow.Level?
-
     var isPresented: Bool { panel?.isVisible == true }
     /// Optional owner veto, asked before a selection dismisses the panel.
     var acceptsSelection: ((ChoiceItem) -> Bool)?
@@ -644,7 +640,7 @@ final class ChoicePopoverController {
         panel.backgroundColor = .clear
         // See `ChoicePanelShadowView`: the server's shadow brings a rim with it.
         panel.hasShadow = false
-        panel.level = Self.qaPanelLevelOverride ?? .popUpMenu
+        panel.level = .popUpMenu
         panel.collectionBehavior = [.transient, .moveToActiveSpace]
         let chrome = ChoicePanelShadowView(surface: contentView)
         panel.contentView = chrome

@@ -6099,10 +6099,11 @@ enum ContinuumApp {
             _ = NSApplication.shared
             Task { @MainActor in
                 do {
-                    let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                    let out = ProcessInfo.processInfo.environment["CONTINUUM_QA_CAPTURE"].map {
+                        URL(fileURLWithPath: $0, isDirectory: true)
+                    } ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
                         .appendingPathComponent("qa-runs/composer-popover-film", isDirectory: true)
-                    guard #available(macOS 14.4, *) else { throw CancellationError() }
-                    print(try await ComposerPopoverFilm.run(outputDirectory: out))
+                    print(try await ComposerSlashMenuStills.render(to: out))
                     Foundation.exit(0)
                 } catch {
                     fputs("FAIL: \(error)\n", stderr)
