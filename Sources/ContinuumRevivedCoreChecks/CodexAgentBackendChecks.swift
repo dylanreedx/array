@@ -614,9 +614,31 @@ private func runCodexLoginProbeStderrChecks() {
         .appendingPathComponent("codex-login-probe-\(UUID().uuidString)")
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
-    func fixtureCLI(_ name: String, _ body: String) -> PiAgentRunner.ResolvedCommand {
+    func fixtureCLI(_ name: String, loginStream: String? = nil, loginStatus: Int = 0) -> PiAgentRunner.ResolvedCommand {
         let url = dir.appendingPathComponent(name)
-        try? ("#!/bin/sh\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
+        let loginOutput = loginStream.map { "print('Logged in using ChatGPT', file=sys.\($0))" } ?? "pass"
+        let script = """
+        #!/usr/bin/env python3
+        import json
+        import sys
+
+        if sys.argv[1:] == ["login", "status"]:
+            \(loginOutput)
+            sys.exit(\(loginStatus))
+        if "app-server" not in sys.argv[1:]:
+            sys.exit(1)
+
+        for line in sys.stdin:
+            request = json.loads(line)
+            if request["method"] == "initialize":
+                result = {}
+            elif request["method"] == "model/list":
+                result = {"data": [{"model": "login-probe-model"}]}
+            else:
+                continue
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        """
+        try? script.write(to: url, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         return PiAgentRunner.ResolvedCommand(executable: url.path, prefixArgs: [])
     }
@@ -627,28 +649,28 @@ private func runCodexLoginProbeStderrChecks() {
 
     // The real captured shape: stderr-only "Logged in", empty stdout, exit 0.
     catalog.probeCodexBackend(
-        command: fixtureCLI("codex-stderr", "echo 'Logged in using ChatGPT' 1>&2\nexit 0"),
+        command: fixtureCLI("codex-stderr", loginStream: "stderr"),
         timeout: 5)
     expect(catalog.snapshot(for: .codex).readiness == .ready,
            "codex login probe: the REAL stream shape (stderr-only 'Logged in using ChatGPT', empty stdout, exit 0) must read as logged in, got \(catalog.snapshot(for: .codex).readiness)")
-    expect(catalog.options().contains("openai-codex/gpt-5.6-terra"),
-           "codex login probe: a logged-in probe must union the curated codex models, got \(catalog.options())")
+    expect(catalog.options() == ["frozen/id", "openai-codex/login-probe-model"],
+           "codex login probe: a logged-in probe appends the exact model from model/list, got \(catalog.options())")
 
     // Negative: silence on both streams, exit 0 → logged out.
-    catalog.probeCodexBackend(command: fixtureCLI("codex-silent", "exit 0"), timeout: 5)
+    catalog.probeCodexBackend(command: fixtureCLI("codex-silent"), timeout: 5)
     expect(catalog.snapshot(for: .codex).readiness == .loggedOut,
            "codex login probe: silence on both streams must read as logged out, got \(catalog.snapshot(for: .codex).readiness)")
 
     // stdout keeps counting (combined output is a superset of the old read).
     catalog.probeCodexBackend(
-        command: fixtureCLI("codex-stdout", "echo 'Logged in using ChatGPT'\nexit 0"),
+        command: fixtureCLI("codex-stdout", loginStream: "stdout"),
         timeout: 5)
     expect(catalog.snapshot(for: .codex).readiness == .ready,
            "codex login probe: a stdout 'Logged in' must still read as logged in, got \(catalog.snapshot(for: .codex).readiness)")
 
     // A nonzero exit stays logged out even when the text is present.
     catalog.probeCodexBackend(
-        command: fixtureCLI("codex-fail", "echo 'Logged in using ChatGPT' 1>&2\nexit 1"),
+        command: fixtureCLI("codex-fail", loginStream: "stderr", loginStatus: 1),
         timeout: 5)
     expect(catalog.snapshot(for: .codex).readiness == .loggedOut,
            "codex login probe: a nonzero exit must read as logged out regardless of text, got \(catalog.snapshot(for: .codex).readiness)")

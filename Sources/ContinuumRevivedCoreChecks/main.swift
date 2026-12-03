@@ -9987,17 +9987,14 @@ i2Check: do {
     /// Runs the production grouped-view argv the way a terminal tile runs it: under
     /// a pty of its own.
     ///
-    /// `new-session -A` ATTACHES. With this executable's inherited stdio that is
-    /// either "open terminal failed: not a terminal" — a thrown error that takes
-    /// the whole run down, which is what a headless matrix leg gets — or, from an
-    /// operator's terminal, a real attach that hijacks the session they are
-    /// watching the matrix in. `/usr/bin/script` hands it a private pty, exactly as
-    /// the loopback-ssh section does, so the client is real and contained. The
-    /// client is left running (that is what pins the view) and torn down above.
+    /// `new-session -A` attaches. Give it a private pty with a capable terminal
+    /// type so the fixture works even when CoreChecks inherits TERM=dumb.
     func openGroupedView(_ profile: LaunchProfile, viewSessionName: String) throws {
         let client = Process()
         client.executableURL = URL(fileURLWithPath: "/usr/bin/script")
         client.arguments = ["-q", "/dev/null", profile.command] + profile.arguments
+        client.environment = ProcessInfo.processInfo.environment.merging(["TERM": "xterm-256color"]) { _, fixture in fixture }
+        client.standardInput = FileHandle.nullDevice
         client.standardOutput = Pipe()
         client.standardError = Pipe()
         try client.run()
