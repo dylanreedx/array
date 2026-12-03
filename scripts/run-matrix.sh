@@ -1353,6 +1353,8 @@ if [[ "$SIDEBAR_REFINEMENTS_ONLY" -eq 1 ]]; then
   run_app_check .build/debug/Array --sidebar-workspace-treatment-check
   run_app_check .build/debug/Array --inbox-parent-fold-check
   run_app_check .build/debug/Array --sidebar-ux-check
+  run_app_check .build/debug/Array --sidebar-search-typing-check
+  run_app_check .build/debug/Array --sidebar-hover-text-check
   run_app_check .build/debug/Array --sidebar-pills-check
   run_app_check .build/debug/Array --sidebar-hide-any-row-check
   run_app_check .build/debug/Array --sidebar-hidden-footer-check
@@ -2404,7 +2406,9 @@ run_app_check .build/debug/Array --agent-inbox-check
 # through the mounted scene and read off the drawn inbox.
 run_app_check .build/debug/Array --sidebar-truth-check
 run_app_check .build/debug/Array --sidebar-truthful-rows-check
-# Hover reveals the row's actions without re-laying-out or re-truncating its text.
+# Click and type through the sidebar window's real pointer and hotkey monitors.
+run_app_check .build/debug/Array --sidebar-search-typing-check
+# Hover reveals row actions while using the available title width.
 run_app_check .build/debug/Array --sidebar-hover-text-check
 # Queue 94 P0.2: offscreen sidebar probe — per-label drawable-vs-needed width at
 # 220/280/320 pt in both appearances, materialized before rows are applied.

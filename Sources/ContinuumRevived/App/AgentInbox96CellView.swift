@@ -2228,7 +2228,15 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         }
         decorations.frame = card.bounds
         card.underlayAlpha = groupBackground.alphaUnderCard
-        let l1 = proposal.insetV + lineCentres.title
+        let detailCentre = proposal.insetV + proposal.bandTitle + proposal.gapBottom + lineCentres.detail
+            + Self.characterLineExtra(for: proposal) / 2
+        var l1 = proposal.insetV + lineCentres.title
+        if !sub {
+            // Leave the full title band clear of the second line's action targets.
+            let titleLine = linePlacement(for: titleLabel, centre: l1)
+            let actionTop = snapped(detailCentre - InboxSettleNudgeButton.height / 2)
+            l1 -= max(0, titleLine.top + titleLine.height - actionTop)
+        }
         ownershipChrome.layout(
             ownership, bounds: bounds, gutter: gutter, gap: gap, spacing: spacing,
             laneTop: gap / 2 + l1 + SwarmPose.stemBottom,
@@ -2248,7 +2256,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
             view.isHidden = true
         }
         pinGlyph.isHidden = true
-        if sub { layoutSubagentLine() } else { layoutLeadLines(pad: pad, l1: l1) }
+        if sub { layoutSubagentLine() } else { layoutLeadLines(pad: pad, l1: l1, l2: detailCentre) }
         if let slot = decorations.markSlot, let markToolTip {
             decorations.addToolTip(slot, owner: markToolTip, userData: nil)
             markToolTipRect = decorations.convert(slot, to: self)
@@ -2267,19 +2275,21 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
     /// and answer where it landed once on the backing grid.
     @discardableResult
     private func place(_ label: NSTextField, x: CGFloat, centre: CGFloat, width: CGFloat) -> CGFloat {
+        let line = linePlacement(for: label, centre: centre)
+        label.frame = inCard(NSRect(x: x, y: line.top, width: max(0, width), height: line.height))
+        return line.top + line.inkCentre
+    }
+
+    private func linePlacement(for label: NSTextField, centre: CGFloat) -> (top: CGFloat, height: CGFloat, inkCentre: CGFloat) {
         let font = label.font ?? .token(.label)
         let height = ceil(font.ascender - font.descender) + 2
         let mid = InkProbe.xHeightCentre(font: font, height: height, scale: metadataRasterScale)
-        let top = snapped(centre - mid)
-        label.frame = inCard(NSRect(x: x, y: top, width: max(0, width), height: height))
-        return top + mid
+        return (snapped(centre - mid), height, mid)
     }
 
-    private func layoutLeadLines(pad: CGFloat, l1: CGFloat) {
+    private func layoutLeadLines(pad: CGFloat, l1: CGFloat, l2: CGFloat) {
         guard let shown else { return }
         let right = card.bounds.width - pad
-        let lineExtra = Self.characterLineExtra(for: proposal)
-        let l2 = proposal.insetV + proposal.bandTitle + proposal.gapBottom + lineCentres.detail + lineExtra / 2
         // Line 1: fold glyph and count, dot, title — running glyph and clock right.
         var x = pad
         if !disclosureButton.isHidden {
@@ -2352,8 +2362,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         } else {
             statusGlyph.isHidden = true
         }
-        // The title gives way to the settle nudge below it, so the two never meet.
-        if !settleNudge.isHidden { r = min(r, right - settleNudge.intrinsicContentSize.width - 6) }
+        // The title and clock share the first line. The nudge and hover actions sit below it.
         place(titleLabel, x: textX, centre: l1, width: r - 4 - textX)
 
         // Line 2, under the title: folder and project, then the tail or the branch;
