@@ -207,12 +207,13 @@ func runSlashCommandDataChecks() async throws {
             throw Failure(message: "short-label acceptance resolved the wrong source or execution plan")
         }
     }
-    let skillPath = checkout.appendingPathComponent(".pi/skills/collision/SKILL.md").path
+    let skillURL = checkout.appendingPathComponent(".pi/skills/collision/SKILL.md")
+    let skillPath = skillURL.resolvingSymlinksInPath().standardizedFileURL.path
     // Pi's RPC mode wraps RpcSlashCommand entries in data.commands. The
     // transport delivers the entire response frame to the runner's parsers.
-    let piCommands: [[String: Any]] = [
+    let piResponseEntries: [[String: Any]] = [
         ["name": "skill:collision", "source": "skill", "sourceInfo": [
-            "path": skillPath, "source": "local", "scope": "project", "origin": "top-level",
+            "path": skillURL.path, "source": "local", "scope": "project", "origin": "top-level",
         ]],
         ["name": "mcp", "source": "extension", "sourceInfo": [
             "path": "builtin:mcp", "source": "builtin", "scope": "user", "origin": "top-level",
@@ -220,7 +221,7 @@ func runSlashCommandDataChecks() async throws {
     ]
     let piResponse: [String: Any] = [
         "id": "rpc-2", "type": "response", "command": "get_commands", "success": true,
-        "data": ["commands": piCommands],
+        "data": ["commands": piResponseEntries],
     ]
     guard PiRpcAgentRunner.parseAdvertisedCommands(piResponse) == ["skill:collision", "mcp"],
           PiRpcAgentRunner.parseCommandSourcePaths(piResponse) == ["skill:collision": skillPath, "mcp": "builtin:mcp"] else {
