@@ -186,14 +186,15 @@ func runAgentCharacterThemeChecks() {
     expect(manifest.cases.count >= 50, "the corpus has its cases (\(manifest.cases.count))")
     var accepted = 0, rejected = 0
     // Where Array deliberately accepts more than the published parser (plan 110 ›
-    // "Duckherd themes as they ship"): up to 16 helpers, as shared sets have,
-    // so the reference's "1 to 12 entries" reads "1 to 16 entries" here.
+    // "Duckherd themes as they ship"): any number of helpers (a hostile-file
+    // guard of `maximumHelpers`), so the reference's "1 to 12 entries" reads
+    // with that guard here.
     let widened: [String: Int] = ["bad-13-helpers.theme.json": 13]
     for item in manifest.cases {
         if let helpers = widened[item.file] {
             let text = (try? String(contentsOf: folder.appendingPathComponent(item.file), encoding: .utf8)) ?? ""
             guard case let .success(theme) = AgentCharacterThemeParser.parse(text: text) else {
-                expect(false, "\(item.file): Array accepts up to 16 helpers: \(AgentCharacterThemeParser.parse(text: text))")
+                expect(false, "\(item.file): Array accepts more than 12 helpers: \(AgentCharacterThemeParser.parse(text: text))")
                 return
             }
             expect(theme.characters.count == helpers, "\(item.file): \(helpers) helpers, got \(theme.characters.count)")
@@ -213,7 +214,7 @@ func runAgentCharacterThemeChecks() {
             accepted += 1
         case let .failure(problems):
             expect(!item.accepted, "\(item.file): the reference ACCEPTED it, Swift rejected: \(problems.messages)")
-            let reference = (item.errors ?? []).map { $0 == "\"helpers\": 1 to 12 entries" ? "\"helpers\": 1 to 16 entries" : $0 }
+            let reference = (item.errors ?? []).map { $0 == "\"helpers\": 1 to 12 entries" ? "\"helpers\": 1 to \(AgentCharacterThemeParser.maximumHelpers) entries" : $0 }
             expect(problems.messages == reference,
                    "\(item.file): messages differ\n  swift: \(problems.messages)\n  reference: \(reference)")
             rejected += 1
@@ -291,7 +292,7 @@ func runAgentCharacterThemeChecks() {
         expect(false, "the built-in set has a Pekin")
     }
     let duckherd = runDuckherdShapedThemeChecks(expect)
-    print("Agent character theme checks passed: built-in set (8 x 105 frames), \(packs.count) built-in packs with every sound resolving, cards and manifest matching their packs, built-in ids reserved, \(accepted) accepted + \(rejected) rejected corpus files match the reference (1 widened to 16 helpers), \(atlasChecks) atlas pixels; \(duckherd)")
+    print("Agent character theme checks passed: built-in set (8 x 105 frames), \(packs.count) built-in packs with every sound resolving, cards and manifest matching their packs, built-in ids reserved, \(accepted) accepted + \(rejected) rejected corpus files match the reference (1 widened past 12 helpers), \(atlasChecks) atlas pixels; \(duckherd)")
 }
 
 /// Plan 110 › "Duckherd themes as they ship": a set shaped like the ones Duckherd
@@ -445,6 +446,11 @@ func runDuckherdShapedThemeChecks(_ expect: (@autoclosure () -> Bool, String) ->
         ((try? SharedAgentTranscriptWire.encode(SharedAgentTranscriptWire.Patch(ops: [.characterThemePart($0)])).count) ?? .max) <= 48 * 1024
     }, "the exact compressed limit fits in sixteen bounded frames")
     let overFile = Data(repeating: 65, count: AgentCharacterThemeParser.maximumFileBytes + 1)
+    if case let .failure(found) = AgentCharacterThemeParser.parse(data: overFile) {
+        expect(found.messages == ["the file is over 4 MB"], "the 4 MB file cap names 4 MB: \(found.messages)")
+    } else {
+        expect(false, "a file past the 4 MB cap is refused")
+    }
     var compressed = Data(count: overFile.count + 1024)
     let compressedCount = compressed.withUnsafeMutableBytes { dst in
         overFile.withUnsafeBytes { src in
@@ -458,13 +464,38 @@ func runDuckherdShapedThemeChecks(_ expect: (@autoclosure () -> Bool, String) ->
            "bounded inflate rejects a small compressed file that expands past the file limit")
     expect(WireTheme(file: overFile) == nil, "publisher rejects files above the inflated-file limit")
 
-    // The limits, named.
-    // 17 helpers at this size would pass the 3 MB text cap first; the count is
-    // judged before any helper's content, so 17 empty helpers show it alone.
+    // The limits, named. A set has no helper count of its own: 17, the first
+    // count the old 16 cap refused, is judged on its helpers' content; only a
+    // hostile count past `maximumHelpers` is refused, before any content.
     var seventeen = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
     seventeen["helpers"] = Array(repeating: [String: Any](), count: 17)
     let seventeenText = String(decoding: (try? JSONSerialization.data(withJSONObject: seventeen)) ?? Data(), as: UTF8.self)
-    expect(problems(seventeenText) == ["\"helpers\": 1 to 16 entries"], "17 helpers: \(problems(seventeenText))")
+    expect(problems(seventeenText).first?.hasPrefix("helpers[0]") == true,
+           "17 helpers are judged by content, not count: \(problems(seventeenText))")
+    // And a valid set of 40 helpers, past both the published 12 and the old 16, loads whole.
+    // (The small corpus set, so 40 of its helpers stay inside the 3 MB text cap.)
+    let minimal = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("Fixtures/agent-character-themes/good-minimal.theme.json")
+    var forty = (try? JSONSerialization.jsonObject(with: (try? Data(contentsOf: minimal)) ?? Data())) as? [String: Any] ?? [:]
+    if let first = (forty["helpers"] as? [[String: Any]])?.first {
+        forty["helpers"] = (1...40).map { n -> [String: Any] in
+            var helper = first
+            helper["name"] = "Helper \(n)"
+            helper["names"] = ["Helper\(n)"]
+            return helper
+        }
+    }
+    let fortyText = String(decoding: (try? JSONSerialization.data(withJSONObject: forty)) ?? Data(), as: UTF8.self)
+    if case let .success(fortySet) = AgentCharacterThemeParser.parse(text: fortyText) {
+        expect(fortySet.characterCount == 40 && fortySet.characterNames.last == "Helper 40", "40 helpers load: \(fortySet.characterCount)")
+    } else {
+        expect(false, "a valid 40-helper set loads: \(problems(fortyText))")
+    }
+    var hostile = seventeen
+    hostile["helpers"] = Array(repeating: [String: Any](), count: AgentCharacterThemeParser.maximumHelpers + 1)
+    let hostileText = String(decoding: (try? JSONSerialization.data(withJSONObject: hostile)) ?? Data(), as: UTF8.self)
+    expect(problems(hostileText) == ["\"helpers\": 1 to \(AgentCharacterThemeParser.maximumHelpers) entries"],
+           "a hostile helper count: \(problems(hostileText))")
     let tall = Array(repeating: "A", count: 129)
     expect(problems(Fixture.text(extraLead: ["rest": [tall]])) == ["lead.rest[0]: a lead frame is 1 to 128 rows of text"],
            "a 129-row lead frame: \(problems(Fixture.text(extraLead: ["rest": [tall]])))")

@@ -270,7 +270,7 @@ enum SharedAgentChromeChecks {
 
         // A guest set with the same id cannot stand in for the host's.
         try setFile(id: setID, bodyColour: "#FF2E88").write(to: imports.appendingPathComponent("\(setID).theme.json"))
-        characters.userThemesChangedOnDisk()
+        characters.userThemesChangedOnDiskNow()
         guestTile.applyHostChrome(); hostTile.applyTokens()
         try await paint()
         let local = characters.atlas(for: agent.rawValue, appearance: AgentCharacterController.appearance(of: guestTile))
@@ -279,7 +279,7 @@ enum SharedAgentChromeChecks {
         try expect(drawn(guestTile.qaCharacterLayer)?.pixels == hostDrawn.pixels,
                    "the guest still draws the host's set, not its own set with the same id")
         try hostSet.write(to: imports.appendingPathComponent("\(setID).theme.json"))
-        characters.userThemesChangedOnDisk()
+        characters.userThemesChangedOnDiskNow()
 
         // Turn ends: status, Stop and tail follow, and still agree.
         let checkpointsBefore = publisher.checkpoints, framesBefore = guest.transcriptView.appliedFrames
@@ -329,7 +329,7 @@ enum SharedAgentChromeChecks {
                 throw Failure(description: "\(label): the large set does not parse")
             }
             try data.write(to: imports.appendingPathComponent("\(parsed.id).theme.json"))
-            characters.userThemesChangedOnDisk()
+            characters.userThemesChangedOnDiskNow()
             defaults.set(parsed.id, forKey: AgentCharacterConfig.themeKey)
             characters.reload()
             try expect(characters.theme?.id == parsed.id, "\(label): the host draws the large set")

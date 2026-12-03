@@ -187,7 +187,25 @@ final class AgentCharacterSettingsModel {
         problemFile = nil
         message = nil
         droppedSounds = []
-        let results = AgentCharacterImports.importAll(from: url, into: importsDirectory)
+        // A roster copies thousands of images: never on the main thread.
+        var isFolder: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder), isFolder.boolValue,
+           AgentCharacterImports.candidates(inFolder: url).isEmpty, AgentCharacterRoster.isRosterSource(url) {
+            message = "Importing \(url.lastPathComponent)…"
+            let directory = importsDirectory
+            Task { [weak self] in
+                let result = await Task.detached(priority: .userInitiated) {
+                    AgentCharacterImports.importRoster(from: url, into: directory)
+                }.value
+                self?.finishImport([result])
+            }
+            return
+        }
+        finishImport(AgentCharacterImports.importAll(from: url, into: importsDirectory))
+    }
+
+    private func finishImport(_ results: [AgentCharacterImports.ImportResult]) {
+        message = nil
         var added: [AgentCharacterTheme] = []
         var sounds = 0
         for result in results {
@@ -207,7 +225,7 @@ final class AgentCharacterSettingsModel {
         if let first = added.first {
             let withSounds = sounds == 0 ? "" : sounds == 1 ? ", 1 sound" : ", \(sounds) sounds"
             message = added.count == 1
-                ? "Imported \(first.title): \(AgentCharacterCopy.count(first.characters.count))\(withSounds)."
+                ? "Imported \(first.title): \(AgentCharacterCopy.count(first.characterCount))\(withSounds)."
                 : "Imported \(added.count) \(AgentCharacterCopy.packs)\(withSounds)."
             select(id: first.id)
         }
@@ -236,7 +254,7 @@ final class AgentCharacterSettingsModel {
     /// The picker's cards: every built-in set, then each imported set.
     var cards: [SetCard] {
         AgentCharacterBundled.summaries().map { SetCard(id: $0.id, title: $0.title, detail: AgentCharacterCopy.count($0.characters)) }
-            + imported.map { SetCard(id: $0.id, title: $0.title, detail: "\(AgentCharacterCopy.count($0.characters.count)) · imported") }
+            + imported.map { SetCard(id: $0.id, title: $0.title, detail: "\(AgentCharacterCopy.count($0.characterCount)) · imported") }
     }
 
     /// A found row's button: Import, Update, Imported (disabled), or none for an
@@ -251,14 +269,21 @@ final class AgentCharacterSettingsModel {
     }
 }
 
-/// The grid in the form at exactly its own size, top-aligned.
-private struct PreviewGrid: NSViewRepresentable {
+private struct CharacterBrowser: NSViewRepresentable {
     let theme: AgentCharacterTheme
+    @State private var matches: Int? = nil
 
-    func makeNSView(context: Context) -> AgentCharacterPreviewGridView { AgentCharacterPreviewGridView(theme: theme) }
-    func updateNSView(_ nsView: AgentCharacterPreviewGridView, context: Context) {}
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: AgentCharacterPreviewGridView, context: Context) -> CGSize? {
-        CGSize(width: proposal.width ?? nsView.frame.width, height: AgentCharacterPreviewGridView.height(for: theme))
+    func makeNSView(context: Context) -> AgentCharacterBrowserView {
+        let browser = AgentCharacterBrowserView(theme: theme)
+        if !browser.grid.browsed {
+            browser.onFiltered = { self.matches = $0 }
+        }
+        return browser
+    }
+    func updateNSView(_ nsView: AgentCharacterBrowserView, context: Context) {}
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: AgentCharacterBrowserView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? nsView.frame.width,
+               height: AgentCharacterBrowserView.height(for: theme, matches: matches ?? theme.characterCount))
     }
 }
 
@@ -442,8 +467,8 @@ struct AgentCharacterSections: View {
             // The grid belongs to the chosen set (what agents draw), and says so;
             // a found file shows its own characters in its row.
             Section {
-                PreviewGrid(theme: theme)
-                    .id(theme.id)
+                CharacterBrowser(theme: theme)
+                    .id(theme.artSource?.fingerprint ?? theme.id)
             } header: {
                 Text("\(theme.title) in every state")
                     .settingsRenderedText("ArrayAgentCharacterGridTitle", "\(theme.title) in every state", model: settings)
@@ -463,7 +488,7 @@ struct AgentCharacterSections: View {
             }
         } else if let set = model.imported.first(where: { $0.id == model.selectedID }) {
             HStack {
-                InfoRow(text: "\(set.title) · \(AgentCharacterCopy.count(set.characters.count))")
+                InfoRow(text: "\(set.title) · \(AgentCharacterCopy.count(set.characterCount))")
                 Spacer()
                 Button("Remove") { model.remove(id: set.id) }
             }
@@ -474,8 +499,14 @@ struct AgentCharacterSections: View {
 }
 
 /// Every character (rows) in every state (columns), animating; still under
-/// Reduce Motion or Settings' "Never". One sprite layer per cell over the shared
+/// Reduce Motion or Settings' "Never". One sprite layer per cell over shared
 /// atlases, like the sidebar's.
+///
+/// A set of any size shows EVERY character. A small set builds all its rows; a
+/// bigger one (a roster can hold a thousand) builds only the rows its scroll
+/// view shows, and its pictures come from a bounded queue that decodes only
+/// rows still on screen, so scrolling the whole set keeps decode and memory
+/// bounded. `filter(_:)` narrows the rows to names containing a query.
 final class AgentCharacterPreviewGridView: NSView {
     static let columns: [(title: String, plan: AgentCharacterPlan)] = [
         ("Search", .init(segments: [.loop(.dabble, slow: false)], still: .loop(.dabble), revisitAt: nil)),
@@ -491,72 +522,240 @@ final class AgentCharacterPreviewGridView: NSView {
     static let pointsPerPixel: CGFloat = 2
     static let gap: CGFloat = 8
     static let header: CGFloat = 18
+    /// A set up to this size fits inline with the rest of the Settings page.
+    private static let inlineRowLimit = 16
+    static let nameWidth: CGFloat = 116
+    /// Rows built beyond each edge of what is visible.
+    static let overscan = 2
 
-    static func height(for theme: AgentCharacterTheme) -> CGFloat {
-        header + CGFloat(theme.characters.count) * (CGFloat(theme.frameHeight / theme.scale) * pointsPerPixel + gap)
+    static func isBrowsed(_ theme: AgentCharacterTheme) -> Bool { theme.characterCount > inlineRowLimit }
+
+    static func rowHeight(_ theme: AgentCharacterTheme) -> CGFloat {
+        let height = CGFloat(theme.frameHeight / theme.scale) * pointsPerPixel
+        return max(16, height) + gap
     }
 
-    private(set) var sprites: [CharacterSpriteLayer] = []
-    private let theme: AgentCharacterTheme
+    private struct Row {
+        let character: Int
+        let label: NSTextField
+        let sprites: [CharacterSpriteLayer]
+    }
+
+    let theme: AgentCharacterTheme
+    let browsed: Bool
+    /// The characters shown, in set order: every one, or those the search kept.
+    private(set) var shown: [Int]
+    private(set) var query = ""
+    /// Rows built now, by position in `shown`.
+    private var rows: [Int: Row] = [:]
     private var labels: [NSTextField] = []
-    /// Each character's picture, built off the main thread: the grid holds a
-    /// whole set, every frame, up to 16 times over.
-    private var atlases: [AgentCharacterAtlas.Appearance: [AgentCharacterSpriteAtlas]] = [:]
-    private var building: AgentCharacterAtlas.Appearance?
+    private var artQueue: AgentCharacterArtQueue?
     private lazy var motion = CharacterPreviewMotion(view: self, sprites: { [unowned self] in sprites }, changed: { [unowned self] in apply() })
+    nonisolated(unsafe) private var clipObservers: [NSObjectProtocol] = []
+
+    /// Every sprite built now, row by row.
+    var sprites: [CharacterSpriteLayer] { rows.values.flatMap(\.sprites) }
+    /// The characters whose rows are built now, in order (for checks).
+    var builtCharacters: [Int] { rows.keys.sorted().map { rows[$0]!.character } }
+    /// Each row's name, as built (for checks and accessibility).
+    var builtNames: [String] { rows.keys.sorted().map { rows[$0]!.label.stringValue } }
+
+    private var cellSize: NSSize {
+        NSSize(width: CGFloat(theme.frameWidth / theme.scale) * Self.pointsPerPixel,
+               height: CGFloat(theme.frameHeight / theme.scale) * Self.pointsPerPixel)
+    }
+    private var gridX: CGFloat { min(Self.nameWidth, bounds.width / 4) }
+    /// A browsed grid's column titles live in its browser, above the scroll view.
+    private var top: CGFloat { browsed ? Self.gap / 2 : Self.header }
+
+    static func width(for theme: AgentCharacterTheme) -> CGFloat {
+        let cellW = CGFloat(theme.frameWidth / theme.scale) * pointsPerPixel
+        return nameWidth + CGFloat(columns.count) * (cellW + gap)
+    }
 
     init(theme: AgentCharacterTheme) {
         self.theme = theme
-        let cellW = CGFloat(theme.frameWidth / theme.scale) * Self.pointsPerPixel
-        super.init(frame: NSRect(x: 0, y: 0, width: CGFloat(Self.columns.count) * (cellW + Self.gap),
-                                 height: Self.height(for: theme)))
+        browsed = Self.isBrowsed(theme)
+        shown = Array(0..<theme.characterCount)
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.width(for: theme), height: 0))
         wantsLayer = true
-        for column in Self.columns {
-            let label = NSTextField(labelWithString: column.title)
-            label.font = .systemFont(ofSize: 10)
-            label.textColor = .secondaryLabelColor
-            label.alignment = .center
-            addSubview(label)
-            labels.append(label)
-        }
-        for _ in theme.characters {
-            for _ in Self.columns {
-                let sprite = CharacterSpriteLayer()
-                sprite.hostIsFlipped = isFlipped
-                layer?.addSublayer(sprite)
-                sprites.append(sprite)
+        if !browsed {
+            for column in Self.columns {
+                let label = Self.columnLabel(column.title)
+                addSubview(label)
+                labels.append(label)
             }
         }
+        setFrameSize(NSSize(width: frame.width, height: contentHeight))
+        if !browsed { buildInlineRows() }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("\(theme.title): \(AgentCharacterCopy.count(theme.characterCount))")
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    deinit {
+        clipObservers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    static func columnLabel(_ title: String) -> NSTextField {
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 10)
+        label.textColor = .secondaryLabelColor
+        label.alignment = .center
+        return label
+    }
+
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { frame.size }
 
+    private var contentHeight: CGFloat { top + CGFloat(shown.count) * Self.rowHeight(theme) }
+
+    /// Show only the characters whose names contain `query` (case and accents
+    /// ignored); empty shows every one.
+    func filter(_ query: String) {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query != self.query else { return }
+        self.query = query
+        let names = theme.characterNames
+        shown = query.isEmpty ? Array(names.indices)
+            : names.indices.filter { names[$0].range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+        for row in rows.values { remove(row) }
+        rows = [:]
+        setFrameSize(NSSize(width: frame.width, height: contentHeight))
+        needsLayout = true
+        if browsed {
+            scroll(.zero)
+            materialize()
+        } else {
+            buildInlineRows()
+            apply()
+        }
+    }
+
+    private func buildInlineRows() {
+        for (position, character) in shown.enumerated() {
+            rows[position] = makeRow(character)
+        }
+    }
+
+    private func makeRow(_ character: Int) -> Row {
+        let label = NSTextField(labelWithString: theme.characterNames[character])
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.toolTip = label.stringValue
+        addSubview(label)
+        let sprites = Self.columns.map { _ -> CharacterSpriteLayer in
+            let sprite = CharacterSpriteLayer()
+            sprite.hostIsFlipped = isFlipped
+            layer?.addSublayer(sprite)
+            return sprite
+        }
+        return Row(character: character, label: label, sprites: sprites)
+    }
+
+    private func remove(_ row: Row) {
+        row.label.removeFromSuperview()
+        row.sprites.forEach { $0.removeFromSuperlayer() }
+    }
+
+    /// Build the rows on screen (and a few beyond); drop the rest.
+    private func materialize() {
+        guard browsed else { return }
+        let height = Self.rowHeight(theme)
+        let visible = visibleRect
+        var wanted = Set<Int>()
+        if !visible.isEmpty, window != nil, !shown.isEmpty {
+            let first = max(0, Int(floor((visible.minY - top) / height)) - Self.overscan)
+            let last = min(shown.count - 1, Int(ceil((visible.maxY - top) / height)) - 1 + Self.overscan)
+            if first <= last { wanted = Set(first...last) }
+        }
+        for (position, row) in rows where !wanted.contains(position) {
+            remove(row)
+            rows[position] = nil
+        }
+        var added = false
+        for position in wanted where rows[position] == nil {
+            rows[position] = makeRow(shown[position])
+            added = true
+        }
+        if added {
+            layoutRows()
+            apply()
+        }
+    }
+
+    private func observeClips() {
+        clipObservers.forEach(NotificationCenter.default.removeObserver)
+        clipObservers = []
+        guard browsed, window != nil else { return }
+        var ancestor = superview
+        while let view = ancestor {
+            if let clip = view as? NSClipView {
+                clip.postsBoundsChangedNotifications = true
+                clipObservers.append(NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification, object: clip, queue: .main
+                ) { [weak self] _ in MainActor.assumeIsolated { self?.materialize() } })
+            }
+            ancestor = view.superview
+        }
+    }
+
+    private var columnStride: CGFloat {
+        let natural = cellSize.width + Self.gap
+        return min(natural, max(0, (bounds.width - gridX) / CGFloat(Self.columns.count)))
+    }
+
+    func columnLabelFrame(at index: Int) -> NSRect {
+        let stride = columnStride
+        return NSRect(x: gridX + CGFloat(index) * stride, y: 0, width: stride, height: 14)
+    }
+
     override func layout() {
         super.layout()
-        let cellW = CGFloat(theme.frameWidth / theme.scale) * Self.pointsPerPixel
-        let cellH = CGFloat(theme.frameHeight / theme.scale) * Self.pointsPerPixel
         for (n, label) in labels.enumerated() {
-            label.frame = NSRect(x: CGFloat(n) * (cellW + Self.gap) - 4, y: 0, width: cellW + 8, height: 14)
+            let frame = columnLabelFrame(at: n)
+            if label.frame != frame { label.frame = frame }
         }
+        materialize()
+        layoutRows()
+        motion.update()
+    }
+
+    private func layoutRows() {
+        let cell = cellSize
+        let height = Self.rowHeight(theme)
+        let stride = columnStride
+        let spacing = min(Self.gap, stride / 4)
+        let scale = min(1, (stride - spacing) / cell.width)
+        let spriteWidth = cell.width * scale
+        let spriteHeight = cell.height * scale
+        let rowContentHeight = height - Self.gap
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for (i, sprite) in sprites.enumerated() {
-            let row = i / Self.columns.count, column = i % Self.columns.count
-            let rect = NSRect(x: CGFloat(column) * (cellW + Self.gap), y: Self.header + CGFloat(row) * (cellH + Self.gap),
-                              width: cellW, height: cellH)
-            if sprite.frame != rect { sprite.frame = rect }
+        for (position, row) in rows {
+            let y = top + CGFloat(position) * height
+            let labelFrame = NSRect(x: 0, y: y + (rowContentHeight - 16) / 2,
+                                    width: max(0, gridX - Self.gap), height: 16)
+            if row.label.frame != labelFrame { row.label.frame = labelFrame }
+            for (column, sprite) in row.sprites.enumerated() {
+                let inset = (stride - spriteWidth) / 2
+                let rect = NSRect(x: gridX + CGFloat(column) * stride + inset, y: y + (rowContentHeight - spriteHeight) / 2,
+                                  width: spriteWidth, height: spriteHeight)
+                if sprite.frame != rect { sprite.frame = rect }
+            }
         }
         CATransaction.commit()
-        motion.update()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         motion.windowChanged()
+        observeClips()
+        needsLayout = true
         apply()
     }
 
@@ -565,32 +764,198 @@ final class AgentCharacterPreviewGridView: NSView {
         apply()
     }
 
-    /// Show every cell; out of sight, everything holds still.
+    private func queue(_ appearance: AgentCharacterAtlas.Appearance) -> AgentCharacterArtQueue {
+        if let artQueue, artQueue.appearance == appearance { return artQueue }
+        for sprite in sprites { sprite.clear() }
+        let queue = AgentCharacterArtQueue(theme: theme, appearance: appearance)
+        queue.isWanted = { [weak self] character in self?.rows.values.contains { $0.character == character } ?? false }
+        queue.onLoaded = { [weak self] _ in self?.apply() }
+        artQueue = queue
+        return queue
+    }
+
+    /// Show every built cell whose picture is ready and ask for the rest; out of
+    /// sight, everything holds still.
     func apply(now: Date = Date()) {
         let appearance = AgentCharacterController.appearance(of: self)
-        guard let pictures = atlases[appearance] else { return build(appearance) }
+        let queue = queue(appearance)
         let moving = window != nil && AgentCharacterController.shared.allowsMotion
-        for (i, sprite) in sprites.enumerated() {
-            let row = i / Self.columns.count, column = i % Self.columns.count
-            guard row < pictures.count else { continue }
-            let plan = Self.columns[column].plan
-            sprite.show(moving ? plan : .still(plan.still), sprite: pictures[row], phase: Double(row) / 8, now: now)
+        for (position, row) in rows.sorted(by: { $0.key < $1.key }) {
+            guard let picture = queue.atlas(row.character) else { continue }
+            for (column, sprite) in row.sprites.enumerated() {
+                let plan = Self.columns[column].plan
+                sprite.show(moving ? plan : .still(plan.still), sprite: picture, phase: Double(position % 8) / 8, now: now)
+            }
         }
         motion.update()
     }
 
-    private func build(_ appearance: AgentCharacterAtlas.Appearance) {
-        guard building != appearance else { return }
-        building = appearance
-        let theme = theme
-        Task { [weak self] in
-            let pictures = await Task.detached(priority: .userInitiated) {
-                theme.characters.indices.compactMap { AgentCharacterSpriteAtlas(theme: theme, character: $0, appearance: appearance) }
-            }.value
-            guard let self else { return }
-            self.atlases[appearance] = pictures
-            self.building = nil
-            self.apply()
+    /// Pictures decoded for this grid and held now (for checks).
+    var heldPictures: Int { artQueue?.heldCount ?? 0 }
+}
+
+/// Search and state titles stay in place while the matching icons scroll.
+final class AgentCharacterBrowserView: NSView, NSSearchFieldDelegate {
+    private static let visibleHeight: CGFloat = 448
+    private static let searchHeight: CGFloat = 20
+    private static let headingY: CGFloat = 28
+    let grid: AgentCharacterPreviewGridView
+    private(set) lazy var scrollView = NSScrollView(frame: .zero)
+    let searchField = NSSearchField()
+    let resultCount = NSTextField(labelWithString: "")
+    var onFiltered: (Int) -> Void = { _ in }
+    private var labels: [NSTextField] = []
+
+    static func height(for theme: AgentCharacterTheme, matches: Int) -> CGFloat {
+        if AgentCharacterPreviewGridView.isBrowsed(theme) { return visibleHeight }
+        return headingY + AgentCharacterPreviewGridView.header
+            + CGFloat(matches) * AgentCharacterPreviewGridView.rowHeight(theme)
+    }
+
+    init(theme: AgentCharacterTheme) {
+        grid = AgentCharacterPreviewGridView(theme: theme)
+        super.init(frame: NSRect(x: 0, y: 0, width: grid.frame.width,
+                                 height: Self.height(for: theme, matches: theme.characterCount)))
+        searchField.placeholderString = "Search icons"
+        searchField.delegate = self
+        searchField.target = self
+        searchField.action = #selector(searchChanged(_:))
+        searchField.sendsSearchStringImmediately = true
+        searchField.setAccessibilityIdentifier("ArrayAgentCharacterSearch")
+        searchField.setAccessibilityLabel("Search icons in \(theme.title)")
+        addSubview(searchField)
+        resultCount.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        resultCount.textColor = .secondaryLabelColor
+        resultCount.alignment = .right
+        resultCount.setAccessibilityIdentifier("ArrayAgentCharacterSearchCount")
+        updateResultCount()
+        addSubview(resultCount)
+        if !grid.browsed {
+            addSubview(grid)
+            return
+        }
+        for column in AgentCharacterPreviewGridView.columns {
+            let label = AgentCharacterPreviewGridView.columnLabel(column.title)
+            addSubview(label)
+            labels.append(label)
+        }
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.documentView = grid
+        addSubview(scrollView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        let fieldWidth = min(260, bounds.width / 2)
+        let searchFrame = NSRect(x: 0, y: 0, width: fieldWidth, height: Self.searchHeight)
+        if searchField.frame != searchFrame { searchField.frame = searchFrame }
+        let countFrame = NSRect(x: fieldWidth + 8, y: 2, width: max(0, bounds.width - fieldWidth - 8),
+                                height: Self.searchHeight - 2)
+        if resultCount.frame != countFrame { resultCount.frame = countFrame }
+        if !grid.browsed {
+            let gridFrame = NSRect(x: 0, y: Self.headingY, width: bounds.width, height: grid.frame.height)
+            if grid.frame != gridFrame { grid.frame = gridFrame }
+            return
+        }
+        let gridTop = Self.headingY + AgentCharacterPreviewGridView.header
+        let scrollFrame = NSRect(x: 0, y: gridTop, width: bounds.width, height: max(0, bounds.height - gridTop))
+        if scrollView.frame != scrollFrame { scrollView.frame = scrollFrame }
+        let gridWidth = scrollView.contentSize.width
+        if grid.frame.width != gridWidth {
+            grid.setFrameSize(NSSize(width: gridWidth, height: grid.frame.height))
+        }
+        for (n, label) in labels.enumerated() {
+            let frame = grid.columnLabelFrame(at: n).offsetBy(dx: 0, dy: Self.headingY)
+            if label.frame != frame { label.frame = frame }
+        }
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        searchChanged(searchField)
+    }
+
+    @objc private func searchChanged(_ sender: NSSearchField) {
+        grid.filter(sender.stringValue)
+        updateResultCount()
+        onFiltered(grid.shown.count)
+    }
+
+    private func updateResultCount() {
+        let total = AgentCharacterCopy.count(grid.theme.characterCount)
+        resultCount.stringValue = grid.query.isEmpty ? total : "\(grid.shown.count) of \(total)"
+    }
+}
+
+/// Character pictures for a Settings surface, decoded off the main thread one
+/// or two at a time, only for characters still wanted (on screen), and held in a
+/// small least-recently-used cache. Scrolling past a thousand rows therefore
+/// decodes what stops on screen, not everything that went by.
+@MainActor
+final class AgentCharacterArtQueue {
+    static let defaultCapacity = AgentCharacterRosterSource.cacheCapacity
+    static let concurrency = 2
+    let theme: AgentCharacterTheme
+    let appearance: AgentCharacterAtlas.Appearance
+    let capacity: Int
+    var isWanted: (Int) -> Bool = { _ in true }
+    var onLoaded: (Int) -> Void = { _ in }
+    private var cache: [Int: AgentCharacterSpriteAtlas] = [:]
+    private var order: [Int] = []
+    private var queued: [Int] = []
+    private var running = Set<Int>()
+    private var unavailable = Set<Int>()
+    var heldCount: Int { cache.count }
+
+    init(theme: AgentCharacterTheme, appearance: AgentCharacterAtlas.Appearance, capacity: Int = defaultCapacity) {
+        self.theme = theme
+        self.appearance = appearance
+        self.capacity = capacity
+    }
+
+    /// The picture if held; otherwise it is queued and nil comes back.
+    func atlas(_ character: Int) -> AgentCharacterSpriteAtlas? {
+        if let hit = cache[character] {
+            if order.last != character { order.removeAll { $0 == character }; order.append(character) }
+            return hit
+        }
+        if !unavailable.contains(character), !running.contains(character), !queued.contains(character) {
+            queued.removeAll { !isWanted($0) }
+            queued.append(character)
+        }
+        pump()
+        return nil
+    }
+
+    private func pump() {
+        while running.count < Self.concurrency, !queued.isEmpty {
+            let next = queued.removeFirst()
+            guard cache[next] == nil, isWanted(next) else { continue }
+            running.insert(next)
+            let theme = theme, appearance = appearance
+            Task { [weak self] in
+                let built = await Task.detached(priority: .userInitiated) {
+                    AgentCharacterSpriteAtlas(theme: theme, character: next, appearance: appearance)
+                }.value
+                guard let self else { return }
+                self.running.remove(next)
+                if built == nil { self.unavailable.insert(next) }
+                if let built, self.isWanted(next) {
+                    self.cache[next] = built
+                    self.order.append(next)
+                    while self.order.count > self.capacity { self.cache[self.order.removeFirst()] = nil }
+                    self.onLoaded(next)
+                }
+                self.pump()
+            }
         }
     }
 }
@@ -614,7 +979,7 @@ final class AgentCharacterRestStripView: NSView {
             NSSize(width: CGFloat(set.frameWidth / set.scale) * points, height: CGFloat(set.frameHeight / set.scale) * points)
         }
         if let lead = theme.leadSet { cells.append((lead, 0, size(lead))) }
-        for character in 0..<min(Self.helpers, theme.characters.count) { cells.append((theme, character, size(theme))) }
+        for character in 0..<min(Self.helpers, theme.characterCount) { cells.append((theme, character, size(theme))) }
         let width = cells.map(\.size.width).reduce(0, +) + CGFloat(max(cells.count - 1, 0)) * AgentCharacterPreviewGridView.gap
         naturalSize = NSSize(width: width, height: cells.map(\.size.height).max() ?? 0)
         super.init(frame: NSRect(origin: .zero, size: naturalSize))

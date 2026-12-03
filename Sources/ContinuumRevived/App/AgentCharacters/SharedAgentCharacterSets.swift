@@ -16,7 +16,7 @@ struct SharedAgentCharacterSet: Equatable {
     /// this set, else the host's rule over the agent's pick, in this set.
     func assignment(for agentID: UUID, shipped: AgentCharacterAssignment?, name: String?) -> AgentCharacterAssignment? {
         if let shipped, fallbackReason == nil {
-            let count = shipped.kind == .lead ? (theme.leadSet?.characters.count ?? 0) : theme.characters.count
+            let count = shipped.kind == .lead ? (theme.leadSet?.characterCount ?? 0) : theme.characterCount
             if shipped.index >= 0, shipped.index < count { return shipped }
         }
         return AgentCharacterAssignment.resolve(agentID: agentID, name: name, role: nil, theme: theme)

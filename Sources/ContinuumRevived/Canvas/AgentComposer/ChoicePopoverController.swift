@@ -81,6 +81,9 @@ struct CommandPopoverLayout: Equatable {
     var maximumVisibleRows = 12
     var minimumWidth: CGFloat = 300
     var maximumWidth: CGFloat = 560
+    /// A search field above the rows that filters them by title. The panel keeps
+    /// its opening size while the list narrows.
+    var searchable = false
 }
 
 enum ChoicePopoverLayout: Equatable {
@@ -278,14 +281,20 @@ final class CompletionPopoverContentView: NSView, TokenThemed, AgentPageZoomScal
 }
 
 @MainActor
-final class CommandPopoverContentView: NSView, TokenThemed, AgentPageZoomScalable {
+final class CommandPopoverContentView: NSView, TokenThemed, AgentPageZoomScalable, NSTextFieldDelegate {
     let listView: ChoiceListView
     let scrollView = NSScrollView(frame: .zero)
     /// WS5: the page zoom this panel draws at, delivered through the initializer
     /// because a panel is not a subview of the tile.
     private(set) var pageZoom: AgentPageZoom = .default
 
-    init(listView: ChoiceListView, zoom: AgentPageZoom = .default) {
+    private(set) var searchField: NSTextField?
+    private let searchIcon = NSImageView(frame: .zero)
+    private var noMatchesLabel: NSTextField?
+    private var needsInitialScroll = true
+    static func searchHeight(zoom: AgentPageZoom) -> CGFloat { CGFloat(zoom.scaled(36)) }
+
+    init(listView: ChoiceListView, zoom: AgentPageZoom = .default, searchable: Bool = false) {
         self.listView = listView
         self.pageZoom = zoom
         super.init(frame: .zero)
@@ -300,6 +309,31 @@ final class CommandPopoverContentView: NSView, TokenThemed, AgentPageZoomScalabl
         scrollView.scrollerStyle = .overlay
         scrollView.documentView = listView
         addSubview(scrollView)
+        if searchable {
+            let field = NSTextField(frame: .zero)
+            field.cell = InsetTextFieldCell()
+            field.isEditable = true
+            field.isSelectable = true
+            field.isBordered = false
+            field.drawsBackground = false
+            field.focusRingType = .none
+            field.wantsLayer = true
+            field.font = .token(.body, zoom: zoom)
+            field.placeholderString = "Search"
+            field.delegate = self
+            field.setAccessibilityLabel("Search choices")
+            searchIcon.image = CanvasSymbolImage.image(named: "magnifyingglass")
+            searchIcon.imageScaling = .scaleProportionallyDown
+            searchIcon.setAccessibilityElement(false)
+            addSubview(field)
+            addSubview(searchIcon)
+            searchField = field
+            let message = NSTextField(labelWithString: "No matches")
+            message.font = .token(.body, zoom: zoom)
+            message.isHidden = true
+            addSubview(message)
+            noMatchesLabel = message
+        }
         setAccessibilityRole(.group)
         setAccessibilityLabel("Commands")
         applyTokens()
@@ -310,15 +344,37 @@ final class CommandPopoverContentView: NSView, TokenThemed, AgentPageZoomScalabl
 
     override func layout() {
         super.layout()
-        scrollView.frame = bounds
-        listView.frame = NSRect(
-            x: 0,
-            y: 0,
-            width: max(0, scrollView.contentSize.width),
-            height: listView.intrinsicContentSize.height
-        )
+        var viewport = bounds
+        if let searchField {
+            let header = Self.searchHeight(zoom: pageZoom)
+            let inset = ChoiceListView.verticalPadding(zoom: pageZoom)
+            let glyph = CGFloat(pageZoom.scaled(14))
+            let fieldHeight = CGFloat(pageZoom.scaled(26))
+            let pad = CGFloat(pageZoom.scaled(8))
+            let headerCenterY = bounds.height - header / 2
+            searchField.frame = NSRect(x: inset, y: headerCenterY - fieldHeight / 2,
+                                       width: max(0, bounds.width - 2 * inset), height: fieldHeight)
+            let cell = searchField.cell as? InsetTextFieldCell
+            cell?.leadingInset = pad + glyph + CGFloat(pageZoom.scaled(6))
+            cell?.trailingInset = pad
+            let iconX = userInterfaceLayoutDirection == .rightToLeft
+                ? searchField.frame.maxX - pad - glyph : inset + pad
+            searchIcon.frame = NSRect(x: iconX, y: headerCenterY - glyph / 2, width: glyph, height: glyph)
+            viewport.size.height = max(0, bounds.height - header)
+            let messageHeight = listView.layoutRowHeight
+            noMatchesLabel?.frame = NSRect(x: inset + pad, y: viewport.maxY - messageHeight,
+                                           width: max(0, bounds.width - 2 * (inset + pad)), height: messageHeight)
+        }
+        if scrollView.frame != viewport { scrollView.frame = viewport }
+        let contentHeight = listView.intrinsicContentSize.height
+        let documentHeight = searchField == nil ? contentHeight : max(contentHeight, scrollView.contentSize.height)
+        let document = NSRect(x: 0, y: 0, width: max(0, scrollView.contentSize.width), height: documentHeight)
+        if listView.frame != document { listView.frame = document }
+        if needsInitialScroll || searchField == nil {
+            needsInitialScroll = false
+            listView.scrollFocusedRowToVisible()
+        }
         listView.layoutSubtreeIfNeeded()
-        listView.scrollFocusedRowToVisible()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -331,7 +387,10 @@ final class CommandPopoverContentView: NSView, TokenThemed, AgentPageZoomScalabl
     func applyPageZoom(_ zoom: AgentPageZoom) {
         pageZoom = zoom
         layer?.applyCorner(.popover, zoom: pageZoom)
+        searchField?.font = .token(.body, zoom: zoom)
+        noMatchesLabel?.font = .token(.body, zoom: zoom)
         listView.applyPageZoom(pageZoom)
+        applyTokens()
         invalidateIntrinsicContentSize()
         needsLayout = true
     }
@@ -342,7 +401,32 @@ final class CommandPopoverContentView: NSView, TokenThemed, AgentPageZoomScalabl
         layer?.backgroundColor = SurfaceToken.overlay.color.cgColor(for: theme)
         layer?.borderWidth = ChoiceListView.panelBorderWidth
         layer?.borderColor = AgentLineRole.decorativeHairline.color.cgColor(for: theme)
+        searchField?.textColor = TextToken.textPrimary.color.nsColor(for: theme)
+        searchField?.layer?.applyCorner(.card, zoom: pageZoom)
+        searchField?.layer?.backgroundColor = AgentSurfaceRole.composer.color.cgColor(for: theme)
+        searchIcon.contentTintColor = TextToken.textSecondary.color.nsColor(for: theme)
+        noMatchesLabel?.textColor = TextToken.textSecondary.color.nsColor(for: theme)
         listView.applyTokens()
+    }
+
+    /// Type to filter; the arrows, Return and Escape still drive the list.
+    func controlTextDidChange(_ obj: Notification) {
+        guard listView.filter(searchField?.stringValue ?? "") else { return }
+        noMatchesLabel?.isHidden = !listView.items.isEmpty
+        needsInitialScroll = true
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
+        case #selector(NSResponder.moveUp(_:)): listView.perform(.previous)
+        case #selector(NSResponder.moveDown(_:)): listView.perform(.next)
+        case #selector(NSResponder.insertNewline(_:)): listView.perform(.accept)
+        case #selector(NSResponder.cancelOperation(_:)): listView.perform(.cancel)
+        default: return false
+        }
+        return true
     }
 }
 
@@ -495,7 +579,8 @@ final class ChoicePopoverController {
         onDismiss: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil,
         onAccessory: ((ChoiceItem, String) -> Void)? = nil,
-        onFocusChange: ((String?) -> Void)? = nil
+        onFocusChange: ((String?) -> Void)? = nil,
+        art: ChoiceListArt? = nil
     ) {
         dismiss()
         finishLeaving()
@@ -509,10 +594,13 @@ final class ChoicePopoverController {
             items: items,
             selectedID: selectedID,
             presentation: presentation,
-            chrome: layout == .intrinsic ? .standalone : .embedded
+            chrome: layout == .intrinsic ? .standalone : .embedded,
+            virtualizesRows: layout != .intrinsic,
+            art: art
         )
         list.applyPageZoom(pageZoom)
         listView = list
+        list.reloadArt()
         guard let window = view.window else { return }
 
         // A parked check fixture lays out against itself. A fallback to a real
@@ -581,7 +669,7 @@ final class ChoicePopoverController {
             }
         case .commands(let configuration):
             let safeFrame = Self.region(visibleFrame.insetBy(dx: 8, dy: 8), clearOf: obstacles, zoom: pageZoom)
-            let container = CommandPopoverContentView(listView: list, zoom: pageZoom)
+            let container = CommandPopoverContentView(listView: list, zoom: pageZoom, searchable: configuration.searchable)
             if motion == .composer {
                 let refitZoom = pageZoom
                 let refitRegion = Self.region(safeFrame, clearOf: obstacles, zoom: refitZoom)
@@ -712,7 +800,7 @@ final class ChoicePopoverController {
         if animatesPresentation { ChoicePanelMotion.enter(chrome) }
         if takesFocus {
             panel.makeKey()
-            panel.makeFirstResponder(list)
+            panel.makeFirstResponder((contentView as? CommandPopoverContentView)?.searchField ?? list)
         }
         let announcement = customAccessibilityLabel.map { "\($0) menu" } ?? {
             switch layout {
@@ -1111,7 +1199,8 @@ final class ChoicePopoverController {
         let rowHeight = list.layoutRowHeight
         let maxHeight = CGFloat(configuration.maximumVisibleRows) * rowHeight
             + ChoiceListView.verticalPadding(zoom: zoom) * 2
-        var height = min(maxHeight, visibleFrame.height, max(1, list.intrinsicContentSize.height))
+        let search = configuration.searchable ? CommandPopoverContentView.searchHeight(zoom: zoom) : 0
+        var height = min(maxHeight, visibleFrame.height - search, max(1, list.intrinsicContentSize.height))
         // Fit the room on the side the panel opens (the side `panelFrame` will
         // pick, or the side it already opened on), so clamping never pushes it
         // back over its anchor. A cut list ends on a whole row and scrolls.
@@ -1119,14 +1208,15 @@ final class ChoicePopoverController {
             let gap = CGFloat(zoom.scaled(Space.s))
             let roomAbove = max(0, visibleFrame.maxY - screenAnchor.maxY - gap)
             let roomBelow = max(0, screenAnchor.minY - visibleFrame.minY - gap)
-            let above = opensAbove ?? (roomAbove >= height || roomAbove >= roomBelow)
-            let room = above ? roomAbove : roomBelow
+            let above = opensAbove ?? (roomAbove >= height + search || roomAbove >= roomBelow)
+            let room = max(0, (above ? roomAbove : roomBelow) - search)
             if height > room {
                 let padding = ChoiceListView.verticalPadding(zoom: zoom) * 2
                 let rows = max(1, floor((room - padding) / rowHeight))
                 height = min(height, rows * rowHeight + padding)
             }
         }
+        height += search
         return NSSize(width: max(1, width), height: max(1, height))
     }
 

@@ -2180,36 +2180,69 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     private var characterNameObserver: NSObjectProtocol?
 
     /// Plan 110: pick this agent's character from the selected set, or let the
-    /// hash choose (Automatic). Offered only while characters show.
+    /// hash choose (Automatic). Offered only while characters show. The item
+    /// opens the searchable icon picker after the actions menu closes.
     private func makeCharacterMenuItems() -> [NSMenuItem] {
         let controller = AgentCharacterController.shared
-        guard controller.isEnabled, let theme = controller.theme, let agentID = attachedAgentID,
-              let record = agentSource?.records[agentID] else { return [] }
-        let root = NSMenuItem(title: AgentCharacterCopy.menu, action: nil, keyEquivalent: "")
-        root.identifier = NSUserInterfaceItemIdentifier("agentTile.character")
-        let menu = NSMenu(title: AgentCharacterCopy.menu)
-        let current = record.characterName.flatMap { AgentCharacterController.index(of: $0, in: theme) }
-        let automatic = NSMenuItem(title: "Automatic", action: #selector(selectCharacter(_:)), keyEquivalent: "")
-        automatic.target = self
-        automatic.representedObject = ""
-        automatic.state = current == nil ? .on : .off
-        menu.addItem(automatic)
-        menu.addItem(.separator())
-        for (index, character) in theme.characters.enumerated() {
-            let item = NSMenuItem(title: character.name, action: #selector(selectCharacter(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = character.name
-            item.state = current == index ? .on : .off
-            menu.addItem(item)
-        }
-        root.submenu = menu
-        return [root]
+        guard controller.isEnabled, controller.theme != nil, attachedAgentID != nil else { return [] }
+        let item = NSMenuItem(title: AgentCharacterCopy.menu + "…", action: #selector(openCharacterPicker(_:)), keyEquivalent: "")
+        item.target = self
+        item.identifier = NSUserInterfaceItemIdentifier("agentTile.character")
+        return [item]
     }
 
-    @objc private func selectCharacter(_ sender: NSMenuItem) {
-        guard let agentID = attachedAgentID, let supervisor = agentSource,
-              let raw = sender.representedObject as? String else { return }
-        _ = supervisor.setCharacterName(agentID: agentID, raw.isEmpty ? nil : raw)
+    private var characterPicker: ChoicePopoverController?
+    private var characterPickerArt: AgentCharacterArtQueue?
+    var presentsCharacterPickerOffscreenForQA = false
+    var characterPickerForQA: ChoicePopoverController? { characterPicker }
+    var characterPickerHeldPicturesForQA: Int { characterPickerArt?.heldCount ?? 0 }
+
+    /// The picker's rows: Automatic, then every icon of the set, in set order.
+    static func characterPickerItems(_ theme: AgentCharacterTheme) -> [ChoiceItem] {
+        [ChoiceItem(id: "", title: "Automatic", detail: nil)]
+            + theme.characterNames.enumerated().map { ChoiceItem(id: "\($0.offset)", title: $0.element) }
+    }
+
+    @objc private func openCharacterPicker(_ sender: Any?) {
+        // After the ⋯ menu has closed: one panel at a time.
+        DispatchQueue.main.async { [weak self] in self?.presentCharacterPicker() }
+    }
+
+    private func presentCharacterPicker() {
+        let controller = AgentCharacterController.shared
+        guard controller.isEnabled, let theme = controller.theme, let window,
+              let agentID = attachedAgentID,
+              let record = agentSource?.records[agentID] else { return }
+        let current = record.characterName.flatMap { AgentCharacterController.index(of: $0, in: theme) }
+        let appearance = AgentCharacterController.appearance(of: self)
+        let art = AgentCharacterArtQueue(theme: theme, appearance: appearance, capacity: AgentCharacterRosterSource.cacheCapacity)
+        let picker = characterPicker ?? ChoicePopoverController()
+        picker.dismiss()
+        picker.pageZoom = pageZoom
+        characterPicker = picker
+        characterPickerArt = art
+        art.isWanted = { [weak picker] index in picker?.listView?.rowView(id: "\(index)") != nil }
+        art.onLoaded = { [weak picker] index in picker?.listView?.reloadArt(for: "\(index)") }
+        let spriteSize = NSSize(width: 28, height: 28)
+        picker.present(
+            items: Self.characterPickerItems(theme),
+            selectedID: current.map { "\($0)" } ?? "",
+            presentation: .choices,
+            layout: .commands(CommandPopoverLayout(maximumVisibleRows: 10, minimumWidth: 260, maximumWidth: 360, searchable: true)),
+            anchor: titleBarActionsAnchor ?? NSRect(x: bounds.midX, y: bounds.minY, width: 1, height: Self.titleBarHeight),
+            relativeTo: self,
+            placementFrame: presentsCharacterPickerOffscreenForQA ? window.frame : nil,
+            takesFocus: !presentsCharacterPickerOffscreenForQA,
+            accessibilityLabel: AgentCharacterCopy.menu,
+            onSelection: { [weak self] item in
+                guard self?.attachedAgentID == agentID else { return }
+                _ = self?.agentSource?.setCharacterName(agentID: agentID, item.id.isEmpty ? nil : item.title)
+            },
+            onClose: { [weak self] in self?.characterPickerArt = nil },
+            art: ChoiceListArt(size: spriteSize) { [weak art] item in
+                guard let index = Int(item.id) else { return nil }
+                return art?.atlas(index)?.stillImage(.done)
+            })
     }
 
     private func makeIdentityColorMenuItems() -> [NSMenuItem] {
@@ -2405,6 +2438,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     func detach() {
         v2Composer?.initialHistoryPresentation?.cancel()
         v2Composer?.initialHistoryPresentation = nil
+        characterPicker?.dismiss()
         if let leadPlanObserverToken { agentSource?.removeLeadPlanObserver(leadPlanObserverToken) }
         leadPlanObserverToken = nil
         leadPlanView.update(nil)

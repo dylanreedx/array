@@ -14,8 +14,15 @@ final class AgentCharacterSpriteAtlas: @unchecked Sendable {
     /// Seconds per frame of each loop, at the theme's own pace, never faster than 12 fps.
     let loopFrameDuration: [AgentCharacterLoop: CFTimeInterval]
 
-    init?(theme: AgentCharacterTheme, character: Int, appearance: AgentCharacterAtlas.Appearance) {
-        let atlas = AgentCharacterAtlas(theme: theme, character: character, appearance: appearance)
+    /// A lazy set's character is DECODED here, so call this off the main thread
+    /// for one (the controller's `atlas(theme:)` never calls it on the main
+    /// thread for a lazy set; it goes through `loadAtlas`).
+    convenience init?(theme: AgentCharacterTheme, character: Int, appearance: AgentCharacterAtlas.Appearance) {
+        guard let art = theme.character(at: character) else { return nil }
+        self.init(atlas: AgentCharacterAtlas(theme: theme, art: art, appearance: appearance), art: art)
+    }
+
+    init?(atlas: AgentCharacterAtlas, art: AgentCharacter) {
         let data = Data(atlas.pixels) as CFData
         guard let provider = CGDataProvider(data: data),
               let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -28,12 +35,21 @@ final class AgentCharacterSpriteAtlas: @unchecked Sendable {
         self.atlas = atlas
         self.image = image
         var durations: [AgentCharacterLoop: CFTimeInterval] = [:]
-        let loops = theme.characters[character].loops
+        let loops = art.loops
         for loop in AgentCharacterLoop.allCases {
             durations[loop] = max(Self.minimumFrameDuration, (loops[loop]?.frameMs ?? 300) / 1000)
         }
         loopFrameDuration = durations
         (inkRect, typicalInkSide, bodyCentre) = Self.measureInk(atlas)
+    }
+
+    /// One held pose at the atlas's native resolution.
+    @MainActor
+    func stillImage(_ still: AgentCharacterStill) -> NSImage? {
+        let frame = atlas.frames[atlas.frameIndex(of: still)]
+        let bounds = CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
+        guard let cropped = image.cropping(to: bounds) else { return nil }
+        return NSImage(cgImage: cropped, size: bounds.size)
     }
 
     /// 12 fps: the fastest any character steps (plan 110 §5.2 rule 6).
@@ -202,8 +218,11 @@ final class AgentCharacterController {
     /// Re-read the user themes folder. A set that parses replaces its last good
     /// version; one that does not keeps it, and its file's problems are listed.
     func rescanUserThemes() {
+        applyScan(AgentCharacterImports.scan(importsDirectory))
+    }
+
+    private func applyScan(_ files: [AgentCharacterImports.UserThemeFile]) {
         userThemeRescans += 1
-        let files = AgentCharacterImports.scan(importsDirectory)
         var next: [String: AgentCharacterTheme] = [:]
         var byFile: [URL: String] = [:]
         for file in files {
@@ -257,9 +276,27 @@ final class AgentCharacterController {
         stream = created
     }
 
-    func userThemesChangedOnDisk() {
+    private var scanGeneration = 0
+
+    /// `userThemesChangedOnDisk()` on the calling thread, for checks that read the result at once.
+    func userThemesChangedOnDiskNow() {
         rescanUserThemes()
         reload()
+    }
+
+    /// The folder changed: read what changed OFF the main thread (a Duckherd file
+    /// is parsed whole, a roster's index is small, an unchanged file is not read
+    /// at all), then apply the result here. Only the latest scan lands.
+    func userThemesChangedOnDisk() {
+        scanGeneration += 1
+        let generation = scanGeneration
+        let directory = importsDirectory
+        Task { @MainActor in
+            let files = await Task.detached(priority: .utility) { AgentCharacterImports.scan(directory) }.value
+            guard generation == self.scanGeneration, directory == self.importsDirectory else { return }
+            self.applyScan(files)
+            self.reload()
+        }
     }
 
     /// Re-read the settings; post a change only when something a sprite shows changed.
@@ -342,17 +379,17 @@ final class AgentCharacterController {
     func assignment(for agentID: UUID, name: String? = nil) -> AgentCharacterAssignment? {
         guard let theme else { return nil }
         if let shipped = shippedAssignments[agentID] {
-            let count = shipped.kind == .lead ? (leadSet?.characters.count ?? 0) : theme.characters.count
+            let count = shipped.kind == .lead ? (leadSet?.characterCount ?? 0) : theme.characterCount
             if shipped.index >= 0, shipped.index < count { return shipped }
         }
         let hasManualPick = name.flatMap { Self.index(of: $0, in: theme) } != nil
-        if !hasManualPick, let index = automaticRootIndices[agentID], !theme.characters.isEmpty {
-            return .init(kind: .helper, index: index % theme.characters.count)
+        if !hasManualPick, let index = automaticRootIndices[agentID], theme.characterCount > 0 {
+            return .init(kind: .helper, index: index % theme.characterCount)
         }
         if !theme.hasLead, !hasManualPick,
            case let .helper(slot, lead, leadName)? = packs[agentID],
            let leadAssignment = assignment(for: lead, name: leadName) {
-            return .init(kind: .helper, index: (leadAssignment.index + 1 + slot) % theme.characters.count)
+            return .init(kind: .helper, index: (leadAssignment.index + 1 + slot) % theme.characterCount)
         }
         return AgentCharacterAssignment.resolve(agentID: agentID, name: name, role: packs[agentID], theme: theme)
     }
@@ -366,7 +403,7 @@ final class AgentCharacterController {
     }
 
     static func index(of name: String, in theme: AgentCharacterTheme) -> Int? {
-        theme.characters.firstIndex { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        theme.characterNames.firstIndex { $0.caseInsensitiveCompare(name) == .orderedSame }
     }
 
     /// The selected set, whether or not characters are showing: what a per-agent
@@ -385,10 +422,51 @@ final class AgentCharacterController {
     func atlas(theme: AgentCharacterTheme, character: Int, appearance: AgentCharacterAtlas.Appearance) -> AgentCharacterSpriteAtlas? {
         let key = AtlasKey(themeID: theme.id, character: character, appearance: appearance)
         if let built = atlases[key] { return built }
+        // A roster's art is decoded off the main thread: ask for it and draw
+        // nothing until it arrives (a change notification re-applies sprites).
+        if theme.isLazy {
+            requestLoad(theme: theme, character: character, appearance: appearance)
+            return nil
+        }
         guard let built = AgentCharacterSpriteAtlas(theme: theme, character: character, appearance: appearance) else { return nil }
         atlasBuilds += 1
         // Only the selected set's atlases are kept; a preview of another set is not.
         if theme.id == self.theme?.id || theme.id == leadSet?.id { atlases[key] = built }
+        return built
+    }
+
+    // MARK: Lazy sets (image rosters)
+
+    private var pendingLoads: Set<AtlasKey> = []
+    /// Atlases kept for the selected set before the oldest are dropped.
+    static let maximumResidentAtlases = 256
+
+    private func requestLoad(theme: AgentCharacterTheme, character: Int, appearance: AgentCharacterAtlas.Appearance) {
+        let key = AtlasKey(themeID: theme.id, character: character, appearance: appearance)
+        guard pendingLoads.insert(key).inserted else { return }
+        Task { @MainActor in
+            let built = await self.loadAtlas(theme: theme, character: character, appearance: appearance)
+            self.pendingLoads.remove(key)
+            if built != nil, self.isEnabled { NotificationCenter.default.post(name: Self.didChangeNotification, object: self) }
+        }
+    }
+
+    /// `theme`'s character `character` as an atlas, its art decoded and its pixels
+    /// laid out off the main thread; only the image wrapper is made here. Kept
+    /// (bounded) when `theme` is the shown set.
+    func loadAtlas(theme: AgentCharacterTheme, character: Int, appearance: AgentCharacterAtlas.Appearance) async -> AgentCharacterSpriteAtlas? {
+        let key = AtlasKey(themeID: theme.id, character: character, appearance: appearance)
+        if let built = atlases[key] { return built }
+        let loaded = await Task.detached(priority: .userInitiated) { () -> (AgentCharacterAtlas, AgentCharacter)? in
+            guard let art = theme.character(at: character) else { return nil }
+            return (AgentCharacterAtlas(theme: theme, art: art, appearance: appearance), art)
+        }.value
+        guard let loaded, let built = AgentCharacterSpriteAtlas(atlas: loaded.0, art: loaded.1) else { return nil }
+        atlasBuilds += 1
+        if theme.id == self.theme?.id || theme.id == leadSet?.id {
+            if atlases.count >= Self.maximumResidentAtlases { atlases.removeAll() }
+            atlases[key] = built
+        }
         return built
     }
 
@@ -417,7 +495,7 @@ final class AgentCharacterController {
         } else {
             theme = set.theme
         }
-        guard theme.characters.indices.contains(assignment.index),
+        guard assignment.index >= 0, assignment.index < theme.characterCount,
               let built = AgentCharacterSpriteAtlas(theme: theme, character: assignment.index, appearance: appearance)
         else { return nil }
         atlasBuilds += 1

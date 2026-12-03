@@ -3802,6 +3802,17 @@ enum ContinuumApp {
                 Foundation.exit(1)
             }
         }
+        // Plan 118: a 1,025-character roster, searchable with bounded live rows and decoded art.
+        if CommandLine.arguments.contains("--character-roster-check") {
+            _ = NSApplication.shared
+            do {
+                print(try CharacterRosterChecks.run())
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL character roster: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
         // Plan 110, slice 8: characters on vs off at 80 tiles + 60 rows (counts gated).
         if CommandLine.arguments.contains("--character-perf-check") {
             _ = NSApplication.shared
