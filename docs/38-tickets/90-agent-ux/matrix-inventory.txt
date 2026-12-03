@@ -221,6 +221,7 @@ check --focus-mode-check
 check --focus-scope-dispatch-check
 check --found-character-themes-check
 check --fresh-install-check
+check --gesture-defer-tools-check
 check --gesture-telemetry-check
 check --header-click-focus-check
 check --helper-command-evidence-check
@@ -869,6 +870,7 @@ leg run_app_check .build/debug/Array --focus-mode-check
 leg run_app_check .build/debug/Array --focus-scope-dispatch-check
 leg run_app_check .build/debug/Array --found-character-themes-check
 leg run_app_check .build/debug/Array --fresh-install-check
+leg run_app_check .build/debug/Array --gesture-defer-tools-check
 leg run_app_check .build/debug/Array --gesture-telemetry-check
 leg run_app_check .build/debug/Array --header-click-focus-check
 leg run_app_check .build/debug/Array --helper-command-evidence-check

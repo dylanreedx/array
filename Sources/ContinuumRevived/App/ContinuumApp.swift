@@ -975,6 +975,38 @@ enum ContinuumApp {
             NSApp.run()
             return
         }
+        // Main-thread cost of a pan over streaming agents; off-screen window.
+        if CommandLine.arguments.contains("--pan-stream-cost-check") {
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                do {
+                    try await PanStreamCostChecks.run()
+                    print("PanStreamCostChecks passed")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+        // Off-screen agents' tool steps wait out a gesture; off-screen window.
+        if CommandLine.arguments.contains("--gesture-defer-tools-check") {
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                do {
+                    try await GestureDeferChecks.runTools()
+                    print("GestureDeferToolsChecks passed")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
         // Headless gesture-deferral witness: an off-screen window, never the screen.
         if CommandLine.arguments.contains("--gesture-defer-check") {
             _ = NSApplication.shared
@@ -17541,6 +17573,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
 
     @MainActor
     private func publishCompanionSync(reason: DesktopCompanionPublishReason, diagnosticsReason: String) async {
+        // A check run with no companion service must not build one: that reads the
+        // relay identity from the real Keychain, which can block the main thread
+        // on a system prompt the moment an agent event schedules a publish.
+        if companionSyncService == nil, CheckFocusGuard.isQARun() { return }
         do {
             let service = try ensureDesktopCompanionSyncService()
             try await service.start()
