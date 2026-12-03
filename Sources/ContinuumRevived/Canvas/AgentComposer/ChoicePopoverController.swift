@@ -582,42 +582,42 @@ final class ChoicePopoverController {
         case .commands(let configuration):
             let safeFrame = Self.region(visibleFrame.insetBy(dx: 8, dy: 8), clearOf: obstacles, zoom: pageZoom)
             let container = CommandPopoverContentView(listView: list, zoom: pageZoom)
-            let refitZoom = pageZoom
-            let prefersAbove = motion == .composer
-            let refitRegion = Self.region(safeFrame, clearOf: obstacles, zoom: refitZoom)
-            // The side the menu opened on, decided once below (`opensAbove`): a
-            // list that shrinks while typing must not flip under the composer.
-            var opensAbove: Bool?
-            refitCommandsPanel = { [weak view] list, anchor in
-                guard let view, let window = view.window else { return .zero }
-                let size = Self.commandContentSize(
-                    list: list, configuration: configuration, visibleFrame: safeFrame, zoom: refitZoom,
-                    screenAnchor: window.convertToScreen(view.convert(anchor, to: nil)),
-                    prefersAbove: prefersAbove, side: opensAbove)
-                var frame = Self.panelFrame(
-                    contentSize: size, anchor: anchor, relativeTo: view,
-                    visibleFrame: refitRegion, zoom: refitZoom, prefersAbove: prefersAbove)
-                let screenAnchor = window.convertToScreen(view.convert(anchor, to: nil))
-                let above = frame.minY >= screenAnchor.midY
-                if let opensAbove, opensAbove != above {
-                    let gap = CGFloat(refitZoom.scaled(Space.s))
-                    frame.origin.y = opensAbove ? screenAnchor.maxY + gap : screenAnchor.minY - size.height - gap
-                    frame.origin.y = min(max(frame.origin.y, refitRegion.minY),
-                                         max(refitRegion.minY, refitRegion.maxY - size.height))
-                } else if opensAbove == nil {
-                    opensAbove = above
+            if motion == .composer {
+                let refitZoom = pageZoom
+                let refitRegion = Self.region(safeFrame, clearOf: obstacles, zoom: refitZoom)
+                // The side the menu opened on, decided once below (`opensAbove`): a
+                // list that shrinks while typing must not flip under the composer.
+                var opensAbove: Bool?
+                refitCommandsPanel = { [weak view] list, anchor in
+                    guard let view, let window = view.window else { return .zero }
+                    let size = Self.commandContentSize(
+                        list: list, configuration: configuration, visibleFrame: safeFrame, zoom: refitZoom,
+                        screenAnchor: window.convertToScreen(view.convert(anchor, to: nil)),
+                        side: opensAbove)
+                    var frame = Self.panelFrame(
+                        contentSize: size, anchor: anchor, relativeTo: view,
+                        visibleFrame: refitRegion, zoom: refitZoom, prefersAbove: true)
+                    let screenAnchor = window.convertToScreen(view.convert(anchor, to: nil))
+                    let above = frame.minY >= screenAnchor.midY
+                    if let opensAbove, opensAbove != above {
+                        let gap = CGFloat(refitZoom.scaled(Space.s))
+                        frame.origin.y = opensAbove ? screenAnchor.maxY + gap : screenAnchor.minY - size.height - gap
+                        frame.origin.y = min(max(frame.origin.y, refitRegion.minY),
+                                             max(refitRegion.minY, refitRegion.maxY - size.height))
+                    } else if opensAbove == nil {
+                        opensAbove = above
+                    }
+                    return frame
                 }
-                return frame
+                _ = refitCommandsPanel?(list, anchor)
             }
-            _ = refitCommandsPanel?(list, anchor)
             contentView = container
             contentSize = Self.commandContentSize(
                 list: list,
                 configuration: configuration,
                 visibleFrame: safeFrame,
                 zoom: pageZoom,
-                screenAnchor: screenAnchor,
-                prefersAbove: motion == .composer
+                screenAnchor: motion == .composer ? screenAnchor : nil
             )
             container.frame = NSRect(origin: .zero, size: contentSize)
             container.layoutSubtreeIfNeeded()
@@ -1097,7 +1097,6 @@ final class ChoicePopoverController {
         visibleFrame: NSRect,
         zoom: AgentPageZoom = .default,
         screenAnchor: NSRect? = nil,
-        prefersAbove: Bool = false,
         side opensAbove: Bool? = nil
     ) -> NSSize {
         // The caller's width band is a CONTENT bound, so it scales with the rung;
@@ -1120,14 +1119,7 @@ final class ChoicePopoverController {
             let gap = CGFloat(zoom.scaled(Space.s))
             let roomAbove = max(0, visibleFrame.maxY - screenAnchor.maxY - gap)
             let roomBelow = max(0, screenAnchor.minY - visibleFrame.minY - gap)
-            let above: Bool
-            if let opensAbove {
-                above = opensAbove
-            } else if prefersAbove {
-                above = roomAbove >= height || roomAbove >= roomBelow
-            } else {
-                above = !(roomBelow >= height || roomBelow >= roomAbove)
-            }
+            let above = opensAbove ?? (roomAbove >= height || roomAbove >= roomBelow)
             let room = above ? roomAbove : roomBelow
             if height > room {
                 let padding = ChoiceListView.verticalPadding(zoom: zoom) * 2
