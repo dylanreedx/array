@@ -135,17 +135,12 @@ func runAgentCharacterRosterChecks() {
            "\(picks.count) agents decoded \(picks.count) characters: \(afterAgents.characterLoads - afterOne.characterLoads)")
     expect((set.artSource as? AgentCharacterRosterSource)?.residentCount == picks.count + 1,
            "resident = the characters agents use (\(picks.count) + Mon0025)")
-    // The surfaces that list names stay small: the tile menu groups by letter,
-    // and agent.update's refusal describes the set rather than dumping it.
-    let groups = AgentCharacterMenuGroups.groups(set.characterNames)
-    expect(groups.flatMap(\.indices).sorted() == Array(0..<total) && groups.allSatisfy { $0.title != nil },
-           "the menu groups cover every character once")
+    // agent.update's refusal describes a big set rather than dumping it.
     let refusal = AgentCharacterCopy.unknownCharacterMessage(wanted: "mon09", names: set.characterNames)
     expect(refusal.count < 600 && refusal.contains("\(total) icons") && refusal.contains("Mon0901") && !refusal.contains("Mon0001"),
            "the agent.update refusal names the count and the close matches: \(refusal)")
     let small = AgentCharacterCopy.unknownCharacterMessage(wanted: "x", names: ["A", "B"])
     expect(small.hasSuffix("Allowed: A, B."), "a small set still lists every name: \(small)")
-    expect(AgentCharacterMenuGroups.groups(["B", "A"]).map { [$0.title ?? "flat"] + $0.indices.map(String.init) } == [["flat", "0", "1"]], "a small set's menu is flat, in order")
 
     // 4. Memory stays bounded however many characters are used.
     DispatchQueue.global().async {

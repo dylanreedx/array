@@ -125,6 +125,13 @@ enum ChoiceListCommand {
     case deleteBackward
 }
 
+/// A picture slot and the provider for its contents. The provider can return
+/// nil while the picture is loading, then fill the row through `reloadArt`.
+struct ChoiceListArt {
+    let size: NSSize
+    let provider: (ChoiceItem) -> NSImage?
+}
+
 /// Token-painted choice rows with one keyboard and accessibility selection path.
 /// Disabled rows remain visible but are never focusable or actionable.
 @MainActor
@@ -146,6 +153,30 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     let chrome: ChoiceListChrome
 
     private var rows: [ChoiceRowView] = []
+    private var allItems: [ChoiceItem]
+    private var filterQuery = ""
+    private let art: ChoiceListArt?
+    private let virtualizesRows: Bool
+    private var materializedIndices: Range<Int> = 0..<0
+    private var reservesLeadingSlot = false
+    private var hasDetails = false
+    private var destructiveSeparatorIndex: Int?
+    private var hasSectionedRows: Bool {
+        [.checklist, .compactChoices, .menu].contains(presentation)
+    }
+    /// A uniform list longer than this builds rows only for what its scroll view
+    /// shows, so a thousand choices cost what a screenful does.
+    static let virtualizationThreshold = 80
+    /// Rows built beyond each edge of the visible rect.
+    static let virtualizationOverscan = 4
+    var isVirtualized: Bool {
+        virtualizesRows && !hasSectionedRows && (art != nil || items.count > Self.virtualizationThreshold)
+    }
+    /// Label width over `allItems`, measured once per item set and zoom: a long
+    /// list is not re-measured on every size query, and filtering never resizes.
+    private var cachedTextWidth: CGFloat?
+    nonisolated(unsafe) private var clipBoundsObserver: NSObjectProtocol?
+    private weak var observedClipView: NSClipView?
     private let destructiveSeparator = NSView(frame: .zero)
     private var sectionSeparators: [NSView] = []
     private var listTrackingArea: NSTrackingArea?
@@ -176,14 +207,20 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     static func verticalPadding(zoom: AgentPageZoom) -> CGFloat { CGFloat(zoom.scaled(Space.m)) }
     static func minimumWidth(zoom: AgentPageZoom) -> CGFloat { CGFloat(zoom.scaled(220)) }
 
+    /// Enable `virtualizesRows` when this list is the document of a scroll view.
     init(
         items: [ChoiceItem], selectedID: String?,
         presentation: ChoiceListPresentation = .choices,
-        chrome: ChoiceListChrome = .standalone
+        chrome: ChoiceListChrome = .standalone,
+        virtualizesRows: Bool = false,
+        art: ChoiceListArt? = nil
     ) {
         self.items = items
+        self.allItems = items
         self.presentation = presentation
         self.chrome = chrome
+        self.virtualizesRows = virtualizesRows
+        self.art = art
         self.selectedID = items.contains(where: { $0.id == selectedID }) ? selectedID : nil
         // A checklist opens with nothing lit: the boxes already say what is chosen,
         // and a highlighted first row would read as one more.
@@ -200,6 +237,7 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
         setAccessibilityRole(presentation == .menu ? .menu : .list)
         setAccessibilityElement(true)
         setAccessibilityLabel("Choices")
+        updateRowMetrics()
         rebuildRows()
         applyTokens()
     }
@@ -207,30 +245,41 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    deinit {
+        if let clipBoundsObserver { NotificationCenter.default.removeObserver(clipBoundsObserver) }
+    }
+
     override var acceptsFirstResponder: Bool { presentation == .menu || items.contains(where: \.enabled) }
 
     override var intrinsicContentSize: NSSize {
         // What a row's LABEL needs, measured the way a label draws (the cell's own
         // inset included), not the way `NSString.size` measures a glyph run.
-        let textWidth = items.map { item -> CGFloat in
-            let title = ChoiceLabelMetrics.labelWidth(
-                for: item.title, font: .token(.body, zoom: pageZoom))
-            let detail = item.detail.map {
-                ChoiceLabelMetrics.labelWidth(for: $0, font: .token(.caption, zoom: pageZoom))
-            } ?? 0
-            guard presentation == .checklist || presentation == .menu else { return max(title, detail) }
-            return max(title + ChoiceRowView.swatchReserve(item, zoom: pageZoom), detail)
-                + ChoiceRowView.trailingReserve(item, zoom: pageZoom)
-        }.max() ?? 0
+        let textWidth = cachedTextWidth ?? measureTextWidth()
         let minimumWidth = presentation == .commands
             ? CGFloat(pageZoom.scaled(184)) : Self.minimumWidth(zoom: pageZoom)
-        let height = [.checklist, .compactChoices, .menu].contains(presentation)
+        let height = hasSectionedRows
             ? items.map(rowHeight(for:)).reduce(0, +) + CGFloat(separatorIndices.count) * sectionGap
             : CGFloat(items.count) * renderedRowHeight + destructiveSeparatorGap
         return NSSize(
             width: max(minimumWidth, textWidth + rowChromeWidth),
             height: height + renderedVerticalPadding * 2
         )
+    }
+
+    private func measureTextWidth() -> CGFloat {
+        let body: NSFont = .token(.body, zoom: pageZoom)
+        let caption: NSFont = .token(.caption, zoom: pageZoom)
+        let usesTrailingDetails = presentation == .checklist || presentation == .menu
+        let width = allItems.reduce(CGFloat.zero) { widest, item in
+            let title = ChoiceLabelMetrics.labelWidth(for: item.title, font: body)
+            let detail = item.detail.map { ChoiceLabelMetrics.labelWidth(for: $0, font: caption) } ?? 0
+            guard usesTrailingDetails else { return max(widest, title, detail) }
+            let swatch = ChoiceRowView.swatchReserve(item, zoom: pageZoom)
+            let trailing = ChoiceRowView.trailingReserve(item, zoom: pageZoom)
+            return max(widest, max(title + swatch, detail) + trailing)
+        }
+        cachedTextWidth = width
+        return width
     }
 
     /// A checklist row is as tall as its content; every other list is uniform.
@@ -241,7 +290,7 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
 
     /// Rows a sectioned list draws a divider above.
     private var separatorIndices: [Int] {
-        guard [.checklist, .compactChoices, .menu].contains(presentation) else { return [] }
+        guard hasSectionedRows else { return [] }
         return items.indices.filter { $0 > 0 && items[$0].separatorBefore }
     }
 
@@ -255,40 +304,37 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     private var rowChromeWidth: CGFloat {
         renderedRowInset * 2
             + ChoiceRowView.textInset(reservesLeadingSlot: reservesLeadingSlot, zoom: pageZoom, menu: presentation == .menu)
+            + ChoiceRowView.artReserve(art?.size, zoom: pageZoom)
             + ChoiceRowView.trailingInset(zoom: pageZoom)
     }
 
-    private var reservesLeadingSlot: Bool {
-        if presentation == .menu { return items.contains { $0.icon != nil || $0.swatch != nil } }
-        return ![.commands, .slashCommands].contains(presentation) || items.contains { $0.icon != nil || $0.swatch != nil }
+    private func updateRowMetrics() {
+        reservesLeadingSlot = ![.menu, .commands, .slashCommands].contains(presentation)
+            || allItems.contains { $0.icon != nil || $0.swatch != nil }
+        hasDetails = allItems.contains { $0.detail != nil }
+        destructiveSeparatorIndex = nil
+        if [.commands, .slashCommands].contains(presentation),
+           let index = items.firstIndex(where: \.destructive), index > 0 {
+            destructiveSeparatorIndex = index
+        }
     }
 
     override func layout() {
         super.layout()
-        if [.checklist, .compactChoices, .menu].contains(presentation) {
+        if hasSectionedRows {
             layoutSectionedRows()
             return
         }
-        var y = bounds.height - renderedVerticalPadding - renderedRowHeight
-        let rowInset = renderedRowInset
-        for (index, row) in rows.enumerated() {
-            if index == destructiveSeparatorIndex {
-                y -= destructiveSeparatorGap
-                let separatorInset = rowInset + CGFloat(pageZoom.scaled(4))
-                destructiveSeparator.frame = NSRect(
-                    x: separatorInset,
-                    y: y + renderedRowHeight + floor(destructiveSeparatorGap / 2),
-                    width: max(0, bounds.width - separatorInset * 2),
-                    height: LineWidth.hairline)
-            }
-            row.frame = NSRect(
-                x: rowInset,
-                y: y,
-                width: max(0, bounds.width - rowInset * 2),
-                height: renderedRowHeight
-            )
-            y -= renderedRowHeight
+        if let index = destructiveSeparatorIndex {
+            let separatorInset = renderedRowInset + CGFloat(pageZoom.scaled(4))
+            destructiveSeparator.frame = NSRect(
+                x: separatorInset,
+                y: rowFrame(at: index).maxY + floor(destructiveSeparatorGap / 2),
+                width: max(0, bounds.width - separatorInset * 2),
+                height: LineWidth.hairline)
         }
+        if isVirtualized { materializeVisibleRows() }
+        else { layoutUniformRows(startingAt: 0) }
     }
 
     private func layoutSectionedRows() {
@@ -320,7 +366,7 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
             // Every row of the list takes it, so a menu never mixes 30pt and 40pt
             // rows; at 30pt the title and subtitle of the zone cancel menu's
             // "Keep Choosing" row overlapped by seven points.
-            return items.contains(where: { $0.detail != nil })
+            return hasDetails
                 ? Self.slashCommandRowHeight(zoom: pageZoom)
                 : Self.commandRowHeight(zoom: pageZoom)
         case .slashCommands: return Self.slashCommandRowHeight(zoom: pageZoom)
@@ -337,12 +383,6 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     /// VERTICAL padding token (not `horizontalPadding`); the name is preserved
     /// here so the scaled form cannot quietly change which token it reads.
     private var renderedRowInset: CGFloat { Self.verticalPadding(zoom: pageZoom) }
-
-    private var destructiveSeparatorIndex: Int? {
-        guard [.commands, .slashCommands].contains(presentation),
-              let index = items.firstIndex(where: \.destructive), index > 0 else { return nil }
-        return index
-    }
 
     private var destructiveSeparatorGap: CGFloat {
         destructiveSeparatorIndex == nil ? 0 : CGFloat(pageZoom.scaled(9))
@@ -424,9 +464,7 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     var qaItems: [ChoiceItem] { items }
     var qaDestructiveIDs: Set<String> { Set(items.filter(\.destructive).map(\.id)) }
     var qaVisibleIconIDs: Set<String> {
-        Set(zip(items, rows).compactMap { item, row in
-            row.qaLeadingImageHidden ? nil : item.id
-        })
+        Set(rows.compactMap { $0.qaLeadingImageHidden ? nil : $0.item.id })
     }
     var qaAccessibilityLabels: [String] {
         rows.compactMap { $0.accessibilityLabel() }
@@ -448,9 +486,8 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
         rows.filter { !$0.qaTitleDrawsWhole }.map(\.item.title)
     }
     var qaFocusedRowIsVisible: Bool {
-        guard let focusedID,
-              let row = rows.first(where: { $0.item.id == focusedID }),
-              let scrollView = enclosingScrollView else { return true }
+        guard let focusedID, let scrollView = enclosingScrollView else { return true }
+        guard let row = rows.first(where: { $0.item.id == focusedID }) else { return false }
         return scrollView.documentVisibleRect.contains(row.frame)
     }
 
@@ -465,8 +502,14 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     }
 
     func scrollFocusedRowToVisible() {
-        guard let focusedID,
-              let row = rows.first(where: { $0.item.id == focusedID }) else { return }
+        guard let focusedID else { return }
+        if isVirtualized, let index = items.firstIndex(where: { $0.id == focusedID }) {
+            // The row may not exist yet: scroll to where it lies, which builds it.
+            scrollToVisible(rowFrame(at: index))
+            materializeVisibleRows()
+            return
+        }
+        guard let row = rows.first(where: { $0.item.id == focusedID }) else { return }
         layoutSubtreeIfNeeded()
         row.scrollToVisible(row.bounds)
     }
@@ -502,6 +545,7 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     /// to the rows, which own their own text and glyph metrics.
     func applyPageZoom(_ zoom: AgentPageZoom) {
         pageZoom = zoom
+        cachedTextWidth = nil
         layer?.applyCorner(.popover, zoom: pageZoom)
         for row in rows { row.applyPageZoom(pageZoom) }
         invalidateIntrinsicContentSize()
@@ -520,9 +564,15 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     /// New items for an open checklist — the boxes after a toggle, the counts after
     /// a push — keeping the focused row where it is.
     func replace(items next: [ChoiceItem]) {
-        guard next != items else { return }
-        let inPlace = rows.count == next.count && zip(rows, next).allSatisfy { $0.refresh(with: $1) }
-        items = next
+        guard next != allItems else { return }
+        let wasVirtualized = isVirtualized
+        let reservedLeadingSlot = reservesLeadingSlot
+        cachedTextWidth = nil
+        allItems = next
+        items = Self.matching(next, filterQuery)
+        updateRowMetrics()
+        let inPlace = !wasVirtualized && !isVirtualized && reservedLeadingSlot == reservesLeadingSlot
+            && rows.count == items.count && zip(rows, items).allSatisfy { $0.refresh(with: $1) }
         if !items.contains(where: { $0.id == focusedID && $0.enabled }) {
             focusedID = presentation == .checklist ? nil : items.first(where: \.enabled)?.id
         }
@@ -588,25 +638,8 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
 
     private func rebuildRows() {
         rows.forEach { $0.removeFromSuperview() }
-        let reservesLeadingSlot = self.reservesLeadingSlot
-        rows = items.map { item in
-            let row = ChoiceRowView(
-                item: item, presentation: presentation,
-                reservesLeadingSlot: reservesLeadingSlot)
-            row.onChoose = { [weak self] id in self?.choose(id: id) }
-            row.onHover = { [weak self] id in
-                guard let self, self.items.contains(where: { $0.id == id && $0.enabled }) else { return }
-                let changed = self.focusedID != id
-                self.focusedID = id
-                self.updateRows()
-                self.scrollFocusedRowToVisible()
-                if changed || self.presentation == .checklist || self.presentation == .menu { self.onFocusChange?(id) }
-            }
-            row.onAccessory = { [weak self] id, accessory in self?.pressAccessory(itemID: id, accessoryID: accessory) }
-            row.applyPageZoom(pageZoom)
-            addSubview(row)
-            return row
-        }
+        materializedIndices = 0..<0
+        rows = isVirtualized ? [] : items.map(makeRow)
         setAccessibilityChildren(rows)
         sectionSeparators.forEach { $0.removeFromSuperview() }
         sectionSeparators = separatorIndices.map { _ in
@@ -618,7 +651,134 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
         needsLayout = true
         invalidateIntrinsicContentSize()
         updateRows()
+        reloadArt()
     }
+
+    private func makeRow(_ item: ChoiceItem) -> ChoiceRowView {
+        let row = ChoiceRowView(
+            item: item, presentation: presentation,
+            reservesLeadingSlot: reservesLeadingSlot, artSize: art?.size)
+        row.onChoose = { [weak self] id in self?.choose(id: id) }
+        row.onHover = { [weak self] id in
+            guard let self else { return }
+            let changed = self.focusedID != id
+            self.focusedID = id
+            self.updateRows()
+            if !self.isVirtualized { self.scrollFocusedRowToVisible() }
+            if changed || self.presentation == .checklist || self.presentation == .menu { self.onFocusChange?(id) }
+        }
+        row.onAccessory = { [weak self] id, accessory in self?.pressAccessory(itemID: id, accessoryID: accessory) }
+        row.applyPageZoom(pageZoom)
+        addSubview(row)
+        return row
+    }
+
+    // MARK: Search
+
+    /// The items whose title contains `query`, ignoring case and accents.
+    private static func matching(_ items: [ChoiceItem], _ query: String) -> [ChoiceItem] {
+        guard !query.isEmpty else { return items }
+        return items.filter { $0.title.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+    }
+
+    /// Show only the items whose title contains `query`; empty shows them all.
+    @discardableResult
+    func filter(_ query: String) -> Bool {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query != filterQuery else { return false }
+        filterQuery = query
+        items = Self.matching(allItems, query)
+        focusedID = presentation == .checklist ? nil : items.first(where: \.enabled)?.id
+        updateRowMetrics()
+        rebuildRows()
+        applyTokens()
+        return true
+    }
+
+    /// Ask the owner again for the pictures of the rows on screen.
+    func reloadArt(for id: String? = nil) {
+        guard let art else { return }
+        for row in rows where row.art == nil && (id == nil || row.item.id == id) {
+            row.art = art.provider(row.item)
+        }
+    }
+
+    // MARK: Virtualization
+
+    /// Row `index`'s frame, in this (unflipped) view: the layout a non-virtual
+    /// list of the same items would give it.
+    private func rowFrame(at index: Int) -> NSRect {
+        let height = renderedRowHeight
+        let gap = destructiveSeparatorIndex.map { index >= $0 ? destructiveSeparatorGap : 0 } ?? 0
+        let y = bounds.height - renderedVerticalPadding - height * CGFloat(index + 1) - gap
+        return NSRect(x: renderedRowInset, y: y, width: max(0, bounds.width - renderedRowInset * 2), height: height)
+    }
+
+    /// Build the rows the scroll view shows (and a few beyond), drop the rest.
+    private func materializeVisibleRows() {
+        guard isVirtualized, let scrollView = enclosingScrollView else { return }
+        observeClipView()
+        let height = renderedRowHeight
+        let top = bounds.height - renderedVerticalPadding
+        let visible = scrollView.documentVisibleRect.intersection(bounds)
+        guard !visible.isEmpty else { return }
+        func rowOffset(at y: CGFloat) -> CGFloat {
+            let offset = top - y
+            if let index = destructiveSeparatorIndex {
+                let separator = CGFloat(index) * height
+                if offset > separator { return max(separator, offset - destructiveSeparatorGap) / height }
+            }
+            return offset / height
+        }
+        let first = min(items.count, max(0, Int(floor(rowOffset(at: visible.maxY))) - Self.virtualizationOverscan))
+        let end = min(items.count, max(first, Int(ceil(rowOffset(at: visible.minY))) + Self.virtualizationOverscan))
+        let range = first..<end
+        if range != materializedIndices {
+            let oldRows = rows
+            let oldIndices = materializedIndices
+            for (index, row) in zip(oldIndices, oldRows) where !range.contains(index) {
+                row.removeFromSuperview()
+            }
+            rows = range.map { index in
+                oldIndices.contains(index) ? oldRows[index - oldIndices.lowerBound] : makeRow(items[index])
+            }
+            materializedIndices = range
+            setAccessibilityChildren(rows)
+            updateRows()
+            reloadArt()
+        }
+        layoutUniformRows(startingAt: first)
+    }
+
+    private func layoutUniformRows(startingAt start: Int) {
+        for (offset, row) in rows.enumerated() {
+            let frame = rowFrame(at: start + offset)
+            if row.frame != frame { row.frame = frame }
+        }
+    }
+
+    /// Rows are rebuilt as the enclosing scroll view scrolls.
+    private func observeClipView() {
+        guard let clip = enclosingScrollView?.contentView, clip !== observedClipView else { return }
+        if let clipBoundsObserver { NotificationCenter.default.removeObserver(clipBoundsObserver) }
+        observedClipView = clip
+        clip.postsBoundsChangedNotifications = true
+        clipBoundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: clip, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.materializeVisibleRows() }
+        }
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        if isVirtualized { needsLayout = true }
+    }
+
+    /// The rows built now, for checks: a virtual list holds only a screenful.
+    var qaBuiltRowIDs: [String] { rows.map(\.item.id) }
+    /// Built rows showing a picture (for checks).
+    var qaRowsWithArt: Int { rows.filter { $0.art != nil }.count }
 
     private func updateRows() {
         for row in rows {
@@ -632,6 +792,14 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
     private(set) var item: ChoiceItem
     let presentation: ChoiceListPresentation
     let reservesLeadingSlot: Bool
+    /// The list's picture slot, or nil for none.
+    let artSize: NSSize?
+    private let artView: NSImageView?
+    /// The row's picture, drawn as is (never a template).
+    var art: NSImage? {
+        get { artView?.image }
+        set { artView?.image = newValue }
+    }
     var onChoose: ((String) -> Void)?
     var onHover: ((String) -> Void)?
     var onAccessory: ((String, String) -> Void)?
@@ -668,11 +836,13 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
 
     init(
         item: ChoiceItem, presentation: ChoiceListPresentation,
-        reservesLeadingSlot: Bool
+        reservesLeadingSlot: Bool, artSize: NSSize? = nil
     ) {
         self.item = item
         self.presentation = presentation
         self.reservesLeadingSlot = reservesLeadingSlot
+        self.artSize = artSize
+        self.artView = artSize.map { _ in NSImageView(frame: .zero) }
         super.init(frame: .zero)
         wantsLayer = true
         layer?.applyCorner(.card, zoom: pageZoom)
@@ -689,6 +859,12 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
         leadingImageView.imageScaling = .scaleProportionallyDown
         leadingImageView.setAccessibilityElement(false)
         addSubview(leadingImageView)
+        if let artView {
+            artView.imageScaling = .scaleProportionallyUpOrDown
+            artView.imageAlignment = .alignCenter
+            artView.setAccessibilityElement(false)
+            addSubview(artView)
+        }
         addSubview(titleLabel)
         addSubview(detailLabel)
         if presentation == .menu {
@@ -760,6 +936,12 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
 
     static func trailingInset(zoom: AgentPageZoom) -> CGFloat { CGFloat(zoom.scaled(8)) }
 
+    /// The picture slot and its gap before the title.
+    static func artReserve(_ size: NSSize?, zoom: AgentPageZoom) -> CGFloat {
+        guard let size else { return 0 }
+        return CGFloat(zoom.scaled(Double(size.width))) + CGFloat(zoom.scaled(8))
+    }
+
     static func swatchSide(zoom: AgentPageZoom) -> CGFloat { CGFloat(zoom.scaled(7)) }
 
     /// The dot and its gap before a checklist title.
@@ -803,7 +985,13 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
         let leadingX = CGFloat(pageZoom.scaled(presentation == .menu ? 26 : 8))
         leadingImageView.frame = NSRect(
             x: leadingX, y: floor((bounds.height - glyphSide) / 2), width: glyphSide, height: glyphSide)
-        let textX = Self.textInset(reservesLeadingSlot: reservesLeadingSlot, zoom: pageZoom, menu: presentation == .menu)
+        var textX = Self.textInset(reservesLeadingSlot: reservesLeadingSlot, zoom: pageZoom, menu: presentation == .menu)
+        if let artSize, let artView {
+            let width = CGFloat(pageZoom.scaled(Double(artSize.width)))
+            let height = CGFloat(pageZoom.scaled(Double(artSize.height)))
+            artView.frame = NSRect(x: textX, y: floor((bounds.height - height) / 2), width: width, height: height)
+            textX += Self.artReserve(artSize, zoom: pageZoom)
+        }
         let trailingInset = Self.trailingInset(zoom: pageZoom)
         if presentation == .checklist {
             layoutChecklist(textX: textX, trailingInset: trailingInset)

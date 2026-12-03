@@ -9,8 +9,8 @@ import Foundation
 // through the production boot mount and dispatch, with the real supervisor
 // saving the record. The pick reaches the tile header and the sidebar row, a
 // fresh store reads it back, an unknown name is refused with the allowed names,
-// null returns the hashed pick, and the tile's own Character menu writes the
-// same record through `performActionForItem`.
+// null returns the hashed pick, and the tile's own Icon picker writes the same
+// record through the shared choice list.
 @MainActor
 enum WorkspaceAPIAgentCharacterChecks {
     struct Failure: Error, CustomStringConvertible { let description: String }
@@ -72,7 +72,10 @@ enum WorkspaceAPIAgentCharacterChecks {
         defer { window.orderOut(nil) }
         tile.layoutSubtreeIfNeeded()
         func atlas(_ index: Int) -> CGImage? { controller.atlas(theme: theme, character: index, appearance: .dark)?.image }
-        func tileShows(_ index: Int) -> Bool { (tile.qaCharacterLayer?.contents as AnyObject?) === atlas(index) }
+        func tileShows(_ index: Int) -> Bool {
+            guard let expected = atlas(index) else { return false }
+            return (tile.qaCharacterLayer?.contents as AnyObject?) === expected
+        }
         try expect(tileShows(hashed), "before any pick, the header shows the hashed character")
 
         let inbox = AgentInboxView(frame: NSRect(x: 0, y: 0, width: 300, height: 400))
@@ -87,7 +90,11 @@ enum WorkspaceAPIAgentCharacterChecks {
                 from: AgentsBoardRow(agentId: id, status: .idle, lastSummary: "", recent: [], updatedAt: now),
                 record: supervisor.records[f.agentId], now: now)])
             inbox.layoutForQA()
-            return (inbox.cellForQA(id: id)?.characterLayerForQA.contents as AnyObject?) === atlas(index)
+            guard let cell = inbox.cellForQA(id: id), let expected = atlas(index) else { return false }
+            if AgentInbox96CellView.leadPlateOn {
+                return cell.leadPlateShownForQA && (cell.leadPlateForQA.spriteForQA.contents as AnyObject?) === expected
+            }
+            return (cell.characterLayerForQA.contents as AnyObject?) === expected
         }
         try expect(rowShows(hashed), "before any pick, the row shows the hashed character")
 
@@ -115,28 +122,38 @@ enum WorkspaceAPIAgentCharacterChecks {
         try expect(try AgentStore().load(id: f.agentId)?.characterName == nil, "the clear persists")
         try expect(tileShows(hashed) && rowShows(hashed), "cleared, both surfaces return to the hashed character")
 
-        // The tile's own menu writes the same record.
-        guard let root = tile.makeAdditionalTitleBarMenuItems().first(where: { $0.title == AgentCharacterCopy.menu }),
-              let menu = root.submenu,
-              let index = menu.items.firstIndex(where: { $0.title == pick }) else {
-            throw Failure(description: "the tile menu offers no Character submenu with \(pick)")
+        // The tile's own picker writes the same record.
+        tile.presentsCharacterPickerOffscreenForQA = true
+        func openIconChoices() throws -> ChoiceListView {
+            guard let item = tile.titleBarContextMenuForQA().items.first(where: { $0.identifier?.rawValue == "agentTile.character" }),
+                  let action = item.action, NSApp.sendAction(action, to: item.target, from: item),
+                  CharacterRosterChecks.pump(until: { tile.characterPickerForQA?.isPresented == true }),
+                  let list = tile.characterPickerForQA?.listView else {
+                throw Failure(description: "the tile menu did not open the Icon picker")
+            }
+            return list
         }
-        try expect(menu.items.first?.title == "Automatic" && menu.items.first?.state == .on,
+        let choices = try openIconChoices()
+        try expect(choices.items.first?.title == "Automatic" && choices.selectedID == choices.items.first?.id,
                    "Automatic is ticked while the hash chooses")
-        menu.performActionForItem(at: index)
+        guard let iconID = choices.items.first(where: { $0.title == pick })?.id else {
+            throw Failure(description: "the Icon picker is missing \(pick)")
+        }
+        choices.choose(id: iconID)
         try expect(supervisor.records[f.agentId]?.characterName == pick && tileShows(pickIndex),
-                   "picking from the tile menu saves and shows the character")
-        let automatic = tile.makeAdditionalTitleBarMenuItems().first(where: { $0.title == AgentCharacterCopy.menu })!.submenu!
-        automatic.performActionForItem(at: 0)
+                   "picking from the tile saves and shows the character")
+        let reopened = try openIconChoices()
+        try expect(reopened.selectedID == iconID, "the picker opens on the saved icon")
+        if let automatic = reopened.items.first { reopened.choose(id: automatic.id) }
         try expect(supervisor.records[f.agentId]?.characterName == nil && tileShows(hashed), "Automatic clears the pick")
 
         // Off: no menu, the pick still stored.
         _ = try result(update(pick))
         suite.set(false, forKey: AgentCharacterConfig.enabledKey)
         controller.reload()
-        try expect(!tile.makeAdditionalTitleBarMenuItems().contains(where: { $0.title == AgentCharacterCopy.menu }),
-                   "with characters off the tile offers no Character menu")
+        try expect(!tile.makeAdditionalTitleBarMenuItems().contains(where: { $0.identifier?.rawValue == "agentTile.character" }),
+                   "with icons off the tile offers no Icon action")
         try expect(supervisor.records[f.agentId]?.characterName == pick, "turning characters off keeps the pick")
-        return "Workspace API agent character checks passed: agent.update saves the set's spelling, the header and the row show it, a fresh store reads it, replay and unchanged, unknown names refused with the allowed list, null clears, and the tile's Character menu writes the same record"
+        return "Workspace API agent character checks passed: agent.update saves the set's spelling, the header and the row show it, a fresh store reads it, replay and unchanged, unknown names refused with the allowed list, null clears, and the tile's Icon picker writes the same record"
     }
 }

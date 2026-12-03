@@ -43,6 +43,15 @@ final class AgentCharacterSpriteAtlas: @unchecked Sendable {
         (inkRect, typicalInkSide, bodyCentre) = Self.measureInk(atlas)
     }
 
+    /// One held pose at the atlas's native resolution.
+    @MainActor
+    func stillImage(_ still: AgentCharacterStill) -> NSImage? {
+        let frame = atlas.frames[atlas.frameIndex(of: still)]
+        let bounds = CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
+        guard let cropped = image.cropping(to: bounds) else { return nil }
+        return NSImage(cgImage: cropped, size: bounds.size)
+    }
+
     /// 12 fps: the fastest any character steps (plan 110 §5.2 rule 6).
     static let minimumFrameDuration: CFTimeInterval = 1.0 / 12
 

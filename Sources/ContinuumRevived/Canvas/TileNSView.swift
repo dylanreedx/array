@@ -285,7 +285,18 @@ class TileNSView: NSView, TokenThemed {
     var qaProviderMarkRect: NSRect? { titleBar?.qaProviderMarkRect }
     func qaTitleRectInBar() -> NSRect? { titleBar?.qaTitleRect() }
     func qaStatusPillRectInBar() -> NSRect? { agentStatus.flatMap { titleBar?.qaStatusPillRect(for: $0) } }
-    var titleBarActionsFrameForQA: NSRect? { titleBar?.actionsFrameForQA.map { titleBar!.convert($0, to: self) } }
+    var titleBarActionsFrameForQA: NSRect? { titleBarActionsFrame }
+
+    private var titleBarActionsFrame: NSRect? {
+        guard let titleBar, let frame = titleBar.actionsFrame else { return nil }
+        return titleBar.convert(frame, to: self)
+    }
+
+    var titleBarActionsAnchor: NSRect? {
+        guard let titleBar, let anchor = titleBarActionsFrame else { return nil }
+        guard stickyHeadShowing, let stickyHead else { return anchor }
+        return anchor.offsetBy(dx: 0, dy: stickyHead.frame.minY - titleBar.frame.minY)
+    }
 
     /// ARRAY_TRANSCRIPT_RENDERER=canvas: while true the title bar's controls are
     /// detached and the bar draws them itself (`NativeViewVectorRenderer`). A
@@ -2869,7 +2880,7 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
     private var actionsButton: AgentTileOverflowButton?
     var actionsButtonForQA: NSView? { actionsButton }
     var usesCustomActionsForQA: Bool { actionsButton.map { $0.subviews.allSatisfy { !($0 is NSButton) } } ?? false }
-    var actionsFrameForQA: NSRect? { actionsButton?.frame }
+    var actionsFrame: NSRect? { actionsButton?.frame }
 
     func enableActions() {
         guard actionsButton == nil else { return }

@@ -97,6 +97,7 @@ BOARDS_ONLY=0
 BOARD_COMMENTS_ONLY=0
 WORKSPACE_SELECTOR_ONLY=0
 AGENT_TILE_MENU_ONLY=0
+AGENT_ICONS_ONLY=0
 TRANSCRIPT_VIEWPORT_ONLY=0
 IOS_PREVIEW_PROOF_ONLY=0
 IOS_PREVIEW_LIVE_ONLY=0
@@ -194,6 +195,7 @@ if [[ $# -gt 0 ]]; then
       AGENT_REFERENCE_ONLY=1
       shift
       ;;
+    --agent-icons) AGENT_ICONS_ONLY=1; shift ;;
     --agent-tile-menu)
       AGENT_TILE_MENU_ONLY=1
       shift
@@ -248,7 +250,7 @@ if [[ $# -gt 0 ]]; then
       ;;
     -h|--help)
       cat <<'USAGE'
-Usage: scripts/run-matrix.sh [--sticky-head | --startup-spike | --browser-scheduling | --focus-safe-input | --awake-only | --skip-awake | --permission-ux | --agent-schedules | --share-revocation | --composer-send | --collaboration | --boards | --fast | --tile-selection | --agent-reference | --transcript-viewport | --sidebar-refinements | --sidebar-fold-band | --workspace-selector | --agent-tile-menu | --codex-permissions | --ios-preview-proof | --ios-preview-live | --ios-preview-tile | --companion-tasks | --notifications | --notifications-linux | --hook-bridge | --managed-mode | --helper-isolation | --tool-context | --helper-context-diet]
+Usage: scripts/run-matrix.sh [--sticky-head | --startup-spike | --browser-scheduling | --focus-safe-input | --awake-only | --skip-awake | --permission-ux | --agent-schedules | --share-revocation | --composer-send | --collaboration | --boards | --fast | --tile-selection | --agent-reference | --transcript-viewport | --sidebar-refinements | --sidebar-fold-band | --workspace-selector | --agent-tile-menu | --agent-icons | --codex-permissions | --ios-preview-proof | --ios-preview-live | --ios-preview-tile | --companion-tasks | --notifications | --notifications-linux | --hook-bridge | --managed-mode | --helper-isolation | --tool-context | --helper-context-diet]
 
 
 --sticky-head rebuilds Array with -j 2, then runs sticky head, icon, jump, and camera neighbors serially.
@@ -290,6 +292,7 @@ remains required.
 --agent-tile-menu rebuilds the app and reports native agent menus, chrome
 scaling, page zoom, face switching, identity color, tile rename and location actions.
 It is a targeted development gate, not the full release matrix.
+--agent-icons runs the offline icon pack, Settings and shared choice checks.
 --managed-mode runs the hook-bridge legs plus managed lead argv, hooks, persistence
 and exposure checks.
 
@@ -1572,6 +1575,26 @@ if [[ "$AGENT_TILE_MENU_ONLY" -eq 1 ]]; then
   run_app_check .build/debug/Array --ui-probe-check
   run_app_check .build/debug/Array --composer-mounted-containment-check
   matrix_report 'Agent tile menu matrix (targeted)'
+  exit $?
+fi
+if [[ "$AGENT_ICONS_ONLY" -eq 1 ]]; then
+  run_leg scripts/check-color-hygiene.sh
+  run swift build --product Array
+  if [[ ${#MATRIX_SELECTED[@]} -eq 0 ]] ||
+    matrix_list_contains --agent-character-roster-check "${MATRIX_SELECTED[@]}" ||
+    matrix_list_contains --agent-character-theme-check "${MATRIX_SELECTED[@]}"; then
+    run swift build --product ContinuumRevivedCoreChecks
+  fi
+  run_leg .build/debug/ContinuumRevivedCoreChecks --agent-character-roster-check
+  run_leg .build/debug/ContinuumRevivedCoreChecks --agent-character-theme-check
+  run_app_check .build/debug/Array --character-roster-check
+  run_app_check .build/debug/Array --character-settings-check
+  run_app_check .build/debug/Array --found-character-themes-check
+  run_app_check .build/debug/Array --duckherd-theme-check
+  run_app_check .build/debug/Array --agent-native-menu-check
+  run_app_check .build/debug/Array --workspace-api-agent-character-check
+  run_app_check .build/debug/Array --choice-geometry-check
+  matrix_report 'Agent icons matrix (targeted)'
   exit $?
 fi
 if [[ "$TRANSCRIPT_VIEWPORT_ONLY" -eq 1 ]]; then
@@ -3097,8 +3120,9 @@ run_app_check .build/debug/Array --character-sounds-check
 # Plan 110: agent-made sets in the themes folder reach the row and the tile header
 # live (new, edited, half-written, removed), and the validator binary's verdicts.
 run_app_check .build/debug/Array --character-themes-live-check
-# Plan 118: a 1,025-character image roster is one set; import, list and select decode no image; one
-# agent loads one character off the main thread; the real row draws it.
+# Plan 118: 1,025 roster icons import as an index; the sidebar draws a character
+# off-main. Settings and the tile picker search and scroll every icon with bounded
+# live rows and decoded art. The tile's picker persists a filtered selection.
 run_app_check .build/debug/Array --character-roster-check
 # Any-size sets: a 1,025-character roster loads as an index (0 decoded), N agents
 # decode N characters off the main thread, Duckherd JSON keeps the reference corpus

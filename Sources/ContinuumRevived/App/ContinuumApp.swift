@@ -3576,7 +3576,7 @@ enum ContinuumApp {
                 Foundation.exit(1)
             }
         }
-        // Plan 118: a 964-character image roster as one set, loaded one character at a time.
+        // Plan 118: a 1,025-character roster, searchable with bounded live rows and decoded art.
         if CommandLine.arguments.contains("--character-roster-check") {
             _ = NSApplication.shared
             do {

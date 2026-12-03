@@ -187,31 +187,6 @@ public enum AgentCharacterCopy {
     }
 }
 
-/// How the tile's per-agent icon menu lays a set out: a small set flat, in its
-/// own order; a set bigger than `flatLimit` grouped by first letter (each group
-/// in the set's order), so a thousand names never make one thousand-row menu.
-public enum AgentCharacterMenuGroups {
-    public static let flatLimit = 40
-
-    public struct Group: Equatable, Sendable {
-        /// nil for the flat list; else the letter ("A"), or "#" for the rest.
-        public let title: String?
-        public let indices: [Int]
-    }
-
-    public static func groups(_ names: [String]) -> [Group] {
-        guard names.count > flatLimit else { return [Group(title: nil, indices: Array(names.indices))] }
-        var byKey: [String: [Int]] = [:]
-        for (index, name) in names.enumerated() {
-            let first = name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).uppercased().first
-            let key = first.map { $0.isASCII && $0.isLetter ? String($0) : "#" } ?? "#"
-            byKey[key, default: []].append(index)
-        }
-        return byKey.keys.sorted { ($0 == "#" ? "~" : $0) < ($1 == "#" ? "~" : $1) }
-            .map { Group(title: $0, indices: byKey[$0]!) }
-    }
-}
-
 /// Settings › Agent Icons. Off by default.
 public enum AgentCharacterConfig {
     public static let bubbleStyleKey = "agentCharacters.bubbleStyle"

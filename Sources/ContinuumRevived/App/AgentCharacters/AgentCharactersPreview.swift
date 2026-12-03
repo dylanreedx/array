@@ -55,7 +55,12 @@ final class AgentCharactersPreview: NSObject, NSApplicationDelegate {
             scenes.append(scene)
         }
         if let theme = AgentCharacterController.shared.theme {
-            let grid = AgentCharacterPreviewGridView(theme: theme)
+            let grid: NSView
+            if AgentCharacterPreviewGridView.isBrowsed(theme) {
+                grid = AgentCharacterBrowserView(theme: theme)
+            } else {
+                grid = AgentCharacterPreviewGridView(theme: theme)
+            }
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: grid.frame.size).insetBy(dx: -16, dy: -16),
                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
             window.title = "Agent characters — every character in every state"
