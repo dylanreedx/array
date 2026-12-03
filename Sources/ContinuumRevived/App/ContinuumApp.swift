@@ -9855,31 +9855,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// Interactive startup owns this task. A lazily created supervisor reads
     /// it at preflight time, without forcing supervisor creation at boot.
     private var transcriptMigrationTask: Task<AgentTranscriptStore.MigrationReport, Error>?
-    #if ARRAY_FILM
+    private static func agentRunnerOverride() -> ((AgentRunnerLaunch) -> AgentRunning)? {
+        #if ARRAY_FILM
+        // A film sends to its scripted runner.
+        guard FilmScene.isRequested else { return nil }
+        return { FilmAgentRunner.runner(for: $0) }
+        #else
+        // A trace runs on copied state and cannot resume the original sessions.
+        guard LaunchTimeline.tracePath != nil else { return nil }
+        return { LaunchTimeline.runner(for: $0) }
+        #endif
+    }
+
     lazy var agentSupervisor = AgentSupervisor(
         store: AgentStore(smokeTest: smokeTestEnabled),
-        // Film build: a film run never launches a CLI. A real composer send lands in
-        // the film's stub runner (Film/FilmAgentRunner.swift), which the scene's verbs
-        // complete; outside a film run it is exactly `productionRunner`.
-        makeRunner: FilmScene.isRequested ? FilmAgentRunner.runner(for:) : nil,
-        attachmentStore: agentComposerAttachmentStore,
-        submissionRecoveryStore: agentComposerDraftStore,
-        transcriptStore: agentTranscriptStore,
-        transcriptMigrationTaskProvider: { [weak self] in self?.transcriptMigrationTask }
-    )
-    #else
-    lazy var agentSupervisor = AgentSupervisor(
-        store: AgentStore(smokeTest: smokeTestEnabled),
-        // A traced launch runs on a copy of a real store: it must never start
-        // a CLI, or the copy resumes the original's sessions beside it.
-        makeRunner: LaunchTimeline.tracePath == nil ? nil : LaunchTimeline.runner(for:),
+        makeRunner: Self.agentRunnerOverride(),
         nameTitlerCommand: LaunchTimeline.nameTitlerCommand,
         attachmentStore: agentComposerAttachmentStore,
         submissionRecoveryStore: agentComposerDraftStore,
         transcriptStore: agentTranscriptStore,
         transcriptMigrationTaskProvider: { [weak self] in self?.transcriptMigrationTask }
     )
-    #endif
     /// Agent CLI versions and in-app updates (Settings › Agents, ⌘K). `shared`
     /// stays inert unless `applicationDidFinishLaunching` enables it; a check
     /// injects its own center here.
