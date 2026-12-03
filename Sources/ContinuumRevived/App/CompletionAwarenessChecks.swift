@@ -73,6 +73,7 @@ enum CompletionAwarenessChecks {
         canvas.frame = NSRect(x: 0, y: 0, width: 900, height: 640)
 
         let delegate = AppDelegate()
+        delegate.qaStubCompanionPublish()
         canvas.focusBroker = delegate.focusBroker
         // A fixture window is parked off every display (`orderFrontOffscreenForChecks`),
         // so its real `occlusionState` never contains `.visible`. This is the same

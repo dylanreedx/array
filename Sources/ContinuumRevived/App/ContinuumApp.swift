@@ -27755,6 +27755,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// The agent-EVENT push (what `scheduleAgentSurfacePush` fires), not a rebuild.
     func qaPushAgentSurfacesForEvent() { pushAgentSurfaces(notify: false) }
 
+    func qaStubCompanionPublish() {
+        companionPublishPush = CoalescedPush {}
+    }
+
     func qaPrepareForOfflineSceneCheck(
         canvas: CanvasNSView,
         browserEngine: BrowserEngineContext,
