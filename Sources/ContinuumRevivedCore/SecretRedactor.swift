@@ -1,6 +1,13 @@
 import Foundation
 
 public enum SecretRedactor {
+    // Every start inside a scheme-character run ends at the same ://.
+    // Include any leading digits or punctuation in the replacement's prefix
+    // so the bytes before the first scheme letter are preserved.
+    private static let urlSchemePrefix = #"(?<![a-z0-9+.-])[0-9+.-]*+[a-z][a-z0-9+.-]*+://"#
+    private static let urlUserInfoRedaction = #"(?i)(\#(urlSchemePrefix))([^/@\s]*+)@"#
+    private static let urlUserInfoDiscovery = #"(?i)\#(urlSchemePrefix)([^/@\s]++)@"#
+
     public static func redact(_ text: String, explicitSecrets: [String] = []) -> String {
         var redacted = text
         for secret in explicitSecrets where !secret.isEmpty {
@@ -10,7 +17,7 @@ public enum SecretRedactor {
         // Redact URL userinfo before any value is retained. This is deliberately
         // conservative: a URL with credentials is never allowed to keep the
         // user/password pair in a detail string.
-        redacted = replace(redacted, pattern: #"(?i)([a-z][a-z0-9+.-]*://)([^/@\s]*(?::[^/@\s]*)?)@"#, template: "$1[REDACTED]@")
+        redacted = replace(redacted, pattern: urlUserInfoRedaction, template: "$1[REDACTED]@")
         redacted = replace(redacted, pattern: #"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"#, template: "$1[REDACTED]")
         redacted = replace(redacted, pattern: #"(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._~+/=-]+"#, template: "$1[REDACTED]")
         // Cover both shell-ish key=value syntax and JSON's quoted
@@ -83,8 +90,11 @@ public enum SecretRedactor {
 
         // Header/JSON/shell key-value forms, including names such as
         // X-Api-Key and private-signing-key.
+        // Every start inside one unquoted key run has the same right edge.
+        // Try the run once, skipping leading digits/underscores outside the
+        // captured key. Quoted starts still have their own exact match.
         appendMatchValues(
-            #"(?i)([\"']?[-A-Za-z][A-Za-z0-9_-]*[\"']?\s*[:=]\s*)(?:\"([^\"\\]*(?:\\.[^\"\\]*)*)\"|'([^']*)'|([^\s\"',}&\]]+))"#,
+            #"(?i)(?:(?<![A-Za-z0-9_-])[0-9_]*+(?=[-A-Za-z])|(?=[\"']))([\"']?[-A-Za-z][A-Za-z0-9_-]*+[\"']?\s*+[:=]\s*)(?:\"([^\"\\]*(?:\\.[^\"\\]*)*)\"|'([^']*)'|([^\s\"',}&\]]+))"#,
             [2, 3, 4],
             keyIndex: 1
         )
@@ -92,7 +102,7 @@ public enum SecretRedactor {
         appendMatchValues(#"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]+)"#, [1])
         // A URL's userinfo is credential-bearing even when no explicit secret
         // was supplied. The whole userinfo is used only as an omission signal.
-        appendMatchValues(#"(?i)[a-z][a-z0-9+.-]*://([^/@\s]+)@"#, [1])
+        appendMatchValues(urlUserInfoDiscovery, [1])
         // Only sensitive query names contribute implicit secrets; ordinary
         // search/query parameters must not make every affected path disappear.
         for match in matches(in: text, pattern: #"(?i)[?&]([^=&#\s]+)=([^&#]*)"#) {

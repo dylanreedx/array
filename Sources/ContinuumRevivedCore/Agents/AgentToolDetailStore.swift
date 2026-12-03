@@ -319,6 +319,7 @@ public struct AgentToolDetailSanitizer: Sendable {
     // store) is created. It is intentionally not Codable or persisted: secret
     // equality is useful only while associating this host-local lifecycle.
     private let fingerprintKey: SymmetricKey
+    private(set) var qaScannedArgumentFieldCount = 0
 
     public init(
         limits: AgentToolDetailLimits = AgentToolDetailLimits(),
@@ -349,17 +350,14 @@ public struct AgentToolDetailSanitizer: Sendable {
         return trimmed
     }
 
-    func sanitizeArguments(_ fields: [AgentToolDetailField], explicitSecrets: [String]) -> [AgentToolDetailArgument] {
-        guard limits.maxArguments > 0 else { return [] }
-        let clippedFields = Array(fields.prefix(limits.maxArguments))
-        let secrets = explicitSecrets + discoveredSensitiveValues(in: clippedFields)
-        return clippedFields.map { field in
-            let key = Self.sanitizedKey(field.key, explicitSecrets: secrets, maxBytes: limits.maxArgumentKeyBytes)
+    func sanitizeArguments(_ fields: ArraySlice<AgentToolDetailField>, explicitSecrets: [String]) -> [AgentToolDetailArgument] {
+        fields.map { field in
+            let key = Self.sanitizedKey(field.key, explicitSecrets: explicitSecrets, maxBytes: limits.maxArgumentKeyBytes)
             if SecretRedactor.isSensitiveName(key) || SecretRedactor.isSensitiveName(field.key) {
                 let bounded = boundText("[REDACTED]", maxBytes: limits.maxFieldValueBytes, maxLines: limits.maxFieldValueLines, redacted: true)
                 return AgentToolDetailArgument(key: key, value: bounded, sensitiveKeyFiltered: true)
             }
-            let redacted = SecretRedactor.redact(field.value, explicitSecrets: secrets)
+            let redacted = SecretRedactor.redact(field.value, explicitSecrets: explicitSecrets)
             let isCommand = key == AgentToolDetailObservation.shellCommandKey
             return AgentToolDetailArgument(
                 key: key,
@@ -374,12 +372,9 @@ public struct AgentToolDetailSanitizer: Sendable {
         }
     }
 
-    func sensitiveFingerprints(in fields: [AgentToolDetailField], explicitSecrets: [String]) -> Set<String> {
-        Set((explicitSecrets + discoveredSensitiveValues(in: fields)).compactMap { fingerprint($0) })
-    }
-
-    func discoveredSensitiveValues(in fields: [AgentToolDetailField]) -> [String] {
-        fields.flatMap { field in
+    mutating func discoveredSensitiveValues(in fields: ArraySlice<AgentToolDetailField>) -> [String] {
+        qaScannedArgumentFieldCount &+= fields.count
+        return fields.flatMap { field in
             let fieldValue = SecretRedactor.isSensitiveName(field.key) ? [field.value] : []
             return fieldValue + SecretRedactor.discoveredSensitiveValues(in: field.value)
         }
@@ -734,7 +729,7 @@ public actor AgentToolDetailStore {
     private var expiredAt: [AgentToolDetailKey: UInt64] = [:]
     public nonisolated let currentDate: @Sendable () -> Date
     public nonisolated let timeToLive: TimeInterval
-    private let sanitizer: AgentToolDetailSanitizer
+    private var sanitizer: AgentToolDetailSanitizer
     private var expiryTask: Task<Void, Never>?
 
     public init(
@@ -746,6 +741,9 @@ public actor AgentToolDetailStore {
         self.timeToLive = max(0, timeToLive)
         self.sanitizer = AgentToolDetailSanitizer(limits: limits)
     }
+
+    /// Argument values inspected for cross-field redaction.
+    public var qaScannedArgumentFieldCount: Int { sanitizer.qaScannedArgumentFieldCount }
 
     /// Stop the local reaper when its owning session is torn down. The weak
     /// capture in the task also makes store deallocation cancellation-safe.
@@ -761,12 +759,16 @@ public actor AgentToolDetailStore {
         // resurrects an older record, even if the background task has not run.
         expireLocked(at: observedAt)
         startExpiryTaskIfNeeded()
-        let implicitSecrets = sanitizer.discoveredSensitiveValues(in: start.arguments)
-        let eventSecrets = start.explicitSecrets + implicitSecrets
+        let displayedFields = start.arguments.prefix(max(0, sanitizer.limits.maxArguments))
+        let displayedSecrets = sanitizer.discoveredSensitiveValues(in: displayedFields)
+        let omittedSecrets = sanitizer.discoveredSensitiveValues(in: start.arguments.dropFirst(displayedFields.count))
+        let eventSecrets = start.explicitSecrets + displayedSecrets + omittedSecrets
         let sanitizedToolName = sanitizer.sanitizeToolName(start.toolName, explicitSecrets: eventSecrets)
-        let sanitizedArguments = sanitizer.sanitizeArguments(start.arguments, explicitSecrets: eventSecrets)
+        // Preserve replacement order for overlapping secrets: arguments get the
+        // event discoveries followed by the discoveries from displayed fields.
+        let sanitizedArguments = sanitizer.sanitizeArguments(displayedFields, explicitSecrets: eventSecrets + displayedSecrets)
         let sanitizedFiles = sanitizer.sanitizeFiles(start.affectedFiles, existing: [], explicitSecrets: eventSecrets)
-        let sensitiveFingerprints = sanitizer.sensitiveFingerprints(in: start.arguments, explicitSecrets: start.explicitSecrets)
+        let sensitiveFingerprints = sanitizer.explicitFingerprints(eventSecrets)
         let existing = details[start.identity]
         let knownFingerprints = (existing?.sensitiveStartFingerprints ?? []).union(sensitiveFingerprints)
         let sanitizedChanges = sanitizer.exceedsSensitiveFingerprintWorkBudget(

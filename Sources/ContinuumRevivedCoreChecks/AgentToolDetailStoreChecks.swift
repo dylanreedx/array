@@ -6,6 +6,11 @@ private let testToolDetailScope = AgentToolDetailScope(agentID: "checks-agent", 
 private func testToolDetailKey(_ id: AgentToolDetailID) -> AgentToolDetailKey { AgentToolDetailKey(scope: testToolDetailScope, providerItemID: id) }
 
 func runAgentToolDetailStoreChecks() async throws {
+    let scannedEachFieldOnce = await runAgentToolDetailArgumentDiscoveryCheck()
+    let completedPackedCommandsWithinBudget = await runAgentToolDetailLongKeyDiscoveryCheck()
+    let completedPackedURLCommandsWithinBudget = await runAgentToolDetailURLDiscoveryCheck()
+    expect(scannedEachFieldOnce && completedPackedCommandsWithinBudget && completedPackedURLCommandsWithinBudget,
+           "AgentToolDetail discovery exceeded the field count or packed command CPU budget; see measurements above")
     try await runAgentToolDetailPrivacyChecks()
     try await runAgentToolDetailIdentityCollisionChecks()
     try await runAgentToolDetailImplicitSensitivityChecks()
@@ -21,6 +26,110 @@ func runAgentToolDetailStoreChecks() async throws {
     await runAgentToolDetailSupplyContractChecks()
     try runAgentToolDetailCompileNegativeBoundaryCheck()
     print("Agent tool detail store checks passed: privacy redaction/fail-closed output, scoped cross-agent/turn identity, path-title retention/AX witnesses, implicit-path and compound-argv secret witnesses, cross-store reversed-arrival ties, provider ID bounds, argument/file bounds, truncation caps, start/end ordering, local expiry, same-ID concurrency, one tool taxonomy behind icon/sentence/fold, the supply contract behind shell and delegation rows, and source boundaries")
+}
+
+/// One discovery pass must preserve privacy even for fields past the display cap.
+private func runAgentToolDetailArgumentDiscoveryCheck() async -> Bool {
+    let store = AgentToolDetailStore(limits: AgentToolDetailLimits(maxArguments: 2))
+    let identity = testToolDetailKey("argument-discovery")
+    let visibleSecret = "catalog-fixture-credential"
+    let omittedSecret = "overflow-fixture-credential"
+    let arguments = [
+        AgentToolDetailField(key: "command", value: "widget --api-key \(visibleSecret) --label \(omittedSecret)"),
+        AgentToolDetailField(key: "description", value: "run widget with \(visibleSecret)"),
+        AgentToolDetailField(key: "token", value: omittedSecret),
+    ]
+    let batch = await store.record([
+        .start(.init(identity: identity, toolName: "exec_command", arguments: arguments)),
+        .end(.init(identity: identity, output: "done", status: .completed)),
+    ], changesSince: 0)
+    let record = batch.changed.first
+    let retainedValues = record?.arguments.map { $0.value.text }.joined(separator: "\n") ?? ""
+    expect(record?.arguments.count == 2 && retainedValues.contains("run widget"),
+           "AgentToolDetail discovery: preserve the ordinary argument values up to the display cap")
+    expect(!retainedValues.contains(visibleSecret) && !retainedValues.contains(omittedSecret),
+           "AgentToolDetail discovery: redact credentials across all fields, including fields past the display cap")
+    expect(record?.output?.text == AgentToolDetailSanitizer.redactionUnavailableMarker,
+           "AgentToolDetail discovery: retain start credential fingerprints and fail closed without matching end credentials")
+    let scanned = await store.qaScannedArgumentFieldCount
+    print("AgentToolDetail discovery scanned \(scanned) values for \(arguments.count) incoming fields")
+    return scanned == arguments.count
+}
+
+/// Long packed command data must not repeatedly search suffixes of the same
+/// token. Check CPU time on the shipped capture path and the surrounding redaction.
+private func runAgentToolDetailLongKeyDiscoveryCheck() async -> Bool {
+    let store = AgentToolDetailStore()
+    let packed = String(repeating: "Jkm37a_Bfyiw89YPlQR2-b", count: 175)
+    let opaque = "mixed-fixture-credential"
+    let second = "following-fixture-credential"
+    let command = "cat <<'DATA'\n\(packed)\nDATA\n_12X-Api-Key=\"\(opaque)\"'token'='\(second)'"
+    let arguments = [
+        AgentToolDetailField(key: "command", value: command),
+        AgentToolDetailField(key: "description", value: "publish \(opaque) and \(second)"),
+    ]
+    let writes = (0..<8).map { index in
+        AgentToolDetailWrite.start(.init(identity: testToolDetailKey(AgentToolDetailID("long-key-\(index)")!),
+                                         toolName: "exec_command", arguments: arguments))
+    }
+    expect(command.count <= AgentToolDetailObservation.maxCommandCharacters,
+           "AgentToolDetail discovery: keep the command within the provider observation limit")
+    // The store runs on a different executor thread. Process CPU excludes
+    // suspension and competing builds on a shared verification machine.
+    let start = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+    let changes = await store.record(writes, changesSince: 0)
+    let elapsedMS = Double(clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - start) / 1_000_000
+    expect(changes.changed.count == writes.count && changes.changed.allSatisfy {
+        $0.arguments.last?.value.text == "publish [REDACTED] and [REDACTED]"
+    }, "AgentToolDetail discovery: keep cross-field redaction for mixed and adjacent key syntax after packed data")
+    print("AgentToolDetail discovery scanned \(writes.count) \(command.utf8.count)-byte commands in \(elapsedMS) ms of CPU")
+    return elapsedMS < 750
+}
+
+/// A quoted packed argument has no URL scheme but must not repeatedly scan
+/// its suffixes. The credential-bearing URL that follows still needs discovery.
+private func runAgentToolDetailURLDiscoveryCheck() async -> Bool {
+    let urls = #"""
+    "1.+-HTTPS://first:pair@example.invalid"
+    'K+git://second:pair@example.invalid'
+    9.+://ordinary@host.invalid
+    s://@empty.invalid
+    a://one@1.+-b://two@host
+    a://nested://inside@host
+    """#
+    let redacted = #"""
+    "1.+-HTTPS://[REDACTED]@example.invalid"
+    'K+git://[REDACTED]@example.invalid'
+    9.+://ordinary@host.invalid
+    s://[REDACTED]@empty.invalid
+    a://[REDACTED]@1.+-b://[REDACTED]@host
+    a://nested://[REDACTED]@host
+    """#
+    expect(SecretRedactor.redact(urls) == redacted,
+           "AgentToolDetail URL redaction: preserve scheme prefixes, Unicode case, and empty, adjacent, and nested URL handling")
+
+    let store = AgentToolDetailStore()
+    let packed = Data(repeating: 0x42, count: 2700).base64EncodedString()
+    let credentials = "fixture-user:fixture-pass"
+    let command = "python3 - <<'PY'\npayload = '\(packed)'\nmirror = '1.+-HTTPS://\(credentials)@example.invalid'\nPY"
+    let arguments = [
+        AgentToolDetailField(key: "command", value: command),
+        AgentToolDetailField(key: "description", value: "publish \(credentials)"),
+    ]
+    let writes = (0..<8).map { index in
+        AgentToolDetailWrite.start(.init(identity: testToolDetailKey(AgentToolDetailID("long-url-\(index)")!),
+                                         toolName: "exec_command", arguments: arguments))
+    }
+    expect(command.count <= AgentToolDetailObservation.maxCommandCharacters,
+           "AgentToolDetail URL discovery: keep the command within the provider observation limit")
+    let start = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
+    let changes = await store.record(writes, changesSince: 0)
+    let elapsedMS = Double(clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - start) / 1_000_000
+    expect(changes.changed.count == writes.count && changes.changed.allSatisfy {
+        $0.arguments.last?.value.text == "publish [REDACTED]"
+    }, "AgentToolDetail URL discovery: an adjacent URL credential must redact across fields")
+    print("AgentToolDetail URL discovery scanned \(writes.count) \(command.utf8.count)-byte commands in \(elapsedMS) ms of CPU")
+    return elapsedMS < 750
 }
 
 /// The capture refreshes from deltas, so a reader that applies every
