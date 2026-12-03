@@ -9860,7 +9860,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         // Film build: a film run never launches a CLI. A real composer send lands in
         // the film's stub runner (Film/FilmAgentRunner.swift), which the scene's verbs
         // complete; outside a film run it is exactly `productionRunner`.
-        makeRunner: FilmAgentRunner.runner(for:),
+        makeRunner: FilmScene.isRequested ? FilmAgentRunner.runner(for:) : nil,
         attachmentStore: agentComposerAttachmentStore,
         submissionRecoveryStore: agentComposerDraftStore,
         transcriptStore: agentTranscriptStore,
@@ -9871,7 +9871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         store: AgentStore(smokeTest: smokeTestEnabled),
         // A traced launch runs on a copy of a real store: it must never start
         // a CLI, or the copy resumes the original's sessions beside it.
-        makeRunner: LaunchTimeline.runner(for:),
+        makeRunner: LaunchTimeline.tracePath == nil ? nil : LaunchTimeline.runner(for:),
         nameTitlerCommand: LaunchTimeline.nameTitlerCommand,
         attachmentStore: agentComposerAttachmentStore,
         submissionRecoveryStore: agentComposerDraftStore,

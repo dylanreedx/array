@@ -241,12 +241,14 @@ extension PiRpcAgentRunner {
     /// so it never depends on the CLI interpreting a leading slash.
     /// `advertisedCommandNames` is pi's `get_commands` answer, nil until this
     /// session has given a parseable one.
+    static let unboundCommandCapabilities = AgentSessionCommandCapabilities(
+        interpretsLeadingSlash: false, canDelegateCommands: true)
+
     var commandCapabilities: AgentSessionCommandCapabilities {
-        AgentSessionCommandCapabilities(
-            interpretsLeadingSlash: false,
-            canDelegateCommands: true,
-            advertisedNames: advertisedCommandNames,
-            commandSourcePaths: advertisedCommandSourcePaths)
+        var capabilities = Self.unboundCommandCapabilities
+        capabilities.advertisedNames = advertisedCommandNames
+        capabilities.commandSourcePaths = advertisedCommandSourcePaths
+        return capabilities
     }
 }
 extension PiRpcAgentRunner: AgentSteeringRunning {
@@ -1285,6 +1287,7 @@ final class AgentSupervisor {
     /// Channel-local storage for browser images produced by this agent.
     var browserArtifactRoot: URL { store.layout.applicationSupportDirectory.appendingPathComponent("agent-browser-artifacts", isDirectory: true) }
     private let makeRunner: (AgentRunnerLaunch) -> AgentRunning
+    private let usesProductionRunner: Bool
     private let warn: (String) -> Void
     /// The production writer is `AgentStore.upsert`. The optional seam exists only
     /// for deterministic checks that need to model an AtomicWriter throw before or
@@ -2816,7 +2819,7 @@ final class AgentSupervisor {
 
     init(
         store: AgentStore,
-        makeRunner: @escaping (AgentRunnerLaunch) -> AgentRunning = AgentSupervisor.productionRunner,
+        makeRunner: ((AgentRunnerLaunch) -> AgentRunning)? = nil,
         warn: @escaping (String) -> Void = { fputs($0 + "\n", stderr) },
         upsertRecord: ((AgentRecord) throws -> Void)? = nil,
         nameTitlerCommand: (@Sendable (AgentHarness) -> PiAgentRunner.ResolvedCommand?)? = nil,
@@ -2842,7 +2845,8 @@ final class AgentSupervisor {
         self.idleSessionDefaults = idleSessionDefaults
         self.store = store
         self.runLedger = ManagedRunLedger(support: store.layout.applicationSupportDirectory)
-        self.makeRunner = makeRunner
+        self.makeRunner = makeRunner ?? AgentSupervisor.productionRunner
+        self.usesProductionRunner = makeRunner == nil
         self.warn = warn
         do { self.companionTaskLedger = try CompanionTaskLedger(applicationSupportDirectory: store.layout.applicationSupportDirectory) }
         catch { self.companionTaskTrackingHealthy = false; warn("Companion task tracking unavailable; no task completion can be inferred.") }
@@ -4582,6 +4586,10 @@ final class AgentSupervisor {
             warn("AgentSupervisor.restore: archive skipped, the store lock is unavailable: \(error)")
         }
         for id in moved {
+            commandResourceWatcher.remove(agent: id)
+            commandCatalogueRevisions[id] = nil
+            advertisedCommandNames[id] = nil
+            preparedCommandRunners.removeValue(forKey: id)?.runner.stop()
             setRecord(nil, for: id)
             restoredIDs.remove(id)
             staleIDs.remove(id)
@@ -9660,6 +9668,8 @@ final class AgentSupervisor {
         chooserRequests[id] = nil
         chooserWriteFences[id] = nil
         commandResourceWatcher.remove(agent: id)
+        commandCatalogueRevisions[id] = nil
+        preparedCommandRunners.removeValue(forKey: id)?.runner.stop()
         setRecord(nil, for: id)
         pendingModeRestarts.remove(id)
         runningModes.removeValue(forKey: id)
@@ -13184,8 +13194,9 @@ final class AgentSupervisor {
             }
         }
         if let thinking, AgentModelConfig.supportedEffort(thinking, model: effectiveModel, harness: effectiveHarness) == nil { return false }
+        let harnessChanged = record.harness != effectiveHarness
         var changed = false
-        if record.harness != effectiveHarness { record.harness = effectiveHarness; changed = true }
+        if harnessChanged { record.harness = effectiveHarness; changed = true }
         if record.model != effectiveModel { record.model = effectiveModel; changed = true }
         if let thinking, record.thinking != thinking { record.thinking = thinking; changed = true }
         guard changed else { return false }
@@ -13196,8 +13207,13 @@ final class AgentSupervisor {
             idle.stop()
             interruptWorkingClaudeMirroredChildren(of: id)
         }
+        if harnessChanged {
+            advertisedCommandNames[id] = nil
+            preparedCommandRunners.removeValue(forKey: id)?.runner.stop()
+        }
         setRecord(record, for: id)
         persist(record)
+        if harnessChanged { invalidateCommandCatalogue(for: id) }
         return true
     }
 
@@ -15008,26 +15024,33 @@ final class AgentSupervisor {
     /// agent's CLI doesn't run slash commands outside its own terminal", about a
     /// CLI that does.
     ///
-    /// The runner is resolved the way `accept(.compact)` already resolves one:
-    /// bound, else the idle session, else the runner the NEXT turn would create.
-    /// That last rung matters — a command is usually typed at an idle agent, and
-    /// construction spawns nothing (`run()` does).
+    /// At rest the production factory's transport choice supplies the facts.
+    /// Reading the composer must not build launch arguments, register MCP or
+    /// mark a login as having run this agent.
     private func sessionCommandCapabilities(for id: AgentID) -> AgentSessionCommandCapabilities {
         guard let record = records[id] else { return .oneShotProse }
-        let runner: AgentRunning
+        var capabilities: AgentSessionCommandCapabilities
         if let bound = runners[id] ?? idleSessionRunners[id] {
-            runner = bound
+            capabilities = bound.commandCapabilities
+        } else if usesProductionRunner {
+            switch record.harness {
+            case .claudeCode: capabilities = .claudeOneShot
+            case .pi where Self.piSessionTransportEnabled(): capabilities = PiRpcAgentRunner.unboundCommandCapabilities
+            case .pi, .codex, nil: capabilities = .oneShotProse
+            }
         } else {
-            let launch = accountLaunch(runnerLaunch(for: id, record: record))
+            // A custom factory (checks and recorded launches) can supply a
+            // different transport. Inspect it once without preparing a launch.
+            let launch = AgentRunnerLaunch(record: record, spawnDepth: depth(of: id))
             if let prepared = preparedCommandRunners[id], sameCommandLaunch(prepared.launch, launch) {
-                runner = prepared.runner
+                capabilities = prepared.runner.commandCapabilities
             } else {
                 preparedCommandRunners[id]?.runner.stop()
-                runner = makeRunner(launch)
+                let runner = makeRunner(launch)
                 preparedCommandRunners[id] = (launch, runner)
+                capabilities = runner.commandCapabilities
             }
         }
-        var capabilities = runner.commandCapabilities
         // The runner answers for the transport; the supervisor answers for what
         // the harness has ADVERTISED, because a one-shot claude process is
         // rebuilt every turn and cannot carry the list from the last one.
@@ -17670,7 +17693,7 @@ final class AgentSupervisor {
               !pendingModeRestarts.contains(id), !contextRecoveryInFlight.contains(id),
               helperProviderRetryErrors[id] == nil,
               sharedAgentControlGates[id]?.isEmpty != false else { return false }
-        let runner = makeRunner(accountLaunch(runnerLaunch(for: id, record: record)))
+        let runner = takePreparedCommandRunner(for: id, launch: accountLaunch(runnerLaunch(for: id, record: record)))
         guard let warming = runner as? AgentSessionPrewarming, runner.keepsSessionAliveBetweenTurns else { return false }
         idleSessionRunners[id] = runner
         qaPrewarmCount &+= 1
@@ -21388,8 +21411,16 @@ func checkCommandDispatchTruth(
                 return ScriptedAgentRunner(script: [])
             })
             supervisor.restore()
+            var launchConfigurings = 0
+            supervisor.workspaceMCPConfigurationProvider = { _, _, _ in
+                launchConfigurings += 1
+                return nil
+            }
             let context = supervisor.completionContext(for: id)
             _ = supervisor.completionContext(for: id)
+            guard launchConfigurings == 0, supervisor.standardsOfferedAtLaunch[id] == nil else {
+                throw fail("reading composer context prepared a launch")
+            }
             guard constructions == 1 else { throw fail("reading composer context advanced the runner factory") }
             let rows = await AgentCommandCompletionProvider().suggestions(for: .init(
                 trigger: "/", text: "", replacementRange: NSRange(location: 0, length: 0), context: context))
