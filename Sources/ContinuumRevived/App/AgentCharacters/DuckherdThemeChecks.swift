@@ -9,10 +9,10 @@ import ContinuumRevivedCore
 // lead frames up to 111 rows, `shift`, a level by index, `voices`) imports
 // through Settings › Agent characters › Character set's own import into a temp app
 // support folder, and is selected. Then a real supervisor's lead and three
-// helpers, on the production sidebar rows and the lead's tile header, at Small,
-// Medium and Large: the lead draws the set's lead art at its own box, each
-// helper its own character, and every sprite is a whole number of device pixels
-// per 1x pixel. Light and dark stills of every size go to
+// helpers, on the production sidebar rows and the lead's tile header at Small,
+// Medium and Large: the lead draws its saved automatic icon, each helper draws
+// its delegation slot, and the header grows while the sidebar Halo stays fixed.
+// Light and dark stills of every size go to
 // `qa-runs/agent-characters/duckherd-*` (or `CONTINUUM_DUCKHERD_STILLS_DIR`).
 //
 // `CONTINUUM_DUCKHERD_THEME_FILE=<file>` also imports that file the same way
@@ -96,7 +96,6 @@ enum DuckherdThemeChecks {
     /// A lead with three helpers, on the sidebar and the lead's header, at every size.
     static func drawPack(theme: AgentCharacterTheme, defaults: UserDefaults, root: URL, work: URL) throws -> String {
         let controller = AgentCharacterController.shared
-        guard let lead = theme.lead else { throw Failure(description: "\(theme.id): no lead art") }
         AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.claude)
         let support = root.appendingPathComponent("support-\(theme.id)", isDirectory: true)
         let supervisor = AgentSupervisor(
@@ -113,6 +112,10 @@ enum DuckherdThemeChecks {
         let leadID = spawn("Lead the release")
         let helpers = [spawn("Fix the sidebar", parent: leadID), spawn("Fix the header", parent: leadID),
                        spawn("Write the notes", parent: leadID)]
+        guard let leadIndex = supervisor.records[leadID]?.automaticCharacterIndex,
+              theme.characters.indices.contains(leadIndex) else {
+            throw Failure(description: "\(theme.id): the lead has no saved automatic icon in this set")
+        }
 
         let tileView = ManagedAgentTileNSView(tile: Tile(
             id: UUID(), kind: .managedAgent, title: "Lead the release",
@@ -148,59 +151,59 @@ enum DuckherdThemeChecks {
             inbox.layoutForQA()
             tileView.layoutSubtreeIfNeeded()
         }
-        func sprite(_ id: AgentID) -> CharacterSpriteLayer? { inbox.cellForQA(id: id.rawValue)?.characterLayerForQA }
-        func isLead(_ layer: CharacterSpriteLayer?) -> Bool {
-            layer?.sprite?.atlas.frameWidth == theme.frameWidth && layer?.sprite?.atlas.frameHeight == theme.frameHeight
-        }
-        func hasArt(_ layer: CharacterSpriteLayer?) -> Bool {
-            guard let atlas = layer?.sprite?.atlas, layer?.contents != nil else { return false }
-            return stride(from: 3, to: atlas.pixels.count, by: 4).contains { atlas.pixels[$0] == 255 }
+        func showsIcon(_ layer: CharacterSpriteLayer?, index: Int, tone: AgentCharacterAtlas.Appearance) -> Bool {
+            guard let layer, let atlas = layer.sprite?.atlas,
+                  let expected = controller.atlas(theme: theme, character: index, appearance: tone) else { return false }
+            return atlas.frameWidth == theme.frameWidth && atlas.frameHeight == theme.frameHeight
+                && (layer.contents as AnyObject?) === expected.image
+                && stride(from: 3, to: atlas.pixels.count, by: 4).contains { atlas.pixels[$0] == 255 }
         }
 
         let stills = ProcessInfo.processInfo.environment["CONTINUUM_DUCKHERD_STILLS_DIR"].map { URL(fileURLWithPath: $0) }
             ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("qa-runs/agent-characters")
         try? FileManager.default.createDirectory(at: stills, withIntermediateDirectories: true)
-        let backing = inboxWindow.backingScaleFactor
-        let scale = CGFloat(theme.scale)
+        let firstHelperIndex = theme.hasLead ? 0 : leadIndex + 1
         var sizes: [String] = []
         for size in AgentCharacterConfig.Size.allCases {
             defaults.set(size.rawValue, forKey: AgentCharacterConfig.sizeKey)
             SettingChangeEvent.post(SettingID(rawValue: AgentCharacterConfig.sizeKey))
-            reload()
-            let label = "\(theme.id) at \(size.title)"
-            try expect(pump(until: { isLead(sprite(leadID)) }),
-                       "\(label): the lead's row draws the set's \(lead.width) x \(lead.height) lead art (got \(String(describing: sprite(leadID)?.sprite?.atlas.frameWidth)))")
-            try expect(pump(until: { isLead(tileView.qaCharacterLayer) }), "\(label): the lead's header draws lead art")
-            try expect(hasArt(sprite(leadID)) && hasArt(tileView.qaCharacterLayer), "\(label): the lead sprite has opaque art")
-            for (slot, helper) in helpers.enumerated() {
-                let layer = sprite(helper)
-                try expect(layer?.sprite?.atlas.frameWidth == theme.frameWidth && layer?.sprite?.atlas.frameHeight == theme.frameHeight
-                           && controller.characterIndex(for: helper.rawValue) == slot && hasArt(layer),
-                           "\(label): helper \(slot + 1) draws character \(slot) at \(theme.frameWidth) x \(theme.frameHeight)")
-            }
-            // The sidebar: the size's whole device pixels per 1x pixel, so a
-            // scale-4 lead's 1x grid lands on device pixels at every size.
-            let perOneX = CGFloat(size.devicePixelsPerArtPixel(backingScale: Double(backing)))
-            guard let frame = sprite(leadID)?.frame else { throw Failure(description: "\(label): no lead sprite frame") }
-            let expected = NSSize(width: CGFloat(theme.frameWidth) / scale * perOneX / backing,
-                                  height: CGFloat(theme.frameHeight) / scale * perOneX / backing)
-            try expect(abs(frame.width - expected.width) < 0.01 && abs(frame.height - expected.height) < 0.01,
-                       "\(label): the lead's sidebar sprite is \(expected), got \(frame.size)")
+            let expectedHeader = TileNSView.titleBarHeight * CGFloat(size.factor)
             for appearance in [NSAppearance.Name.aqua, .darkAqua] {
                 let tone = appearance == .aqua ? "light" : "dark"
+                let atlasAppearance: AgentCharacterAtlas.Appearance = appearance == .aqua ? .light : .dark
+                let label = "\(theme.id) at \(size.title) in \(tone)"
                 inboxWindow.appearance = NSAppearance(named: appearance)
                 window.appearance = NSAppearance(named: appearance)
                 reload()
-                _ = pump(until: { false }, timeout: 0.1)
+                guard let leadCell = inbox.cellForQA(id: leadID.rawValue) else {
+                    throw Failure(description: "\(label): no lead row")
+                }
+                let leadSprite = leadCell.leadPlateForQA.spriteForQA
+                try expect(pump(until: { showsIcon(leadSprite, index: leadIndex, tone: atlasAppearance) }),
+                           "\(label): the Halo draws the lead's saved icon \(leadIndex)")
+                _ = try SidebarCharacterChecks.haloFrame(in: leadCell, label: label)
+                try expect(pump(until: { showsIcon(tileView.qaCharacterLayer, index: leadIndex, tone: atlasAppearance) }),
+                           "\(label): the header draws the same lead icon")
+                guard let art = tileView.qaArtScale else { throw Failure(description: "\(label): no visible header art") }
+                try expect(abs(tileView.naturalTitleBarHeight - expectedHeader) < 0.01,
+                           "\(label): the header grows to \(expectedHeader) pt (got \(tileView.naturalTitleBarHeight))")
+                try expect(art.perArt * art.backing >= 0.999, "\(label): header art gets at least one device pixel per art pixel")
+                for (slot, helper) in helpers.enumerated() {
+                    let cell = inbox.cellForQA(id: helper.rawValue)
+                    let index = (firstHelperIndex + slot) % theme.characters.count
+                    try expect(cell?.characterRectForQA != nil
+                               && showsIcon(cell?.characterLayerForQA, index: index, tone: atlasAppearance),
+                               "\(label): helper \(slot + 1) draws its delegation icon \(index)")
+                }
                 try SidebarCharacterChecks.capture(inboxWindow, to: stills.appendingPathComponent("duckherd-\(theme.id)-\(size.rawValue)-sidebar-\(tone).png"))
                 try SidebarCharacterChecks.capture(window, to: stills.appendingPathComponent("duckherd-\(theme.id)-\(size.rawValue)-header-\(tone).png"))
             }
             inboxWindow.appearance = nil
             window.appearance = nil
-            sizes.append("\(size.title) \(Int(expected.width)) x \(Int(expected.height)) pt")
+            sizes.append("\(size.title) \(Int(expectedHeader)) pt")
         }
         defaults.removeObject(forKey: AgentCharacterConfig.sizeKey)
         SettingChangeEvent.post(SettingID(rawValue: AgentCharacterConfig.sizeKey))
-        return "\(theme.id): lead \(lead.width) x \(lead.height) and 3 helpers drawn in the sidebar and header at \(sizes.joined(separator: ", "))"
+        return "\(theme.id): lead and 3 helpers draw their assigned icons in the sidebar, with the lead in the tile header at \(sizes.joined(separator: ", ")) in both appearances"
     }
 }

@@ -24,6 +24,7 @@ final class TileSpawner {
         case canvasUnavailable
         case invalidPaneId(String)
         case agentLaunchSelectionRequired
+        case offlineAgentSignIn
         case noteIndexMissing(UUID)
 
         /// Shown verbatim in the workspace notification. Without it Foundation
@@ -37,6 +38,8 @@ final class TileSpawner {
                 return "Nothing was created: the terminal pane \(paneId) couldn't be found."
             case .agentLaunchSelectionRequired:
                 return "Nothing was created: choose an agent and model in Settings → Agents first."
+            case .offlineAgentSignIn:
+                return "Agent account sign-in is unavailable in an offline check."
             case .noteIndexMissing:
                 return "That note couldn't be found in this project's notes."
             }
@@ -75,6 +78,14 @@ final class TileSpawner {
     private let defaults: UserDefaults
     private let tmuxPathResolver: (UserDefaults) -> String?
     private let environmentProvider: () -> [String: String]
+    private static let allowsLiveAgentTerminals = LiveCheckGate.allowsLiveProviders(arguments: CommandLine.arguments)
+    private static let defaultAgentTerminalFixtureDirectory: URL? = {
+        guard let path = ProcessInfo.processInfo.environment["CONTINUUM_QA_TERMINAL_CLI_DIR"], path.hasPrefix("/") else {
+            return nil
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }()
+    var agentTerminalFixtureDirectory = TileSpawner.defaultAgentTerminalFixtureDirectory
     private let tmuxControlFactory: @Sendable (String, RemoteReach, UserDefaults) -> any TmuxControl
     private(set) var browserProfiles: [BrowserProfile]
     fileprivate var managedAgentLaunchSelections: [UUID: AgentLaunchSelection] = [:]
@@ -198,14 +209,29 @@ final class TileSpawner {
         registry.all().map { spec in
             AnnotatedProfile(
                 spec: spec,
-                resolution: registry.resolve(
-                    spec,
-                    in: project.rootPath,
-                    environment: environmentProvider(),
-                    detector: detector
-                )
+                resolution: resolveTerminalProfile(spec, in: project.rootPath)
             )
         }
+    }
+
+    private func resolveTerminalProfile(_ spec: LaunchProfileSpec, in cwd: String) -> LaunchProfileResolution {
+        if case let .tool(name, arguments) = spec.kind,
+           ["claude", "codex", "pi"].contains(name),
+           !Self.allowsLiveAgentTerminals {
+            // Ghostty starts commands through /usr/bin/login. Resolve the explicit
+            // fixture here so neither PATH fallback nor login can choose a real CLI.
+            guard let command = agentTerminalFixture(named: name) else {
+                return .missing(executableName: name)
+            }
+            return .found(LaunchProfile(command: command, arguments: arguments, cwd: cwd, title: spec.title))
+        }
+        return registry.resolve(spec, in: cwd, environment: environmentProvider(), detector: detector)
+    }
+
+    private func agentTerminalFixture(named name: String) -> String? {
+        guard let command = agentTerminalFixtureDirectory?.appendingPathComponent(name).path,
+              FileManager.default.isExecutableFile(atPath: command) else { return nil }
+        return command
     }
 
     func spawnTerminal(profileId: String, at worldPoint: CGPoint? = nil, allowTmuxPersistence: Bool = true) -> Outcome {
@@ -239,12 +265,16 @@ final class TileSpawner {
     /// augmented PATH as every launch profile. Never tmux-persisted: a sign-in is
     /// a one-off, not a session to restore.
     func spawnSignInTerminal(executableName: String, arguments: [String], title: String) -> Outcome {
+        // Account sign-in passes an already resolved provider path through env.
+        if executableName == "env", !Self.allowsLiveAgentTerminals {
+            return .failure(SpawnError.offlineAgentSignIn)
+        }
         let spec = LaunchProfileSpec(id: "signin:\(executableName)", displayName: title,
                                      kind: .tool(executableName: executableName, args: arguments), title: title)
         let creationScope = creationScopeProvider?()
         let projectRoot = creationScope?.projectRoot ?? terminalProjectRoot()
         let profile: LaunchProfile
-        switch registry.resolve(spec, in: projectRoot, environment: environmentProvider(), detector: detector) {
+        switch resolveTerminalProfile(spec, in: projectRoot) {
         case let .found(found): profile = found
         case let .missing(name): return .missingCommand(executable: name)
         case let .notConfigured(id): return .notConfigured(profileId: id)
@@ -267,12 +297,7 @@ final class TileSpawner {
         }
         let creationScope = creationScopeProvider?()
         let projectRoot = creationScope?.projectRoot ?? terminalProjectRoot()
-        let resolution = registry.resolve(
-            spec,
-            in: projectRoot,
-            environment: environmentProvider(),
-            detector: detector
-        )
+        let resolution = resolveTerminalProfile(spec, in: projectRoot)
         let profile: LaunchProfile
         switch resolution {
         case let .found(p): profile = p
@@ -290,11 +315,20 @@ final class TileSpawner {
     }
 
     func spawnHarnessRoleRun(role: HarnessRole, prompt: String, at worldPoint: CGPoint? = nil) -> Outcome {
+        let piExecutable: String
+        if Self.allowsLiveAgentTerminals {
+            piExecutable = "pi"
+        } else if let fixture = agentTerminalFixture(named: "pi") {
+            piExecutable = fixture
+        } else {
+            return .missingCommand(executable: "pi")
+        }
         let creationScope = creationScopeProvider?()
         let projectRoot = creationScope?.projectRoot ?? terminalProjectRoot()
         let now = Date()
         let runId = HarnessRoleRunBuilder.makeRunId(roleId: role.id, now: now, suffix: UUID().uuidString)
-        let profile = HarnessRoleRunBuilder.buildLaunchProfile(role: role, prompt: prompt, projectRoot: projectRoot, runId: runId)
+        let profile = HarnessRoleRunBuilder.buildLaunchProfile(role: role, prompt: prompt, projectRoot: projectRoot,
+                                                              runId: runId, piExecutable: piExecutable)
         return spawnTerminal(
             profile: profile,
             launchProfileId: "harness:\(role.id)",
@@ -824,12 +858,7 @@ final class TileSpawner {
         // not the armed zone's, which is what the creation providers answer.
         let ownsTile = canvasView.zoneId(containing: tileId).flatMap { canvasView.projectId(forZone: $0) } == project.id
         let projectRoot = ownsTile ? project.rootPath : terminalProjectRoot()
-        let resolution = registry.resolve(
-            spec,
-            in: projectRoot,
-            environment: environmentProvider(),
-            detector: detector
-        )
+        let resolution = resolveTerminalProfile(spec, in: projectRoot)
         let profile: LaunchProfile
         switch resolution {
         case let .found(p): profile = p

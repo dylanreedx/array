@@ -323,6 +323,7 @@ check --orphan-reaper-check
 check --outbox-drain-cost-check
 check --palette-agent-harness-check
 check --palette-browser-spawn-check
+check --palette-captures-keys-over-browser-check
 check --palette-duplicate-root-check
 check --palette-first-responder-restore-check
 check --palette-jump-check
@@ -478,6 +479,7 @@ check --terminal-default-readability-check
 check --terminal-fills-tile-check
 check --terminal-focus-grab-check
 check --terminal-process-exit-event-check
+check --terminal-scroll-ergonomics-check
 check --terminal-snapshot-tier-check
 check --terminal-theme-fidelity-check
 check --terminal-tmux-ambient-workspace-check
@@ -968,6 +970,7 @@ leg run_app_check .build/debug/Array --orphan-reaper-check
 leg run_app_check .build/debug/Array --outbox-drain-cost-check
 leg run_app_check .build/debug/Array --palette-agent-harness-check
 leg run_app_check .build/debug/Array --palette-browser-spawn-check
+leg run_app_check .build/debug/Array --palette-captures-keys-over-browser-check
 leg run_app_check .build/debug/Array --palette-duplicate-root-check
 leg run_app_check .build/debug/Array --palette-first-responder-restore-check
 leg run_app_check .build/debug/Array --palette-jump-check
@@ -1112,6 +1115,7 @@ leg run_app_check .build/debug/Array --terminal-default-readability-check
 leg run_app_check .build/debug/Array --terminal-fills-tile-check
 leg run_app_check .build/debug/Array --terminal-focus-grab-check
 leg run_app_check .build/debug/Array --terminal-process-exit-event-check
+leg run_app_check .build/debug/Array --terminal-scroll-ergonomics-check
 leg run_app_check .build/debug/Array --terminal-snapshot-tier-check
 leg run_app_check .build/debug/Array --terminal-theme-fidelity-check
 leg run_app_check .build/debug/Array --terminal-tmux-ambient-workspace-check
