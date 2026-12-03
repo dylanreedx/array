@@ -25,6 +25,7 @@ enum AgentTileChromeConsolidationChecks {
         for renderer in ["canvas", "list"] {
             setenv(key, renderer, 1)
             for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                failures += try checkCompletionMarkers(renderer: renderer, appearance: appearance)
                 for width: CGFloat in [320, 900] {
                     let (tile, window) = TileChromeCanvasChecks.makeTile(width: width, height: 640, appearance: appearance)
                     defer { window.orderOut(nil) }
@@ -111,6 +112,96 @@ enum AgentTileChromeConsolidationChecks {
         }
         try expect(failures.isEmpty, failures.joined(separator: "\n"))
         print("agent chrome consolidation: \(cases) renderer/appearance/width cases; one identity/status, checkout context under the title bar")
+    }
+
+    private static func checkCompletionMarkers(renderer: String, appearance: NSAppearance.Name) throws -> [String] {
+        let mode = appearance == .aqua ? "light" : "dark"
+        let label = "\(renderer) \(mode)"
+        let (tile, window) = TileChromeCanvasChecks.makeTile(width: 700, height: 360, appearance: appearance)
+        defer { window.orderOut(nil) }
+        tile.applyBranchContext(AgentRowContext(agentKind: .managed, checkedOutBranch: "main"))
+        tile.appendUserPrompt("Verify that trail maps open offline.")
+        tile.ingest(.sessionStateChanged(.running))
+        tile.ingest(.turnStarted(threadId: "chrome", turnId: "maps"))
+        tile.wakeChrome()
+        tile.layoutSubtreeIfNeeded()
+        try expect(tile.chromeSnapshot?.agentStatusLabel == AgentStatusVocabulary.label(for: .working)
+            && tile.qaStatusPillRectInBar()?.isEmpty == false, "\(label): working tile must draw its status pill")
+
+        tile.ingest(.turnCompleted(threadId: "chrome", turnId: "maps", outcome: .completed, errorMessage: nil))
+        try expect(tile.agentStatus == .done, "\(label): the completed turn must reach Done")
+        func showSignal(_ kind: AgentSignalKind) {
+            tile.applyAwarenessSignal(AgentSignal(id: kind.rawValue, kind: kind, agentID: nil,
+                tileID: tile.tile.id, threadID: "chrome", occurredAt: Date(), source: .managedRuntime))
+            tile.wakeChrome()
+            tile.layoutSubtreeIfNeeded()
+        }
+        func badgeFrame(_ kind: AgentSignalKind) -> NSRect? {
+            let context = tile.qaPageZoomHeaderView
+            guard let badge = context.subviews.flatMap(\.subviews)
+                .compactMap({ $0 as? AgentSignalBadgeView })
+                .first(where: { !$0.isHidden && $0.signal?.kind == kind })
+            else { return nil }
+            return tile.qaUnderBarRect(badge.bounds, in: badge)
+        }
+
+        showSignal(.completed)
+        let done = tile.qaStatusPillRectInBar()
+        let completed = badgeFrame(.completed)
+        if renderer == "canvas",
+           let directory = ProcessInfo.processInfo.environment["ARRAY_COMPLETION_CHROME_PNG_DIR"] {
+            let destination = URL(fileURLWithPath: directory, isDirectory: true)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+            let pixels = try TranscriptViewportClippingChecks.render(tile)
+            let crop = CGRect(x: 0, y: 0, width: pixels.width, height: Int(102 * pixels.scale))
+            guard let header = pixels.image.cropping(to: crop),
+                  let png = NSBitmapImageRep(cgImage: header).representation(using: .png, properties: [:])
+            else { throw Failure(description: "\(label): could not capture the tile header") }
+            try png.write(to: destination.appendingPathComponent("tile-completion-\(mode).png"))
+        }
+        let markers = [done, completed].compactMap { $0 }.filter { !$0.isEmpty }
+        print("agent completion chrome: \(label), Done=\(String(describing: done)), Completed=\(String(describing: completed))")
+        var failures: [String] = []
+        if markers.count != 1 || completed?.isEmpty != false {
+            failures.append("\(label): unread completion drew \(markers.count) completion markers; expected only Completed")
+        }
+
+        // When the viewport has left the context strip above its top edge, the
+        // pinned copy of the title bar is the only status surface still visible.
+        tile.setStickyHeadTop(120)
+        guard let head = tile.qaStickyHeadView else {
+            throw Failure(description: "\(label): the pinning fixture did not draw a sticky head")
+        }
+        func renderPinnedHead() throws -> Data {
+            tile.layoutSubtreeIfNeeded()
+            guard let bitmap = head.bitmapImageRepForCachingDisplay(in: head.bounds) else {
+                throw Failure(description: "\(label): could not allocate a pinned header bitmap")
+            }
+            head.cacheDisplay(in: head.bounds, to: bitmap)
+            guard let png = bitmap.representation(using: .png, properties: [:]) else {
+                throw Failure(description: "\(label): could not capture the pinned header")
+            }
+            return png
+        }
+        let unreadPinned = try renderPinnedHead()
+        tile.applyAwarenessSignal(nil)
+        let readPinned = try renderPinnedHead()
+        tile.layoutSubtreeIfNeeded()
+        try expect(tile.qaStatusPillRectInBar()?.isEmpty == false && badgeFrame(.completed) == nil,
+            "\(label): clearing the signal must restore the ordinary Done pill")
+        tile.agentStatus = nil
+        let statuslessPinned = try renderPinnedHead()
+        try expect(unreadPinned == readPinned && readPinned != statuslessPinned,
+            "\(label): a pinned header beyond the badge must draw Done with or without the unread signal")
+        tile.setStickyHeadTop(nil)
+
+        tile.ingest(.turnStarted(threadId: "chrome", turnId: "retry"))
+        tile.ingest(.turnCompleted(threadId: "chrome", turnId: "retry", outcome: .failed, errorMessage: "Map check failed."))
+        showSignal(.failed)
+        try expect(badgeFrame(.failed)?.isEmpty == false && badgeFrame(.completed) == nil
+            && tile.chromeSnapshot?.agentStatusLabel != AgentStatusVocabulary.label(for: .done),
+            "\(label): a failed turn must draw the Failed badge without a completion marker")
+        return failures
     }
 
     private static func textFields(in view: NSView) -> [NSTextField] {

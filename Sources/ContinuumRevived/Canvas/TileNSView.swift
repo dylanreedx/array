@@ -146,6 +146,11 @@ class TileNSView: NSView, TokenThemed {
         titleBar?.semanticStatusLabel = label
     }
 
+    func setTitleBarCompletedBadgeVisible(_ visible: Bool) {
+        titleBar?.showsCompletedBadge = visible
+        updatePinnedCompletionBadgeCoverage()
+    }
+
     private func applyShownAgentStatus() {
         let shown = agentStatusOverride ?? agentStatus
         titleBar?.agentStatus = shown
@@ -284,7 +289,7 @@ class TileNSView: NSView, TokenThemed {
     }
     var qaProviderMarkRect: NSRect? { titleBar?.qaProviderMarkRect }
     func qaTitleRectInBar() -> NSRect? { titleBar?.qaTitleRect() }
-    func qaStatusPillRectInBar() -> NSRect? { agentStatus.flatMap { titleBar?.qaStatusPillRect(for: $0) } }
+    func qaStatusPillRectInBar() -> NSRect? { titleBar?.drawnStatusPillRect }
     var titleBarActionsFrameForQA: NSRect? { titleBar?.actionsFrameForQA.map { titleBar!.convert($0, to: self) } }
 
     /// ARRAY_TRANSCRIPT_RENDERER=canvas: while true the title bar's controls are
@@ -399,10 +404,7 @@ class TileNSView: NSView, TokenThemed {
     /// QA: how the band's width budget placed the toggle: icon or hidden.
     var qaFaceSwitchMode: String { titleBar?.faceSwitchMode.rawValue ?? "hidden" }
     /// QA: whether the budget left the status pill in the band.
-    var qaBandShowsStatusPill: Bool {
-        guard let agentStatus else { return false }
-        return titleBar?.qaStatusPillRect(for: agentStatus) != nil
-    }
+    var qaBandShowsStatusPill: Bool { qaStatusPillRectInBar() != nil }
 
     var surfacesTitleAccessory: Bool { false }
 
@@ -1278,6 +1280,14 @@ class TileNSView: NSView, TokenThemed {
             stickyHead.needsDisplay = true
         }
         if stickyHead.alphaValue != 1 { stickyHead.alphaValue = 1 }
+        updatePinnedCompletionBadgeCoverage()
+    }
+
+    private func updatePinnedCompletionBadgeCoverage() {
+        guard let stickyHead, stickyHeadTop != nil, titleBar?.showsCompletedBadge == true else { return }
+        // The badge is centered in the context strip. Once the pinned bar
+        // covers that line, its own status pill supplies the completion cue.
+        stickyHead.coversCompletedBadge = underBar.map { stickyHead.frame.maxY >= $0.frame.midY } ?? true
     }
 
     /// The head is pinned and showing: not hidden, and not the invisible
@@ -2178,6 +2188,7 @@ class TileNSView: NSView, TokenThemed {
         // its whole width.
         underBar.place(frame: NSRect(x: 0, y: bar, width: bounds.width, height: base * scale), unscaledHeight: base)
         underBar.silenceFrameChangeNotifications()
+        updatePinnedCompletionBadgeCoverage()
     }
 
     func setOwnershipMark(_ mark: OwnershipMark?) {
@@ -2723,6 +2734,19 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
             if faceSwitchState != nil { needsLayout = true }
         }
     }
+    var showsCompletedBadge = false {
+        didSet {
+            guard showsCompletedBadge != oldValue, agentStatus == .done else { return }
+            invalidateChrome()
+            needsLayout = true
+        }
+    }
+
+    private var displayedPillStatus: AgentStatus? {
+        if agentStatus == .done, showsCompletedBadge, !drawsDoneOnPinnedHead { return nil }
+        return agentStatus
+    }
+
     private func statusLabel(for status: AgentStatus) -> String {
         semanticStatusLabel ?? StatusChipPresenter.display(for: status).label
     }
@@ -3454,7 +3478,7 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
         let height = closeButtonWorldSize
         // Icon only, square, like the Terminal switch beside it.
         let width = height
-        var edge = agentStatus.flatMap { statusPillRect(for: $0, theme: theme)?.minX }
+        var edge = displayedPillStatus.flatMap { statusPillRect(for: $0, theme: theme)?.minX }
             ?? min(qaDragHandleLeadingX, leadingBandControlX)
         // A tile with a header accessory (a note's mode switch) keeps it whole:
         // Share goes to its left, and gives way when there is no room.
@@ -3982,12 +4006,13 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
     /// sits right of the dots still reads as "title under the handle" to the
     /// pill-layout census. The clamp only moves rects that are already empty.
     private var drawingStickyHead = false
+    private var drawsDoneOnPinnedHead = false
 
     private func titleRect(theme: TokenTheme) -> NSRect {
         let scale = chromeScale
         // `+ Space.s`: the gap ⋯ has always kept from the drag dots, so a band
         // whose ⋯ did not move keeps its title rect exactly.
-        let blockedFrom = min(agentStatus.flatMap { statusPillRect(for: $0, theme: theme)?.minX }
+        let blockedFrom = min(displayedPillStatus.flatMap { statusPillRect(for: $0, theme: theme)?.minX }
             ?? min(qaDragHandleLeadingX, leadingBandControlX + CGFloat(Space.s)),
             shareControl.flatMap { $0.isHidden ? nil : $0.frame.minX } ?? .greatestFiniteMagnitude)
         let limit = max(0, blockedFrom - CGFloat(Space.s) * scale)
@@ -4059,8 +4084,8 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
         }
         title.draw(in: titleRect(theme: theme))
 
-        if let agentStatus {
-            drawAgentStatus(agentStatus)
+        if let displayedPillStatus {
+            drawAgentStatus(displayedPillStatus)
         }
         drawSessionLabel(theme: theme)
     }
@@ -4070,9 +4095,13 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
     /// (the harness), and the headline. Not the drag dots, the controls, the
     /// bottom hairline. The character's existing world-plane view is positioned
     /// beside the head by `placeAgentBubble`, using the header's own layers.
-    fileprivate func drawStickyHead(in context: CGContext, theme: TokenTheme) {
+    fileprivate func drawStickyHead(in context: CGContext, theme: TokenTheme, coversCompletedBadge: Bool) {
         drawingStickyHead = true
-        defer { drawingStickyHead = false }
+        drawsDoneOnPinnedHead = coversCompletedBadge
+        defer {
+            drawingStickyHead = false
+            drawsDoneOnPinnedHead = false
+        }
         SurfaceToken.tileChrome.color.nsColor(for: theme).setFill()
         bounds.fill()
         if let identityTint {
@@ -4203,6 +4232,10 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
     /// can assert it clears the drag dots instead of sliding under them.
     func qaStatusPillRect(for status: AgentStatus) -> NSRect? {
         statusPillRect(for: status, theme: effectiveTokenTheme)
+    }
+
+    var drawnStatusPillRect: NSRect? {
+        displayedPillStatus.flatMap { statusPillRect(for: $0, theme: effectiveTokenTheme) }
     }
 
     /// QA: the rect the title is really drawn into, for the assertion that it never
@@ -4725,6 +4758,9 @@ final class TileOwnershipOutlineView: NSView {
 private final class TileStickyHeadView: NSView {
     private weak var tile: TileNSView?
     private weak var bar: TitleBarView?
+    var coversCompletedBadge = false {
+        didSet { if coversCompletedBadge != oldValue { needsDisplay = true } }
+    }
     private var pressing = false
     /// Between this head's press and its release.
     var isPressing: Bool { pressing }
@@ -4752,7 +4788,7 @@ private final class TileStickyHeadView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         if StickyHeadWorkCounters.isEnabled { StickyHeadWorkCounters.draws += 1 }
         guard let bar, let context = NSGraphicsContext.current?.cgContext else { return }
-        bar.drawStickyHead(in: context, theme: effectiveTokenTheme)
+        bar.drawStickyHead(in: context, theme: effectiveTokenTheme, coversCompletedBadge: coversCompletedBadge)
     }
 
     override func viewDidChangeEffectiveAppearance() {
