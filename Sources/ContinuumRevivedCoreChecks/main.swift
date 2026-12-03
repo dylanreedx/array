@@ -51,6 +51,16 @@ if CommandLine.arguments.contains("--companion-task-ledger-check") {
     catch { print("FAIL companion task ledger: \(error)"); exit(1) }
 }
 
+if CommandLine.arguments.contains("--slash-command-data-check") {
+    do {
+        try runAgentCommandDiscoveryChecks()
+        try runAgentCommandExecutionPlannerChecks()
+        try runAgentCommandSurfaceTruthChecks()
+        try runAsyncCheck { try await runSlashCommandDataChecks() }
+        exit(0)
+    } catch { print("FAIL slash command data: \(error)"); exit(1) }
+}
+
 if try runAuthSigningKeyRestartSubprocessIfRequested() {
     Foundation.exit(0)
 }

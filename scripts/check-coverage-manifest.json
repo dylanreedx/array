@@ -217,6 +217,10 @@
   ],
   "targetedOnly": [
     {
+      "flag": "--composer-popover-film-check",
+      "reason": "Exports offscreen composer stills for visual review. The composer popover motion check owns the behavioral gate."
+    },
+    {
       "flag": "--managed-run-ledger-timing-check",
       "reason": "Prints what the run ledger adds to the request path and asserts nothing about time, so it guards no bug class."
     },

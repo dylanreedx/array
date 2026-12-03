@@ -276,7 +276,13 @@ public actor AgentCompletionProviderRegistry: AgentCompletionSuggestionSource {
         var merged: [String: Accumulator] = [:]
         for (providerID, completions) in batches.sorted(by: { $0.0 < $1.0 }) {
             for completion in completions {
-                let key = AgentCompletionText.canonical(completion.insertionText)
+                let key: String
+                switch completion.payload {
+                case let .command(invocation):
+                    key = "command:" + invocation.descriptorID
+                default:
+                    key = "text:" + AgentCompletionText.canonical(completion.insertionText)
+                }
                 let rank = matchRank(completion, query: query)
                 if var existing = merged[key] {
                     existing.providerIDs.insert(providerID)

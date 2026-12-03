@@ -295,7 +295,8 @@ final class ComposerTextView: NSTextView, NSTextViewDelegate, AgentPageZoomScala
         case 115: command = .first
         case 119: command = .last
         case 36, 76: command = .accept
-        case 124, 48: command = .open // Right or Tab descends into a focused directory.
+        case 124: command = .open // Right descends into a focused directory, else moves the caret.
+        case 48: command = .complete // Tab completes the focused row or opens a focused folder.
         case 123: command = .ascend // Left ascends, past the checkout root too.
         case 51: command = .deleteBackward // Backspace ascends only inside the checkout.
         default: return false

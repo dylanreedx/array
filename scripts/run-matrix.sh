@@ -84,6 +84,7 @@ STICKY_HEAD_ONLY=0
 RESTORE_SCALING_ONLY=0
 STARTUP_SPIKE_ONLY=0
 COMPOSER_SEND_ONLY=0
+COMPOSER_COMPLETIONS_ONLY=0
 EFFORT_CATALOG_ONLY=0
 CROSS_HARNESS_DELEGATION_ONLY=0
 SIDEBAR_REFINEMENTS_ONLY=0
@@ -149,6 +150,7 @@ if [[ $# -gt 0 ]]; then
       SHARE_REVOCATION_ONLY=1
       shift
       ;;
+    --composer-completions) COMPOSER_COMPLETIONS_ONLY=1; shift ;;
     --composer-send)
       COMPOSER_SEND_ONLY=1
       shift
@@ -250,7 +252,7 @@ if [[ $# -gt 0 ]]; then
       ;;
     -h|--help)
       cat <<'USAGE'
-Usage: scripts/run-matrix.sh [--sticky-head | --startup-spike | --browser-scheduling | --focus-safe-input | --awake-only | --skip-awake | --permission-ux | --agent-schedules | --share-revocation | --composer-send | --collaboration | --boards | --fast | --tile-selection | --agent-reference | --transcript-viewport | --sidebar-refinements | --sidebar-fold-band | --workspace-selector | --agent-tile-menu | --codex-permissions | --ios-preview-proof | --ios-preview-live | --ios-preview-tile | --companion-tasks | --notifications | --notifications-linux | --hook-bridge | --managed-mode | --helper-isolation | --tool-context | --helper-context-diet]
+Usage: scripts/run-matrix.sh [--sticky-head | --startup-spike | --browser-scheduling | --focus-safe-input | --awake-only | --skip-awake | --permission-ux | --agent-schedules | --share-revocation | --composer-send | --composer-completions | --collaboration | --boards | --fast | --tile-selection | --agent-reference | --transcript-viewport | --sidebar-refinements | --sidebar-fold-band | --workspace-selector | --agent-tile-menu | --codex-permissions | --ios-preview-proof | --ios-preview-live | --ios-preview-tile | --companion-tasks | --notifications | --notifications-linux | --hook-bridge | --managed-mode | --helper-isolation | --tool-context | --helper-context-diet]
 
 
 --sticky-head rebuilds Array with -j 2, then runs sticky head, icon, jump, and camera neighbors serially.
@@ -263,6 +265,9 @@ Usage: scripts/run-matrix.sh [--sticky-head | --startup-spike | --browser-schedu
 --share-revocation rebuilds app/relay and reports the real-relay share and revocation witness.
 
 --composer-send rebuilds the app and reports native composer acceptance, refusal and in-flight edit checks.
+
+--composer-completions rebuilds the app and CoreChecks and reports the slash
+catalogue, completion menus, and nearby composer behavior offscreen.
 
 --boards rebuilds app/CoreChecks and reports the board library, lifecycle, API and reference witnesses.
 
@@ -1209,6 +1214,25 @@ if [[ "$SHARE_REVOCATION_ONLY" -eq 1 ]]; then
   matrix_report 'Share revocation matrix (targeted)'
   exit $?
 fi
+if [[ "$COMPOSER_COMPLETIONS_ONLY" -eq 1 ]]; then
+  run swift build --product Array
+  run swift build --product ContinuumRevivedCoreChecks
+  run_leg scripts/check-slash-command-data.sh .build/debug/ContinuumRevivedCoreChecks --slash-command-data-check
+  run_app_check scripts/check-slash-command-data.sh .build/debug/Array --slash-command-supervisor-check
+  run_app_check scripts/check-slash-command-data.sh .build/debug/Array --command-resource-watch-check
+  run_app_check .build/debug/Array --composer-popover-motion-check
+  run_app_check .build/debug/Array --agent-completion-semantic-check
+  run_app_check .build/debug/Array --agent-tile-file-mention-check
+  run_app_check .build/debug/Array --choice-geometry-check
+  run_app_check .build/debug/Array --composer-key-routing-check
+  run_app_check .build/debug/Array --composer-dictation-check
+  run_app_check .build/debug/Array --composer-outline-check
+  run_app_check .build/debug/Array --composer-mounted-containment-check
+  run_app_check .build/debug/Array --composer-image-components-check
+  run_leg .build/debug/ContinuumRevivedCoreChecks --agent-composer-draft-store-check
+  matrix_report 'Composer completions matrix (targeted)'
+  exit $?
+fi
 if [[ "$COMPOSER_SEND_ONLY" -eq 1 ]]; then
   run swift build --disable-sandbox --skip-update --product Array
   run_app_check .build/debug/Array --agent-first-paint-check
@@ -1765,6 +1789,9 @@ run_leg .build/debug/ContinuumRevivedCoreChecks --untrusted-input-check
 # Live-usage profile 2026-11-12: the activity fold copied every agent entry per
 # event (a rebuild went quadratic in agents). Scaling ratio at 575 vs 2,300 agents.
 run_leg .build/debug/ContinuumRevivedCoreChecks --activity-snapshot-scaling-check
+run_leg scripts/check-slash-command-data.sh .build/debug/ContinuumRevivedCoreChecks --slash-command-data-check
+run_app_check scripts/check-slash-command-data.sh .build/debug/Array --slash-command-supervisor-check
+run_app_check scripts/check-slash-command-data.sh .build/debug/Array --command-resource-watch-check
 # .plans/116 part 16: the project standards parser over fixtures it writes,
 # with explicit issues for broken standards and nothing read outside the checkout.
 run_leg .build/debug/ContinuumRevivedCoreChecks --project-standards-index-check
@@ -1993,6 +2020,8 @@ run_app_check .build/debug/Array --companion-command-check
 # on 2026-08-21 and it was still unregistered at 0.7.15. Offline and
 # display-independent, so it belongs in the gate like any other app leg.
 run_app_check .build/debug/Array --agent-completion-semantic-check
+# Completion animations change the pixels immediately without delaying key routing.
+run_app_check .build/debug/Array --composer-popover-motion-check
 # The same `@` menu in the agent tile that ships, over the real file index:
 # the semantic check above drives a bare composer and a probe source, so the
 # tile rebinding its context on every agent event (which closed the menu while

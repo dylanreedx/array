@@ -183,7 +183,8 @@ func runAgentCompletionChecks() async throws {
         checkoutRoot: checkoutRoot,
         gitRoot: checkoutRoot,
         arrayProjectRoot: context.arrayProjectRoot,
-        trustState: .trusted
+        trustState: .trusted,
+        commandCapabilities: .init(interpretsLeadingSlash: false, canDelegateCommands: true)
     )
     let commandRows = await commandProvider.suggestions(for: AgentCompletionQuery(
         trigger: "/",
@@ -192,11 +193,16 @@ func runAgentCompletionChecks() async throws {
         context: commandContext
     ))
     expect(
-        commandRows.contains(where: { $0.id == "codex:review" && $0.payload == .command(AgentCommandInvocation(
-            descriptorID: "codex:review", name: "review", harness: .codex, surface: .providerSlash
-        )) })
-            && commandRows.contains(where: { $0.id == "claude-code:code-review" && !$0.isEnabled }),
-        "AgentCommandCompletionProvider: active-provider command payloads or disabled other-provider rows were not surfaced"
+        commandRows.contains(where: { row in
+            guard row.isEnabled, case let .command(invocation) = row.payload,
+                  invocation.harness == .codex, invocation.name == "review",
+                  let descriptor = AgentCommandCatalog.resolve(descriptorID: invocation.descriptorID, context: commandContext),
+                  row.id == descriptor.id else { return false }
+            let execution = AgentCommandExecutionPlanner.resolve(descriptor, capabilities: commandContext.commandCapabilities)
+            return execution == .harnessDelegated || execution == .skillTemplate
+        })
+            && !commandRows.contains(where: { $0.provenance.backend == .claudeCode }),
+        "AgentCommandCompletionProvider: executable payloads must remain and unsupported provider rows must be absent"
     )
     let harnessRows = await commandProvider.suggestions(for: AgentCompletionQuery(
         trigger: "/",
@@ -205,17 +211,9 @@ func runAgentCompletionChecks() async throws {
         context: commandContext
     ))
     expect(
-        harnessRows.contains(where: {
-            $0.id == "array:qa"
-                && !$0.isEnabled
-                // TR-04: this used to pin the literal "Run from Array Command
-                // Center" — a route that does not exist. Pinned to the catalogue
-                // constant now, so the string and the check cannot drift, and so
-                // re-introducing a phantom destination fails
-                // `runAgentCommandSurfaceTruthChecks` instead of passing here.
-                && $0.disabledReason == AgentCommandCatalog.cliSurfaceReason
-        }),
-        "AgentCommandCompletionProvider: CLI/harness actions bypassed the approval surface"
+        !harnessRows.contains(where: { $0.id == "array:qa" })
+            && AgentCommandCatalog.resolve(descriptorID: "array:qa", context: commandContext)?.disabledReason == AgentCommandCatalog.cliSurfaceReason,
+        "AgentCommandCompletionProvider: CLI actions must remain unavailable and absent from the composer"
     )
     let encodedDescriptor = try JSONEncoder().encode(AgentCommandCatalog.baseline(for: .codex).first!)
     let decodedDescriptor = try JSONDecoder().decode(AgentCommandDescriptor.self, from: encodedDescriptor)

@@ -30,6 +30,12 @@ private final class DeferredTranscriptWriteReaper: @unchecked Sendable {
     func discard() { writes.removeAll() }
 }
 
+private final class AgentCommandCatalogueObservation {
+    let token: NSObjectProtocol
+    init(_ token: NSObjectProtocol) { self.token = token }
+    deinit { NotificationCenter.default.removeObserver(token) }
+}
+
 // Ticket: docs/38-tickets/90-agent-ux/P2A.3-agent-supervisor.md
 //
 // THE AGENT IS THE ENTITY; A TILE IS ONE VIEW OF IT (locked decision, _RUNBOOK.md).
@@ -235,11 +241,14 @@ extension PiRpcAgentRunner {
     /// so it never depends on the CLI interpreting a leading slash.
     /// `advertisedCommandNames` is pi's `get_commands` answer, nil until this
     /// session has given a parseable one.
+    static let unboundCommandCapabilities = AgentSessionCommandCapabilities(
+        interpretsLeadingSlash: false, canDelegateCommands: true)
+
     var commandCapabilities: AgentSessionCommandCapabilities {
-        AgentSessionCommandCapabilities(
-            interpretsLeadingSlash: false,
-            canDelegateCommands: true,
-            advertisedNames: advertisedCommandNames)
+        var capabilities = Self.unboundCommandCapabilities
+        capabilities.advertisedNames = advertisedCommandNames
+        capabilities.commandSourcePaths = advertisedCommandSourcePaths
+        return capabilities
     }
 }
 extension PiRpcAgentRunner: AgentSteeringRunning {
@@ -1278,6 +1287,7 @@ final class AgentSupervisor {
     /// Channel-local storage for browser images produced by this agent.
     var browserArtifactRoot: URL { store.layout.applicationSupportDirectory.appendingPathComponent("agent-browser-artifacts", isDirectory: true) }
     private let makeRunner: (AgentRunnerLaunch) -> AgentRunning
+    private let usesProductionRunner: Bool
     private let warn: (String) -> Void
     /// The production writer is `AgentStore.upsert`. The optional seam exists only
     /// for deterministic checks that need to model an AtomicWriter throw before or
@@ -1741,6 +1751,32 @@ final class AgentSupervisor {
     /// QA seam: `CONTINUUM_QA_LEGACY_QUIT_TRANSCRIPT_FLUSH=1` starts the quit's
     /// saves without waiting for them, as before, so one binary shows both.
     static let qaLegacyQuitTranscriptFlush = ProcessInfo.processInfo.environment["CONTINUUM_QA_LEGACY_QUIT_TRANSCRIPT_FLUSH"] == "1"
+
+    /// Capability inspection reserves the same unstarted runner the next turn uses.
+    /// Reading composer context must not advance a stateful runner factory.
+    private var preparedCommandRunners: [AgentID: (launch: AgentRunnerLaunch, runner: AgentRunning)] = [:]
+
+    private func sameCommandLaunch(_ lhs: AgentRunnerLaunch, _ rhs: AgentRunnerLaunch) -> Bool {
+        let a = lhs.record, b = rhs.record
+        return a.harness == b.harness && a.model == b.model && a.thinking == b.thinking
+            && a.mode == b.mode && a.lastObservedWhere == b.lastObservedWhere
+            && a.checkoutRoot == b.checkoutRoot && a.role == b.role
+            && a.providerSessionId == b.providerSessionId && a.codexThreadId == b.codexThreadId
+            && a.pendingSessionForkFrom == b.pendingSessionForkFrom
+            && (a.latestTurnAt != nil) == (b.latestTurnAt != nil)
+            && a.workspaceToolsEnabled == b.workspaceToolsEnabled
+            && lhs.spawnDepth == rhs.spawnDepth && lhs.workspaceMCP == rhs.workspaceMCP
+            && lhs.accountConfigDirectory == rhs.accountConfigDirectory
+            && lhs.projectStandards == rhs.projectStandards && lhs.strictLead == rhs.strictLead
+    }
+
+    private func takePreparedCommandRunner(for id: AgentID, launch: AgentRunnerLaunch) -> AgentRunning {
+        if let prepared = preparedCommandRunners.removeValue(forKey: id) {
+            if sameCommandLaunch(prepared.launch, launch) { return prepared.runner }
+            prepared.runner.stop()
+        }
+        return makeRunner(launch)
+    }
     /// How many events each agent's tails have been sent. A local notice is
     /// stamped with it, so a tile still reading its tail can place the notice
     /// after exactly the events that preceded it (`AgentLocalNotice.afterEvent`).
@@ -2764,6 +2800,11 @@ final class AgentSupervisor {
     /// gained. Absent means "answer from the baseline catalogue", which is
     /// exactly what a pre-init agent needs.
     private var advertisedCommandNames: [AgentID: Set<String>] = [:]
+    private var commandCatalogueRevisions: [AgentID: UInt64] = [:]
+    private var commandCatalogueObservation: AgentCommandCatalogueObservation?
+    private lazy var commandResourceWatcher = AgentCommandResourceWatcher { [weak self] id in
+        self?.invalidateCommandCatalogue(for: id)
+    }
     /// TR-04 — how many Array-owned notices this agent has been given, so each
     /// one gets a distinct transcript entry id. `appendNotice` de-dupes by id
     /// (correctly — it protects replay), and the id used to be a constant per
@@ -2778,7 +2819,7 @@ final class AgentSupervisor {
 
     init(
         store: AgentStore,
-        makeRunner: @escaping (AgentRunnerLaunch) -> AgentRunning = AgentSupervisor.productionRunner,
+        makeRunner: ((AgentRunnerLaunch) -> AgentRunning)? = nil,
         warn: @escaping (String) -> Void = { fputs($0 + "\n", stderr) },
         upsertRecord: ((AgentRecord) throws -> Void)? = nil,
         nameTitlerCommand: (@Sendable (AgentHarness) -> PiAgentRunner.ResolvedCommand?)? = nil,
@@ -2804,7 +2845,8 @@ final class AgentSupervisor {
         self.idleSessionDefaults = idleSessionDefaults
         self.store = store
         self.runLedger = ManagedRunLedger(support: store.layout.applicationSupportDirectory)
-        self.makeRunner = makeRunner
+        self.makeRunner = makeRunner ?? AgentSupervisor.productionRunner
+        self.usesProductionRunner = makeRunner == nil
         self.warn = warn
         do { self.companionTaskLedger = try CompanionTaskLedger(applicationSupportDirectory: store.layout.applicationSupportDirectory) }
         catch { self.companionTaskTrackingHealthy = false; warn("Companion task tracking unavailable; no task completion can be inferred.") }
@@ -3291,6 +3333,7 @@ final class AgentSupervisor {
         // across a CLI upgrade would refuse commands the new binary has.
         if case let .advertisedCommands(names) = observation {
             advertisedCommandNames[id] = Set(names)
+            invalidateCommandCatalogue(for: id)
             return
         }
         // File quota by the login that ran the turn, so every agent using
@@ -4543,6 +4586,10 @@ final class AgentSupervisor {
             warn("AgentSupervisor.restore: archive skipped, the store lock is unavailable: \(error)")
         }
         for id in moved {
+            commandResourceWatcher.remove(agent: id)
+            commandCatalogueRevisions[id] = nil
+            advertisedCommandNames[id] = nil
+            preparedCommandRunners.removeValue(forKey: id)?.runner.stop()
             setRecord(nil, for: id)
             restoredIDs.remove(id)
             staleIDs.remove(id)
@@ -5565,10 +5612,10 @@ final class AgentSupervisor {
             } else {
                 idle.stop()
                 interruptWorkingClaudeMirroredChildren(of: id)
-                runner = makeRunner(accountLaunch(runnerLaunch(for: id, record: record)))
+                runner = takePreparedCommandRunner(for: id, launch: accountLaunch(runnerLaunch(for: id, record: record)))
             }
         } else {
-            runner = makeRunner(accountLaunch(runnerLaunch(for: id, record: record)))
+            runner = takePreparedCommandRunner(for: id, launch: accountLaunch(runnerLaunch(for: id, record: record)))
         }
         pendingModeRestarts.remove(id)
         runningModes[id] = record.mode
@@ -6600,6 +6647,7 @@ final class AgentSupervisor {
         // complete here also makes programmatic stop/archive paths safe if an
         // idle persistent session exists.
         idleSessionRunners.removeValue(forKey: id)?.stop()
+        preparedCommandRunners.removeValue(forKey: id)?.runner.stop()
         // T6: the parent's process group is what runs its delegated children, so
         // stopping the parent kills them. Keeping a watcher polling their run
         // directories afterwards would poll files nothing will ever write again.
@@ -8990,7 +9038,9 @@ final class AgentSupervisor {
     /// broader directory—so Falcon-like nested repositories cannot leak outward.
     func completionContext(for agentID: AgentID) -> AgentCompletionContext? {
         guard let record = records[agentID], let harness = record.harness else { return nil }
+        observeCommandCatalogueChangesIfNeeded()
         let checkoutRoot = URL(fileURLWithPath: record.checkoutRoot, isDirectory: true).standardizedFileURL
+        commandResourceWatcher.observe(agent: agentID, checkout: checkoutRoot, harness: harness)
         return AgentCompletionContext(
             agentID: agentID,
             backend: harness,
@@ -8998,6 +9048,8 @@ final class AgentSupervisor {
             gitRoot: checkoutRoot,
             arrayProjectRoot: Self.repositoryRoot(of: record).standardizedFileURL,
             trustState: .trusted,
+            commandCapabilities: sessionCommandCapabilities(for: agentID),
+            commandCatalogueRevision: commandCatalogueRevisions[agentID, default: 0],
             compaction: compactionCommandAvailability(for: agentID, record: record)
         )
     }
@@ -9157,6 +9209,35 @@ final class AgentSupervisor {
 
     func removeTurnCapabilitiesObserver(_ token: UUID) {
         turnCapabilityObservers[token] = nil
+    }
+
+    private func observeCommandCatalogueChangesIfNeeded() {
+        guard commandCatalogueObservation == nil else { return }
+        let token = NotificationCenter.default.addObserver(
+            forName: AgentHarnessCommandCache.didChangeNotification, object: nil, queue: nil
+        ) { [weak self] notification in
+            let root = (notification.userInfo?["checkoutRoot"] as? String)
+                .map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+            let harness = notification.userInfo?["harness"] as? String
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for (id, record) in self.records {
+                    guard record.harness?.rawValue == harness else { continue }
+                    if let root,
+                       URL(fileURLWithPath: record.checkoutRoot).resolvingSymlinksInPath().path != root { continue }
+                    self.invalidateCommandCatalogue(for: id)
+                }
+            }
+        }
+        commandCatalogueObservation = AgentCommandCatalogueObservation(token)
+    }
+
+    /// Resource reloaders call this even when the set of names is unchanged.
+    /// The composer context revision makes its existing refresh path requery.
+    func invalidateCommandCatalogue(for id: AgentID) {
+        guard records[id] != nil else { return }
+        commandCatalogueRevisions[id, default: 0] &+= 1
+        notifyTurnCapabilitiesChanged(id)
     }
 
     private func notifyTurnCapabilitiesChanged(_ id: AgentID) {
@@ -9586,6 +9667,9 @@ final class AgentSupervisor {
         chooserAtLaunch.remove(id)
         chooserRequests[id] = nil
         chooserWriteFences[id] = nil
+        commandResourceWatcher.remove(agent: id)
+        commandCatalogueRevisions[id] = nil
+        preparedCommandRunners.removeValue(forKey: id)?.runner.stop()
         setRecord(nil, for: id)
         pendingModeRestarts.remove(id)
         runningModes.removeValue(forKey: id)
@@ -13110,8 +13194,9 @@ final class AgentSupervisor {
             }
         }
         if let thinking, AgentModelConfig.supportedEffort(thinking, model: effectiveModel, harness: effectiveHarness) == nil { return false }
+        let harnessChanged = record.harness != effectiveHarness
         var changed = false
-        if record.harness != effectiveHarness { record.harness = effectiveHarness; changed = true }
+        if harnessChanged { record.harness = effectiveHarness; changed = true }
         if record.model != effectiveModel { record.model = effectiveModel; changed = true }
         if let thinking, record.thinking != thinking { record.thinking = thinking; changed = true }
         guard changed else { return false }
@@ -13122,8 +13207,13 @@ final class AgentSupervisor {
             idle.stop()
             interruptWorkingClaudeMirroredChildren(of: id)
         }
+        if harnessChanged {
+            advertisedCommandNames[id] = nil
+            preparedCommandRunners.removeValue(forKey: id)?.runner.stop()
+        }
         setRecord(record, for: id)
         persist(record)
+        if harnessChanged { invalidateCommandCatalogue(for: id) }
         return true
     }
 
@@ -13680,9 +13770,7 @@ final class AgentSupervisor {
             // turn state after it: an agent that was idle when the row was
             // clicked can be mid-turn by the time the scan returns.
             guard let snapshot = turnSnapshot(for: agentID) else { return .refused(.unknownAgent) }
-            guard let descriptor = offered.first(where: { $0.id == invocation.descriptorID })
-                    ?? AgentCommandCatalog.allBaselines()
-                        .first(where: { $0.id == invocation.descriptorID }) else {
+            guard let descriptor = offered.first(where: { $0.id == invocation.descriptorID }) else {
                 return .refused(.unsupported)
             }
             // `/compact` is an Array-owned typed operation on every harness, and
@@ -13724,7 +13812,10 @@ final class AgentSupervisor {
                 }
                 return .accepted
             case .harnessDelegated, .skillTemplate:
-                let native = invocation.nativeSlashText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let native = AgentCommandInvocation(descriptorID: descriptor.id,
+                    name: descriptor.name, arguments: invocation.arguments,
+                    harness: descriptor.harness, surface: descriptor.surface).nativeSlashText
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !native.isEmpty else { return .refused(.emptyDraft) }
                 guard snapshot.capabilities.canSend else {
                     appendCommandRefusalNotice(descriptor, reason: Self.busyRefusalReason, for: agentID)
@@ -14933,15 +15024,33 @@ final class AgentSupervisor {
     /// agent's CLI doesn't run slash commands outside its own terminal", about a
     /// CLI that does.
     ///
-    /// The runner is resolved the way `accept(.compact)` already resolves one:
-    /// bound, else the idle session, else the runner the NEXT turn would create.
-    /// That last rung matters — a command is usually typed at an idle agent, and
-    /// construction spawns nothing (`run()` does).
+    /// At rest the production factory's transport choice supplies the facts.
+    /// Reading the composer must not build launch arguments, register MCP or
+    /// mark a login as having run this agent.
     private func sessionCommandCapabilities(for id: AgentID) -> AgentSessionCommandCapabilities {
         guard let record = records[id] else { return .oneShotProse }
-        let runner = runners[id] ?? idleSessionRunners[id]
-            ?? makeRunner(accountLaunch(AgentRunnerLaunch(record: record, spawnDepth: depth(of: id))))
-        var capabilities = runner.commandCapabilities
+        var capabilities: AgentSessionCommandCapabilities
+        if let bound = runners[id] ?? idleSessionRunners[id] {
+            capabilities = bound.commandCapabilities
+        } else if usesProductionRunner {
+            switch record.harness {
+            case .claudeCode: capabilities = .claudeOneShot
+            case .pi where Self.piSessionTransportEnabled(): capabilities = PiRpcAgentRunner.unboundCommandCapabilities
+            case .pi, .codex, nil: capabilities = .oneShotProse
+            }
+        } else {
+            // A custom factory (checks and recorded launches) can supply a
+            // different transport. Inspect it once without preparing a launch.
+            let launch = AgentRunnerLaunch(record: record, spawnDepth: depth(of: id))
+            if let prepared = preparedCommandRunners[id], sameCommandLaunch(prepared.launch, launch) {
+                capabilities = prepared.runner.commandCapabilities
+            } else {
+                preparedCommandRunners[id]?.runner.stop()
+                let runner = makeRunner(launch)
+                preparedCommandRunners[id] = (launch, runner)
+                capabilities = runner.commandCapabilities
+            }
+        }
         // The runner answers for the transport; the supervisor answers for what
         // the harness has ADVERTISED, because a one-shot claude process is
         // rebuilt every turn and cannot carry the list from the last one.
@@ -17584,7 +17693,7 @@ final class AgentSupervisor {
               !pendingModeRestarts.contains(id), !contextRecoveryInFlight.contains(id),
               helperProviderRetryErrors[id] == nil,
               sharedAgentControlGates[id]?.isEmpty != false else { return false }
-        let runner = makeRunner(accountLaunch(runnerLaunch(for: id, record: record)))
+        let runner = takePreparedCommandRunner(for: id, launch: accountLaunch(runnerLaunch(for: id, record: record)))
         guard let warming = runner as? AgentSessionPrewarming, runner.keepsSessionAliveBetweenTurns else { return false }
         idleSessionRunners[id] = runner
         qaPrewarmCount &+= 1
@@ -19475,11 +19584,13 @@ private func runCompletionComposerChecks() async throws -> Int {
     guard let panelFrame = composer.qaCompletionPanelFrame else {
         throw fail("the real completion panel has no frame")
     }
-    let caretFrame = textView.firstRect(
-        forCharacterRange: textView.selectedRange(), actualRange: nil
+    // The panel anchors at the query's trigger character, not the caret, so it
+    // holds still while the query is typed.
+    let triggerFrame = textView.firstRect(
+        forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil
     )
-    guard abs(panelFrame.minX - caretFrame.minX) <= 1 else {
-        throw fail("panel x \(panelFrame.minX) is not anchored to caret x \(caretFrame.minX)")
+    guard abs(panelFrame.minX - triggerFrame.minX) <= 1 else {
+        throw fail("panel x \(panelFrame.minX) is not anchored to trigger x \(triggerFrame.minX)")
     }
     guard await waitUntil(timeout: 1, pollInterval: 0.01, {
         state.returnedCount >= firstStaleRequestCount
@@ -21083,7 +21194,11 @@ private func checkRetiredRunnerCannotRestartTurn(
     guard await waitUntil(timeout: 5, pollInterval: 0.02, {
         !fallbackSupervisor.isRunning(fallbackID)
             && fallbackSupervisor.turnSnapshot(for: fallbackID)?.state != .working
-    }) else { throw fail("retired runner: current runner's silent exit stayed Working") }
+            && fallbackInbox.events.contains(where: {
+                if case .turnCompleted = $0 { return true }
+                return false
+            })
+    }) else { throw fail("retired runner: current runner's silent exit did not reach the observer") }
     let fallbackCompletions = fallbackInbox.events.compactMap { event -> TurnOutcome? in
         guard case let .turnCompleted(_, _, outcome, _) = event else { return nil }
         return outcome
@@ -21191,22 +21306,35 @@ func checkCommandDispatchTruth(
     /// harness NAME and returning the one-shot verdict regardless.
     final class SessionCommandRunner: AgentRunning, @unchecked Sendable {
         private let advertised: Set<String>?
-        init(advertised: Set<String>? = nil) { self.advertised = advertised }
+        private let sourcePaths: [String: String]
+        private let turnGate: DispatchSemaphore?
+        init(advertised: Set<String>? = nil, sourcePaths: [String: String]? = nil, holdTurn: Bool = false) {
+            let sources = sourcePaths ?? Dictionary(uniqueKeysWithValues:
+                AgentCommandCatalog.baseline(for: .pi).map { ($0.name, "builtin:" + $0.name) })
+            self.sourcePaths = sources
+            self.advertised = advertised ?? Set(sources.keys)
+            self.turnGate = holdTurn ? DispatchSemaphore(value: 0) : nil
+        }
         var commandCapabilities: AgentSessionCommandCapabilities {
             AgentSessionCommandCapabilities(
                 interpretsLeadingSlash: false,
                 canDelegateCommands: true,
-                advertisedNames: advertised)
+                advertisedNames: advertised, commandSourcePaths: sourcePaths)
         }
         private let lock = NSLock()
         private var promptsStorage: [String] = []
         var prompts: [String] { lock.withLock { promptsStorage } }
         func run(prompt: AgentPrompt, onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) throws {
             lock.withLock { promptsStorage.append(prompt.text) }
+            if let turnGate { _ = turnGate.wait(timeout: .now() + 30) }
         }
-        func stop() {}
+        func stop() { turnGate?.signal() }
         func observeSpawnRequests(_ handler: @escaping @Sendable (SpawnRequest) -> Void) {}
-        func observeRuntimeObservations(_ handler: @escaping @Sendable (AgentRuntimeObservation) -> Void) {}
+        private var observationHandler: (@Sendable (AgentRuntimeObservation) -> Void)?
+        func observeRuntimeObservations(_ handler: @escaping @Sendable (AgentRuntimeObservation) -> Void) {
+            lock.withLock { observationHandler = handler }
+        }
+        func publish(_ names: [String]) { lock.withLock { observationHandler }?(.advertisedCommands(names)) }
     }
 
     let root = FileManager.default.temporaryDirectory
@@ -21245,7 +21373,8 @@ func checkCommandDispatchTruth(
     }
 
     func makeSupervisor(
-        _ runner: @escaping (AgentRunnerLaunch) -> AgentRunning
+        _ runner: @escaping (AgentRunnerLaunch) -> AgentRunning,
+        workingDirectory: URL? = nil, harness: AgentHarness = .pi
     ) -> (AgentSupervisor, AgentID) {
         let store = AgentStore(
             applicationSupportDirectory: root.appendingPathComponent(UUID().uuidString, isDirectory: true))
@@ -21253,10 +21382,10 @@ func checkCommandDispatchTruth(
         let record = AgentRecord(
             id: id,
             displayName: "dispatch",
-            harness: .pi,
+            harness: harness,
             model: config.model,
             thinking: config.thinking,
-            cwd: cwd.path,
+            cwd: (workingDirectory ?? cwd).path,
             createdAt: Date(),
             lastActivityAt: Date())
         try? store.upsert(record)
@@ -21266,18 +21395,115 @@ func checkCommandDispatchTruth(
         return (supervisor, id)
     }
 
+    // Drive the production supervisor -> context -> provider path for every harness.
+    for harness in AgentHarness.allCases {
+        for canRun in [false, true] {
+            let store = AgentStore(applicationSupportDirectory: root.appendingPathComponent(UUID().uuidString))
+            let id = AgentID(rawValue: UUID())
+            try store.upsert(AgentRecord(id: id, displayName: "menu", harness: harness,
+                model: config.model, thinking: config.thinking, cwd: cwd.path,
+                createdAt: Date(), lastActivityAt: Date()))
+            var constructions = 0
+            let supervisor = AgentSupervisor(store: store, makeRunner: { _ in
+                constructions += 1
+                if canRun { return SessionCommandRunner(sourcePaths: Dictionary(uniqueKeysWithValues:
+                    AgentCommandCatalog.baseline(for: harness).map { ($0.name, "builtin:" + $0.name) })) }
+                return ScriptedAgentRunner(script: [])
+            })
+            supervisor.restore()
+            var launchConfigurings = 0
+            supervisor.workspaceMCPConfigurationProvider = { _, _, _ in
+                launchConfigurings += 1
+                return nil
+            }
+            let context = supervisor.completionContext(for: id)
+            _ = supervisor.completionContext(for: id)
+            guard launchConfigurings == 0, supervisor.standardsOfferedAtLaunch[id] == nil else {
+                throw fail("reading composer context prepared a launch")
+            }
+            guard constructions == 1 else { throw fail("reading composer context advanced the runner factory") }
+            let rows = await AgentCommandCompletionProvider().suggestions(for: .init(
+                trigger: "/", text: "", replacementRange: NSRange(location: 0, length: 0), context: context))
+            let activeSlash = rows.filter { row in
+                guard row.provenance.backend == harness, case let .command(invocation) = row.payload else { return false }
+                return invocation.surface == .providerSlash && row.isEnabled
+            }
+            guard activeSlash.isEmpty != canRun else {
+                throw fail("production completion context lost bound runner capability for \(harness), canRun=\(canRun)")
+            }
+        }
+    }
+
     // MARK: 1 · a pi agent whose bound runner takes commands is not refused
 
     // `/session` is a pi provider-slash command. Before TR-04 this returned
     // `.refused(.unsupported)` for EVERY pi agent, because the capability came
     // from the harness name and pi's name mapped to `.oneShotProse` — while
     // production has bound `PiRpcAgentRunner` by default the whole time.
-    let (delegating, delegatingID) = makeSupervisor { _ in SessionCommandRunner() }
+    let dispatchRunner = SessionCommandRunner(holdTurn: true)
+    defer { dispatchRunner.stop() }
+    let (delegating, delegatingID) = makeSupervisor { _ in dispatchRunner }
     let session = AgentCommandInvocation(
-        descriptorID: "pi:session", name: "session", harness: .pi, surface: .providerSlash)
+        descriptorID: "pi:session", name: "incorrect-source-name", harness: .pi, surface: .providerSlash)
     let delegated = await delegating.accept(.providerCommand(session), for: delegatingID)
     guard case .accepted = delegated else {
         throw fail("a pi agent bound to a command-carrying session runner refused /session: \(delegated)")
+    }
+
+    let sentDeadline = Date().addingTimeInterval(3)
+    while dispatchRunner.prompts.isEmpty, Date() < sentDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    var integrationFailures: [String] = []
+    if dispatchRunner.prompts != ["/session"] {
+        integrationFailures.append("dispatch lost selected descriptor identity: \(dispatchRunner.prompts)")
+    }
+    var refreshes = 0
+    let token = delegating.addTurnCapabilitiesObserver { id in
+        if id == delegatingID { refreshes += 1 }
+    }
+    defer { delegating.removeTurnCapabilitiesObserver(token) }
+    let before = delegating.completionContext(for: delegatingID)
+    dispatchRunner.publish(["fork"])
+    let discoveryDeadline = Date().addingTimeInterval(3)
+    while delegating.completionContext(for: delegatingID)?.commandCapabilities.advertisedNames != ["fork"],
+          Date() < discoveryDeadline { try await Task.sleep(for: .milliseconds(10)) }
+    if refreshes == 0 || before == delegating.completionContext(for: delegatingID) {
+        integrationFailures.append("late command discovery did not invalidate production completion context")
+    }
+    guard integrationFailures.isEmpty else { throw fail(integrationFailures.joined(separator: "; ")) }
+    let beforeReload = delegating.completionContext(for: delegatingID)
+    delegating.invalidateCommandCatalogue(for: delegatingID)
+    guard beforeReload != delegating.completionContext(for: delegatingID) else {
+        throw fail("same-name catalogue reload must invalidate the completion query")
+    }
+    let beforeProbe = delegating.completionContext(for: delegatingID)
+    AgentHarnessCommandCache.store(snapshot: .init(harness: .pi,
+        commands: AgentCommandCatalog.offeredDescriptors(context: beforeProbe)), context: beforeProbe)
+    let probeDeadline = Date().addingTimeInterval(3)
+    while beforeProbe == delegating.completionContext(for: delegatingID), Date() < probeDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    guard beforeProbe != delegating.completionContext(for: delegatingID) else {
+        throw fail("published catalogue probe did not refresh the production completion context")
+    }
+
+    let afterProbe = delegating.completionContext(for: delegatingID)
+    let unrelatedRoot = root.appendingPathComponent("unrelated-catalogue")
+    let unrelated = AgentCompletionContext(agentID: delegatingID, backend: .pi,
+        checkoutRoot: unrelatedRoot, arrayProjectRoot: unrelatedRoot, trustState: .trusted)
+    AgentHarnessCommandCache.store(snapshot: .init(harness: .pi, commands: []), context: unrelated)
+    try await Task.sleep(for: .milliseconds(100))
+    guard afterProbe == delegating.completionContext(for: delegatingID) else {
+        throw fail("a different checkout's catalogue probe refreshed this agent")
+    }
+
+    let refreshed = await AgentCommandCompletionProvider().suggestions(for: .init(
+        trigger: "/", text: "", replacementRange: NSRange(location: 0, length: 0),
+        context: delegating.completionContext(for: delegatingID)))
+    guard refreshed.contains(where: { $0.id == "pi:fork" }),
+          !refreshed.contains(where: { $0.id == "pi:session" }) else {
+        throw fail("late discovery refresh did not requery the advertised rows")
     }
 
     // MARK: 2 · and the same command IS refused on a runner that cannot
@@ -21310,6 +21536,57 @@ func checkCommandDispatchTruth(
         descriptorID: "pi:fork", name: "fork", harness: .pi, surface: .providerSlash)
     guard case .accepted = await narrow.accept(.providerCommand(fork), for: narrowID) else {
         throw fail("an advertised command must still run")
+    }
+
+    let sourceCheckout = root.appendingPathComponent("source-checkout")
+    for folder in [".pi/prompts", ".pi/skills/collision"] {
+        try FileManager.default.createDirectory(at: sourceCheckout.appendingPathComponent(folder), withIntermediateDirectories: true)
+    }
+    let promptPath = sourceCheckout.appendingPathComponent(".pi/prompts/collision.md")
+    let skillPath = sourceCheckout.appendingPathComponent(".pi/skills/collision/SKILL.md")
+    try "---\ndescription: prompt witness\n---\nprompt".write(to: promptPath, atomically: true, encoding: .utf8)
+    try "---\nname: collision\ndescription: skill witness\n---\nskill".write(to: skillPath, atomically: true, encoding: .utf8)
+    for (source, expected) in [(promptPath, "/collision"), (skillPath, "/skill:collision")] {
+        let captured = SessionCommandRunner(sourcePaths: ["collision": promptPath.path, "skill:collision": skillPath.path])
+        let (owner, id) = makeSupervisor({ _ in captured }, workingDirectory: sourceCheckout)
+        let rows = await AgentCompletionProviderRegistry(providers: [AgentCommandCompletionProvider()])
+            .suggestions(for: .init(trigger: "/", text: "collision", replacementRange: NSRange(location: 0, length: 0),
+                context: owner.completionContext(for: id)))
+        guard let selected = rows.first(where: { FileManager.default.contentsEqual(atPath: $0.provenance.sourceIdentifier, andPath: source.path) }),
+              case let .command(invocation) = selected.payload,
+              case .accepted = await owner.accept(.providerCommand(invocation), for: id) else {
+            throw fail("selected Pi source did not reach production dispatch: \(source.path)")
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while captured.prompts.isEmpty, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        guard captured.prompts == [expected] else { throw fail("selected source sent \(captured.prompts), expected \(expected)") }
+    }
+
+    let previousClaude = AgentModelCatalog.shared.snapshot(for: .claudeCode)
+    AgentModelCatalog.shared.resetForQA(snapshot: .init(harness: .claudeCode,
+        readiness: .ready, models: [config.model], displayNames: [:], refreshedAt: Date()))
+    defer { AgentModelCatalog.shared.resetForQA(snapshot: previousClaude) }
+    for plugin in ["first", "second"] {
+        let directory = sourceCheckout.appendingPathComponent(".claude/plugins/\(plugin)")
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent(".claude-plugin"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("skills/collision"), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["name": plugin]).write(to: directory.appendingPathComponent(".claude-plugin/plugin.json"))
+        let source = directory.appendingPathComponent("skills/collision/SKILL.md")
+        try "---\nname: collision\ndescription: plugin witness\n---\n\(plugin)".write(to: source, atomically: true, encoding: .utf8)
+        let captured = SessionCommandRunner(sourcePaths: [plugin + ":collision": source.path])
+        let (owner, id) = makeSupervisor({ _ in captured }, workingDirectory: sourceCheckout, harness: .claudeCode)
+        let rows = await AgentCompletionProviderRegistry(providers: [AgentCommandCompletionProvider()])
+            .suggestions(for: .init(trigger: "/", text: "collision", replacementRange: NSRange(location: 0, length: 0),
+                context: owner.completionContext(for: id)))
+        guard let selected = rows.first(where: { $0.provenance.backend == .claudeCode
+            && FileManager.default.contentsEqual(atPath: $0.provenance.sourceIdentifier, andPath: source.path) }),
+              case let .command(invocation) = selected.payload,
+              case .accepted = await owner.accept(.providerCommand(invocation), for: id) else {
+            throw fail("selected Claude plugin source did not reach dispatch")
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while captured.prompts.isEmpty, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        guard captured.prompts == ["/\(plugin):collision"] else { throw fail("Claude plugin namespace lost: \(captured.prompts)") }
     }
 
     // MARK: 4 · an Array-owned command run twice is visible twice
@@ -25487,8 +25764,11 @@ private func checkTurnCapabilityRepaint<Failure: Error>(
     guard await waitUntil(timeout: 5, pollInterval: 0.02, { box.made.count == 3 && box.made.last?.runCount == 1 }) else {
         throw fail("capability-repaint: the accepted third turn never reached a fresh runner (\(box.made.count) made)")
     }
-    box.made.last?.stop()
-    guard await waitUntil(timeout: 5, pollInterval: 0.02, { box.made.last?.completedRuns == 1 }) else {
+    // Slot release may reserve the next unstarted composer runner. Observe the
+    // runner this turn actually used, rather than the factory's newest object.
+    let thirdRunner = box.made.last!
+    thirdRunner.stop()
+    guard await waitUntil(timeout: 5, pollInterval: 0.02, { thirdRunner.completedRuns == 1 }) else {
         throw fail("capability-repaint: the third run did not release")
     }
     return "spawn window stoppable, drain window kept Stop, slot-free repainted without an event, third turn ran"
@@ -27939,9 +28219,18 @@ private func checkSpawnFromToolCall(
     }) else {
         throw fail("the refusal never reached the requesting agent's transcript: \(grandchildInbox.events)")
     }
-    guard grandchildInbox.events.contains(where: { event in
-        if case let .itemCompleted(_, _, kind, status) = event { return kind == .error && status == .failed }
-        return false
+    let refusalIDs = Set(grandchildInbox.events.compactMap { event -> String? in
+        guard case let .itemStarted(_, id, .error, title) = event,
+              (title ?? "").contains("\(SpawnRequest.toolName) refused") else { return nil }
+        return id
+    })
+    guard await waitUntil(timeout: 5, pollInterval: 0.02, {
+        grandchildInbox.events.contains { event in
+            if case let .itemCompleted(_, id, kind, status) = event {
+                return refusalIDs.contains(id) && kind == .error && status == .failed
+            }
+            return false
+        }
     }) else {
         throw fail("the refusal was started but never completed as failed: \(grandchildInbox.events)")
     }

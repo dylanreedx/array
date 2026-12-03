@@ -62,6 +62,10 @@ struct ChoiceItem: Identifiable, Equatable {
     var accessories: [ChoiceAccessory] = []
     /// The accessory Option-click presses (`Only`).
     var optionAccessoryID: String? = nil
+    /// UTF-16 ranges of `title` the user's query matched. A slash row draws
+    /// them at full ink and the rest one step down, so a filter reads at a
+    /// glance. Empty draws the title plainly.
+    var titleEmphasis: [NSRange] = []
 
     init(
         id: String, title: String, detail: String? = nil,
@@ -123,6 +127,9 @@ enum ChoiceListCommand {
     /// Backspace in a passive completion panel. The composer decides whether
     /// it climbs out of a folder or deletes text; a list has nothing to do.
     case deleteBackward
+    /// Tab in a passive completion panel: complete the focused row (or open a
+    /// focused folder). A standalone list treats it as accept.
+    case complete
 }
 
 /// Token-painted choice rows with one keyboard and accessibility selection path.
@@ -146,6 +153,11 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     let chrome: ChoiceListChrome
 
     private var rows: [ChoiceRowView] = []
+    /// One highlight for the whole list that glides between rows rather than
+    /// each row painting its own fill (`.slashCommands` only).
+    private let focusHighlight = CALayer()
+    private var glidesFocus: Bool { presentation == .slashCommands }
+    var qaFocusHighlightFrame: CGRect? { glidesFocus && !focusHighlight.isHidden ? focusHighlight.frame : nil }
     private let destructiveSeparator = NSView(frame: .zero)
     private var sectionSeparators: [NSView] = []
     private var listTrackingArea: NSTrackingArea?
@@ -197,6 +209,11 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
         destructiveSeparator.wantsLayer = true
         destructiveSeparator.isHidden = true
         addSubview(destructiveSeparator)
+        if glidesFocus {
+            focusHighlight.isHidden = true
+            focusHighlight.zPosition = -1
+            layer?.addSublayer(focusHighlight)
+        }
         setAccessibilityRole(presentation == .menu ? .menu : .list)
         setAccessibilityElement(true)
         setAccessibilityLabel("Choices")
@@ -218,6 +235,9 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
             let detail = item.detail.map {
                 ChoiceLabelMetrics.labelWidth(for: $0, font: .token(.caption, zoom: pageZoom))
             } ?? 0
+            if presentation == .slashCommands {
+                return max(title, detail) + ChoiceRowView.trailingReserve(item, zoom: pageZoom)
+            }
             guard presentation == .checklist || presentation == .menu else { return max(title, detail) }
             return max(title + ChoiceRowView.swatchReserve(item, zoom: pageZoom), detail)
                 + ChoiceRowView.trailingReserve(item, zoom: pageZoom)
@@ -289,6 +309,33 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
             )
             y -= renderedRowHeight
         }
+        positionFocusHighlight(animated: false)
+    }
+
+    /// Showing or hiding the highlight is instant: CALayer's implicit 0.25 s
+    /// fade on `isHidden` is slower than anything else on this layer.
+    private func setFocusHighlightHidden(_ hidden: Bool) {
+        guard focusHighlight.isHidden != hidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        focusHighlight.isHidden = hidden
+        CATransaction.commit()
+    }
+
+    /// Where the shared highlight sits: on the focused row's frame, gliding
+    /// there for a keyboard or pointer move and snapping for a relayout. A row
+    /// not yet laid out (fresh from a filter) hides it until layout places it.
+    private func positionFocusHighlight(animated: Bool) {
+        guard glidesFocus else { return }
+        guard let focusedID,
+              let row = rows.first(where: { $0.item.id == focusedID && $0.item.enabled }),
+              !row.frame.isEmpty else {
+            setFocusHighlightHidden(true)
+            return
+        }
+        let wasHidden = focusHighlight.isHidden
+        setFocusHighlightHidden(false)
+        ComposerPopoverMotion.glide(focusHighlight, to: row.frame, animated: animated && !wasHidden)
     }
 
     private func layoutSectionedRows() {
@@ -395,7 +442,7 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
             scrollFocusedRowToVisible()
             announceFocusedChoice()
             onFocusChange?(focusedID)
-        case .accept, .open:
+        case .accept, .open, .complete:
             guard let item = items.first(where: { $0.id == focusedID && $0.enabled }) else { return }
             if command == .open, let onOpenSubmenu {
                 if item.hasSubmenu { onOpenSubmenu(item) }
@@ -492,6 +539,10 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
             ? AgentLineRole.decorativeHairline.color.cgColor(for: theme) : nil
         destructiveSeparator.layer?.backgroundColor = AgentLineRole.decorativeHairline.color.cgColor(for: theme)
         destructiveSeparator.isHidden = destructiveSeparatorIndex == nil
+        if glidesFocus {
+            focusHighlight.backgroundColor = AgentSurfaceRole.rowHover.color.cgColor(for: theme)
+            focusHighlight.applyCorner(.card, zoom: pageZoom)
+        }
         for separator in sectionSeparators {
             separator.layer?.backgroundColor = AgentLineRole.decorativeHairline.color.cgColor(for: theme)
         }
@@ -519,8 +570,23 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
 
     /// New items for an open checklist — the boxes after a toggle, the counts after
     /// a push — keeping the focused row where it is.
-    func replace(items next: [ChoiceItem]) {
-        guard next != items else { return }
+    ///
+    /// `refocusFirst` puts focus back on the first enabled row: a filtered
+    /// list's best match is its first row, whatever was focused before.
+    func replace(items next: [ChoiceItem], refocusFirst: Bool = false) {
+        if refocusFirst, presentation != .checklist {
+            focusedID = next.first(where: \.enabled)?.id
+        }
+        // New rows are a new list, not a move: the highlight lands on the new
+        // best match instead of sliding there from where the old rows sat.
+        if glidesFocus {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            focusHighlight.removeAllAnimations()
+            focusHighlight.isHidden = true
+            CATransaction.commit()
+        }
+        guard next != items else { updateRows(); return }
         let inPlace = rows.count == next.count && zip(rows, next).allSatisfy { $0.refresh(with: $1) }
         items = next
         if !items.contains(where: { $0.id == focusedID && $0.enabled }) {
@@ -622,8 +688,10 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
 
     private func updateRows() {
         for row in rows {
+            row.paintsFocusFill = !glidesFocus
             row.update(selected: row.item.id == selectedID, focused: row.item.id == focusedID)
         }
+        positionFocusHighlight(animated: true)
     }
 }
 
@@ -651,6 +719,8 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
     private var menuTrailingReserve: CGFloat = 0
     private var selected = false
     private var focused = false
+    /// False when the list draws one gliding highlight for every row.
+    var paintsFocusFill = true
     private var trackingArea: NSTrackingArea?
     /// WS5: the rung this row draws at, pushed down by its list.
     private(set) var pageZoom: AgentPageZoom = .default
@@ -726,6 +796,15 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
         if presentation != .checklist {
             swatchDot.isHidden = item.swatch == nil
             addSubview(swatchDot)
+        }
+        if presentation == .slashCommands {
+            trailingLabel.stringValue = item.trailing ?? ""
+            trailingLabel.font = .token(.caption, zoom: pageZoom)
+            trailingLabel.alignment = .right
+            trailingLabel.lineBreakMode = .byTruncatingTail
+            trailingLabel.isHidden = item.trailing == nil
+            trailingLabel.setAccessibilityElement(false)
+            addSubview(trailingLabel)
         }
         setAccessibilityRole(presentation == .menu ? .menuItem : .row)
         setAccessibilityElement(true)
@@ -817,7 +896,7 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
             trailingLabel.frame = NSRect(x: textX, y: (bounds.height - CGFloat(pageZoom.scaled(20))) / 2,
                 width: max(0, bounds.width - textX - trailingInset - arrowReserve), height: CGFloat(pageZoom.scaled(20)))
         }
-        let reserve = presentation == .menu ? menuTrailingReserve : 0
+        let reserve = presentation == .menu || presentation == .slashCommands ? menuTrailingReserve : 0
         let textWidth = max(0, bounds.width - textX - trailingInset - reserve)
         if detailLabel.isHidden {
             let singleHeight = CGFloat(pageZoom.scaled(20))
@@ -836,6 +915,14 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
             detailLabel.frame = NSRect(x: textX, y: bottom, width: textWidth, height: detailHeight)
             titleLabel.frame = NSRect(
                 x: textX, y: bottom + detailHeight + gap, width: textWidth, height: titleHeight)
+        }
+        if presentation == .slashCommands, !trailingLabel.isHidden {
+            // The source caption sits on the title's line, right-aligned.
+            let height = CGFloat(pageZoom.scaled(16))
+            let width = max(0, reserve - CGFloat(pageZoom.scaled(Space.m)))
+            trailingLabel.frame = NSRect(
+                x: bounds.width - trailingInset - width,
+                y: floor(titleLabel.frame.midY - height / 2), width: width, height: height)
         }
     }
 
@@ -918,7 +1005,7 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
     }
 
     private func refreshMenuTrailingReserve() {
-        guard presentation == .menu else { return }
+        guard presentation == .menu || presentation == .slashCommands else { return }
         menuTrailingReserve = Self.trailingReserve(item, zoom: pageZoom)
     }
 
@@ -938,7 +1025,7 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
         // on dismiss, so it never becomes a permanent grey box.
         if selected && presentation != .checklist && presentation != .menu {
             layer?.backgroundColor = AgentSurfaceRole.rowSelected.color.cgColor(for: theme)
-        } else if focused {
+        } else if focused && paintsFocusFill {
             layer?.backgroundColor = AgentSurfaceRole.rowHover.color.cgColor(for: theme)
         } else {
             // A resting row owns NO colour slot (inbox-card precedent): a
@@ -966,13 +1053,45 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
         let foreground = !item.enabled ? TextToken.textSecondary.color
             : item.destructive ? AccentToken.accentFailed.color : TextToken.textPrimary.color
         titleLabel.textColor = foreground.nsColor(for: theme)
+        if !item.titleEmphasis.isEmpty {
+            titleLabel.attributedStringValue = Self.emphasizedTitle(
+                item.title, ranges: item.titleEmphasis,
+                font: .token(.body, zoom: pageZoom),
+                matched: foreground.nsColor(for: theme),
+                unmatched: TextToken.textSecondary.color.nsColor(for: theme))
+        } else {
+            titleLabel.stringValue = item.title
+        }
         detailLabel.textColor = TextToken.textSecondary.color.nsColor(for: theme)
+        trailingLabel.textColor = TextToken.textSecondary.color.nsColor(for: theme)
         leadingImageView.contentTintColor = presentation.showsSelectionCheckmark
             ? AgentLineRole.focusRing.color.nsColor(for: theme)
             : (item.destructive
                 ? AccentToken.accentFailed.color.nsColor(for: theme)
                 : TextToken.textSecondary.color.nsColor(for: theme))
         alphaValue = item.enabled ? 1 : 0.58
+    }
+
+    /// The title with the query's matches at full ink and weight, the rest one
+    /// step down. Built only when tokens or the item change, never in layout.
+    static func emphasizedTitle(
+        _ title: String, ranges: [NSRange], font: NSFont, matched: NSColor, unmatched: NSColor
+    ) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let result = NSMutableAttributedString(string: title, attributes: [
+            .font: font, .foregroundColor: unmatched, .paragraphStyle: paragraph,
+        ])
+        let heavy = NSFont(
+            descriptor: font.fontDescriptor.addingAttributes([
+                .traits: [NSFontDescriptor.TraitKey.weight: NSFont.Weight.semibold],
+            ]),
+            size: font.pointSize) ?? font
+        let length = result.length
+        for range in ranges where range.location >= 0 && NSMaxRange(range) <= length {
+            result.addAttributes([.font: heavy, .foregroundColor: matched], range: range)
+        }
+        return result
     }
 
     private func applyChecklistTokens(theme: TokenTheme) {

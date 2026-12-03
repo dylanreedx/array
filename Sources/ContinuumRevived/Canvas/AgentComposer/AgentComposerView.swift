@@ -1377,7 +1377,12 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     private func completionAnchor() -> NSRect {
         guard let window else { return .zero }
         let length = (textView.string as NSString).length
-        let location = min(max(textView.selectedRange().location, 0), length)
+        // Anchor at the trigger character, not the caret: a menu pinned to the
+        // caret slid sideways under the reader with every letter typed.
+        let triggerLocation = AgentCompletionQueryDetector.activeQuery(
+            in: textView.string, selection: textView.selectedRange()
+        )?.replacementRange.location
+        let location = min(max(triggerLocation ?? textView.selectedRange().location, 0), length)
         let screenRect = textView.firstRect(
             forCharacterRange: NSRange(location: location, length: 0),
             actualRange: nil
@@ -1385,6 +1390,11 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         var localRect = textView.convert(window.convertFromScreen(screenRect), from: nil)
         localRect.size.width = max(localRect.width, 1)
         localRect.size.height = max(localRect.height, textView.font?.pointSize ?? 1)
+        // Vertically the anchor is the whole composer: a menu opening above or
+        // below it then clears the composer and its text, never covers it.
+        let composerSpan = textView.convert(bounds, from: self)
+        localRect.origin.y = composerSpan.minY
+        localRect.size.height = composerSpan.height
         return localRect
     }
 
@@ -2183,6 +2193,8 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     var qaCompletionSource: any AgentCompletionSuggestionSource { completionSource }
     /// The context the editor last asked its completion source to prepare.
     private(set) var qaPreparedCompletionContext: AgentCompletionContext?
+
+    var qaCompletionController: CompletionPopoverController { completionController }
 
     func qaBindCompletionSource(_ source: any AgentCompletionSuggestionSource) {
         bindCompletionSource(source)

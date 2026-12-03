@@ -8,7 +8,31 @@ public enum AgentCommandResourceDiscovery {
         homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
     ) -> [AgentCommandDescriptor] {
         let fileManager = FileManager.default
-        var roots: [(URL, AgentHarness?, AgentCompletionScope)] = []
+        let roots = resourceRoots(context: context, homeDirectory: homeDirectory)
+
+        var results: [AgentCommandDescriptor] = []
+        var seen = Set<String>()
+        for (root, harness, scope) in roots {
+            guard fileManager.fileExists(atPath: root.path), !isSymlink(root) else { continue }
+            for url in resourceURLs(in: root, fileManager: fileManager) {
+                guard let descriptor = descriptor(for: url, root: root, harness: harness, scope: scope) else { continue }
+                guard seen.insert(descriptor.id).inserted else { continue }
+                results.append(descriptor)
+            }
+        }
+        return results.sorted {
+            if $0.scope != $1.scope { return scopeRank($0.scope) < scopeRank($1.scope) }
+            if $0.name != $1.name { return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            return $0.sourceIdentifier < $1.sourceIdentifier
+        }
+    }
+
+    /// Shared discovery/watch inventory; no command names are maintained here.
+    public static func resourceRoots(
+        context: AgentCompletionContext?,
+        homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    ) -> [(url: URL, harness: AgentHarness?, scope: AgentCompletionScope)] {
+        var roots: [(url: URL, harness: AgentHarness?, scope: AgentCompletionScope)] = []
 
         if let checkout = context?.checkoutRoot.standardizedFileURL {
             // A checkout can inherit provider resources from a parent project
@@ -46,21 +70,7 @@ public enum AgentCommandResourceDiscovery {
             (homeDirectory.appendingPathComponent(".codex/skills", isDirectory: true), .codex, .personal),
         ]
 
-        var results: [AgentCommandDescriptor] = []
-        var seen = Set<String>()
-        for (root, harness, scope) in roots {
-            guard fileManager.fileExists(atPath: root.path), !isSymlink(root) else { continue }
-            for url in resourceURLs(in: root, fileManager: fileManager) {
-                guard let descriptor = descriptor(for: url, root: root, harness: harness, scope: scope) else { continue }
-                guard seen.insert(descriptor.id).inserted else { continue }
-                results.append(descriptor)
-            }
-        }
-        return results.sorted {
-            if $0.scope != $1.scope { return scopeRank($0.scope) < scopeRank($1.scope) }
-            if $0.name != $1.name { return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            return $0.sourceIdentifier < $1.sourceIdentifier
-        }
+        return roots
     }
 
     private static func resourceURLs(in root: URL, fileManager: FileManager) -> [URL] {
@@ -107,8 +117,28 @@ public enum AgentCommandResourceDiscovery {
         let metadata = isExtension ? Metadata() : parseMetadata(url: url)
         let name = metadata.name ?? commandName(for: url)
         guard !name.isEmpty else { return nil }
-        let relative = url.path == root.path ? url.lastPathComponent : String(url.path.dropFirst(root.path.count + 1))
-        let normalizedName = name.replacingOccurrences(of: " ", with: "-").lowercased()
+        var normalizedName = name.replacingOccurrences(of: " ", with: "-").lowercased()
+        if harness == .pi, url.lastPathComponent == "SKILL.md" {
+            normalizedName = "skill:" + normalizedName
+        }
+        if harness == .claudeCode, scope == .plugin {
+            // A plugin's published manifest, never a guessed namespace.
+            let pluginRoot = root.resolvingSymlinksInPath().path
+            var directory = url.deletingLastPathComponent().resolvingSymlinksInPath()
+            while directory.path.hasPrefix(pluginRoot) {
+                let manifest = directory.appendingPathComponent(".claude-plugin/plugin.json")
+                if let data = try? Data(contentsOf: manifest),
+                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let pluginName = object["name"] as? String, !pluginName.isEmpty {
+                    normalizedName = pluginName + ":" + normalizedName
+                    break
+                }
+                guard directory.path != pluginRoot else { return nil }
+                directory.deleteLastPathComponent()
+            }
+            // An unregistered plugin cannot be addressed by its bare local name.
+            guard normalizedName.contains(":") else { return nil }
+        }
         let prefix: String
         switch harness {
         case .claudeCode: prefix = "claude"
@@ -127,7 +157,8 @@ public enum AgentCommandResourceDiscovery {
             ? .requiresTrust("Trust this extension before loading executable code")
             : .available
         return AgentCommandDescriptor(
-            id: "\(prefix):\(normalizedName):\(stablePath(relative))",
+            // Full source identity keeps equal relative paths in different roots distinct.
+            id: "\(prefix):\(normalizedName):\(url.standardizedFileURL.path)",
             name: normalizedName,
             detail: metadata.description ?? "Discovered \(surface.rawValue)",
             argumentHint: metadata.arguments,
@@ -185,12 +216,6 @@ public enum AgentCommandResourceDiscovery {
     private static func commandName(for url: URL) -> String {
         if url.lastPathComponent == "SKILL.md" { return url.deletingLastPathComponent().lastPathComponent }
         return url.deletingPathExtension().lastPathComponent
-    }
-
-    private static func stablePath(_ path: String) -> String {
-        path.replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: " ", with: "-")
-            .lowercased()
     }
 
     private static func isSymlink(_ url: URL) -> Bool {
