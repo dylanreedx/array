@@ -102,6 +102,8 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
     var placementFrame: (() -> NSRect?)?
     /// The line's width changed or it appeared or went: the row re-fits.
     var onWidthChange: (() -> Void)?
+    /// The painted orb layers changed under the resting tile's chrome snapshot.
+    var onCharacterArtChange: (() -> Void)?
     /// The most the row can give the line; it drops words to fit.
     var widthBudget: CGFloat = .greatestFiniteMagnitude {
         didSet { if widthBudget != oldValue { refit() } }
@@ -141,6 +143,18 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         popover.animatesPresentation = true
         isHidden = true
         trackFill()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(agentCharactersDidChange),
+            name: AgentCharacterController.didChangeNotification, object: nil)
+    }
+
+    @objc private func agentCharactersDidChange() {
+        let now = Date()
+        // The same orbs stay mounted when a pack changes without a plan update.
+        orbs.forEach { $0.show(now: now) }
+        list?.orbs.forEach { $0?.show(now: now) }
+        list?.alsoOrbs.forEach { $0.show(now: now) }
+        if !orbs.isEmpty { onCharacterArtChange?() }
     }
 
     /// The line's whole section, its hover fill included: one control for

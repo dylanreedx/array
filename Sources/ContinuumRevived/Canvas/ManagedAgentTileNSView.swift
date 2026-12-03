@@ -4355,6 +4355,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         // and stays inside the tile.
         compactStatusRow.setPlanAccessory(leadPlanView)
         leadPlanView.anchorHost = compactStatusRow
+        leadPlanView.onCharacterArtChange = { [weak self] in self?.chromeCanvas?.forceRestingRedraw() }
         leadPlanView.placementFrame = { [weak self] in
             guard let self, let window = self.window else { return nil }
             return window.convertToScreen(self.convert(self.visibleRect, to: nil))
