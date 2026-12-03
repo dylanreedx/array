@@ -1,4 +1,5 @@
 import AppKit
+import ContinuumRevivedAgentContent
 import ContinuumRevivedCore
 import Darwin
 import Foundation
@@ -73,6 +74,80 @@ enum GestureDeferChecks {
                     "missedPercent": total > 0 ? 100 * Double(missed) / Double(total) : 0,
                     "gapMsP50": p(0.5), "gapMsP95": p(0.95), "gapMsP99": p(0.99), "gapMsMax": longestGapMs]
         }
+    }
+
+    /// `--gesture-defer-tools-check`: a working agent sends a tool step every few
+    /// seconds, and each one used to flush the chunks held for it, in the middle
+    /// of the pan. While the camera moves, an agent nobody can see takes no
+    /// transcript work for tool steps either; another writer (a local notice)
+    /// lands the backlog first; everything arrives, in order, afterwards.
+    ///
+    /// RED with only content chunks held: every off-screen agent gains its tool
+    /// rows during the gesture.
+    static func runTools() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let rootPath = env["CONTINUUM_PROJECT_ROOT"], let supportPath = env["CONTINUUM_APP_SUPPORT"] else {
+            throw Failure(description: "requires isolated CONTINUUM_PROJECT_ROOT and CONTINUUM_APP_SUPPORT")
+        }
+        setenv("CANVAS_MOTION_TOOL_EVERY", "3", 1)
+        let governor = FrameGovernor.shared
+        governor.qaReset()
+        governor.isEnabled = true
+        let fixture = try CanvasMotionWorkload(root: URL(fileURLWithPath: rootPath),
+            support: URL(fileURLWithPath: supportPath), markdownCount: 6, agentCount: 12, offscreen: true)
+        defer { governor.qaReset(); fixture.close() }
+        let canvas = fixture.canvas
+        governor.adopt(canvas: canvas)
+        await spin(4)
+        fixture.prepareStreaming()
+        await spin(1)
+
+        let visibleTiles = Set(canvas.visibleTileViews.map { ObjectIdentifier($0) })
+        let agents = fixture.qaAgentTiles
+        let hidden = agents.filter { !visibleTiles.contains(ObjectIdentifier($0.tile)) }
+        let shown = agents.filter { visibleTiles.contains(ObjectIdentifier($0.tile)) }
+        guard hidden.count >= 2, shown.count >= 1 else {
+            throw Failure(description: "positive control: \(shown.count) agents on screen, \(hidden.count) off screen")
+        }
+        let supervisor = fixture.qaSupervisor
+        func toolRows(_ agent: AgentID) -> [Int] {
+            supervisor.qaUnflushedTranscriptEntries(for: agent).compactMap { entry in
+                guard case let .providerItem(_, item?) = entry.provenance, item.contains("-tool-") else { return nil }
+                return item.split(separator: "-").last.flatMap { Int($0) }
+            }
+        }
+
+        governor.qaSetInteraction { true }
+        fixture.startStreaming(delay: 0, tickLimit: 30)
+        let deadline = ProcessInfo.processInfo.systemUptime + 30
+        while fixture.qaSourceTicks < 30, ProcessInfo.processInfo.systemUptime < deadline { await spin(0.1) }
+        await spin(1)
+        let expected = (1...10).map { $0 * 3 }
+        for item in shown where toolRows(item.agent) != expected {
+            throw Failure(description: "positive control: an on-screen agent has tool rows \(toolRows(item.agent)), expected \(expected)")
+        }
+        let leaked = hidden.map { toolRows($0.agent).count }
+        guard leaked.allSatisfy({ $0 == 0 }) else {
+            throw Failure(description: "off-screen agents took tool rows during the gesture: \(leaked)")
+        }
+
+        // Another writer lands the held events before its own row.
+        let first = hidden[0].agent
+        supervisor.qaAppendLocalNotice(for: first, title: "held-order-witness")
+        guard toolRows(first) == expected,
+              let last = supervisor.qaUnflushedTranscriptEntries(for: first).last,
+              case .localNotice = last.provenance else {
+            throw Failure(description: "a notice during the gesture did not follow the held rows: \(toolRows(first))")
+        }
+
+        governor.qaSetInteraction { false }
+        let drain = ProcessInfo.processInfo.systemUptime + 10
+        while governor.qaHasPending, ProcessInfo.processInfo.systemUptime < drain { await spin(0.1) }
+        await spin(0.5)
+        for item in hidden where toolRows(item.agent) != expected {
+            throw Failure(description: "after the gesture an off-screen agent has tool rows \(toolRows(item.agent)), expected \(expected)")
+        }
+        print("[gesture-defer-tools] \(shown.count) on screen streamed; \(hidden.count) off screen: 0 tool rows in motion, all 10 rows in order after")
     }
 
     static func run() async throws {

@@ -6954,6 +6954,7 @@ final class AgentSupervisor {
         bypassReload: Bool = false
     ) {
         guard transcriptStore != nil, records[id] != nil, !transcript.steps.isEmpty else { return }
+        flushGestureDeferredIngest(for: id)
         if !bypassReload, deferUntilTranscriptReloaded(id, { [weak self] in
             self?.appendOutsideTurns(transcript, boundaryText: boundaryText, symbolName: symbolName, for: id, bypassReload: true)
         }) { return }
@@ -13286,6 +13287,7 @@ final class AgentSupervisor {
     func publishBrowserScreenshot(_ metadata: AgentImageAttachmentMetadata, for id: AgentID) throws {
         let noticeID = "browser-screenshot-\(UUID().uuidString)"
         guard transcriptStore != nil else { throw AgentComposerAttachmentStoreError.storageReadFailed("transcript unavailable") }
+        flushGestureDeferredIngest(for: id)
         if deferUntilTranscriptReloaded(id, { [weak self] in
             guard let self else { return }
             var projection = self.transcriptProjection(for: id)
@@ -14907,7 +14909,7 @@ final class AgentSupervisor {
     /// (`.plans/84`).
     static let transcriptStreamingParsesPerSecond: Double = 4
 
-    /// Streamed chunks of an agent nobody can see, held while the camera moves
+    /// Mid-turn events of an agent nobody can see, held while the camera moves
     /// (`FrameGovernor`). Strict FIFO per agent; flushed before anything newer is
     /// applied, so nothing is lost or reordered.
     private var gestureDeferredIngest: [AgentID: [AgentRuntimeEvent]] = [:]
@@ -14930,7 +14932,7 @@ final class AgentSupervisor {
         for id in ids { flushGestureDeferredIngest(for: id) }
     }
 
-    /// A pure content chunk for an agent with no tile on screen, during a gesture.
+    /// A mid-turn event for an agent with no tile on screen, during a gesture.
     private func deferIngestForGesture(_ event: AgentRuntimeEvent, for id: AgentID) -> Bool {
         let governor = FrameGovernor.shared
         guard governor.shouldDefer(), !governor.agentIsVisible(id) else { return false }
@@ -14946,7 +14948,7 @@ final class AgentSupervisor {
         defer { hitchTag.end() }
         guard transcriptStore != nil else { return }
         if !bypassReload, !gestureDrain {
-            if case .contentDelta = event, deferIngestForGesture(event, for: id) { return }
+            if event.holdsDuringGesture, deferIngestForGesture(event, for: id) { return }
             flushGestureDeferredIngest(for: id)
         }
         if !bypassReload, deferUntilTranscriptReloaded(id, { [weak self] in self?.ingestTranscriptEvent(event, for: id, bypassReload: true) }) { return }
@@ -14997,6 +14999,7 @@ final class AgentSupervisor {
     /// tile-less agent (fan-out's common case) never had a tile to ask.
     private func recordTranscriptUserPrompt(_ prompt: AgentPrompt, for id: AgentID, attempt: UUID? = nil, bypassReload: Bool = false) {
         guard transcriptStore != nil else { return }
+        flushGestureDeferredIngest(for: id)
         if !bypassReload, deferUntilTranscriptReloaded(id, { [weak self] in self?.recordTranscriptUserPrompt(prompt, for: id, attempt: attempt, bypassReload: true) }) { return }
         let suffix = attempt.map { Self.sendAttemptMarker($0) } ?? UUID().uuidString
         guard let promptID = AgentNodeID(rawValue: "supervisor-prompt-\(suffix)") else { return }
@@ -15165,6 +15168,12 @@ final class AgentSupervisor {
     /// de-dupe meant to protect replay silently ate the second `/status` and
     /// left the second `/clear` with no boundary marker at all, while `accept`
     /// still returned `.accepted` and the composer still cleared the draft.
+    /// Checks only: the projection as it stands, without landing held events.
+    func qaUnflushedTranscriptEntries(for id: AgentID) -> [AgentEntry] { transcriptProjections[id]?.document.entries ?? [] }
+    func qaAppendLocalNotice(for id: AgentID, title: String) {
+        appendLocalNotice(id: id, key: "qa", title: title, body: title)
+    }
+
     /// QA: how many Array-owned notices this agent has been sent this session.
     func qaArrayOwnedNoticeCount(for id: AgentID) -> Int { arrayOwnedNoticeCounts[id] ?? 0 }
 
@@ -15172,6 +15181,7 @@ final class AgentSupervisor {
     /// local notice: live tiles hear it at once, the canonical transcript
     /// keeps it, and a streaming reply is never cut by it.
     private func appendLocalBoundary(id: AgentID, key: String, text: String, symbolName: String?) {
+        flushGestureDeferredIngest(for: id)
         let ordinal = (arrayOwnedNoticeCounts[id] ?? 0) + 1
         arrayOwnedNoticeCounts[id] = ordinal
         let rowID = "\(key)#\(arrayOwnedNoticeEpoch)-\(ordinal)"
@@ -15196,6 +15206,7 @@ final class AgentSupervisor {
     }
 
     private func appendLocalNotice(id: AgentID, key: String, title: String, body: String, persistCanonical: Bool = true) {
+        flushGestureDeferredIngest(for: id)
         let ordinal = (arrayOwnedNoticeCounts[id] ?? 0) + 1
         arrayOwnedNoticeCounts[id] = ordinal
         // Ordinals restart with this supervisor; an epoch keeps a notice on a
@@ -31879,5 +31890,19 @@ extension AgentSupervisor {
             "shared force-while-busy refuses before interrupting until delayed grants are supported")
         supervisor.runners[id] = nil
         supervisor.removeSharedAgentControlGates(scope: "witness")
+    }
+}
+
+extension AgentRuntimeEvent {
+    /// Mid-turn progress that nobody is waiting on: `FrameGovernor` may hold it
+    /// for an off-screen agent while the camera moves. Turn boundaries, requests,
+    /// errors and everything else apply at once, after the held backlog.
+    /// Tool and usage events are in the set because a working agent sends one
+    /// every few seconds, and each used to flush the held chunks inside the pan.
+    var holdsDuringGesture: Bool {
+        switch self {
+        case .contentDelta, .itemStarted, .itemCompleted, .tokenUsageUpdated, .contextWindowUpdated: return true
+        default: return false
+        }
     }
 }
