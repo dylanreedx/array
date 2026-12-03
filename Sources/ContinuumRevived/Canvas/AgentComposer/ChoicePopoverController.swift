@@ -515,23 +515,17 @@ final class ChoicePopoverController {
         listView = list
         guard let window = view.window else { return }
 
-        // A window on no screen (a check fixture parked off every display) has
-        // no screen to clamp to: falling back to the main screen put its menu ON
-        // that screen, far from its anchor.
+        // A parked check fixture lays out against itself. A fallback to a real
+        // display would separate the panel from its anchor.
+        let parkedForCheck = CheckFocusGuard.isInstalled
+            && !NSScreen.screens.contains(where: { $0.frame.intersects(window.frame) })
+        let fallbackFrame = window.screen?.visibleFrame ?? placementFrame ?? NSScreen.main?.visibleFrame ?? window.frame
         #if ARRAY_FILM
-        // Film build only: a film window is parked off every display except a corner
-        // macOS leaves showing, so it HAS a screen, and clamping to that screen drew the
-        // panel on the user's real display. Place it against the film window itself.
-        let screenFrame = FilmScene.isRequested ? window.frame
-            : window.screen?.visibleFrame ?? placementFrame ?? NSScreen.main?.visibleFrame ?? window.frame
+        // A film window can have a small corner on a display. Keep its panel
+        // in the film frame even though AppKit assigns the window a screen.
+        let screenFrame = FilmScene.isRequested || parkedForCheck ? window.frame : fallbackFrame
         #else
-        // A window on no screen — a check fixture parked off every display —
-        // places its menu inside itself, never onto the user's main display.
-        let screenFrame = window.screen?.visibleFrame
-            ?? placementFrame
-            ?? (window.screen == nil && window.frame.minX < -10_000 ? window.frame : nil)
-            ?? NSScreen.main?.visibleFrame
-            ?? window.frame
+        let screenFrame = parkedForCheck ? window.frame : fallbackFrame
         #endif
         let requestedFrame = placementFrame.map { $0.intersection(screenFrame) }
         let visibleFrame: NSRect
@@ -707,7 +701,10 @@ final class ChoicePopoverController {
 
         window.addChildWindow(panel, ordered: .above)
         installDismissalObservers(for: window, anchor: view, takesFocus: takesFocus)
-        if motion == .composer {
+        // A check that uses on-display geometry leaves its panel transparent
+        // under CheckFocusGuard. Only animate check panels parked off-display.
+        if motion == .composer,
+           !CheckFocusGuard.isInstalled || !NSScreen.screens.contains(where: { $0.frame.intersects(panel.frame) }) {
             ComposerPopoverMotion.animateOpen(
                 panel: panel, surface: chrome, placedBelow: panel.frame.midY < screenAnchor.midY)
         }
