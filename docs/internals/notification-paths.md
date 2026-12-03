@@ -823,6 +823,12 @@ Interruptions remain quiet for Mac sounds and phone alerts. The
 `--agent-child-transcript-check` matrix leg verifies the archived interruptions
 and the read watermark across restores.
 
+On a finished managed tile, the unread completion appears as a single
+Completed badge. After the completion is read, the title bar shows Done.
+The pinned title bar shows Done once it covers the Completed badge.
+`--agent-tile-chrome-consolidation-check` renders both states, along with
+working and failed states, in light and dark appearances.
+
 Character sounds (MAC-10…13) are Settings › Notifications & Sounds › Sounds from agent icons
 (formerly Icon sounds), off by default, under the same master switch and volume, through the same
 `AgentSoundPlayer` (AVAudioPlayer, never a subprocess) at priorities below every

@@ -429,6 +429,7 @@ check --sidebar-halo-default-check
 check --sidebar-helper-hover-check
 check --sidebar-hidden-footer-check
 check --sidebar-hide-any-row-check
+check --sidebar-history-footnote-check
 check --sidebar-history-scope-check
 check --sidebar-hover-card-overlay-check
 check --sidebar-hover-text-check
@@ -450,6 +451,7 @@ check --sidebar-row-presentation-check
 check --sidebar-row-reveal-check
 check --sidebar-scope-popover-check
 check --sidebar-screenshot-check
+check --sidebar-search-typing-check
 check --sidebar-sort-check
 check --sidebar-stream-cost-check
 check --sidebar-streaming-budget-check
@@ -1069,6 +1071,7 @@ leg run_app_check .build/debug/Array --sidebar-halo-default-check
 leg run_app_check .build/debug/Array --sidebar-helper-hover-check
 leg run_app_check .build/debug/Array --sidebar-hidden-footer-check
 leg run_app_check .build/debug/Array --sidebar-hide-any-row-check
+leg run_app_check .build/debug/Array --sidebar-history-footnote-check
 leg run_app_check .build/debug/Array --sidebar-hover-card-overlay-check
 leg run_app_check .build/debug/Array --sidebar-hover-text-check
 leg run_app_check .build/debug/Array --sidebar-indicator-settings-check
@@ -1089,6 +1092,7 @@ leg run_app_check .build/debug/Array --sidebar-row-presentation-check
 leg run_app_check .build/debug/Array --sidebar-row-reveal-check
 leg run_app_check .build/debug/Array --sidebar-scope-popover-check
 leg run_app_check .build/debug/Array --sidebar-screenshot-check
+leg run_app_check .build/debug/Array --sidebar-search-typing-check
 leg run_app_check .build/debug/Array --sidebar-sort-check
 leg run_app_check .build/debug/Array --sidebar-stream-cost-check
 leg run_app_check .build/debug/Array --sidebar-streaming-budget-check

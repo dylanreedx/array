@@ -30,7 +30,7 @@ extension AgentInboxView {
     }
 
     /// The History footnote: what Clear does, said where the cleared go.
-    static let quietHistoryNote = "Clear keeps your agents and conversations."
+    static let quietHistoryNote = "Clear keeps agents and chats."
 }
 
 /// The "Needs you" box: one rounded card on the lead cards' own fill, one line

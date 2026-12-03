@@ -108,7 +108,11 @@ enum SidebarQuietInboxChecks {
         guard let suite = QAIsolatedDefaults(isolatedSuiteName: "dev.arrayapp.qa.quiet-inbox.\(UUID().uuidString)") else {
             throw Failure(description: "no isolated defaults suite")
         }
-        let fixture = try WorkspaceAPIChecks.makeFixture(settings: suite)
+        let fixture = try WorkspaceAPIChecks.makeFixture(settings: suite, configureDelegate: {
+            // The sidebar drives real agent activity with a local fixture.
+            // Keep the scheduled companion push away from the Mac's Keychain.
+            $0.qaStubCompanionPublish()
+        })
         let delegate = fixture.delegate
         let supervisor = delegate.qaAgentSupervisor
         let window = Q.KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 1_100),
@@ -426,5 +430,80 @@ enum SidebarQuietInboxChecks {
         try expect(inbox.familyCauseCells.isEmpty, "switching to Ledger releases every Quiet count view")
 
         return "Quiet inbox: live layout switching, shared working and done summaries, one mounted lead request with Respond, reconciled fold counts and incremental count-row cache, Clear and Undo preserved private usage holds"
+    }
+
+    static func checkHistoryFootnote() throws {
+        let suiteName = "dev.arrayapp.qa.history-footnote.\(UUID().uuidString)"
+        guard let suite = QAIsolatedDefaults(isolatedSuiteName: suiteName) else {
+            throw Failure(description: "could not isolate the History footnote settings")
+        }
+        defer { suite.removePersistentDomain(forName: suiteName) }
+        suite.set(SidebarLayout.quietInbox.rawValue, forKey: SidebarLayout.defaultsKey)
+        let now = Date(timeIntervalSince1970: 1_763_000_000)
+        let ended = now.addingTimeInterval(-600)
+        let finished = AgentInboxRow(
+            id: UUID(), title: "Map labels", state: .ready, lifecycle: .settled(at: ended),
+            lastActiveAt: ended, createdAt: ended,
+            terminalEvent: AgentTerminalEvent(sequence: 1, turnID: "labels", outcome: .succeeded, endedAt: ended))
+        let active = AgentInboxRow(id: UUID(), title: "Offline maps", state: .ready, createdAt: now)
+        var failures: [String] = []
+        for width in [240, 260, 280] {
+            let frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 280)
+            let sidebar = WorkspaceSidebarView(frame: frame, inboxDefaults: suite)
+            let window = Q.KeyWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = sidebar
+            window.orderFrontOffscreenForChecks()
+            defer { window.orderOut(nil) }
+            let inbox = sidebar.inboxForQA
+            inbox.clock = { now }
+            inbox.foldsHistoryIntoShelf = true
+            inbox.prefersReducedMotion = { true }
+            inbox.setScope(.all)
+            inbox.reload(rows: [active, finished])
+            inbox.layoutForQA()
+            try expect(abs(sidebar.bounds.width - frame.width) < 0.5,
+                       "History footnote host measured \(sidebar.bounds.width)pt at \(width)pt")
+            guard let index = inbox.itemsForQuietCheck.firstIndex(where: {
+                if case .sectionLabel(let section) = $0 { return section.kind == .historyNote }
+                return false
+            }), let footer = inbox.cellForQA(atItem: index) as? SidebarSectionLabelView,
+               let label = footer.subviews.compactMap({ $0 as? NSTextField }).first,
+               let viewport = inbox.tableForQA.enclosingScrollView?.contentView else {
+                throw Failure(description: "History footnote did not materialize at \(width)pt")
+            }
+            inbox.scrollItemToVisibleForQA(index)
+            inbox.layoutForQA()
+            Q.photograph(sidebar, "history-footer-\(width)")
+            for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+                window.appearance = NSAppearance(named: appearance)
+                sidebar.layoutSubtreeIfNeeded()
+                footer.layoutSubtreeIfNeeded()
+                let text = label.attributedStringValue
+                let needed = ceil(text.size().width)
+                let lane = label.cell?.drawingRect(forBounds: label.bounds) ?? .zero
+                let reference = NSTextField(labelWithString: "")
+                reference.font = label.font
+                reference.lineBreakMode = label.lineBreakMode
+                reference.attributedStringValue = text
+                reference.frame.size = NSSize(width: max(needed + 8, label.bounds.width), height: label.bounds.height)
+                let scale = window.backingScaleFactor
+                let ink = InkProbe.ink(of: label, scale: scale)
+                let fullInk = InkProbe.ink(of: reference, scale: scale)
+                let inkInViewport = ink.map { rect in
+                    let local = label.isFlipped ? rect : NSRect(
+                        x: rect.minX, y: label.bounds.maxY - rect.maxY, width: rect.width, height: rect.height)
+                    return label.convert(local, to: viewport)
+                }
+                let detail = "History footnote \(width)pt \(name): \(lane.width)pt available, \(needed)pt needed, ink \(ink?.width ?? 0)/\(fullInk?.width ?? 0)pt"
+                if let ink, let fullInk, let inkInViewport, needed <= lane.width,
+                   abs(ink.width - fullInk.width) <= 1,
+                   viewport.bounds.insetBy(dx: -0.5, dy: -0.5).contains(inkInViewport) {
+                    print("PASS \(detail)")
+                } else {
+                    failures.append(detail)
+                }
+            }
+        }
+        try expect(failures.isEmpty, failures.joined(separator: "\n"))
     }
 }

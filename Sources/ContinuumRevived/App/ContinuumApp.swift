@@ -1183,11 +1183,35 @@ enum ContinuumApp {
                 }
             }
         }
+        if CommandLine.arguments.contains("--sidebar-search-typing-check") {
+            _ = NSApplication.shared
+            MainActor.assumeIsolated {
+                do {
+                    print(try SidebarSearchTypingChecks.run())
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+        }
         if CommandLine.arguments.contains("--sidebar-quiet-inbox-check") {
             _ = NSApplication.shared
             MainActor.assumeIsolated {
                 do {
                     print(try SidebarQuietInboxChecks.run())
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+        }
+        if CommandLine.arguments.contains("--sidebar-history-footnote-check") {
+            _ = NSApplication.shared
+            MainActor.assumeIsolated {
+                do {
+                    try SidebarQuietInboxChecks.checkHistoryFootnote()
                     Foundation.exit(0)
                 } catch {
                     fputs("FAIL: \(error)\n", stderr)
@@ -14496,6 +14520,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 return event
             }
             let pointInCanvas = canvas.convert(event.locationInWindow, from: nil)
+            // The sidebar and other workspace controls own their responder.
+            // A canvas route here can take focus from a field editor on mouse-up.
+            guard canvas.bounds.contains(pointInCanvas) else {
+                canvas.commitZoneRename()
+                self.workspaceRuntime?.noteUserInteraction()
+                return event
+            }
             let clickedTileId = canvas.tileId(at: pointInCanvas)
             if canvas.tileSelection.consumeFocusRouting(for: event) {
                 self.workspaceRuntime?.noteUserInteraction()
@@ -27831,6 +27862,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     func qaRefreshAgentSurfaces() { refreshAgentSurfaces(notify: false) }
     /// The agent-EVENT push (what `scheduleAgentSurfacePush` fires), not a rebuild.
     func qaPushAgentSurfacesForEvent() { pushAgentSurfaces(notify: false) }
+
+    func qaStubCompanionPublish() {
+        companionPublishPush = CoalescedPush {}
+    }
 
     func qaPrepareForOfflineSceneCheck(
         canvas: CanvasNSView,

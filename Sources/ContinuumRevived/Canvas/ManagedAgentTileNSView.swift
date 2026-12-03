@@ -1370,6 +1370,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         defer { chromeDidChange() }
         awarenessBadge.apply(signal)
         agentHeader.updateVisibility()
+        setTitleBarCompletedBadgeVisible(signal?.kind == .completed)
         awarenessBorder.apply(signal)
         needsLayout = true
     }
