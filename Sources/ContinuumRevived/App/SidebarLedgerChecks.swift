@@ -238,8 +238,14 @@ enum SidebarLedgerChecks {
                 }
                 let title = cell.titleForQA
                 foldTitles.append(title)
-                guard title.hasSuffix(" more"), let n = Int(title.prefix { $0.isNumber }) else {
-                    throw fail("fold line reads '\(title)' (expected 'N more')")
+                // "Show done" holds every finished helper the lead's "N done" counts.
+                let n: Int
+                if title == "Show done", case .fanoutRemainder(let held) = items[index] {
+                    n = held.hiddenDescendantCount
+                } else if title.hasSuffix(" more"), let counted = Int(title.prefix { $0.isNumber }) {
+                    n = counted
+                } else {
+                    throw fail("fold line reads '\(title)' (expected 'N more' or 'Show done')")
                 }
                 if title.contains("failed") { throw fail("fold line repeats failed: '\(title)'") }
                 foldNumbers.append(n)

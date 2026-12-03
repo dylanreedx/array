@@ -30,6 +30,10 @@ public struct FanoutRemainder: Equatable, Sendable {
     public let hiddenWorking: Int
     public let hiddenNeedsYou: Int
     public let hiddenFailed: Int
+    /// Every finished helper under the parent is behind this line, so the lead's
+    /// "N done" already counts exactly these rows; the line says "Show done"
+    /// instead of repeating the number as "N more".
+    public let holdsAllDone: Bool
     /// The parent's folded children are on screen; this row folds them back.
     public let isExpanded: Bool
 
@@ -41,6 +45,7 @@ public struct FanoutRemainder: Equatable, Sendable {
         hiddenWorking: Int,
         hiddenNeedsYou: Int,
         hiddenFailed: Int,
+        holdsAllDone: Bool = false,
         isExpanded: Bool = false
     ) {
         self.parentId = parentId
@@ -50,16 +55,20 @@ public struct FanoutRemainder: Equatable, Sendable {
         self.hiddenWorking = hiddenWorking
         self.hiddenNeedsYou = hiddenNeedsYou
         self.hiddenFailed = hiddenFailed
+        self.holdsAllDone = holdsAllDone
         self.isExpanded = isExpanded
     }
 
     public var hiddenChildCount: Int { hiddenChildIDs.count }
     public var hiddenDescendantCount: Int { hiddenDescendantIDs.count }
-    public var title: String { isExpanded ? "Show less" : "\(hiddenDescendantCount) more" }
+    public var title: String {
+        isExpanded ? "Show less" : holdsAllDone ? "Show done" : "\(hiddenDescendantCount) more"
+    }
     public var hasAttention: Bool { hiddenNeedsYou > 0 }
 
     public var accessibilityTitle: String {
-        "\(hiddenDescendantCount) more \(hiddenDescendantCount == 1 ? "agent" : "agents")"
+        if holdsAllDone { return "done agents" }
+        return "\(hiddenDescendantCount) more \(hiddenDescendantCount == 1 ? "agent" : "agents")"
     }
 
     /// The anchor and hidden identities keep the affordance attached to the
@@ -67,7 +76,7 @@ public struct FanoutRemainder: Equatable, Sendable {
     public var identity: String {
         let ids = hiddenChildIDs.map(\.uuidString).joined(separator: ",")
         if isExpanded { return "\(parentId.uuidString):\(afterRowID.uuidString):\(ids):open" }
-        return "\(parentId.uuidString):\(afterRowID.uuidString):\(ids):\(hiddenDescendantCount):\(hiddenNeedsYou)"
+        return "\(parentId.uuidString):\(afterRowID.uuidString):\(ids):\(hiddenDescendantCount):\(hiddenNeedsYou):\(holdsAllDone)"
     }
 }
 
@@ -512,6 +521,10 @@ public enum InboxSort {
             // appending them after the visible roots.
             if !isExpanded { visited.formUnion(hiddenDescendantIDs) }
             let tally = counts(for: hiddenDescendantIDs)
+            func isDone(_ id: UUID) -> Bool { byID[id].flatMap(SidebarTruth.state) == .done }
+            let doneBelow = subtreeIDs(start: row).filter { $0 != row.id && isDone($0) }.count
+            let holdsAllDone = doneBelow > 0 && hiddenDescendantIDs.filter(isDone).count == doneBelow
+                && hiddenDescendantIDs.allSatisfy(isDone)
             remainders.append(FanoutRemainder(
                 parentId: row.id,
                 hiddenChildIDs: hiddenChildIDs,
@@ -520,6 +533,7 @@ public enum InboxSort {
                 hiddenWorking: tally.working,
                 hiddenNeedsYou: tally.needsYou,
                 hiddenFailed: tally.failed,
+                holdsAllDone: holdsAllDone,
                 isExpanded: isExpanded
             ))
         }

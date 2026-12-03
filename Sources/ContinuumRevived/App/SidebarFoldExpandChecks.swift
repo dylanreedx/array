@@ -80,6 +80,7 @@ extension SidebarOwnershipChecks {
             report.append(try checkFoldExpansion(dark: dark, outputDirectory: outputDirectory))
             report.append(try checkNestedFoldAccessibility(dark: dark, outputDirectory: outputDirectory))
             report.append(try checkNeedsYouNeverFolds(dark: dark))
+            report.append(try checkDoneSaidOnce(dark: dark, outputDirectory: outputDirectory))
             report.append(try checkHistoryFooter(dark: dark))
         }
         return "SidebarFoldExpandChecks passed:\n" + report.joined(separator: "\n")
@@ -127,10 +128,11 @@ extension SidebarOwnershipChecks {
             }
             inbox.layoutViewportForQA()
         }
-        // Both layouts draw and speak the fold as "18 more".
-        let words = "18 more"
+        // All 18 hidden helpers are finished, which the lead's count line already
+        // says, so both layouts draw "Show done" and speak "Show done agents".
+        let words = "done agents"
         let collapsed = try fold()
-        guard collapsed.qaTitle == words,
+        guard collapsed.qaTitle == "Show done",
               collapsed.qaAccessibilityLabel == "Show \(words)" else {
             throw Failure(description: "nested fold AX: collapsed label \(collapsed.qaAccessibilityLabel ?? "nil")")
         }
@@ -202,7 +204,7 @@ extension SidebarOwnershipChecks {
             throw fail("the five done helpers have no fold line")
         }
         fold.layoutSubtreeIfNeeded()
-        let words = "5 more"
+        let words = "Show done"
         guard Set(remainder.hiddenDescendantIDs) == Set(done), remainder.hiddenNeedsYou == 0,
               fold.qaTitle == words, fold.qaAccessibilityLabel?.contains("need") == false else {
             throw fail("the fold draws \"\(fold.qaTitle)\" (AX \(fold.qaAccessibilityLabel ?? "nil")), holding \(remainder.hiddenDescendantCount) with \(remainder.hiddenNeedsYou) asking")
@@ -226,6 +228,100 @@ extension SidebarOwnershipChecks {
         }
         return "\(label): \(drawnAskers) asking helpers drawn under the lead (cap 8); fold \"\(fold.qaTitle)\" holds the 5 done; "
             + "lead owns the only incident and reads \"\(tally.countLine)\". \(tally.total) = \(tally.shown) drawn + \(tally.folded) folded"
+    }
+
+    /// One number per set of helpers. When the fold holds exactly the finished
+    /// helpers the lead's count line already counts, the card said "6 done" and
+    /// then "6 more" about the same six rows. The line reads "Show done" then,
+    /// and "N more" again once the two numbers describe different rows. Opening
+    /// it outlives a push, a workspace switch and folding the lead.
+    static func checkDoneSaidOnce(dark: Bool, outputDirectory: URL?) throws -> String {
+        let label = "\(dark ? "dark" : "light") done said once"
+        func fail(_ message: String) -> Failure { Failure(description: "\(label): \(message)") }
+        let lead = uuid(0xF00)
+        let done = (1...6).map { uuid(0xF00 + $0) }
+        let working = [uuid(0xF10), uuid(0xF11)]
+        let recent = uuid(0xF20)
+        func ago(_ minutes: Double) -> Date { now.addingTimeInterval(-minutes * 60) }
+        func row(_ id: UUID, _ title: String, state: InboxState = .ready, parent: UUID? = nil,
+                 ended: Double? = nil) -> AgentInboxRow {
+            AgentInboxRow(
+                id: id, title: title, projectName: "Array", projectId: uuid(0x805),
+                workspaceName: "personal", workspaceId: workspaceId, state: state, lifecycle: .active,
+                model: "claude-opus-5-5", branch: "array/integration",
+                lastActiveAt: ago(ended ?? 0), depth: 0, createdAt: ago(300), parentId: parent,
+                harness: "Claude Code",
+                terminalEvent: ended.map { AgentTerminalEvent(sequence: 1, turnID: nil, outcome: .succeeded, endedAt: ago($0)) },
+                terminalIsUnread: false, identityColor: parent == nil ? "purple" : nil, selfReport: nil,
+                hasTile: parent == nil, isPinned: false)
+        }
+        func family(working live: [UUID] = [], recentDone: Bool = false) -> [AgentInboxRow] {
+            var out = [row(lead, "Ship the counted release", state: .working)]
+            out += done.enumerated().map { i, id in row(id, "Done helper \(i + 1)", parent: lead, ended: 60 + Double(i)) }
+            out += live.enumerated().map { i, id in row(id, "Live helper \(i + 1)", state: .working, parent: lead) }
+            if recentDone { out.append(row(recent, "Just finished", parent: lead, ended: 2)) }
+            return out
+        }
+        let (inbox, window) = build(dark: dark, height: 720, rows: family(), folds: [lead: true]) { _, _ in }
+        defer { window.orderOut(nil) }
+        inbox.prefersReducedMotion = { true }
+        func line() throws -> AgentInboxRemainderView {
+            inbox.layoutViewportForQA()
+            guard inbox.scrollToFanoutRemainderForQA(parentId: lead),
+                  let line = inbox.ownershipRemaindersForQA.first(where: { $0.qaParentID == lead }) else {
+                throw fail("the lead has no fold line")
+            }
+            line.layoutSubtreeIfNeeded()
+            return line
+        }
+        func press() throws {
+            guard let button = try line().buttonForQA as? NSButton else { throw fail("the fold line has no button") }
+            button.performClick(nil)
+            inbox.layoutViewportForQA()
+        }
+        func shown() -> [UUID] { inbox.rowIdsForQA.filter { $0 != lead } }
+        func expect(_ step: String, count: String, fold: String, rows: Int) throws {
+            let title = try line().qaTitle
+            let counted = inbox.countLineTextForQA(id: lead)
+            guard counted == count, title == fold, shown().count == rows else {
+                throw fail("\(step): count line \"\(counted ?? "nil")\", fold \"\(title)\", \(shown().count) helpers; "
+                    + "wanted \"\(count)\", \"\(fold)\", \(rows)")
+            }
+        }
+        func still(_ name: String) throws {
+            guard let outputDirectory else { return }
+            try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+            try write(inbox, to: outputDirectory.appendingPathComponent("done-once-\(name)-\(dark ? "dark" : "light").png"))
+        }
+
+        try expect("all finished", count: "6 done", fold: "Show done", rows: 0)
+        guard try line().qaAccessibilityLabel == "Show done agents" else {
+            throw fail("the line speaks \(try line().qaAccessibilityLabel ?? "nil")")
+        }
+        try still("all-finished")
+        try press()
+        try expect("opened", count: "6 done", fold: "Show less", rows: 6)
+
+        inbox.reload(rows: family(working: working))
+        try expect("a push while open", count: "2 working · 6 done", fold: "Show less", rows: 8)
+        inbox.setScope(.workspace("elsewhere"))
+        inbox.layoutViewportForQA()
+        inbox.setScope(.all)
+        try expect("after a workspace switch", count: "2 working · 6 done", fold: "Show less", rows: 8)
+        inbox.toggleCollapse(parentId: lead)
+        inbox.toggleCollapse(parentId: lead)
+        try expect("after folding the lead", count: "2 working · 6 done", fold: "Show less", rows: 8)
+
+        try press()
+        try expect("two working", count: "2 working · 6 done", fold: "Show done", rows: 2)
+        try still("two-working")
+        // A shown finished helper makes the two numbers different sets again.
+        inbox.reload(rows: family(working: working, recentDone: true))
+        try expect("one just finished", count: "2 working · 7 done", fold: "6 more", rows: 3)
+        inbox.reload(rows: family(working: working))
+        try expect("it is gone again", count: "2 working · 6 done", fold: "Show done", rows: 2)
+        return "\(label): 6 finished read \"6 done\" + \"Show done\"; open holds through a push, a workspace switch "
+            + "and a folded lead; \"6 more\" returns when one finished helper is drawn"
     }
 
     static let historyLead = 0xC00
