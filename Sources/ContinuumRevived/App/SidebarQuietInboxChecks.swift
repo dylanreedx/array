@@ -108,7 +108,11 @@ enum SidebarQuietInboxChecks {
         guard let suite = QAIsolatedDefaults(isolatedSuiteName: "dev.arrayapp.qa.quiet-inbox.\(UUID().uuidString)") else {
             throw Failure(description: "no isolated defaults suite")
         }
-        let fixture = try WorkspaceAPIChecks.makeFixture(settings: suite)
+        let fixture = try WorkspaceAPIChecks.makeFixture(settings: suite, configureDelegate: {
+            // The sidebar drives real agent activity with a local fixture.
+            // Keep the scheduled companion push away from the Mac's Keychain.
+            $0.qaStubCompanionPublish()
+        })
         let delegate = fixture.delegate
         let supervisor = delegate.qaAgentSupervisor
         let window = Q.KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 1_100),
