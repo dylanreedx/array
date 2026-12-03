@@ -61,10 +61,13 @@ def log(name, line):
             f.write(line + "\n")
 
 
-def wait_dialog(req_id, timeout_s):
+def request_dialog(request, timeout_s):
+    req_id = request["id"]
     ev = threading.Event()
     with state_lock:
         pending[req_id] = {"event": ev, "value": None}
+    # The host can reply as soon as it reads the frame.
+    emit(request)
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         if ev.wait(0.02):
@@ -88,11 +91,10 @@ def run_call(call):
     emit({"type": "tool_execution_start", "toolCallId": tool_call_id, "toolName": tool_name, "args": call.get("payload", {})})
     req_id = str(uuid.uuid4())
     timeout_ms = call.get("timeout_ms", 86405000)
-    emit({"type": "extension_ui_request", "id": req_id, "method": "input",
-          "title": envelope(tool_call_id, call.get("op", "artifact.open"), call.get("payload", {})),
-          "timeout": timeout_ms})
     log("ui-requests.log", req_id + " " + tool_call_id)
-    value = wait_dialog(req_id, timeout_ms / 1000.0)
+    value = request_dialog({"type": "extension_ui_request", "id": req_id, "method": "input",
+                            "title": envelope(tool_call_id, call.get("op", "artifact.open"), call.get("payload", {})),
+                            "timeout": timeout_ms}, timeout_ms / 1000.0)
     if value is None:
         if aborted.is_set():
             echo = json.dumps({"schema": "array.workspace.v1", "requestId": tool_call_id, "status": "cancelled"})
@@ -112,9 +114,9 @@ def run_call(call):
 
 
 def run_foreign(req):
-    emit({"type": "extension_ui_request", "id": req["id"], "method": req.get("method", "input"),
-          "title": req.get("title", "Pick one"), "timeout": req.get("timeout_ms", 300)})
-    value = wait_dialog(req["id"], req.get("timeout_ms", 300) / 1000.0)
+    timeout_ms = req.get("timeout_ms", 300)
+    value = request_dialog({"type": "extension_ui_request", "id": req["id"], "method": req.get("method", "input"),
+                            "title": req.get("title", "Pick one"), "timeout": timeout_ms}, timeout_ms / 1000.0)
     if value is not None:
         log("foreign-answered.log", req["id"])
 
@@ -122,9 +124,9 @@ def run_foreign(req):
 def handle_prompt(cmd):
     if scenario.get("context_request"):
         req_id = str(uuid.uuid4())
-        emit({"type": "extension_ui_request", "id": req_id, "method": "input",
-              "title": envelope("ctx-" + req_id, "workspace.context", {"compact": True}), "timeout": 2000})
-        value = wait_dialog(req_id, 2.0)
+        value = request_dialog({"type": "extension_ui_request", "id": req_id, "method": "input",
+                                "title": envelope("ctx-" + req_id, "workspace.context", {"compact": True}),
+                                "timeout": 2000}, 2.0)
         with open(os.path.join(cwd, "context-reply.json"), "w") as f:
             f.write(value if value is not None else "undefined")
     emit({"type": "response", "id": cmd.get("id"), "command": "prompt", "success": True})

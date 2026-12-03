@@ -1978,6 +1978,7 @@ run_app_check .build/debug/Array --browser-handback-check
 run_app_check .build/debug/Array --browser-action-queue-check
 run_app_check .build/debug/Array --browser-lease-check
 run_app_check .build/debug/Array --palette-first-responder-restore-check
+run_app_check .build/debug/Array --palette-captures-keys-over-browser-check
 run_app_check .build/debug/Array --settings-panel-check
 # Launch polish: settings as an in-window modal, and its search.
 run_app_check .build/debug/Array --settings-modal-check
@@ -2435,6 +2436,7 @@ run_app_check .build/debug/Array --agent-face-flip-check
 run_app_check .build/debug/Array --terminal-viewport-visibility-check
 # A trackpad scroll reaches Ghostty flagged precise (pixels), a wheel click does not.
 run_app_check .build/debug/Array --terminal-wheel-scroll-check
+run_app_check .build/debug/Array --terminal-scroll-ergonomics-check
 # .plans/79 edge case 4: claude typed into a real shell tile (in this matrix's
 # isolated tmux, stand-in claude, fixture home), discovered and mapped to that
 # tile, offered in its band, and clicked: an agent tile beside it on the same

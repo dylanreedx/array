@@ -88,9 +88,10 @@ public enum HarnessRoleRunBuilder {
         return "\(roleId)-\(formatter.string(from: now))-\(safeSuffix.isEmpty ? "000000" : String(safeSuffix))"
     }
 
-    public static func buildLaunchProfile(role: HarnessRole, prompt: String, projectRoot: String, runId: String) -> LaunchProfile {
+    public static func buildLaunchProfile(role: HarnessRole, prompt: String, projectRoot: String, runId: String,
+                                          piExecutable: String = "pi") -> LaunchProfile {
         var piArguments = [
-            "pi",
+            piExecutable,
             "--mode", "json",
             "-p",
             "--no-session"

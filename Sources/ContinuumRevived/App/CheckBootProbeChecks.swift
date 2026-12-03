@@ -3,7 +3,7 @@ import Foundation
 
 /// `--check-boot-probe-check`: a mistyped check flag, a check that boots the whole
 /// app and a QA run start no `claude`, `codex`, `pi` or login shell and write no pi
-/// extension.
+/// extension. An agent terminal in a QA run requires an explicit fixture executable.
 ///
 /// Every child gets an environment built from nothing: stand-ins that record being
 /// run lead its PATH, and its home, stores and tmux namespace are throwaway
@@ -20,10 +20,10 @@ enum CheckBootProbeChecks {
         var started: [String] = []
         var wroteExtension = false
         var booted = false
+        var claudeTerminalCommands: [String] = []
+        var usedTerminalFixture = false
     }
 
-    /// The palette check is not here: its Cmd+1 opens a Claude terminal, which
-    /// `/usr/bin/login` runs on the real PATH, past these stand-ins.
     private static let bootingChecks = [
         "--terminal-scroll-ergonomics-check",
         "--previous-focus-navigation-check",
@@ -64,6 +64,17 @@ enum CheckBootProbeChecks {
             if result.wroteExtension { failures.append("\(arm.label) installed the pi extension") }
         }
 
+        let terminalFlow = ["CONTINUUM_SMOKE_TEST": "1", "CONTINUUM_QA_FLOW": "cmd-1-claude"]
+        let blocked = try child(executable, [], extra: terminalFlow, timeout: 90)
+        if !blocked.booted || blocked.status != 0 || !blocked.claudeTerminalCommands.isEmpty || !blocked.started.isEmpty {
+            failures.append("an offline terminal fell back to PATH or failed to boot: status=\(String(describing: blocked.status)) commands=\(blocked.claudeTerminalCommands) started=\(blocked.started)")
+        }
+        let fixture = try child(executable, [], extra: terminalFlow, timeout: 90, allowTerminalFixture: true)
+        if !fixture.booted || fixture.status != 0 || !fixture.usedTerminalFixture
+            || fixture.started.contains(where: { $0 != "terminal-fixture" }) {
+            failures.append("the offline terminal did not select its absolute fixture command: status=\(String(describing: fixture.status)) commands=\(fixture.claudeTerminalCommands) started=\(fixture.started)")
+        }
+
         let control = try child(executable, ["--previous-focus-navigation-check"],
                                 extra: ["CONTINUUM_LEGACY_LIVE_GATE": "1"], timeout: 90)
         let missed = ["claude", "codex", "pi", "login-shell"].filter { !control.started.contains($0) }
@@ -71,7 +82,7 @@ enum CheckBootProbeChecks {
         if !control.wroteExtension { failures.append("control: with the gate off, no pi extension was seen") }
 
         guard failures.isEmpty else { throw Failure(description: failures.joined(separator: "\n")) }
-        print("CheckBootProbeChecks passed: \(typoRuns) mistyped runs and \(quiet.count) boots started nothing")
+        print("CheckBootProbeChecks passed: \(typoRuns) mistyped runs and \(quiet.count) boots started nothing; offline terminals require an explicit fixture")
     }
 
     /// The gate itself, for the launch shapes no child covers.
@@ -107,7 +118,8 @@ enum CheckBootProbeChecks {
     }
 
     private static func child(_ executable: String, _ arguments: [String],
-                              extra: [String: String] = [:], timeout: TimeInterval) throws -> Run {
+                              extra: [String: String] = [:], timeout: TimeInterval,
+                              allowTerminalFixture: Bool = false) throws -> Run {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("check-boot-probe-\(UUID().uuidString)")
         let tmux = URL(fileURLWithPath: "/tmp/array-boot-probe-\(UUID().uuidString.prefix(8))")
@@ -147,6 +159,16 @@ enum CheckBootProbeChecks {
             "TMUX_TMPDIR": tmux.path, "TERM": "xterm-256color",
         ]) { _, new in new }
         environment.merge(extra) { _, new in new }
+        var expectedFixtureCommand: String?
+        if allowTerminalFixture {
+            let fixtureDirectory = root.appendingPathComponent("terminal-fixtures", isDirectory: true)
+            try fm.createDirectory(at: fixtureDirectory, withIntermediateDirectories: true)
+            let command = fixtureDirectory.appendingPathComponent("claude")
+            try "#!/bin/sh\necho terminal-fixture >> '\(log.path)'\n".write(to: command, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: command.path)
+            environment["CONTINUUM_QA_TERMINAL_CLI_DIR"] = fixtureDirectory.path
+            expectedFixtureCommand = command.path
+        }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -173,6 +195,13 @@ enum CheckBootProbeChecks {
         result.started = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
         result.wroteExtension = fm.fileExists(atPath: home.appendingPathComponent(".pi/agent/extensions").path)
         result.booted = fm.fileExists(atPath: support.appendingPathComponent("registry.json").path)
+        if extra["CONTINUUM_QA_FLOW"] == "cmd-1-claude" {
+            result.claudeTerminalCommands = try ProjectStore(projectRoot: project).listSessions()
+                .filter { $0.launchProfileId == "claude" }.map(\.command)
+            if let expectedFixtureCommand {
+                result.usedTerminalFixture = result.claudeTerminalCommands == [expectedFixtureCommand]
+            }
+        }
         return result
     }
 }

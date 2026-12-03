@@ -28,6 +28,11 @@ enum AgentProcessTrackerChecks {
         let delegate = fixture.delegate
         let supervisor = delegate.qaAgentSupervisor
         let tracker = delegate.agentProcessTracker
+        // The spare listener's external exit schedules an idle wake. This
+        // fixture supplies its own CLI processes and turn events, so there is
+        // no managed runner to receive the wake. --idle-waker-check exercises
+        // delivery through the supervisor with a stand-in runner.
+        supervisor.idleWaker.deliver = { _, _ in false }
         try expect(supervisor.processTracker === tracker,
                    "the boot mount must hand the supervisor the app's tracker")
         guard let record = supervisor.records[fixture.agentId] else { throw Failure(message: "fixture agent has no record") }
@@ -85,14 +90,6 @@ enum AgentProcessTrackerChecks {
         let directory = fixture.tempRoot.appendingPathComponent("jobs", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let me = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
-        let cli = try ProcessGroupChild.spawn(
-            executable: me,
-            arguments: [ProcessTrackingQAHelper.flag, "agent", directory.path, "spare"],
-            environment: PiAgentRunner.childEnvironment(processOwner: owners[0]),
-            currentDirectory: nil,
-            standardInput: .nullDevice)
-        defer { cli.terminateGroup(graceSeconds: 0.2) }
-
         // A tile attached to the agent, as the canvas would hold it.
         let tile = ManagedAgentTileNSView(tile: Tile(
             id: UUID(), kind: .managedAgent, title: "process-tracker-check",
@@ -118,8 +115,6 @@ enum AgentProcessTrackerChecks {
         // is listed within a second of being old enough to list. The check's
         // app is not frontmost, so polling alone would take up to
         // `inactiveInterval` (5s).
-        tracker.publish([:])
-        tracker.start()
         func wait(until done: () -> Bool, seconds: TimeInterval) -> Date? {
             let deadline = Date().addingTimeInterval(seconds)
             while Date() < deadline {
@@ -127,6 +122,28 @@ enum AgentProcessTrackerChecks {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             }
             return done() ? Date() : nil
+        }
+        let cli = try ProcessGroupChild.spawn(
+            executable: me,
+            arguments: [ProcessTrackingQAHelper.flag, "agent", directory.path, "spare"],
+            environment: PiAgentRunner.childEnvironment(processOwner: owners[0]),
+            currentDirectory: nil,
+            standardInput: .nullDevice)
+        defer { cli.terminateGroup(graceSeconds: 0.2) }
+        // Start the first scan after the four listeners bind and while their
+        // processes are still young. Starting at CLI launch could miss them
+        // until the ordinary idle scan, before arrival scheduling has any input.
+        let portFiles = ["plain.port", "scrubbed.port", "detached.port", "spare.port"]
+        guard wait(until: { portFiles.allSatisfy {
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
+        } }, seconds: 15) != nil else {
+            throw Failure(message: "the stand-in CLI did not start its four listeners")
+        }
+        let ticksBeforeArrival = tracker.tickCount
+        tracker.start()
+        guard wait(until: { tracker.tickCount > ticksBeforeArrival }, seconds: 5) != nil,
+              tracker.jobs(for: fixture.agentId).isEmpty else {
+            throw Failure(message: "the first scan must see listeners before they are eligible to list")
         }
         guard let listedAt = wait(until: { tracker.jobs(for: fixture.agentId).count == 4 }, seconds: 15) else {
             throw Failure(message: "the tracker must find the agent's four jobs on its own; got \(tracker.jobs(for: fixture.agentId).map { ($0.label, $0.ports) })")
@@ -298,8 +315,9 @@ enum AgentProcessTrackerChecks {
         supervisor.qaDeliver(.sessionStateChanged(.ready), to: fixture.agentId)
         _ = wait(until: { tile.qaTailStatusText.hasPrefix("Worked for") }, seconds: 3)
         let completedTail = tile.qaTailStatusText
-        try expect(completedTail.hasPrefix("Worked for") && supervisor.turnPresence(for: fixture.agentId)?.phase.isTerminal == true,
-                   "the reply must be completed while its script is still running; got \(completedTail)")
+        let phase = supervisor.turnPresence(for: fixture.agentId)?.phase
+        try expect(completedTail.hasPrefix("Worked for") && phase == .settled(.completed),
+                   "the reply must be completed while its script is still running; tail '\(completedTail)', phase \(String(describing: phase))")
         try Data().write(to: scriptDirectory.appendingPathComponent("finish-agent"))
         try expect(scriptCLI.wait() == 0, "the completed reply's CLI must exit normally while its script keeps running")
         pump(until: { tracker.jobs(for: fixture.agentId).contains { $0.id == script.id && $0.detached } }, seconds: 8)

@@ -9144,17 +9144,22 @@ enum ContinuumApp {
         }
         #endif
 
-        // These run the person's real, signed-in CLIs, so only on purpose: the four
-        // `-live-` ones spend usage, and the palette check's Cmd+1 opens a real Claude
-        // terminal. `getenv`, because `ProcessInfo.environment` must not be read yet.
+        // These live checks spend real subscription usage.
         let realCLIFlags = CommandLine.arguments.filter {
             ["--agent-location-live-check", "--claude-agent-live-check",
-             "--codex-agent-live-check", "--managed-agent-live-check",
-             "--palette-captures-keys-over-browser-check"].contains($0)
+             "--codex-agent-live-check", "--managed-agent-live-check"].contains($0)
         }
         if !realCLIFlags.isEmpty, getenv("ARRAY_AGENT_LIVE").map({ String(cString: $0) }) != "1" {
             fputs("REFUSED: \(realCLIFlags.joined(separator: ", ")) runs your real signed-in CLIs. Set ARRAY_AGENT_LIVE=1 to run it on purpose.\n", stderr)
             Foundation.exit(2)
+        }
+
+        if CommandLine.arguments.contains("--palette-captures-keys-over-browser-check") {
+            let environment = ProcessInfo.processInfo.environment
+            guard ["CONTINUUM_PROJECT_ROOT", "CONTINUUM_APP_SUPPORT"].allSatisfy({ environment[$0]?.hasPrefix("/") == true }) else {
+                fputs("REFUSED: --palette-captures-keys-over-browser-check needs a scratch CONTINUUM_PROJECT_ROOT and CONTINUUM_APP_SUPPORT.\n", stderr)
+                Foundation.exit(2)
+            }
         }
 
         // Every `--*-check` flag is handled above and exits. Reaching here with
@@ -10746,7 +10751,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             } else if CommandLine.arguments.contains("--palette-captures-keys-over-browser-check") {
                 runPaletteCapturesKeysOverBrowserCheck(window: window)
             } else if CommandLine.arguments.contains("--terminal-scroll-ergonomics-check") {
-                runTerminalScrollErgonomicsCheck(window: window, runtime: liveControllers.flatMap(\.runtimes).first)
+                runTerminalScrollErgonomicsCheck(window: window)
             } else if CommandLine.arguments.contains("--previous-focus-navigation-check") {
                 runPreviousFocusNavigationCheck(window: window)
             } else if isFilmRun {
@@ -11505,9 +11510,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         }
     }
 
-    private func runTerminalScrollErgonomicsCheck(window: NSWindow, runtime: GhosttyTerminalRuntime?) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+    private func runTerminalScrollErgonomicsCheck(window: NSWindow) {
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            defer { window.performClose(nil) }
+
+            struct Failure: Error, CustomStringConvertible {
+                let description: String
+            }
             func waitUntil(_ timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
                 let deadline = Date().addingTimeInterval(timeout)
                 while Date() < deadline {
@@ -11518,44 +11528,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             }
 
             do {
-                guard let runtime, let canvasView = self.canvasView else {
-                    throw NSError(domain: "TerminalScrollErgonomics", code: 1, userInfo: [NSLocalizedDescriptionKey: "missing terminal runtime or canvas"])
+                guard let ghostty = self.ghostty else { throw Failure(description: "missing Ghostty runtime") }
+                let suite = "dev.arrayapp.qa.terminal-scroll.\(UUID().uuidString)"
+                guard let defaults = UserDefaults(suiteName: suite) else {
+                    throw Failure(description: "could not isolate terminal scroll preferences")
                 }
-                guard let terminalView = runtime.qaTerminalView, let terminalWindow = terminalView.window else {
-                    throw NSError(domain: "TerminalScrollErgonomics", code: 2, userInfo: [NSLocalizedDescriptionKey: "missing terminal view/window"])
+                defer { defaults.removePersistentDomain(forName: suite) }
+                let bounds = NSRect(x: 0, y: 0, width: 1000, height: 700)
+                let canvas = CanvasNSView(canvasState: CanvasState(
+                    viewport: CanvasViewport(x: 0, y: 0, zoom: 1), tiles: [], groups: [], lastActiveTileId: nil))
+                canvas.frame = bounds
+                let terminalWindow = NSWindow(
+                    contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+                // Match the workspace's unflipped content root. AppKit takes
+                // hit-test points in the receiving view's superview coordinates.
+                let content = NSView(frame: bounds)
+                content.addSubview(canvas)
+                terminalWindow.contentView = content
+                terminalWindow.orderFrontOffscreenForChecks()
+                defer { terminalWindow.orderOut(nil) }
+                let tile = Tile(
+                    id: UUID(), kind: .terminal, title: "Scroll check",
+                    frame: TileFrame(x: 20, y: 20, width: 700, height: 420),
+                    zPosition: .fromLegacyRank(1), runtimeRef: nil, metadata: TileMetadata())
+                let fixtureScript = #"""
+                stty -echo
+                printf 'ready\n'
+                read -r line
+                printf 'received:%s\n' "$line"
+                read -r ignored
+                """#
+                let runtime = GhosttyTerminalRuntime(
+                    tileId: tile.id, title: tile.title,
+                    launchProfile: LaunchProfile(command: "/bin/sh", arguments: ["-c", fixtureScript],
+                                                 cwd: NSTemporaryDirectory(), title: tile.title),
+                    ghostty: ghostty, displayDefaults: defaults)
+                let tileView = TerminalTileNSView(tile: tile, runtime: runtime)
+                canvas.install(tileView: tileView, for: tile)
+                tileView.layoutSubtreeIfNeeded()
+                defer { runtime.terminate(policy: .force); tileView.hostView.detachRuntime() }
+                guard let terminalView = runtime.qaTerminalView,
+                      waitUntil(5, { runtime.visibleText().contains("ready") }) else {
+                    throw Failure(description: "fixture terminal did not start")
                 }
                 let terminalCenterInWindow = terminalView.convert(
                     NSPoint(x: terminalView.bounds.midX, y: terminalView.bounds.midY),
                     to: nil
                 )
                 let terminalPointTargetsScrollableContent = self.pointTargetsScrollableTileContent(terminalCenterInWindow, in: terminalWindow)
-                let startViewport = canvasView.viewport
-                let defaults = UserDefaults.standard
-                let oldPrecise = defaults.object(forKey: TerminalScrollConfig.preciseMultiplierKey)
-                defer {
-                    if let oldPrecise { defaults.set(oldPrecise, forKey: TerminalScrollConfig.preciseMultiplierKey) } else { defaults.removeObject(forKey: TerminalScrollConfig.preciseMultiplierKey) }
-                }
+                let startViewport = canvas.viewport
 
-                defaults.removeObject(forKey: TerminalScrollConfig.preciseMultiplierKey)
                 let defaultSample = runtime.dispatchScrollWheel(deltaX: 0, deltaY: -3, precise: true)
                 defaults.set("0.5", forKey: TerminalScrollConfig.preciseMultiplierKey)
                 let tunedSample = runtime.dispatchScrollWheel(deltaX: 0, deltaY: -3, precise: true)
                 let inputMarker = "terminal_scroll_ergonomics_\(UUID().uuidString.prefix(8))"
-                let insertedInput = runtime.dispatchInsertedText("printf '\(inputMarker)\\n'\n")
+                let insertedInput = runtime.dispatchInsertedText("\(inputMarker)\n")
                 let inputAfterScrollWorked = insertedInput && waitUntil {
-                    runtime.visibleText().contains(inputMarker)
+                    runtime.visibleText().contains("received:\(inputMarker)")
                 }
-                let callCount = runtime.qaTerminalView?.qaGhosttyScrollCallCount ?? 0
-                let viewportChanged = canvasView.viewport != startViewport
+                let callCount = terminalView.qaGhosttyScrollCallCount
+                let viewportChanged = canvas.viewport != startViewport
 
-                guard let defaultSample, let tunedSample else { throw NSError(domain: "TerminalScrollErgonomics", code: 3) }
-                guard terminalPointTargetsScrollableContent else { throw NSError(domain: "TerminalScrollErgonomics", code: 4) }
-                guard defaultSample.deliveredViaProductionScrollWheel, tunedSample.deliveredViaProductionScrollWheel else { throw NSError(domain: "TerminalScrollErgonomics", code: 5) }
-                guard abs(defaultSample.rawDeltaY - -3) < 0.001, abs(defaultSample.normalizedDeltaY - -3) < 0.001 else { throw NSError(domain: "TerminalScrollErgonomics", code: 6) }
-                guard abs(tunedSample.rawDeltaY - -3) < 0.001, abs(tunedSample.normalizedDeltaY - -1.5) < 0.001 else { throw NSError(domain: "TerminalScrollErgonomics", code: 7) }
-                guard callCount == 2 else { throw NSError(domain: "TerminalScrollErgonomics", code: 8) }
-                guard !viewportChanged else { throw NSError(domain: "TerminalScrollErgonomics", code: 9) }
-                guard inputAfterScrollWorked else { throw NSError(domain: "TerminalScrollErgonomics", code: 10) }
+                guard let defaultSample, let tunedSample else {
+                    throw Failure(description: "a scroll event did not reach Ghostty")
+                }
+                guard terminalPointTargetsScrollableContent else {
+                    throw Failure(description: "the terminal body at \(terminalCenterInWindow) did not win the scroll hit test")
+                }
+                guard !viewportChanged else {
+                    throw Failure(description: "scrolling the terminal moved the canvas viewport")
+                }
+                guard defaultSample.deliveredViaProductionScrollWheel, tunedSample.deliveredViaProductionScrollWheel,
+                      callCount == 2 else {
+                    throw Failure(description: "expected both scroll events to reach Ghostty exactly once")
+                }
+                guard abs(defaultSample.rawDeltaY + 3) < 0.001, abs(defaultSample.normalizedDeltaY + 3) < 0.001,
+                      abs(tunedSample.rawDeltaY + 3) < 0.001, abs(tunedSample.normalizedDeltaY + 1.5) < 0.001 else {
+                    throw Failure(description: "incorrect wheel deltas: default \(defaultSample), tuned \(tunedSample)")
+                }
+                guard inputAfterScrollWorked else {
+                    throw Failure(description: "the fixture process did not receive input after scrolling")
+                }
 
                 let timestamp = Self.qaTimestamp()
                 let dir = URL(fileURLWithPath: "qa-runs/\(timestamp)/terminal-scroll-ergonomics", isDirectory: true)
@@ -11574,11 +11627,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
                 try data.write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)
                 print("terminal-scroll-ergonomics artifact: \(dir.path)/manifest.json")
-                NSApp.terminate(nil)
+                self.smokeTestExitCode = 0
             } catch {
                 fputs("terminal-scroll-ergonomics check failed: \(error)\n", stderr)
                 self.smokeTestExitCode = 1
-                NSApp.terminate(nil)
             }
         }
     }
@@ -32373,11 +32425,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         var browserTile: BrowserTileNSView?
         var webValue: String?
         var webKeys: String?
-        var initialTerminalCount = 0
-        var terminalCountAfterCmd1 = 0
+        var cmd1SpawnedClaudeTerminal = false
+        var browserFocusedBeforePalette = false
+        var finished = false
+        var ownedCLIFixture: URL?
         var notes: [String] = []
 
         func finish(success: Bool, _ message: String) {
+            guard !finished else { return }
+            finished = true
+            if let ownedCLIFixture { try? FileManager.default.removeItem(at: ownedCLIFixture) }
             if success {
                 print("ContinuumRevivedPaletteKeyCaptureOverBrowserChecks passed")
             } else {
@@ -32447,13 +32504,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
             }
             self.canvasView?.bringToFront(tileId: runtime.tileId)
             browserTile.layoutSubtreeIfNeeded()
-            runtime.focus()
-            initialTerminalCount = self.canvasView?.canvasState.tiles.filter { $0.kind == .terminal }.count ?? 0
+            self.focusBroker.enterScope(.tile(runtime.tileId), reason: .userClick)
+            guard let terminalSpawner = self.spawnerForFilesystemCreation() else {
+                finish(success: false, "no terminal spawner for the fixture project")
+                return
+            }
+            if terminalSpawner.agentTerminalFixtureDirectory == nil {
+                do {
+                    let directory = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("array-palette-cli-\(UUID().uuidString)", isDirectory: true)
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+                    ownedCLIFixture = directory
+                    let claude = directory.appendingPathComponent("claude")
+                    try "#!/bin/sh\nread -r ignored\n".write(to: claude, atomically: true, encoding: .utf8)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: claude.path)
+                    terminalSpawner.agentTerminalFixtureDirectory = directory
+                } catch {
+                    finish(success: false, "could not create the Claude terminal fixture: \(error)")
+                    return
+                }
+            }
+            let initialTileIds = Set(self.canvasView?.allWorkspaceTiles().map(\.id) ?? [])
             send("1", keyCode: 18, modifiers: .command)
-            terminalCountAfterCmd1 = self.canvasView?.canvasState.tiles.filter { $0.kind == .terminal }.count ?? 0
-            runtime.focus()
+            let spawnedTerminals = self.canvasView?.allWorkspaceTiles().filter {
+                $0.kind == .terminal && !initialTileIds.contains($0.id)
+            } ?? []
+            cmd1SpawnedClaudeTerminal = spawnedTerminals.count == 1
+                && spawnedTerminals.first?.metadata.launchProfileId == "claude"
+            self.focusBroker.enterScope(.tile(runtime.tileId), reason: .userClick)
+            browserFocusedBeforePalette = browserTile.browserContentHasFocusForQA
             send("K", keyCode: 40, modifiers: .command)
-            runtime.focus()
             send("n", keyCode: 45)
             send("o", keyCode: 31)
             send("t", keyCode: 17)
@@ -32480,20 +32560,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
                 group.leave()
             }
             group.notify(queue: .main) {
+                guard !finished else { return }
                 let paletteText = self.profilePalette?.searchTextForQA
                 let selected = self.profilePalette?.selectedDisplayNameForQA
-                let contentFocused = browserTile?.browserContentHasFocusForQA == true
-                let cmd1SpawnedTerminal = terminalCountAfterCmd1 == initialTerminalCount + 1
+                send("\u{1B}", keyCode: 53)
+                let browserFocusRestored = browserTile?.browserContentHasFocusForQA == true
                 let success = paletteText == "note"
                     && selected == LaunchPaletteAction.newNote.displayName
-                    && contentFocused
-                    && cmd1SpawnedTerminal
+                    && browserFocusedBeforePalette
+                    && self.profilePalette == nil
+                    && browserFocusRestored
+                    && cmd1SpawnedClaudeTerminal
                     && webValue == ""
                     && webKeys == ""
                     && notes.isEmpty
-                let message = "paletteText=\(String(describing: paletteText)) selected=\(String(describing: selected)) contentFocused=\(contentFocused) initialTerminalCount=\(initialTerminalCount) terminalCountAfterCmd1=\(terminalCountAfterCmd1) webValue=\(String(describing: webValue)) webKeys=\(String(describing: webKeys)) notes=\(notes)"
+                let message = "paletteText=\(String(describing: paletteText)) selected=\(String(describing: selected)) browserFocusedBeforePalette=\(browserFocusedBeforePalette) browserFocusRestored=\(browserFocusRestored) claudeTerminalSpawned=\(cmd1SpawnedClaudeTerminal) webValue=\(String(describing: webValue)) webKeys=\(String(describing: webKeys)) notes=\(notes)"
                 finish(success: success, message)
             }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+            finish(success: false, "timed out waiting for the browser fixture: \(notes)")
         }
     }
 
