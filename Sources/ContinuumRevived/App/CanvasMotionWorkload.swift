@@ -466,6 +466,12 @@ final class CanvasMotionWorkload {
     var qaSupervisorIngestCount: Int { supervisor.qaTranscriptIngestCount }
     var qaSourceTicks: Int { (emitter.snapshot()["ticks"] as? Int) ?? 0 }
     var qaAgentCount: Int { agentIDs.count }
+    var qaSupervisor: AgentSupervisor { supervisor }
+    var qaAgentTiles: [(agent: AgentID, tile: ManagedAgentTileNSView)] {
+        zip(agentIDs, agentTileIDs).compactMap { agent, tile in
+            (canvas.tileView(for: tile) as? ManagedAgentTileNSView).map { (agent, $0) }
+        }
+    }
 
     var qaSidebarStreamHost: AppDelegate { appDelegate }
     var qaSidebarStreamAgentIDs: [AgentID] { agentIDs }
