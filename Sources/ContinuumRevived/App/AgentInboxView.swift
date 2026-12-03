@@ -1916,7 +1916,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
     func ledgerFoldTitle(_ remainder: FanoutRemainder) -> String {
         // Every state's number is said once, on the lead's count line; the
         // fold says only how many it folds.
-        "\(remainder.hiddenDescendantCount) more"
+        remainder.title
     }
 
     @objc private func headerBackgroundDidChange() {
@@ -9474,13 +9474,14 @@ final class AgentInboxRemainderView: NSTableCellView {
 
     func apply(remainder: FanoutRemainder) {
         self.remainder = remainder
+        let spoken = remainder.holdsAllDone ? remainder.accessibilityTitle : (ledgerTitle ?? remainder.accessibilityTitle)
         label.stringValue = remainder.isExpanded ? remainder.title : (ledgerTitle ?? remainder.title)
         button.setAccessibilityLabel(remainder.isExpanded
             ? "Hide \(remainder.hiddenDescendantCount) \(remainder.hiddenDescendantCount == 1 ? "agent" : "agents")"
-            : "Show \(ledgerTitle ?? remainder.accessibilityTitle)")
+            : "Show \(spoken)")
         button.setAccessibilityHelp(remainder.isExpanded
             ? "Folds the extra child agents back" : "Shows the hidden child agents")
-        button.setAccessibilityValue(ledgerTitle ?? remainder.accessibilityTitle)
+        button.setAccessibilityValue(spoken)
         button.setAccessibilityEnabled(true)
         setAccessibilityChildren([button])
         applyTokens()
