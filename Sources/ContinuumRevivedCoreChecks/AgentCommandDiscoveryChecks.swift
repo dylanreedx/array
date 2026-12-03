@@ -93,20 +93,19 @@ func runAgentCommandDiscoveryChecks() throws {
         throw fail("before discovery the baseline catalogue must answer")
     }
 
-    // MARK: 3 · pi's get_commands parse fails OPEN
+    // MARK: 3 · Legacy and missing Pi command responses
 
-    // Unlike every other entry in `PiRpcCommand.knownTypes`, `get_commands`'
-    // response shape was never measured. Adopting an empty set on a shape we
-    // guessed wrong would disable EVERY pi slash command, which is strictly
-    // worse than the frozen baseline it replaces.
+    // Keep the baseline catalogue when a response supplies no usable entries.
     for unrecognised: [String: Any] in [
         [:],
         ["something": "else"],
         ["commands": []],
         ["commands": [[:] as [String: Any]]],
         ["result": ["commands": []]],
+        ["data": ["commands": []]],
     ] {
-        guard PiRpcAgentRunner.parseAdvertisedCommands(unrecognised) == nil else {
+        guard PiRpcAgentRunner.parseAdvertisedCommands(unrecognised) == nil,
+              PiRpcAgentRunner.parseCommandSourcePaths(unrecognised) == nil else {
             throw fail("an unrecognised or empty get_commands response must leave discovery undone, not empty")
         }
     }
@@ -121,7 +120,7 @@ func runAgentCommandDiscoveryChecks() throws {
         }
     }
 
-    print("Agent command discovery checks passed: claude's slash_commands parsed off the real init line without disturbing session id or model, an absent key left undiscovered rather than empty, the narrowing branch reachable at last, and pi's unmeasured get_commands parse failing open")
+    print("Agent command discovery checks passed: Claude init preserved session id and model; Claude and Pi command lists narrowed discovery; missing lists preserved the baseline")
 }
 
 func runSlashCommandDataChecks() async throws {
@@ -209,10 +208,23 @@ func runSlashCommandDataChecks() async throws {
         }
     }
     let skillPath = checkout.appendingPathComponent(".pi/skills/collision/SKILL.md").path
-    guard PiRpcAgentRunner.parseCommandSourcePaths(["commands": [
-        ["name": "skill:collision", "sourceInfo": ["path": skillPath]]
-    ]]) == ["skill:collision": skillPath] else {
-        throw Failure(message: "Pi native source path lost at discovery")
+    // Pi's RPC mode wraps RpcSlashCommand entries in data.commands. The
+    // transport delivers the entire response frame to the runner's parsers.
+    let piCommands: [[String: Any]] = [
+        ["name": "skill:collision", "source": "skill", "sourceInfo": [
+            "path": skillPath, "source": "local", "scope": "project", "origin": "top-level",
+        ]],
+        ["name": "mcp", "source": "extension", "sourceInfo": [
+            "path": "builtin:mcp", "source": "builtin", "scope": "user", "origin": "top-level",
+        ]],
+    ]
+    let piResponse: [String: Any] = [
+        "id": "rpc-2", "type": "response", "command": "get_commands", "success": true,
+        "data": ["commands": piCommands],
+    ]
+    guard PiRpcAgentRunner.parseAdvertisedCommands(piResponse) == ["skill:collision", "mcp"],
+          PiRpcAgentRunner.parseCommandSourcePaths(piResponse) == ["skill:collision": skillPath, "mcp": "builtin:mcp"] else {
+        throw Failure(message: "Pi command names or source identities were lost in the RPC data envelope")
     }
     for plugin in ["first", "second"] {
         let directory = checkout.appendingPathComponent(".claude/plugins/\(plugin)")

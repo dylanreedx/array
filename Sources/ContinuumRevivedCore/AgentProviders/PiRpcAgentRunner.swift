@@ -98,14 +98,8 @@ public final class PiRpcAgentRunner: @unchecked Sendable {
     private var pendingSteerIDs: [UUID] = []
     private var steerDispositionHandler: (@Sendable (UUID, AgentSteerDisposition) -> Void)?
 
-    /// The session's own slash commands, as answered by `get_commands`, or nil
-    /// when this session has not answered with a parseable list.
-    ///
-    /// `get_commands` is deliberately absent from `PiRpcCommand.knownTypes` --
-    /// it returns the SESSION's slash commands rather than the rpc vocabulary --
-    /// and nothing had ever called it. It is pi's exact counterpart to claude's
-    /// `slash_commands` on `system/init`, and it is what lets the command
-    /// classifier narrow instead of trusting a frozen baseline forever.
+    /// Slash commands advertised by this session through `get_commands`.
+    /// Before discovery finishes, the command catalogue uses its baseline.
     public var advertisedCommandNames: Set<String>? {
         queue.sync { observedAdvertisedCommands }
     }
@@ -560,22 +554,12 @@ public final class PiRpcAgentRunner: @unchecked Sendable {
         }
     }
 
-    /// `get_commands`' response shape is NOT measured -- unlike every other
-    /// command in `PiRpcCommand.knownTypes`, which were probed live. So this
-    /// reads the plausible shapes and, crucially, **fails open**: an
-    /// unrecognised or empty response leaves `observedAdvertisedCommands` nil,
-    /// which the classifier reads as "not discovered yet" and answers from the
-    /// baseline catalogue.
-    ///
-    /// Getting that direction wrong is the whole risk here. Adopting an empty
-    /// set on a shape we guessed wrong would disable EVERY pi slash command,
-    /// which is strictly worse than the frozen baseline it replaces. Widen this
-    /// only against a captured fixture.
+    /// Keep the first source for an invocation. Pi lists extension commands
+    /// first, followed by its prompt templates and skills.
     public static func parseCommandSourcePaths(_ response: [String: Any]) -> [String: String]? {
-        let body = (response["result"] as? [String: Any]) ?? response
-        guard let commands = body["commands"] as? [[String: Any]] else { return nil }
+        guard let commands = commandEntries(in: response) else { return nil }
         var sources: [String: String] = [:]
-        for command in commands {
+        for case let command as [String: Any] in commands {
             guard let name = command["name"] as? String,
                   let info = command["sourceInfo"] as? [String: Any],
                   let path = info["path"] as? String, !path.isEmpty else { continue }
@@ -589,17 +573,7 @@ public final class PiRpcAgentRunner: @unchecked Sendable {
     }
 
     public static func parseAdvertisedCommands(_ response: [String: Any]) -> Set<String>? {
-        let candidates: [Any]?
-        if let direct = response["commands"] as? [Any] {
-            candidates = direct
-        } else if let nested = (response["result"] as? [String: Any])?["commands"] as? [Any] {
-            candidates = nested
-        } else if let bare = response["result"] as? [Any] {
-            candidates = bare
-        } else {
-            candidates = nil
-        }
-        guard let candidates else { return nil }
+        guard let candidates = commandEntries(in: response) else { return nil }
         let names = candidates.compactMap { entry -> String? in
             if let text = entry as? String { return text }
             if let object = entry as? [String: Any] {
@@ -610,6 +584,17 @@ public final class PiRpcAgentRunner: @unchecked Sendable {
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
         return names.isEmpty ? nil : Set(names)
+    }
+
+    private static func commandEntries(in response: [String: Any]) -> [Any]? {
+        // The RPC transport passes through the response frame, including Pi's
+        // data envelope. Continue accepting the legacy response shapes.
+        let data = response["data"] as? [String: Any]
+        let result = response["result"] as? [String: Any]
+        return (data?["commands"] as? [Any])
+            ?? (response["commands"] as? [Any])
+            ?? (result?["commands"] as? [Any])
+            ?? (response["result"] as? [Any])
     }
 
     /// Queue-confined: translate one raw rpc line, forward each resulting
