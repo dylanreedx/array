@@ -26,6 +26,9 @@ final class CompletionPopoverController {
     /// Return/Tab arrived while a slash filter was still on its way: accept the
     /// new best match the moment it lands rather than a row of the old query.
     private var deferredAccept = false
+    /// The trigger of the rows on screen: an in-place refresh never turns a
+    /// slash menu into a file picker or back.
+    private var presentedTrigger: Character?
 
     /// WS5: the page zoom the completion panel draws at.
     ///
@@ -99,7 +102,8 @@ final class CompletionPopoverController {
         // their selection handler is generation-guarded, and Return/Tab is
         // deferred to the new rows (`deferredAccept`). Any other surface still
         // hides old-query rows at once.
-        let keepsOpenSlashMenu = query.trigger == "/" && popover.isPresented && popover.motion == .composer
+        let keepsOpenSlashMenu = popover.isPresented && popover.motion == .composer
+            && presentedTrigger == query.trigger
         if !keepsOpenSlashMenu {
             popover.dismiss()
             textView.suggestionsAreVisible = false
@@ -221,14 +225,19 @@ final class CompletionPopoverController {
                 }
                 self.insertionInProgress = false
             }
-            if query.trigger == "/",
+            let completionLayout: CompletionPopoverLayout?
+            if case let .completion(layout) = popoverLayout { completionLayout = layout } else { completionLayout = nil }
+            if self.presentedTrigger == query.trigger,
                self.popover.motion == .composer,
-               self.popover.refresh(items: items, anchor: anchor, onSelection: accept) {
+               self.popover.refresh(
+                   items: items, completionLayout: completionLayout, anchor: anchor, onSelection: accept) {
                 textView.suggestionsAreVisible = true
                 self.flushDeferredAccept()
                 return
             }
-            self.popover.motion = query.trigger == "/" ? .composer : .none
+            // Every composer completion surface shares the composer layer.
+            self.popover.motion = .composer
+            self.presentedTrigger = query.trigger
             self.popover.present(
                 items: items,
                 selectedID: nil,
@@ -298,6 +307,7 @@ final class CompletionPopoverController {
 
     private func dismissSurface() {
         popover.dismiss()
+        presentedTrigger = nil
         textView?.suggestionsAreVisible = false
         textView = nil
         completionsByChoiceID = [:]

@@ -21,6 +21,13 @@ enum ComposerPopoverMotionChecks {
         var delay: UInt64 = 0
         func suggestions(for query: AgentCompletionQuery) async -> [AgentCompletion] {
             if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+            if query.trigger == "@" {
+                let files = ["README.md", "Package.swift", "RELEASE.md"].map {
+                    AgentCompletion(id: $0, title: $0, detail: $0, insertionText: "@\($0)")
+                }
+                let needle = query.text.lowercased()
+                return needle.isEmpty ? files : files.filter { $0.title.lowercased().hasPrefix(needle) }
+            }
             guard query.trigger == "/" else { return [] }
             let all: [AgentCompletion] = [
                 AgentCompletion(id: "help", title: "help", detail: "Show help", insertionText: "/help"),
@@ -224,6 +231,23 @@ enum ComposerPopoverMotionChecks {
         }
         completion.dismiss()
         composer.setFrameOrigin(.zero)
+
+        // 7d. The @ picker shares the layer: it rises in, and narrows in place.
+        setText("@")
+        guard await waitUntil({ completion.qaTitles.count == 3 }), let filePanel = completion.qaPanel else {
+            throw fail("@ did not present the file picker")
+        }
+        guard filePanel.contentView?.layer?.animation(forKey: "composerPopover.rise") != nil else {
+            throw fail("the @ picker opened without the composer motion")
+        }
+        setText("@R")
+        guard await waitUntil({ completion.qaTitles == ["README.md", "RELEASE.md"] }) else {
+            throw fail("@R showed \(completion.qaTitles)")
+        }
+        guard completion.qaPanel === filePanel, completion.qaFocusedTitle == "README.md" else {
+            throw fail("the @ picker re-opened or lost its best match while filtering")
+        }
+        completion.dismiss()
 
         // 8. Reduce Motion: no rise, no glide, and the height lands at once.
         ComposerPopoverMotion.reduceMotionOverride = true

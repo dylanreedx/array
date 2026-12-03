@@ -105,7 +105,7 @@ final class CompletionPopoverContentView: NSView, TokenThemed, AgentPageZoomScal
     fileprivate let breadcrumbLabel = NSTextField(labelWithString: "")
     fileprivate let footerLabel = NSTextField(labelWithString: "")
     private let locationIcon = NSImageView(frame: .zero)
-    private let breadcrumbText: String
+    private var breadcrumbText: String
     private let headerSeparator = NSView(frame: .zero)
     private let footerSeparator = NSView(frame: .zero)
     private var positionedInitialScroll = false
@@ -224,6 +224,18 @@ final class CompletionPopoverContentView: NSView, TokenThemed, AgentPageZoomScal
         headerSeparator.layer?.backgroundColor = separator
         footerSeparator.layer?.backgroundColor = separator
         listView.applyTokens()
+    }
+
+    /// The folder changed under an open picker: new breadcrumb, glyph and
+    /// footer in place, and the list scrolled back to its top.
+    func update(layout: CompletionPopoverLayout) {
+        breadcrumbText = layout.breadcrumb
+        breadcrumbLabel.setAccessibilityLabel(layout.headerAccessibilityLabel ?? "Current folder: \(layout.breadcrumb)")
+        locationIcon.image = CanvasSymbolImage.image(named: layout.headerSymbol)
+        footerLabel.stringValue = layout.footer
+        positionedInitialScroll = false
+        applyTokens()
+        needsLayout = true
     }
 
     /// WS5: re-derive every zoom-owned metric from scratch, including the
@@ -440,6 +452,8 @@ final class ChoicePopoverController {
     /// Refits an open `.commands` panel to its list: the panel frame for the
     /// list's current content, from the region and anchor `present` resolved.
     private var refitCommandsPanel: ((ChoiceListView, NSRect) -> NSRect)?
+    /// The `.completion` layout on screen, which an in-place refresh replaces.
+    private var currentCompletionLayout: CompletionPopoverLayout?
     /// Toggle triggers consume their closing click before it can reopen the menu.
     var dismissesOnAnchorClick = false
     /// Arrive and leave with `ChoicePanelMotion` (fade, slight blur, short rise)
@@ -555,6 +569,20 @@ final class ChoicePopoverController {
             container.frame = NSRect(origin: .zero, size: contentSize)
             container.layoutSubtreeIfNeeded()
             placementFrame = safeFrame
+            currentCompletionLayout = configuration
+            let refitZoom = pageZoom
+            let prefersAbove = motion == .composer
+            let refitRegion = Self.region(safeFrame, clearOf: obstacles, zoom: refitZoom)
+            refitCommandsPanel = { [weak self, weak view] list, anchor in
+                guard let view, let window = view.window else { return .zero }
+                let screenAnchor = window.convertToScreen(view.convert(anchor, to: nil))
+                let size = Self.completionContentSize(
+                    list: list, configuration: self?.currentCompletionLayout ?? configuration,
+                    screenAnchor: screenAnchor, visibleFrame: safeFrame, zoom: refitZoom)
+                return Self.panelFrame(
+                    contentSize: size, anchor: anchor, relativeTo: view,
+                    visibleFrame: refitRegion, zoom: refitZoom, prefersAbove: prefersAbove)
+            }
         case .commands(let configuration):
             let safeFrame = Self.region(visibleFrame.insetBy(dx: 8, dy: 8), clearOf: obstacles, zoom: pageZoom)
             let container = CommandPopoverContentView(listView: list, zoom: pageZoom)
@@ -618,7 +646,10 @@ final class ChoicePopoverController {
         let region = Self.region(placementFrame, clearOf: obstacles, zoom: pageZoom)
         let zoom = pageZoom
         let composerCommands: Bool
-        if case .commands = layout { composerCommands = motion == .composer } else { composerCommands = false }
+        switch layout {
+        case .commands, .completion: composerCommands = motion == .composer
+        case .intrinsic: composerCommands = false
+        }
         panel.setFrame(Self.panelFrame(
             contentSize: contentSize,
             anchor: anchor,
@@ -824,11 +855,18 @@ final class ChoicePopoverController {
     @discardableResult
     func refresh(
         items: [ChoiceItem],
+        completionLayout: CompletionPopoverLayout? = nil,
         anchor: NSRect,
         onSelection: @escaping (ChoiceItem) -> Void
     ) -> Bool {
         guard isPresented, !items.isEmpty, let panel, let listView,
-              let refitCommandsPanel else { return false }
+              let refitCommandsPanel,
+              // A commands panel takes no completion layout, a file picker needs one.
+              (completionLayout == nil) == (completionContentView == nil) else { return false }
+        if let completionLayout {
+            currentCompletionLayout = completionLayout
+            completionContentView?.update(layout: completionLayout)
+        }
         listView.replace(items: items, refocusFirst: true)
         selectionHandler = onSelection
         listView.invalidateIntrinsicContentSize()
@@ -880,6 +918,7 @@ final class ChoicePopoverController {
         closeHandler = nil
         reframeIntrinsicPanel = nil
         refitCommandsPanel = nil
+        currentCompletionLayout = nil
         selectionHandler = nil
         removeDismissalObservers()
         if let panel {
