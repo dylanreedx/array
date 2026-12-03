@@ -945,6 +945,19 @@ if [[ "${CONTINUUM_FAKE_CLI_LIFECYCLE_ONLY:-0}" == "1" ]]; then
   exit $?
 fi
 
+# Already-built character surfaces gate. Build separately under the shared lock.
+if [[ "${CONTINUUM_AGENT_CHARACTER_SURFACES_ONLY:-0}" == "1" ]]; then
+  run_leg scripts/check-matrix-inventory.sh
+  run_app_check .build/debug/Array --lead-character-check
+  run_app_check .build/debug/Array --character-settings-check
+  run_app_check .build/debug/Array --sidebar-character-check
+  run_app_check .build/debug/Array --tile-character-check
+  run_app_check .build/debug/Array --transcript-character-check
+  matrix_finish_jobs
+  matrix_report "Agent character surfaces matrix (targeted; already built)"
+  exit $?
+fi
+
 # Already-built zone hydration gate. Build separately under the shared lock.
 if [[ "${CONTINUUM_ZONE_HYDRATION_ONLY:-0}" == "1" ]]; then
   run_app_check .build/debug/Array --sidebar-row-reveal-check
@@ -3190,6 +3203,7 @@ run_app_check .build/debug/Array --character-size-check
 # Plan 110 › lead: a lead with helpers draws lead art in its row and header, its
 # helpers draw distinct characters in delegation order (stable over a restore), a
 # manual pick wins, a lone agent keeps its hash, a set with no lead art falls back.
+# The mounted composer footer repaints its helper avatars when Settings changes packs.
 run_app_check .build/debug/Array --lead-character-check
 # Plan 110 › Duckherd themes as they ship: a set shaped like the shared Bleach set
 # (16 helpers, scale 4, trimmed lead frames up to 111 rows, shift, a level by

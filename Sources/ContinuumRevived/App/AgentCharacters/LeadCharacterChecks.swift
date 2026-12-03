@@ -49,7 +49,91 @@ enum LeadCharacterChecks {
             try SidebarCharacterChecks.capture(inbox.window!, to: out.appendingPathComponent("lead-sidebar-\(tone).png"))
         }
         try TileCharacterChecks.captureHeaders(view: tileView, window: tileView.window!, label: "lead-header")
+        tileView.window?.appearance = NSAppearance(named: .aqua)
         inbox.window?.appearance = NSAppearance(named: .aqua)
+    }
+
+    private static func assertFooterPackSwitch(tile: ManagedAgentTileNSView, helpers: [AgentID],
+                                               settings: AgentCharacterSettingsModel) throws {
+        let controller = AgentCharacterController.shared
+        let footer = tile.qaLeadPlanView
+        guard let window = tile.window else { throw Failure(description: "the lead tile has no window") }
+        let previousPointer = ManagedAgentTileNSView.qaPointerInside
+        let previousButtons = ManagedAgentTileNSView.chromePressedMouseButtons
+        ManagedAgentTileNSView.qaPointerInside = { $0 === tile }
+        ManagedAgentTileNSView.chromePressedMouseButtons = { 0 }
+        defer {
+            ManagedAgentTileNSView.qaPointerInside = previousPointer
+            ManagedAgentTileNSView.chromePressedMouseButtons = previousButtons
+        }
+        window.appearance = NSAppearance(named: .aqua)
+        tile.wakeChrome()
+        tile.layoutSubtreeIfNeeded()
+        try expect(pump(until: { footer.window === window && !footer.isHidden && footer.glance?.idle == helpers.count }),
+                   "the mounted lead footer shows all three idle helpers")
+        let orbs = footer.qaPile
+        let ids = orbs.compactMap { orb -> AgentID? in
+            if case .agent(let id, _) = orb.kind { return id }
+            return nil
+        }
+        try expect(orbs.count == helpers.count && Set(ids) == Set(helpers), "the footer has one orb per helper")
+
+        func image(in orb: PlanOrbView) -> AnyObject? {
+            let bubble = orb.layer?.sublayers?.compactMap { $0 as? TileAgentBubbleLayer }.first
+            return bubble?.sprite.contents as AnyObject?
+        }
+        func drawsCurrentPack() -> Bool {
+            guard footer.qaPile == orbs else { return false }
+            return zip(orbs, ids).allSatisfy { orb, id in
+                let appearance = AgentCharacterController.appearance(of: orb)
+                guard let actual = image(in: orb), let expected = controller.atlas(for: id.rawValue, appearance: appearance)?.image else {
+                    return false
+                }
+                return actual === expected
+            }
+        }
+        try expect(drawsCurrentPack(), "the footer's three helper sprites start with Ducks")
+        let ducks = orbs.compactMap { image(in: $0) }
+
+        // The Settings selection commits through the same event used by the app.
+        // Keep the tile mounted and all three helpers idle the whole time.
+        settings.select(id: "street-sigils")
+        try expect(pump(until: { controller.theme?.id == "street-sigils" }, timeout: 15), "Settings selects Street Sigils")
+        try expect(footer.window === window && drawsCurrentPack(), "the mounted footer swaps all three Ducks sprites for Street Sigils")
+        try expect(zip(footer.qaPile, ducks).allSatisfy { orb, duck in
+            guard let actual = image(in: orb) else { return false }
+            return actual !== duck
+        }, "the footer has no leftover Ducks sprites")
+
+        let out = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("qa-runs/agent-characters", isDirectory: true)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        for (appearance, tone) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            window.appearance = NSAppearance(named: appearance)
+            tile.layoutSubtreeIfNeeded()
+            try expect(pump(until: drawsCurrentPack), "the footer shows Street Sigils in \(tone) appearance")
+            try SidebarCharacterChecks.capture(window, to: out.appendingPathComponent("lead-footer-street-sigils-\(tone).png"))
+        }
+        window.appearance = NSAppearance(named: .aqua)
+        guard let chrome = tile.qaChromeCanvas else { throw Failure(description: "the lead has no drawn chrome") }
+        ManagedAgentTileNSView.qaPointerInside = { _ in false }
+        window.makeFirstResponder(nil)
+        let liveDraws = chrome.qaDrawCount
+        try expect(tile.restChromeIfIdle(), "the mounted lead's chrome can rest")
+        try expect(pump(until: {
+            tile.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            CATransaction.flush()
+            return chrome.qaDrawCount > liveDraws
+        }), "the resting footer draws before switching back")
+        let priorDraws = chrome.qaDrawCount
+        settings.select(id: AgentCharacterBundled.themeID)
+        try expect(pump(until: {
+            tile.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            CATransaction.flush()
+            return controller.theme?.id == AgentCharacterBundled.themeID && drawsCurrentPack() && chrome.qaDrawCount > priorDraws
+        }) && tile.isChromeResting, "switching back repaints the resting footer with Ducks without waking the tile")
     }
 
     static func run() throws -> String {
@@ -96,12 +180,20 @@ enum LeadCharacterChecks {
         let lone = spawn("Unrelated work")
 
         // The production surfaces: the lead's tile header and every agent's sidebar row.
+        let rendererKey = AgentTranscriptCanvasView.rendererEnvironmentKey
+        let previousRenderer = ProcessInfo.processInfo.environment[rendererKey]
+        setenv(rendererKey, "canvas", 1)
+        defer {
+            if let previousRenderer { setenv(rendererKey, previousRenderer, 1) }
+            else { unsetenv(rendererKey) }
+        }
         let tileView = ManagedAgentTileNSView(tile: Tile(
             id: UUID(), kind: .managedAgent, title: "Lead the release",
             frame: TileFrame(x: 0, y: 0, width: 520, height: 360), zPosition: .first,
             runtimeRef: nil, metadata: TileMetadata(launchProfileId: "managed")))
         tileView.frame = NSRect(x: 0, y: 0, width: 520, height: 360)
         let window = NSWindow(contentRect: tileView.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
         window.contentView = tileView
         window.orderFrontOffscreenForChecks()
         defer { window.orderOut(nil) }
@@ -117,7 +209,8 @@ enum LeadCharacterChecks {
                 from: AgentsBoardRow(agentId: id.rawValue, status: .idle, lastSummary: "", recent: [], updatedAt: now),
                 record: supervisor.records[id], now: now)])
             inbox.layoutForQA()
-            return inbox.cellForQA(id: id.rawValue)?.characterLayerForQA.sprite
+            guard let cell = inbox.cellForQA(id: id.rawValue) else { return nil }
+            return cell.leadPlateForQA.spriteForQA.sprite ?? cell.characterLayerForQA.sprite
         }
         func helperImage(_ index: Int) -> CGImage? {
             controller.atlas(theme: controller.theme!, character: index, appearance: .light)?.image
@@ -132,7 +225,6 @@ enum LeadCharacterChecks {
         func assertPack(_ label: String) throws {
             let index = controller.characterIndex(for: lead.rawValue)!
             try expect(pump(until: { rowShows(lead, index) }), "lead draws its own character")
-            tileView.attach(agentID: lead, supervisor: supervisor)
             tileView.layoutSubtreeIfNeeded()
             try expect(pump(until: { tileView.qaCharacterLayer?.sprite?.image === helperImage(index) }),
                        "lead header draws its own character")
@@ -168,6 +260,9 @@ enum LeadCharacterChecks {
         try expect(controller.assignment(for: lead.rawValue) == original, "removing a lead keeps the original icon")
         try expect(controller.assignment(for: secondLead.rawValue) == secondOriginal,
                    "adding and removing a lead keeps the second lead's icon")
+        tileView.attach(agentID: lead, supervisor: supervisor)
+        let settings = AgentCharacterSettingsModel(defaults: defaults, importsDirectory: imports, home: root, loadNow: false)
+        try assertFooterPackSwitch(tile: tileView, helpers: helpers, settings: settings)
         try assertPack("first run")
         try captureStills(ids: [lead] + helpers + [nested, lone], supervisor: supervisor, inbox: inbox, tileView: tileView)
 
@@ -179,6 +274,7 @@ enum LeadCharacterChecks {
         supervisor.publishCharacterPacks()
         try expect(controller.assignment(for: lead.rawValue) == original, "lead icon survives restore")
         try expect(original != controller.assignment(for: secondLead.rawValue), "restored leads remain distinct")
+        tileView.attach(agentID: lead, supervisor: supervisor)
         try assertPack("after a reload")
 
         // A manual pick wins, on a helper and on the lead.
@@ -217,6 +313,6 @@ enum LeadCharacterChecks {
 
         tileView.detach()
         supervisor.stopAll()
-        return "Lead character checks passed: distinct lead icons survive store restore; legacy coverage: the lead draws its own character in its row and header, its 3 helpers draw characters 0, 1, 2 in delegation order, a helper that delegates and its helper never draw lead art, a restored store draws the same, a manual pick wins on a helper and on the lead, a lone agent keeps its hash, and a set with no lead art keeps the lead's helper character with its helpers after it"
+        return "Lead character checks passed: the mounted footer swaps all three sprites from Ducks to Street Sigils in light and dark and repaints when switched back with the tile resting; distinct lead icons survive store restore; legacy coverage: the lead draws its own character in its row and header, its 3 helpers draw characters 0, 1, 2 in delegation order, a helper that delegates and its helper never draw lead art, a restored store draws the same, a manual pick wins on a helper and on the lead, a lone agent keeps its hash, and a set with no lead art keeps the lead's helper character with its helpers after it"
     }
 }

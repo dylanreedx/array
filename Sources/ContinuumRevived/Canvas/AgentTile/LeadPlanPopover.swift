@@ -293,7 +293,12 @@ final class PlanOrbView: NSView {
         needsLayout = true
         guard case let .agent(id, working) = kind else { return }
         let controller = AgentCharacterController.shared
-        guard let atlas = controller.atlas(for: id.rawValue, appearance: AgentCharacterController.appearance(of: self)) else { return }
+        guard let atlas = controller.atlas(for: id.rawValue, appearance: AgentCharacterController.appearance(of: self)) else {
+            sprite.clear()
+            bubble.setShown(false)
+            artFrame = .zero
+            return
+        }
         let state: InboxState = switch phase {
         case .working: .working
         case .needsYou: .input
