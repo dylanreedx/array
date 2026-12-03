@@ -5341,6 +5341,36 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if let flag = CommandLine.arguments.firstIndex(of: "--composer-bottom-render") {
+            _ = NSApplication.shared
+            let args = CommandLine.arguments
+            let out = URL(fileURLWithPath: flag + 1 < args.count ? args[flag + 1] : NSTemporaryDirectory() + "composer-bottom-round")
+            Task { @MainActor in
+                do {
+                    print("ComposerBottomRender: \(try await ComposerBottomRender.run(outDir: out))")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
+        if CommandLine.arguments.contains("--composer-inside-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    print("ContinuumRevivedComposerInsideChecks passed: \(try ComposerInsideChecks.run())")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--composer-outline-check") {
             _ = NSApplication.shared
             Task { @MainActor in

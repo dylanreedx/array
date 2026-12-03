@@ -170,6 +170,7 @@ check --companion-task-publication-check
 check --completion-awareness-check
 check --composer-dictation-check
 check --composer-image-components-check
+check --composer-inside-check
 check --composer-key-routing-check
 check --composer-mounted-containment-check
 check --composer-outline-check
@@ -820,6 +821,7 @@ leg run_app_check .build/debug/Array --companion-task-host-check
 leg run_app_check .build/debug/Array --completion-awareness-check
 leg run_app_check .build/debug/Array --composer-dictation-check
 leg run_app_check .build/debug/Array --composer-image-components-check
+leg run_app_check .build/debug/Array --composer-inside-check
 leg run_app_check .build/debug/Array --composer-key-routing-check
 leg run_app_check .build/debug/Array --composer-mounted-containment-check
 leg run_app_check .build/debug/Array --composer-outline-check

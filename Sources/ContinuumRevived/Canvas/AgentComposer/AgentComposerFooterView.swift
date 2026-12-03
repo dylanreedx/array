@@ -33,6 +33,23 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
     private var buttonRow: NSStackView?
     private var buttonHeightConstraints: [NSLayoutConstraint] = []
 
+    /// The pickers live inside the managed agent tile's composer box
+    /// (`ComposerInsideCardView`): unfilled, a single provider mark (on the
+    /// harness), and the harness collapses to that mark before the model loses
+    /// its name. Off for every other host of this row.
+    var insideComposer = false {
+        didSet {
+            guard insideComposer != oldValue else { return }
+            for button in [harnessButton, modelButton, effortButton] { button.insideComposer = insideComposer }
+            applyPageZoom(pageZoom)
+            fitTier = .full
+            rebuildChoices()
+        }
+    }
+    private var pickerGap: CGFloat {
+        insideComposer ? ComposerInside.controlGap(zoom: pageZoom) : CGFloat(pageZoom.scaled(Space.m))
+    }
+
     var onSettingsWrite: SettingsWriter?
     var onLaunchSelectionWrite: LaunchSelectionWriter?
 
@@ -44,7 +61,9 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
     }
 
     /// This footer's row height at the rung it is currently showing.
-    var rowHeight: CGFloat { Self.height(zoom: pageZoom) }
+    var rowHeight: CGFloat {
+        insideComposer ? ComposerInside.controlHeight(zoom: pageZoom) : Self.height(zoom: pageZoom)
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -92,7 +111,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         let stack = NSStackView(views: [harnessButton, modelButton, effortButton, spacer])
         stack.orientation = .horizontal
         stack.alignment = .centerY
-        stack.spacing = CGFloat(pageZoom.scaled(Space.m))
+        stack.spacing = pickerGap
         // The trailing spacer is not a control, so it gets no gap: with one the
         // row costs THREE gaps while `requiredWidth`/`qaFitsCurrentTitles` cost
         // two, and the fit decision approves a tier that is exactly one gap too
@@ -138,10 +157,10 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
 
     func applyPageZoom(_ zoom: AgentPageZoom) {
         pageZoom = zoom
-        buttonRow?.spacing = CGFloat(pageZoom.scaled(Space.m))
+        buttonRow?.spacing = pickerGap
         buttonRow?.setCustomSpacing(0, after: effortButton)
         for constraint in buttonHeightConstraints {
-            constraint.constant = Self.height(zoom: pageZoom)
+            constraint.constant = rowHeight
         }
         invalidateIntrinsicContentSize()
         needsLayout = true
@@ -193,6 +212,19 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
     /// What each closed trigger reads at `tier`; nil is the selected item's own
     /// (full) title.
     private func triggerOverrides(for tier: FitTier) -> (harness: String?, model: String?, effort: String?) {
+        if insideComposer {
+            // The model's name is the one thing a reader needs: the harness
+            // collapses to its mark before the model ever reads "Model", and the
+            // model keeps the shorter of its name and its id tail.
+            let harness = tier >= .condensedModel ? ""
+                : tier >= .shortHarness ? Self.abbreviatedHarness(selectedHarness) : nil
+            let display = AgentModelCatalog.shared.snapshot(for: selectedHarness).displayNames[settings.model] ?? settings.model
+            let tail = Self.abbreviatedModel(settings.model)
+            let model = tier >= .iconOnlyHarness ? "Model"
+                : tier >= .shortModel ? (tail.count < display.count ? tail : display) : nil
+            let effort = tier >= .shortEffort ? Self.abbreviatedEffort(settings.thinking) : nil
+            return (harness, model, effort)
+        }
         let harness = tier >= .iconOnlyHarness ? ""
             : tier >= .shortHarness ? Self.abbreviatedHarness(selectedHarness) : nil
         let model = tier >= .condensedModel ? "Model"
@@ -214,6 +246,15 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         let harnessTitle = overrides.harness ?? selectedHarness.rawValue
         let modelTitle = overrides.model ?? (snapshot.displayNames[settings.model] ?? settings.model)
         let effortTitle = overrides.effort ?? settings.thinking.capitalized
+        if insideComposer {
+            let gap = pickerGap
+            let providerAndModel = ChoiceButton.insideFittingWidth(forTitle: harnessTitle, zoom: pageZoom)
+                + ComposerInside.markWidth(zoom: pageZoom, hasTitle: !harnessTitle.isEmpty)
+                + gap + ChoiceButton.insideFittingWidth(forTitle: modelTitle, zoom: pageZoom)
+            return tier >= .hiddenEffort
+                ? providerAndModel
+                : providerAndModel + gap + ChoiceButton.insideFittingWidth(forTitle: effortTitle, zoom: pageZoom)
+        }
         let gap = CGFloat(pageZoom.scaled(Space.m))
         let providerAndModel = ChoiceButton.fittingWidth(forTitle: harnessTitle, zoom: pageZoom) + CGFloat(pageZoom.scaled(22))
             + gap + ChoiceButton.fittingWidth(forTitle: modelTitle, zoom: pageZoom) + CGFloat(pageZoom.scaled(22))
@@ -250,6 +291,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
     }
 
     func applyTokens() {
+        harnessButton.applyTokens()
         modelButton.applyTokens()
         effortButton.applyTokens()
         preserveDisabledContrast()
@@ -299,7 +341,8 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         let efforts = AgentModelConfig.thinkingOptions(for: settings.model, harness: selectedHarness)
         effortButton.items = efforts.map { effort in ChoiceItem(id: effort, title: effort.capitalized) }
         effortButton.selectedTitleOverride = overrides.effort ?? (efforts.contains(settings.thinking) ? nil : settings.thinking.capitalized)
-        modelButton.selectedIcon = selectedHarness == recordHarness ? .provider(settings.model) : harnessButton.selectedIcon
+        modelButton.selectedIcon = insideComposer ? nil
+            : selectedHarness == recordHarness ? .provider(settings.model) : harnessButton.selectedIcon
         modelButton.selectedID = selectedHarness == recordHarness ? settings.model : nil
         effortButton.selectedID = settings.thinking
         // Installing titles changes what the row NEEDS, so the fit decision owes
@@ -444,7 +487,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
     }
 
     var qaFitsCurrentTitles: Bool {
-        let gap = CGFloat(pageZoom.scaled(Space.m))
+        let gap = pickerGap
         let needed = harnessButton.intrinsicContentSize.width + gap
             + modelButton.intrinsicContentSize.width
             + (effortButton.isHidden ? 0 : gap + effortButton.intrinsicContentSize.width)

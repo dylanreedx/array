@@ -394,11 +394,15 @@ final class ComposerReplyOptionChipButton: NSButton {
     private func applyFill() {
         // Option order is the reply's own order, not recommendation semantics:
         // every idle chip is equally emphasized and hover alone lifts the fill.
+        // The rail sits inside the composer box (tile-body fill, 2026-12-01), so
+        // a resting chip is one step darker than the box: the white overlay it
+        // used to wear vanished on the light box and the stall bar's Retry/Stop
+        // read as bare words.
         if style == .compact {
             attributedTitle = NSAttributedString(string: optionValue, attributes: [
                 .font: font ?? NSFont.token(.caption, zoom: pageZoom), .foregroundColor: TextToken.textPrimary.color.nsColor(for: theme)])
         }
-        let surface = hovered ? AgentSurfaceRole.rowSelected.color : SurfaceToken.overlay.color
+        let surface = hovered ? AgentSurfaceRole.rowSelected.color : AgentSurfaceRole.artifact.color
         layer?.backgroundColor = surface.cgColor(for: theme)
     }
 }

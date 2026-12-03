@@ -321,7 +321,15 @@ extension AppDelegate {
         _ = settlePill()
 
         // 10. The mic button starts a session without taking the keyboard, and
-        //     Send while live finishes instead of sending.
+        //     Send while live finishes instead of sending. The mic shares Send's
+        //     slot (2026-12-01 "Inside"): with words in the draft the slot is
+        //     Send, so empty the draft to reach the mic.
+        try expect(button.isHidden, "with words in the draft and no session the mic must give its slot to Send")
+        composer.textView.selectAll(nil)
+        composer.textView.deleteBackward(nil)
+        spin()
+        tileView.layoutSubtreeIfNeeded()
+        try expect(!button.isHidden, "an empty draft must show the mic")
         try click(button)
         spin()
         try expect(composer.dictationState == .listening, "clicking the mic must start, got \(composer.dictationState)")
@@ -390,7 +398,23 @@ extension AppDelegate {
         spin()
         try expect(composer.dictationState == .idle, "Esc must end the recovered session")
 
-        // 13. Settings off: no button, and the chord is the text system's again.
+        // 13. One slot, two jobs (2026-12-01 "Inside"): with words in the draft
+        //     and no session the slot is Send; an empty draft gives it back to
+        //     the mic.
+        try expect(!text.isEmpty && button.isHidden && tileView.qaPageZoomActionButton?.isHidden == false,
+                   "with a draft and no session the slot must be Send, not the mic")
+        composer.textView.selectAll(nil)
+        composer.textView.deleteBackward(nil)
+        spin()
+        // Only a Send gives way to the mic; this fixture's agent has no ready
+        // runner, so its action reads "unavailable" and stays to say why
+        // (the ready Send↔mic swap is --composer-inside-check's).
+        let action = tileView.qaPageZoomActionButton
+        try expect(!button.isHidden
+                   && (action?.presentation.primaryAction == .send ? action?.isHidden == true : action?.isHidden == false),
+                   "an empty draft must give the slot back to the mic (draft '\(composer.qaDraftText)', mic hidden \(button.isHidden), action \(tileView.qaPageZoomActionButton.map { "\($0.presentation.primaryAction) hidden \($0.isHidden)" } ?? "nil"), state \(composer.dictationState))")
+
+        // 13b. Settings off: no button, and the chord is the text system's again.
         defaults.set(false, forKey: DictationConfig.enabledKey)
         NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
         spin()
@@ -404,13 +428,16 @@ extension AppDelegate {
         spin()
         try expect(!button.isHidden, "turning dictation back on must show the mic button")
 
-        // 14. At the 320 pt tile floor the mic yields to the provider controls,
-        //     and the chord still dictates.
+        // 14. When the row is short the mic yields to the provider controls,
+        //     and the chord still dictates. The inside controls are compact
+        //     enough that 320 pt at 100% fits the mic, so the row is made
+        //     genuinely short: the 320 pt floor at 150% text.
         let wide = tileView.frame
+        _ = tileView.setPageZoom(AgentPageZoom(percent: 150))
         tileView.frame.size.width = 320
         tileView.layoutSubtreeIfNeeded()
         tileView.layoutSubtreeIfNeeded()
-        try expect(button.isHidden, "at the 320 pt floor the mic must yield to the provider controls")
+        try expect(button.isHidden, "at the 320 pt floor at 150% the mic must yield to the provider controls")
         try chord()
         spin()
         try expect(composer.dictationState == .listening, "⇧⌘D must still dictate when the mic has yielded")
@@ -422,6 +449,7 @@ extension AppDelegate {
         try key("\u{1b}", keyCode: 53)
         spin()
         tileView.frame = wide
+        _ = tileView.setPageZoom(.default)
         tileView.layoutSubtreeIfNeeded()
         tileView.layoutSubtreeIfNeeded()
         try expect(!button.isHidden, "the mic must come back when the tile is wide enough")

@@ -2,9 +2,11 @@ import AppKit
 import ContinuumRevivedAgentUI
 import ContinuumRevivedCore
 
-/// The composer's microphone, beside Send: a 32 pt circle, so the footer's
-/// measured fit only loses one control's width, never a reflow per state.
-/// While a session is live the tile's pill grows out of it and covers it.
+/// The composer's microphone, in Send's slot inside the composer box: while
+/// the draft is empty the slot is the mic, once there is text it is Send
+/// (N4, "one button with two jobs"). A round control of the row's height with
+/// no outline at rest; hover fills it, and a live session wears the input
+/// accent. While a session is live the tile's pill grows out of it and covers it.
 ///
 /// It never takes first responder: a click must leave the editor focused, or
 /// the focus loss would finish the very session the click is starting.
@@ -36,7 +38,7 @@ final class ComposerDictationButton: NSControl, TokenThemed, AgentPageZoomScalab
     override var acceptsFirstResponder: Bool { false }
 
     override var intrinsicContentSize: NSSize {
-        let side = ComposerActionButton.controlHeight(zoom: pageZoom)
+        let side = ComposerInside.controlHeight(zoom: pageZoom)
         return NSSize(width: side, height: side)
     }
 
@@ -103,11 +105,11 @@ final class ComposerDictationButton: NSControl, TokenThemed, AgentPageZoomScalab
 
     func applyTokens() {
         let theme = effectiveTokenTheme
-        layer?.backgroundColor = (isHovered ? AgentSurfaceRole.rowHover : AgentSurfaceRole.composer).color.cgColor(for: theme)
-        layer?.borderWidth = CGFloat(LineWidth.hairline)
-        // Live is the one state that wears the input accent, on the outline and
+        layer?.backgroundColor = isHovered ? AgentSurfaceRole.rowHover.color.cgColor(for: theme) : nil
+        // Live is the one state that wears the input accent, on an outline and
         // the glyph, so a hot microphone reads at a glance across the canvas.
         let live = dictationState == .listening || dictationState == .preparing
+        layer?.borderWidth = live ? CGFloat(LineWidth.hairline) : 0
         layer?.borderColor = (live ? AccentToken.accentInput.color : AgentLineRole.controlBoundary.color).cgColor(for: theme)
         iconView.contentTintColor = (live ? AccentToken.accentInput.color : TextToken.textSecondary.color).nsColor(for: theme)
         alphaValue = isPressed ? 0.78 : 1

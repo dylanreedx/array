@@ -32,7 +32,9 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         if !leadingSwatches.isEmpty {
             return ChoiceDotStackView.width(count: leadingSwatches.count, zoom: pageZoom) + CGFloat(pageZoom.scaled(6))
         }
-        return selectedIcon == nil ? 0 : CGFloat(pageZoom.scaled(22))
+        guard selectedIcon != nil else { return 0 }
+        if insideComposer { return ComposerInside.markWidth(zoom: pageZoom, hasTitle: hasTitle) }
+        return CGFloat(pageZoom.scaled(22))
     }
     private let popoverController = ChoicePopoverController()
     private var isHovered = false
@@ -107,6 +109,16 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
     /// Callers offering actions opt into compact command anatomy and optional
     /// leading icons; value pickers retain checkmark rows by default.
     var popoverPresentation: ChoiceListPresentation = .choices
+    /// A picker inside the managed agent tile's composer box
+    /// (`ComposerInsideCardView`): mark, name and one small down chevron in the
+    /// secondary text colour, no fill at rest; hover fills and brings it forward.
+    var insideComposer = false {
+        didSet {
+            guard insideComposer != oldValue else { return }
+            chevronView.image = CanvasSymbolImage.image(named: insideComposer ? "chevron.down" : "chevron.up.chevron.down")
+            invalidateIntrinsicContentSize(); needsLayout = true; applyTokens()
+        }
+    }
 
     static let controlHeight: CGFloat = 32
     static let horizontalPadding = CGFloat(Space.l)
@@ -156,11 +168,21 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
     private static let chevronSize: CGFloat = 12
     private static func chevronSize(zoom: AgentPageZoom) -> CGFloat { CGFloat(zoom.scaled(12)) }
 
-    private var scaledControlHeight: CGFloat { Self.controlHeight(zoom: pageZoom) }
-    private var scaledHorizontalPadding: CGFloat { Self.horizontalPadding(zoom: pageZoom) }
-    private var scaledChevronSize: CGFloat { Self.chevronSize(zoom: pageZoom) }
+    private var scaledControlHeight: CGFloat {
+        insideComposer ? ComposerInside.controlHeight(zoom: pageZoom) : Self.controlHeight(zoom: pageZoom)
+    }
+    private var scaledHorizontalPadding: CGFloat {
+        insideComposer ? ComposerInside.triggerPadding(zoom: pageZoom) : Self.horizontalPadding(zoom: pageZoom)
+    }
+    private var scaledChevronSize: CGFloat {
+        insideComposer ? ComposerInside.chevronSide(zoom: pageZoom) : Self.chevronSize(zoom: pageZoom)
+    }
+    private var hasTitle: Bool { !titleLabel.stringValue.isEmpty }
     /// The gap between the title and the chevron.
-    private var scaledTitleGap: CGFloat { CGFloat(pageZoom.scaled(Space.m)) }
+    private var scaledTitleGap: CGFloat {
+        guard insideComposer else { return CGFloat(pageZoom.scaled(Space.m)) }
+        return hasTitle ? ComposerInside.chevronGap(zoom: pageZoom) : 0
+    }
     private var scaledTitleHeight: CGFloat { CGFloat(pageZoom.scaled(18)) }
 
     /// The raw string width plus the label cell's own horizontal padding, which
@@ -187,9 +209,16 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
             + chevronSize(zoom: zoom)
     }
 
+    /// `fittingWidth(forTitle:zoom:)` for an `insideComposer` picker, without its mark.
+    static func insideFittingWidth(forTitle title: String, zoom: AgentPageZoom) -> CGFloat {
+        let titleWidth = title.isEmpty ? 0 : ChoiceLabelMetrics.labelWidth(for: title, font: .token(.label, zoom: zoom))
+        return ComposerInside.triggerPadding(zoom: zoom) * 2 + titleWidth
+            + (title.isEmpty ? 0 : ComposerInside.chevronGap(zoom: zoom)) + ComposerInside.chevronSide(zoom: zoom)
+    }
+
     override var intrinsicContentSize: NSSize {
         NSSize(
-            width: iconWidth + scaledHorizontalPadding * 2 + measuredTitleWidth + scaledTitleGap + scaledChevronSize,
+            width: iconWidth + scaledHorizontalPadding * 2 + (insideComposer && !hasTitle ? 0 : measuredTitleWidth) + scaledTitleGap + scaledChevronSize,
             height: scaledControlHeight
         )
     }
@@ -199,7 +228,7 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         let chevronSize = scaledChevronSize
         chevronView.frame = NSRect(
             x: bounds.width - scaledHorizontalPadding - chevronSize,
-            y: floor((bounds.height - chevronSize) / 2),
+            y: floor((bounds.height - chevronSize) / 2) + (insideComposer ? 1 : 0),
             width: chevronSize,
             height: chevronSize
         )
@@ -315,7 +344,8 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         let engaged = isHovered || presentedPopoverIsVisible
         let background: TokenColor = engaged ? AgentSurfaceRole.rowHover.color : AgentSurfaceRole.composer.color
         // A button on a card (Settings) paints nothing at rest; the composer keeps its fill.
-        layer?.backgroundColor = (engaged || restingFillsComposer) ? background.cgColor(for: theme) : nil
+        let restingFill = restingFillsComposer && !insideComposer
+        layer?.backgroundColor = (engaged || restingFill) ? background.cgColor(for: theme) : nil
         swatchStack.ringColour = background.nsColor(for: theme)
         layer?.borderWidth = accented ? Self.focusBorderWidth : 0
         layer?.borderColor = AgentLineRole.focusRing.color.cgColor(for: theme)
@@ -324,7 +354,14 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         layer?.shadowOpacity = accented ? Self.focusGlowOpacity : 0
         layer?.shadowRadius = Self.focusGlowRadius
         layer?.shadowOffset = .zero
-        titleLabel.textColor = (isEnabled ? TextToken.textPrimary : .textSecondary).color.nsColor(for: theme)
+        if insideComposer {
+            // Next-turn settings recede behind the draft: one secondary tone for
+            // every picker in every state; the pointer brings one forward.
+            titleLabel.textColor = (engaged ? TextToken.textPrimary : .textSecondary).color.nsColor(for: theme)
+            leadingIcon.contentTintColor = (engaged ? TextToken.textPrimary : .textSecondary).color.nsColor(for: theme)
+        } else {
+            titleLabel.textColor = (isEnabled ? TextToken.textPrimary : .textSecondary).color.nsColor(for: theme)
+        }
         chevronView.contentTintColor = TextToken.textSecondary.color.nsColor(for: theme)
         alphaValue = isPressed ? 0.78 : (isEnabled ? 1 : 0.58)
     }

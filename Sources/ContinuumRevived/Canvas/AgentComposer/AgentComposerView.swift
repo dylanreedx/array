@@ -242,6 +242,11 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     /// resting `decorativeHairline` — not by a 2pt ring, which read as the thick
     /// grey frame the owner asked to remove.
     static let idleBorderWidth = CGFloat(LineWidth.hairline)
+    /// Off when a `ComposerInsideCardView` paints the shell around this editor
+    /// and its controls; the card then follows `onShellEmphasisChange`.
+    var paintsShell = true { didSet { if paintsShell != oldValue { applyTokens() } } }
+    /// Focused or drop-highlighted, for the card that paints the shell.
+    var onShellEmphasisChange: ((Bool) -> Void)?
     static let focusedBorderWidth = CGFloat(LineWidth.hairline)
     static let maximumVisibleLines = AgentComposerVariant.fullTurn.maximumVisibleLines
     static let compactMaximumVisibleLines = AgentComposerVariant.compactFreeform.maximumVisibleLines
@@ -853,6 +858,13 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         layer?.backgroundColor = AgentSurfaceRole.composer.color.cgColor(for: theme)
         layer?.borderColor = (isEditorFocused || referenceDropHighlighted ? AgentLineRole.focusRing : .decorativeHairline).color.cgColor(for: theme)
         layer?.borderWidth = isEditorFocused || referenceDropHighlighted ? Self.focusedBorderWidth : Self.idleBorderWidth
+        if !paintsShell {
+            // Inside a `ComposerInsideCardView`: the box paints the one shell
+            // for the editor and its controls, and wears the focus ring.
+            layer?.backgroundColor = nil
+            layer?.borderWidth = 0
+            onShellEmphasisChange?(isEditorFocused || referenceDropHighlighted)
+        }
         placeholderLabel.font = .token(.body, zoom: pageZoom)
         placeholderLabel.textColor = TextToken.textSecondary.color.nsColor(for: theme)
         if readOnlyReason != nil { applyReadOnlyPlaceholder() }
@@ -2110,6 +2122,13 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     /// or paste.
     func qaAddFileReferenceForChecks(_ reference: AgentPromptFileReference) {
         addFileReferences([reference])
+    }
+
+    /// `--composer-bottom-render`: show these images in the rail without an
+    /// attachment store, as an imported draft would.
+    func qaShowImageAttachmentsForCapture(_ attachments: [AgentPromptImageAttachment]) {
+        importedAttachments = attachments
+        updateAttachmentRail()
     }
 
     func qaRemoveFileReference(at index: Int) {
