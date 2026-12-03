@@ -4274,7 +4274,6 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         footerRow.setCustomSpacing(ComposerInside.stopSteerGap(zoom: pageZoom), after: actionButton)
         footerRow.translatesAutoresizingMaskIntoConstraints = false
         // 2026-12-01 composer round, "Inside": the row lives inside the box.
-        providerFooter.insideComposer = true
         actionButton.insideShape = .circle
         actionButton.setContentHuggingPriority(.required, for: .horizontal)
         actionButton.setContentCompressionResistancePriority(.required, for: .horizontal)

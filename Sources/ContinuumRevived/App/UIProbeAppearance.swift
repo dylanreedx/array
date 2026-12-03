@@ -1882,6 +1882,10 @@ enum UIProbeAppearance {
             // DI-01: the dictation pill only exists while a session is
             // live, so grow it here or the census never sees it paint.
             tile.qaShowLiveDictationPill()
+            // One composer everywhere (2026-12-01 "Inside"): the pickers paint
+            // no fill at rest, only under the pointer, so the census sees the
+            // model trigger hovered.
+            tile.qaProviderFooterForChecks.modelButton.qaShowHoverForChecks()
             // ST-01: hazard 8 wants a new TokenThemed view painting in an
             // ADOPTED surface as well as the appearance sweep, and the Lab
             // tile has no supervisor to deliver a quota observation. Drive
@@ -1954,6 +1958,12 @@ enum UIProbeAppearance {
                 },
                 prepare: prepareManagedAgentTile
             ),
+            // Inside a composer box the editor leaves the shell to the box, so
+            // it paints its own shell only where it stands alone: a shared
+            // agent's live view without the host's chrome.
+            AdoptedSurface(id: "sharedAgentLiveComposer", size: NSSize(width: 420, height: 56), make: {
+                AgentComposerView(frame: NSRect(x: 0, y: 0, width: 420, height: 56), variant: .compactFreeform)
+            }),
             AdoptedSurface(id: "composerSendChoice", size: NSSize(width: 160, height: 32), make: {
                 Self.sendChoiceFixture()
             }),

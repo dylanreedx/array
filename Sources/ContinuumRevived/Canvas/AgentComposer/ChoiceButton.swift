@@ -335,6 +335,13 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         needsLayout = true
     }
 
+    /// Probe seam (hazard 8): an inside picker paints nothing at rest, only
+    /// under the pointer, so the census is shown that state.
+    func qaShowHoverForChecks() {
+        isHovered = true
+        applyTokens()
+    }
+
     func applyTokens() {
         layer?.applyCorner(.card, zoom: pageZoom)
         let theme = effectiveTokenTheme

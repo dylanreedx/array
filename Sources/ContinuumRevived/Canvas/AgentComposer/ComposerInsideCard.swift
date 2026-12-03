@@ -1,7 +1,8 @@
 import AppKit
 import ContinuumRevivedAgentUI
 
-/// The managed agent tile's composer as ONE object (the "Inside" direction
+/// Every agent composer as ONE object — the managed agent tile's and a shared
+/// agent's guest strip alike (the "Inside" direction
 /// Dylan picked in the 2026-12-01 composer bottom-row round, N1/N2/N4/N19):
 /// the editor on top and its controls — harness, model and effort pickers,
 /// the mic/Send/Stop slot and the busy Steer control — inside the same box,

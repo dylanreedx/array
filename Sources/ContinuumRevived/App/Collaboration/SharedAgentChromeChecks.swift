@@ -211,6 +211,32 @@ enum SharedAgentChromeChecks {
         try expect(hostTile.qaPageZoomActionButton?.alphaValue == 1,
                    "control: the host's own resting action keeps full strength")
 
+        // One composer everywhere: the guest's strip renders "Inside", the same
+        // box as the host's tile — controls inside its frame, no outline at
+        // rest, a round action, unfilled pickers.
+        let strip = guest.strip
+        let box = strip.composerBox
+        func inBox(_ view: NSView) -> NSRect { view.convert(view.bounds, to: box) }
+        let controls: [NSView] = [strip.composer, strip.footer, strip.footer.harnessButton, strip.footer.modelButton, action]
+        try expect(controls.allSatisfy { $0.isDescendant(of: box) && !$0.isHiddenOrHasHiddenAncestor
+                                         && box.bounds.insetBy(dx: -0.5, dy: -0.5).contains(inBox($0)) },
+                   "the guest's editor, pickers and action sit inside one composer box (box \(box.bounds), action \(inBox(action)))")
+        try expect(!strip.composer.paintsShell && (strip.composer.layer?.borderWidth ?? 0) == 0
+                   && strip.composer.layer?.backgroundColor == nil && (box.layer?.borderWidth ?? 1) == 0
+                   && (box.layer?.shadowOpacity ?? 0) > 0,
+                   "the guest's box has no outline at rest and the editor paints no shell of its own (box border \(box.layer?.borderWidth ?? -1))")
+        try expect(action.insideShape == .circle && abs(action.frame.width - action.frame.height) < 0.5,
+                   "the guest's action is the round inside button, got \(action.frame.size)")
+        try expect([strip.footer.harnessButton, strip.footer.modelButton].allSatisfy { $0.insideComposer && $0.layer?.backgroundColor == nil },
+                   "the guest's pickers are the unfilled inside pickers")
+        if let hostBox = hostTile.qaComposerBoxForChecks {
+            try expect(abs(hostBox.layer!.cornerRadius - box.layer!.cornerRadius) < 0.01
+                       && abs(hostTile.qaProviderFooterForChecks.frame.height - strip.footer.frame.height) < 0.5,
+                       "the guest's box matches the host's: corner \(box.layer!.cornerRadius) vs \(hostBox.layer!.cornerRadius), row \(strip.footer.frame.height) vs \(hostTile.qaProviderFooterForChecks.frame.height)")
+        } else {
+            try expect(false, "the host tile must expose its composer box")
+        }
+
         // The ⋯ menu: the host's items, each disabled with a reason; Stop too.
         let menu = guestTile.qaTileContextMenu()?.items ?? []
         let named = ["Rename", "Color", AgentCharacterCopy.menu, "Sounds", "Workspace Tools", "Stop agent run"]
