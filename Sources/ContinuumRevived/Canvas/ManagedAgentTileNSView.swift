@@ -244,7 +244,9 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     private var v2PromptHistory: AgentPromptHistory?
     private var v2CompletionRegistry: AgentCompletionProviderRegistry?
     private let v2DefaultCompletionRegistry: AgentCompletionProviderRegistry
-    private var v2TurnSnapshot: AgentTileTurnSnapshot?
+    private var v2TurnSnapshot: AgentTileTurnSnapshot? {
+        didSet { updateTitleBarTurnCompletion(v2TurnSnapshot) }
+    }
     // The compact row consumes only facts observed on this tile's managed-agent
     // stream. In particular, no receipt-time Date is promoted to a phase anchor;
     // the supervisor's stamped turn start is the only turn anchor available here.
@@ -1364,6 +1366,11 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
 
     func applyAwarenessSignal(_ signal: AgentSignal?) {
         defer { chromeDidChange() }
+        // Signal delivery can precede the tile's transcript callback.
+        // Read the settled turn before displaying its badge.
+        if signal?.kind == .completed, let snapshot = liveTurnSnapshot {
+            updateTitleBarTurnCompletion(snapshot)
+        }
         awarenessBadge.apply(signal)
         agentHeader.updateVisibility()
         setTitleBarCompletedBadgeVisible(signal?.kind == .completed)
@@ -1372,6 +1379,12 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     }
 
     var qaAwarenessSignal: AgentSignal? { awarenessBadge.signal }
+
+    private func updateTitleBarTurnCompletion(_ snapshot: AgentTileTurnSnapshot?) {
+        // The composer is ready again after a successful turn. The title
+        // still shows its result until a new turn starts.
+        setTitleBarShowsFinishedTurn(snapshot?.state == .ready && snapshot?.presence?.settleCause == .completed)
+    }
 
     // MARK: - WS4 · the finite completion acknowledgment
 
@@ -5463,7 +5476,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         agentHeader.apply(presentation)
         // A session observer may have updated the public status before a turn
         // snapshot arrives. Never put an older phase label on that newer state.
-        setAgentStatusLabel(presentation.status == agentStatus ? presentation.stateLabel : nil)
+        setAgentStatusLabel(presentation.status == titleBarStatus ? presentation.stateLabel : nil)
     }
 
     /// A detached tile keeps showing the agent it previously represented, but it

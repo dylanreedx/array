@@ -825,9 +825,13 @@ and the read watermark across restores.
 
 On a finished managed tile, the unread completion appears as a single
 Completed badge. After the completion is read, the title bar shows Done.
+Ready events from the provider and canvas refreshes keep that completion
+display stable while the composer can accept the next prompt.
 The pinned title bar shows Done once it covers the Completed badge.
 `--agent-tile-chrome-consolidation-check` renders both states, along with
-working and failed states, in light and dark appearances.
+working and failed states, in light and dark appearances. The Codex case in
+`--completion-awareness-check` also drives provider completion and Ready
+events around a canvas refresh.
 
 Character sounds (MAC-10…13) are Settings › Notifications & Sounds › Sounds from agent icons
 (formerly Icon sounds), off by default, under the same master switch and volume, through the same

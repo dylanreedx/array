@@ -151,10 +151,21 @@ class TileNSView: NSView, TokenThemed {
         updatePinnedCompletionBadgeCoverage()
     }
 
+    private var titleBarShowsFinishedTurn = false
+
+    func setTitleBarShowsFinishedTurn(_ finished: Bool) {
+        guard titleBarShowsFinishedTurn != finished else { return }
+        titleBarShowsFinishedTurn = finished
+        titleBar?.agentStatus = titleBarStatus
+    }
+
+    var titleBarStatus: AgentStatus? {
+        agentStatusOverride ?? (titleBarShowsFinishedTurn ? .done : agentStatus)
+    }
+
     private func applyShownAgentStatus() {
-        let shown = agentStatusOverride ?? agentStatus
-        titleBar?.agentStatus = shown
-        canvas?.updateAttentionBorder(for: tile.id, status: shown)
+        titleBar?.agentStatus = titleBarStatus
+        canvas?.updateAttentionBorder(for: tile.id, status: agentStatusOverride ?? agentStatus)
     }
 
     /// A quiet "where" after the title — `cmux · read-only` — for a tile whose
