@@ -209,6 +209,10 @@ final class CanvasMotionWorkload {
         try registryStore.save(registry)
 
         let delegate = AppDelegate()
+        // The probe is not a `-check` run, so the QA publish guard misses it; an
+        // agent event would otherwise read the relay identity from the real
+        // Keychain and can hang the main thread on a prompt.
+        delegate.qaStubCompanionPublish()
         // Boot's launch sweep arms the managed-session source; without it every
         // activity rebuild refuses and retries four times a second.
         try delegate.reconciledManagedSessionSource.reconcile(registry: registry, reason: .continuumRestarted, now: now)
