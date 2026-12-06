@@ -1643,6 +1643,39 @@ enum ContinuumApp {
                 Foundation.exit(1)
             }
         }
+
+        if let index = CommandLine.arguments.firstIndex(of: "--palette-intent-stills") {
+            let dir = CommandLine.arguments.dropFirst(index + 1).first ?? "/tmp/palette-intent-stills"
+            _ = NSApplication.shared
+            MainActor.assumeIsolated {
+                do { try LaunchProfilePalette.writeIntentStills(outDir: dir); Foundation.exit(0) } catch { fputs("FAIL: \(error)\n", stderr); Foundation.exit(1) }
+            }
+        }
+
+        if CommandLine.arguments.contains("--palette-intent-check") {
+            do {
+                _ = NSApplication.shared
+                try LaunchProfilePalette.runIntentSelfCheck()
+                print("ContinuumRevivedPaletteIntentChecks passed")
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+
+        if CommandLine.arguments.contains("--palette-latency-check") {
+            do {
+                _ = NSApplication.shared
+                try LaunchProfilePalette.runLatencySelfCheck()
+                print("ContinuumRevivedPaletteLatencyChecks passed")
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
+
         if CommandLine.arguments.contains("--palette-agent-harness-check") {
             do {
                 _ = NSApplication.shared

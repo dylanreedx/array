@@ -45,7 +45,18 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
     private var deferredFileAction: PaletteFileAction?
     private static let recentFilesDefaultsKey = "continuum.commandCenter.recentFiles"
 
-    private var rows: [LaunchPaletteRow] = []
+    private var rows: [LaunchPaletteRow] = [] {
+        // Built once per row set, never per keystroke: every row's presentation
+        // and lowercased vocabulary (`CommandCenterSearchIndex`).
+        didSet {
+            searchIndex = CommandCenterSearchIndex(rows: rows)
+            searchNarrowing = CommandCenterSearchNarrowing()
+        }
+    }
+    private var searchIndex = CommandCenterSearchIndex(rows: [])
+    private var searchNarrowing = CommandCenterSearchNarrowing()
+    /// Read once per open; see `lastPickDefaultsKey`.
+    private var lastPicks: [String: String] = [:]
     private var rootRows: [LaunchPaletteRow] = []
     private var rootQuery = ""
     private var agentModelRows: [LaunchPaletteRow] = []
@@ -72,6 +83,9 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
 
     private static let recentDefaultsKey = "continuum.commandCenter.recentIDs"
     private static let recentAgentModelDefaultsKey = "continuum.commandCenter.recentAgentModelID"
+    /// Normalized query → stable id of the row last committed for exactly that
+    /// query. The one thing the command center learns from him.
+    private static let lastPickDefaultsKey = "continuum.commandCenter.lastPickByQuery"
 
     /// Every defaults read and write the palette itself makes — the recents list, the
     /// remembered model, and the read of the configured default. Injectable because
@@ -91,6 +105,7 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         rootRows = LaunchPaletteModel.makeRows(profiles: profiles.map(Self.profileRow(for:)), projects: projects, workspaces: workspaces, contextualActions: contextualActions, harnessRoles: harnessRoles, jumpTiles: jumpTiles, jumpZones: jumpZones, tilelessAgents: tilelessAgents, agentHarnesses: Self.agentHarnessRows(defaults: defaults))
         rows = rootRows
         rootQuery = initialQuery
+        lastPicks = LaunchPaletteModel.lastPicks(from: defaults.stringArray(forKey: Self.lastPickDefaultsKey) ?? [])
         navigationLevel = .root
         self.filesystemCreationPreview = filesystemCreationPreview
         agentModelOverride = agentModels
@@ -1310,14 +1325,23 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
 
     private func applyFilter(query: String) {
         if navigationLevel == .files { applyFileFilter(query: query); return }
-        let storedRecentIDs = defaults.stringArray(forKey: Self.recentDefaultsKey) ?? []
-        let recentIDs = navigationLevel == .root
-            ? LaunchPaletteModel.sanitizeRecentIDs(storedRecentIDs, rows: rows)
-            : []
-        if navigationLevel == .root, recentIDs != storedRecentIDs {
-            defaults.set(recentIDs, forKey: Self.recentDefaultsKey)
+        let sections: [CommandCenterSection]
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Recents feed only the empty-query home, so a keystroke never pays
+            // for them.
+            let storedRecentIDs = defaults.stringArray(forKey: Self.recentDefaultsKey) ?? []
+            let recentIDs = navigationLevel == .root
+                ? LaunchPaletteModel.sanitizeRecentIDs(storedRecentIDs, rows: rows)
+                : []
+            if navigationLevel == .root, recentIDs != storedRecentIDs {
+                defaults.set(recentIDs, forKey: Self.recentDefaultsKey)
+            }
+            sections = LaunchPaletteModel.makeSections(rows: rows, query: query, recentIDs: recentIDs)
+        } else {
+            sections = LaunchPaletteModel.makeSections(
+                index: searchIndex, query: query, lastPicks: navigationLevel == .root ? lastPicks : [:],
+                narrowing: searchNarrowing)
         }
-        let sections = LaunchPaletteModel.makeSections(rows: rows, query: query, recentIDs: recentIDs)
         displayEntries = sections.flatMap { section -> [CommandCenterDisplayEntry] in
             // Models get ONE HEADER PER PROVIDER instead of a single "Choose Model".
             // pi's catalogue lists 13 anthropic models before the first codex one, so
@@ -1422,6 +1446,9 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         if navigationLevel == .files { commitFile(.openBesideAgent); return }
         guard case let .item(presented) = entry(at: row) else { return }
         let selected = presented.row
+        if navigationLevel == .root, selected.isSelectable, let query = searchField?.stringValue {
+            recordLastPick(presented.stableID, query: query)
+        }
         if navigationLevel == .root, selected == .action(.openFile), onSearchFiles != nil {
             enterFileStep()
             return
@@ -1721,6 +1748,15 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
     private func entry(at index: Int) -> CommandCenterDisplayEntry? {
         guard displayEntries.indices.contains(index) else { return nil }
         return displayEntries[index]
+    }
+
+    /// What he chose for exactly this query leads the next time he types it.
+    private func recordLastPick(_ stableID: String, query: String) {
+        let existing = defaults.stringArray(forKey: Self.lastPickDefaultsKey) ?? []
+        let updated = LaunchPaletteModel.recordingLastPick(stableID, query: query, in: existing)
+        guard updated != existing else { return }
+        defaults.set(updated, forKey: Self.lastPickDefaultsKey)
+        lastPicks = LaunchPaletteModel.lastPicks(from: updated)
     }
 
     private func recordRecent(_ row: LaunchPaletteRow, succeeded: Bool) {
@@ -2238,4 +2274,330 @@ extension LaunchProfilePalette {
         view.frame.size.height = min(520, max(220, 92 + rows))
         return view
     }
+}
+
+// MARK: - Create-vs-find intent and keystroke latency witnesses
+
+extension LaunchProfilePalette {
+    var selectedStableIDForQA: String? {
+        guard let tableView, case let .item(item) = entry(at: tableView.selectedRow) else { return nil }
+        return item.stableID
+    }
+
+    var selectedTitleForQA: String? {
+        guard let tableView, case let .item(item) = entry(at: tableView.selectedRow) else { return nil }
+        return item.title
+    }
+
+    /// Type `query` the way the search field does: one `controlTextDidChange`
+    /// per character, so every prefix is filtered exactly as a person typing it.
+    func typeKeystrokesForQA(_ query: String) {
+        guard let searchField else { return }
+        var typed = ""
+        for character in query {
+            typed.append(character)
+            searchField.stringValue = typed
+            controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: searchField))
+        }
+    }
+
+    /// The production profile list: every built-in, resolved as found.
+    static func qaBuiltInProfiles() -> [TileSpawner.AnnotatedProfile] {
+        LaunchProfileRegistry().all().map { spec in
+            TileSpawner.AnnotatedProfile(
+                spec: spec,
+                resolution: .found(LaunchProfile(command: "/bin/zsh", arguments: [], cwd: "/tmp", title: spec.title))
+            )
+        }
+    }
+
+    static func qaServeAgentCatalogues() {
+        AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.claude)
+        AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.codex)
+        AgentModelCatalog.shared.resetForQA(snapshot: AgentHarnessCatalogSnapshot(
+            harness: .pi, readiness: .ready, models: AgentCatalogQAFixture.pi))
+    }
+
+    static func qaIntentTileID(_ n: Int) -> UUID { UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", n))! }
+
+    /// A canvas like his: terminals titled by their profile ("Shell", "Claude
+    /// CLI"), a tmux-restored "Terminal", a renamed terminal, notes, browsers
+    /// and agents.
+    static func qaIntentTiles() -> [JumpTileRow] {
+        func id(_ n: Int) -> UUID { qaIntentTileID(n) }
+        return [
+            JumpTileRow(id: id(1), title: "Shell", kind: .terminal, contextTitle: "Array"),
+            JumpTileRow(id: id(2), title: "Shell", kind: .terminal, contextTitle: "Array"),
+            JumpTileRow(id: id(3), title: "Terminal", kind: .terminal, contextTitle: "Array"),
+            JumpTileRow(id: id(4), title: "Claude CLI", kind: .terminal, contextTitle: "Array"),
+            JumpTileRow(id: id(5), title: "API Server", kind: .terminal, contextTitle: "Array"),
+            JumpTileRow(id: id(6), title: "Launch notes", kind: .note, contextTitle: "Array"),
+            JumpTileRow(id: id(7), title: "Note", kind: .note, contextTitle: "Array"),
+            JumpTileRow(id: id(8), title: "Usage best practices · Array Docs", kind: .browser, contextTitle: "Array"),
+            JumpTileRow(id: id(9), title: "Browser", kind: .browser, contextTitle: "Array"),
+            JumpTileRow(id: id(10), title: "Fix palette ranking", kind: .managedAgent, contextTitle: "Array",
+                        modelID: "anthropic/claude-opus-5-5", modelDisplayName: "Claude Opus 5.5", statusLabel: "Working"),
+            JumpTileRow(id: id(11), title: "Codex review", kind: .managedAgent, contextTitle: "Array",
+                        modelID: "openai-codex/gpt-5.6-sol", modelDisplayName: "GPT-5.6 Sol", statusLabel: "Idle"),
+            JumpTileRow(id: id(12), title: "Terraform deploy", kind: .terminal, contextTitle: "Array"),
+            JumpTileRow(id: id(13), title: "Terminal 2", kind: .terminal, contextTitle: "Array"),
+        ]
+    }
+
+    /// `--palette-intent-check`: ⌘K reads create-vs-find intent. A bare kind
+    /// noun or a create verb puts the NEW row first (and the first Return makes
+    /// one); a query naming one specific tile puts that tile first. Driven
+    /// through the production palette: real rows, typed a character at a time,
+    /// read back as the row Return would commit.
+    static func runIntentSelfCheck() throws {
+        func fail(_ message: String) -> PaletteSelfCheckError { .failed("create-vs-find intent: " + message) }
+        let standardGuard = QAStandardDefaultsGuard(keys: QAStandardDefaultsGuard.agentSelectionKeys
+            .union([recentDefaultsKey, recentAgentModelDefaultsKey, lastPickDefaultsKey]))
+        let suiteName = "continuum.qa.palette-intent.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else { throw fail("could not open a private suite") }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(AgentHarness.claudeCode.rawValue, forKey: AgentHarnessConfig.key)
+        qaServeAgentCatalogues()
+
+        let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
+        host.contentView = NSView(frame: host.contentRect(forFrameRect: host.frame))
+
+        // A canvas like his: terminals titled by their profile ("Shell", "Claude
+        // CLI"), a tmux-restored "Terminal", a renamed terminal, notes, browsers
+        // and agents.
+        func id(_ n: Int) -> UUID { qaIntentTileID(n) }
+        let tiles = qaIntentTiles()
+        func tile(_ n: Int) -> String { "tile:\(id(n).uuidString)" }
+
+        let table: [(query: String, expected: String, title: String?)] = [
+            ("terminal", "profile:shell", "New Terminal"),
+            ("term", "profile:shell", "New Terminal"),
+            ("new terminal", "profile:shell", "New Terminal"),
+            ("new term", "profile:shell", "New Terminal"),
+            ("create terminal", "profile:shell", "New Terminal"),
+            ("shell", "profile:shell", "New Terminal"),
+            ("new shell", "profile:shell", "New Terminal"),
+            ("browser", "action:new-browser", "New Browser"),
+            ("new browser", "action:new-browser", "New Browser"),
+            ("note", "action:new-note", "New Note"),
+            ("add note", "action:new-note", "New Note"),
+            ("agent", "action:new-agent", "New Agent"),
+            ("new agent", "action:new-agent", "New Agent"),
+            ("start agent", "action:new-agent", "New Agent"),
+            ("claude", "action:new-agent:claude-code", "New Claude Code Agent"),
+            ("codex", "action:new-agent:codex", "New Codex Agent"),
+            ("new codex", "action:new-agent:codex", "New Codex Agent"),
+            ("api server", tile(5), "API Server"),
+            ("api", tile(5), "API Server"),
+            ("launch notes", tile(6), "Launch notes"),
+            ("launch", tile(6), "Launch notes"),
+            ("usage best", tile(8), nil),
+            ("fix palette", tile(10), "Fix palette ranking"),
+            ("codex review", tile(11), "Codex review"),
+            ("open api server", tile(5), "API Server"),
+            ("open api", tile(5), "API Server"),
+            ("open launch notes", tile(6), "Launch notes"),
+            ("open terra", tile(12), "Terraform deploy"),
+            ("open terminal", "profile:shell", "New Terminal"),
+            ("terminal 2", tile(13), "Terminal 2"),
+            ("new api server", tile(5), "API Server"),
+        ]
+
+        var failures: [String] = []
+        for entry in table {
+            let palette = LaunchProfilePalette(defaults: defaults)
+            palette.show(near: host, profiles: qaBuiltInProfiles(), jumpTiles: tiles)
+            palette.typeKeystrokesForQA(entry.query)
+            let got = palette.selectedStableIDForQA ?? "nil"
+            let title = palette.selectedTitleForQA ?? "nil"
+            let ok = got == entry.expected && (entry.title == nil || title == entry.title)
+            print(String(format: "  %-16@ -> %@ \"%@\"%@", "\"\(entry.query)\"" as NSString, got as NSString, title as NSString, ok ? "" : "   WANT \(entry.expected) \"\(entry.title ?? "*")\""))
+            if !ok { failures.append("'\(entry.query)' selects \(got) \"\(title)\", want \(entry.expected) \"\(entry.title ?? "*")\"") }
+            palette.close()
+        }
+
+        // His last pick for the SAME query wins next time; any other query is
+        // untouched. Commit the existing "Terminal" tile for "terminal", reopen.
+        let learn = LaunchProfilePalette(defaults: defaults)
+        learn.onSelectAction = { _ in true }
+        learn.show(near: host, profiles: qaBuiltInProfiles(), jumpTiles: tiles)
+        learn.typeKeystrokesForQA("terminal")
+        if let index = learn.displayEntries.firstIndex(where: { if case let .item(item) = $0 { return item.stableID == tile(3) }; return false }) {
+            learn.tableView?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            learn.commitSelection()
+        } else {
+            failures.append("'terminal' does not list the existing Terminal tile at all")
+        }
+        for (query, expected) in [("terminal", tile(3)), ("term", "profile:shell"), ("new terminal", "profile:shell")] {
+            let palette = LaunchProfilePalette(defaults: defaults)
+            palette.show(near: host, profiles: qaBuiltInProfiles(), jumpTiles: tiles)
+            palette.typeKeystrokesForQA(query)
+            let got = palette.selectedStableIDForQA ?? "nil"
+            print("  after picking the Terminal tile for \"terminal\": \"\(query)\" -> \(got)")
+            if got != expected { failures.append("after picking the Terminal tile for 'terminal', '\(query)' selects \(got), want \(expected)") }
+            palette.close()
+        }
+
+        let touched = standardGuard.finish()
+        guard touched.isEmpty else { throw fail("this check wrote the owner's standard defaults: \(touched)") }
+        guard failures.isEmpty else { throw fail(failures.joined(separator: "; ")) }
+    }
+
+    /// `--palette-latency-check`: keystroke-to-results on a big workspace,
+    /// main thread, through `controlTextDidChange` (the production keystroke
+    /// path: filter, rank, section, reload, select).
+    static func runLatencySelfCheck() throws {
+        func fail(_ message: String) -> PaletteSelfCheckError { .failed("palette latency: " + message) }
+        let standardGuard = QAStandardDefaultsGuard(keys: QAStandardDefaultsGuard.agentSelectionKeys
+            .union([recentDefaultsKey, recentAgentModelDefaultsKey, lastPickDefaultsKey]))
+        let suiteName = "continuum.qa.palette-latency.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else { throw fail("could not open a private suite") }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        qaServeAgentCatalogues()
+
+        let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 900), styleMask: [.borderless], backing: .buffered, defer: false)
+        host.contentView = NSView(frame: host.contentRect(forFrameRect: host.frame))
+
+        let kinds: [TileKind] = [.terminal, .terminal, .managedAgent, .managedAgent, .browser, .note, .file, .diffReview]
+        let words = ["api", "server", "fix", "palette", "ranking", "launch", "notes", "review", "deploy", "sidebar", "zoom", "relay", "film", "board"]
+        var tiles: [JumpTileRow] = []
+        for n in 0..<800 {
+            let kind = kinds[n % kinds.count]
+            let title = "\(words[n % words.count].capitalized) \(words[(n / 3) % words.count]) \(n)"
+            tiles.append(JumpTileRow(
+                id: UUID(), title: title, kind: kind, contextTitle: "Workspace \(n % 6) · Zone \(n % 40)",
+                modelID: kind == .managedAgent ? "anthropic/claude-opus-5-5" : nil,
+                modelDisplayName: kind == .managedAgent ? "Claude Opus 5.5" : nil,
+                statusLabel: kind == .managedAgent ? "Working" : nil,
+                attentionReason: n % 97 == 0 ? .approval : nil))
+        }
+        let zones = (0..<60).map { JumpZoneRow(id: UUID(), title: "Zone \($0) \(words[$0 % words.count])") }
+        let agents = (0..<200).map { n in
+            TilelessAgentPaletteRow(agentId: UUID(), displayName: "Agent \(words[n % words.count]) \(n)", detail: "GPT-5.6 Sol", isClosed: n % 2 == 0, statusLabel: "Idle")
+        }
+        let projectIDs = (0..<30).map { _ in UUID() }
+        let projects = projectIDs.enumerated().map { index, projectID in
+            ProjectPickerRow(id: projectID, name: "project-\(index)", rootPath: "/Users/qa/project-\(index)", lastOpenedAt: Date(), pinned: false, isLastActive: false, availability: .available)
+        }
+        let workspaces = (0..<12).map { n in
+            WorkspaceEntry(id: UUID(), name: "Workspace \(n)", projectIds: Array(projectIDs.prefix(n + 1)), createdAt: Date(), updatedAt: Date())
+        }
+
+        // Narrowing must never change a result: every prefix typed with it,
+        // and a backspace, equals a stateless search of the same query.
+        let equivalenceIndex = CommandCenterSearchIndex(rows: LaunchPaletteModel.makeRows(
+            profiles: qaBuiltInProfiles().map(Self.profileRow(for:)), projects: projects, workspaces: workspaces,
+            jumpTiles: tiles, jumpZones: zones, tilelessAgents: agents, agentHarnesses: Self.agentHarnessRows(defaults: defaults)))
+        let narrowing = CommandCenterSearchNarrowing()
+        for sequence in ["new terminal", "fix palette ranking 7", "zone 3 relay", "agent film 1", "new", "newx", "new", "prev back", "open file tree"] {
+            var typed = ""
+            for character in sequence {
+                typed.append(character)
+                let narrowed = LaunchPaletteModel.searchItems(index: equivalenceIndex, query: typed, narrowing: narrowing).map(\.stableID)
+                let fresh = LaunchPaletteModel.searchItems(index: equivalenceIndex, query: typed).map(\.stableID)
+                guard narrowed == fresh else {
+                    throw fail("narrowing changed the results for '\(typed)': \(narrowed.count) rows vs \(fresh.count) fresh")
+                }
+            }
+        }
+
+        let queries = ["terminal", "new terminal", "fix palette ranking 7", "zoom", "api server"]
+        var keystrokes: [Double] = []
+        var opens: [Double] = []
+        var modelOnly: [Double] = []
+        var keystrokeCPU: [Double] = []
+        for round in 0..<12 {
+            for query in queries {
+                let palette = LaunchProfilePalette(defaults: defaults)
+                let openStart = DispatchTime.now().uptimeNanoseconds
+                palette.show(near: host, profiles: qaBuiltInProfiles(), projects: projects, workspaces: workspaces,
+                             jumpTiles: tiles, jumpZones: zones, tilelessAgents: agents)
+                let openMs = Double(DispatchTime.now().uptimeNanoseconds - openStart) / 1_000_000
+                if round > 0 { opens.append(openMs) }
+                guard let searchField = palette.searchField else { throw PaletteSelfCheckError.missingSearchField }
+                var typed = ""
+                for character in query {
+                    typed.append(character)
+                    searchField.stringValue = typed
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                    palette.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: searchField))
+                    let cpuMs = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpuStart) / 1_000_000
+                    let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                    if round > 0 { keystrokes.append(ms); keystrokeCPU.append(cpuMs) }
+                    let modelStart = DispatchTime.now().uptimeNanoseconds
+                    _ = LaunchPaletteModel.makeSections(index: palette.searchIndex, query: typed)
+                    if round > 0 { modelOnly.append(Double(DispatchTime.now().uptimeNanoseconds - modelStart) / 1_000_000) }
+                }
+                palette.close()
+            }
+        }
+        func pct(_ values: [Double], _ p: Double) -> Double {
+            let sorted = values.sorted()
+            return sorted[min(sorted.count - 1, Int((Double(sorted.count - 1) * p).rounded()))]
+        }
+        let rowCount = tiles.count + zones.count + agents.count + projects.count + workspaces.count * 3
+        // Budgeted on main-thread CPU time: the palette's own work. Wall time
+        // on a shared machine (load 40-220 tonight) adds preemption the
+        // palette does not cause; it is reported beside it.
+        let median = pct(keystrokeCPU, 0.5), p95 = pct(keystrokeCPU, 0.95)
+        print(String(format: "palette latency: %d rows, %d keystrokes: main-thread CPU median %.2f ms, p95 %.2f ms; wall median %.2f ms, p95 %.2f ms, max %.2f ms; stateless ranking median %.2f ms; open median %.2f ms",
+                     rowCount, keystrokes.count, median, p95, pct(keystrokes, 0.5), pct(keystrokes, 0.95), keystrokes.max() ?? 0, pct(modelOnly, 0.5), pct(opens, 0.5)))
+        let touched = standardGuard.finish()
+        guard touched.isEmpty else { throw fail("this check wrote the owner's standard defaults: \(touched)") }
+        // Budget, main-thread CPU on a DEBUG build: the median keystroke (which
+        // narrows from the last one) in 2 ms; the p95, which is the first letter
+        // testing all ~1,100 rows with nothing to narrow from, inside one 120 Hz
+        // frame. The base took a wall median of 58-82 ms and a p95 of 470-670 ms
+        // on this fixture.
+        guard median <= keystrokeMedianBudgetMs, p95 <= keystrokeP95BudgetMs else {
+            throw fail(String(format: "median %.2f ms (budget %.1f), p95 %.2f ms (budget %.1f)",
+                              median, keystrokeMedianBudgetMs, p95, keystrokeP95BudgetMs))
+        }
+    }
+
+
+    private final class StillsKeyWindow: NSWindow {
+        override var canBecomeKey: Bool { true }
+        override var isKeyWindow: Bool { true }
+    }
+
+    /// `--palette-intent-stills <dir>`: the real palette, offscreen, for a kind
+    /// noun, a create verb and a tile name, light and dark.
+    static func writeIntentStills(outDir: String) throws {
+        let out = URL(fileURLWithPath: outDir, isDirectory: true)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let suiteName = "continuum.qa.palette-intent-stills.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else { throw PaletteSelfCheckError.failed("no suite") }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(AgentHarness.claudeCode.rawValue, forKey: AgentHarnessConfig.key)
+        qaServeAgentCatalogues()
+        for dark in [false, true] {
+            for (name, query) in [("terminal", "terminal"), ("new-term", "new term"), ("tile-name", "api server")] {
+                let host = StillsKeyWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 620), styleMask: [.borderless], backing: .buffered, defer: false)
+                host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                host.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 760, height: 620))
+                host.contentView?.wantsLayer = true
+                host.contentView?.layer?.backgroundColor = (dark ? NSColor(white: 0.12, alpha: 1) : NSColor(white: 0.93, alpha: 1)).cgColor
+                host.orderFrontOffscreenForChecks()
+                let palette = LaunchProfilePalette(defaults: defaults)
+                palette.show(near: host, profiles: qaBuiltInProfiles(), jumpTiles: qaIntentTiles())
+                palette.typeKeystrokesForQA(query)
+                host.contentView?.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+                guard let content = host.contentView, let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) else {
+                    throw PaletteSelfCheckError.failed("could not render \(name)")
+                }
+                content.cacheDisplay(in: content.bounds, to: rep)
+                guard let png = rep.representation(using: .png, properties: [:]) else { throw PaletteSelfCheckError.failed("png \(name)") }
+                try png.write(to: out.appendingPathComponent("\(name)-\(dark ? "dark" : "light").png"))
+                palette.close()
+                host.orderOut(nil)
+            }
+        }
+        print("palette intent stills written to \(out.path)")
+    }
+
+    static let keystrokeMedianBudgetMs = 2.0
+    static let keystrokeP95BudgetMs = 8.0
 }

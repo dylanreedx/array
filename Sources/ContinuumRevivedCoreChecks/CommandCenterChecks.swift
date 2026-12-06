@@ -71,7 +71,7 @@ func runCommandCenterChecks() {
     expect(!LaunchPaletteModel.presentation(for: .agentModel(modelRow)).isSafeRecent, "an intermediate model choice is never persisted as a standalone recent")
 
     let exactAgent = LaunchPaletteModel.makeSections(rows: rows, query: "agent").flatMap(\.items).first
-    expect(exactAgent?.title == "Agent", "exact typed matches outrank category defaults without a Best Match section")
+    expect(exactAgent?.stableID == "action:new-agent" && exactAgent?.title == "New Agent", "a bare kind noun leads with its creation row, labelled with what Return does, without a Best Match section")
 
     let activity = LaunchPaletteModel.makeSections(rows: rows, query: "activity dock").flatMap(\.items)
     expect(activity.first?.row == .action(.toggleWorkspaceSidebar), "clean aliases find legacy sidebar action")

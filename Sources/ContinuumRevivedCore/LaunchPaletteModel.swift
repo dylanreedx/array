@@ -476,67 +476,139 @@ public enum LaunchPaletteRow: Equatable, Sendable {
 
     fileprivate func matches(query: String) -> Bool {
         guard !query.isEmpty else { return true }
+        return matcher.matches(CommandCenterSearchQuery(query))
+    }
+
+    /// The row's own vocabulary, lowercased once. `matches(query:)` and the
+    /// command center's search index both read it, so there is one definition
+    /// of what a row matches.
+    var matcher: CommandCenterRowMatcher {
+        func lower(_ values: [String]) -> [String] { values.map { $0.lowercased() } }
         switch self {
         case let .profile(profile):
-            return profile.displayName.lowercased().contains(query)
-                || profile.id.lowercased().contains(query)
+            return CommandCenterRowMatcher(wholeQuery: lower([profile.displayName, profile.id]))
         case let .agentModel(model):
-            let haystacks = [model.displayName, model.id, model.providerName, "agent model provider"].map { $0.lowercased() }
-            let queryTokens = query.split(separator: " ").map(String.init)
-            return queryTokens.allSatisfy { token in haystacks.contains { $0.contains(token) } }
+            return CommandCenterRowMatcher(allTokens: lower([model.displayName, model.id, model.providerName, "agent model provider"]))
         case let .agentHarness(row):
-            let haystacks = (["new agent managed", row.harness.rawValue] + row.keywords).map { $0.lowercased() }
-            let queryTokens = query.split(separator: " ").map(String.init)
-            return queryTokens.allSatisfy { token in haystacks.contains { $0.contains(token) } }
+            return CommandCenterRowMatcher(allTokens: lower(["new agent managed", row.harness.rawValue] + row.keywords))
         case let .tilelessAgent(agent):
             // Section vocabulary as well as the agent's own name, so the block is
             // findable without remembering what the agent was called.
             let vocabulary = agent.isDeleted
                 ? "history deleted restore recover agent"
                 : agent.isClosed ? "history closed reopen agent" : "agent open headless no tile"
-            let haystacks = [
+            return CommandCenterRowMatcher(allTokens: lower([
                 agent.displayName, agent.detail ?? "", agent.statusLabel ?? "",
                 agent.attentionReason?.displayName ?? "", vocabulary,
-            ].map { $0.lowercased() }
-            let queryTokens = query.split(separator: " ").map(String.init)
-            return queryTokens.allSatisfy { token in haystacks.contains { $0.contains(token) } }
+            ]))
         case let .action(action):
-            if action == .previousView || action == .previousTile || action == .previousZone {
-                let tokens = query.split(separator: " ").map(String.init)
-                guard tokens.contains(where: { ["previous", "prev", "back"].contains($0) }) else { return false }
-            }
-            let displayName = action.displayName.lowercased()
-            if displayName.contains(query) {
-                return true
-            }
-            let queryTokens = query.split(separator: " ").map(String.init)
-            return queryTokens.allSatisfy { queryToken in
-                action.filterTokens.contains { token in queryToken.contains(token) || token.contains(queryToken) }
-            }
+            return CommandCenterRowMatcher(
+                displayName: action.displayName.lowercased(),
+                filterTokens: action.filterTokens,
+                requiresBackWord: action == .previousView || action == .previousTile || action == .previousZone)
         case let .project(project):
             var haystacks = ["add project canvas zone", "switch project", project.name, project.rootPath, project.id.uuidString]
             if let worktreeOf = project.worktreeOf {
                 haystacks += ["worktree", worktreeOf.uuidString]
             }
-            let normalizedHaystacks = haystacks.map { $0.lowercased() }
-            let queryTokens = query.split(separator: " ").map(String.init)
-            return queryTokens.allSatisfy { token in normalizedHaystacks.contains { $0.contains(token) } }
+            return CommandCenterRowMatcher(allTokens: lower(haystacks))
         case let .workspace(workspace):
-            let haystacks = ["switch workspace canvas", workspace.name, workspace.id.uuidString].map { $0.lowercased() }
-            let queryTokens = query.split(separator: " ").map(String.init)
-            return queryTokens.allSatisfy { token in haystacks.contains { $0.contains(token) } }
+            return CommandCenterRowMatcher(allTokens: lower(["switch workspace canvas", workspace.name, workspace.id.uuidString]))
         case let .workspaceAction(action, workspace):
-            let haystacks = [action.displayName, workspace.name, workspace.id.uuidString].map { $0.lowercased() }
-            let queryTokens = query.split(separator: " ").map(String.init)
-            return queryTokens.allSatisfy { token in haystacks.contains { $0.contains(token) } }
+            return CommandCenterRowMatcher(allTokens: lower([action.displayName, workspace.name, workspace.id.uuidString]))
         case let .jumpToTile(tile):
-            let haystacks = ["jump tile go", tile.title, tile.id.uuidString].map { $0.lowercased() }
-            let queryTokens = query.split(separator: " ").map(String.init)
-            return queryTokens.allSatisfy { token in haystacks.contains { $0.contains(token) } }
+            return CommandCenterRowMatcher(allTokens: lower(["jump tile go", tile.title, tile.id.uuidString]))
         case let .jumpToZone(zone):
-            let haystacks = ["jump zone go", zone.title, zone.id.uuidString].map { $0.lowercased() }
-            let queryTokens = query.split(separator: " ").map(String.init)
-            return queryTokens.allSatisfy { token in haystacks.contains { $0.contains(token) } }
+            return CommandCenterRowMatcher(allTokens: lower(["jump zone go", zone.title, zone.id.uuidString]))
+        }
+    }
+}
+
+/// Lowercased text searched as UTF-8 bytes with `memmem`: one C call per
+/// token instead of a Foundation `String.contains` per haystack, which on a
+/// big workspace was most of a keystroke.
+struct CommandCenterSearchText: Sendable {
+    let bytes: [UInt8]
+
+    /// Haystacks joined by a newline, which no query token can contain, so
+    /// "the joined text contains the token" means "some haystack does".
+    init(_ haystacks: [String]) { bytes = Array(haystacks.joined(separator: "\n").utf8) }
+
+    func contains(_ needle: [UInt8]) -> Bool {
+        guard !needle.isEmpty else { return true }
+        guard needle.count <= bytes.count else { return false }
+        return bytes.withUnsafeBytes { haystack in
+            needle.withUnsafeBytes { needle in
+                memmem(haystack.baseAddress, haystack.count, needle.baseAddress, needle.count) != nil
+            }
+        }
+    }
+}
+
+/// A lowercased query, split once per keystroke.
+struct CommandCenterSearchQuery {
+    let whole: [UInt8]
+    let tokens: [[UInt8]]
+    let words: [String]
+
+    init(_ lowercasedQuery: String) {
+        whole = Array(lowercasedQuery.utf8)
+        words = lowercasedQuery.split(separator: " ").map(String.init)
+        tokens = words.map { Array($0.utf8) }
+    }
+}
+
+/// How one row matches a lowercased query. Precomputed per palette open by
+/// `CommandCenterSearchIndex`, so a keystroke never lowercases a title.
+struct CommandCenterRowMatcher: Sendable {
+    enum Kind: Sendable {
+        /// Any haystack contains the whole query (launch profiles).
+        case wholeQuery
+        /// Every query token is contained in some haystack.
+        case allTokens
+        /// The display name contains the query, or every query token and some
+        /// filter token contain one another.
+        case action(filterTokens: [[UInt8]], requiresBackWord: Bool)
+    }
+
+    let kind: Kind
+    let text: CommandCenterSearchText
+
+    init(wholeQuery haystacks: [String]) { kind = .wholeQuery; text = CommandCenterSearchText(haystacks) }
+    init(allTokens haystacks: [String]) { kind = .allTokens; text = CommandCenterSearchText(haystacks) }
+    init(displayName: String, filterTokens: [String], requiresBackWord: Bool) {
+        kind = .action(filterTokens: filterTokens.map { Array($0.utf8) }, requiresBackWord: requiresBackWord)
+        text = CommandCenterSearchText([displayName])
+    }
+
+    func matches(_ query: CommandCenterSearchQuery) -> Bool {
+        switch kind {
+        case .wholeQuery:
+            return text.contains(query.whole)
+        case .allTokens:
+            return query.tokens.allSatisfy(text.contains)
+        case let .action(filterTokens, requiresBackWord):
+            if requiresBackWord {
+                guard query.words.contains(where: { ["previous", "prev", "back"].contains($0) }) else { return false }
+            }
+            if text.contains(query.whole) { return true }
+            return query.tokens.allSatisfy { queryToken in
+                let typed = CommandCenterSearchText(bytes: queryToken)
+                return filterTokens.contains { token in
+                    typed.contains(token) || CommandCenterSearchText(bytes: token).contains(queryToken)
+                }
+            }
+        }
+    }
+}
+
+extension CommandCenterSearchText {
+    init(bytes: [UInt8]) { self.bytes = bytes }
+
+    func hasPrefix(_ prefix: [UInt8]) -> Bool {
+        guard prefix.count <= bytes.count else { return false }
+        return bytes.withUnsafeBytes { text in
+            prefix.withUnsafeBytes { prefix in memcmp(text.baseAddress, prefix.baseAddress, prefix.count) == 0 }
         }
     }
 }
@@ -649,19 +721,7 @@ public enum LaunchPaletteModel {
     ) -> [CommandCenterSection] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            var matchedRows = filterRows(rows, query: trimmed)
-            let normalizedTokens = trimmed.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            for row in rows where !matchedRows.contains(row) {
-                let presented = presentation(for: row)
-                let haystacks = ([presented.title, presented.subtitle ?? ""] + presented.aliases).map { $0.lowercased() }
-                if normalizedTokens.allSatisfy({ token in haystacks.contains(where: { $0.contains(token) }) }) {
-                    matchedRows.append(row)
-                }
-            }
-            let items = matchedRows
-                .map(presentation(for:))
-                .sorted { rankPrecedes($0, $1, query: trimmed) }
-            return rankedSections(from: items)
+            return makeSections(index: CommandCenterSearchIndex(rows: rows), query: trimmed)
         }
 
         // The empty-query home is a launch surface, not an availability report.
@@ -727,6 +787,127 @@ public enum LaunchPaletteModel {
         return result
     }
 
+    /// Typed search over an index built once per palette open: a single pass
+    /// over precomputed, lowercased vocabulary, ranked by create-vs-find intent.
+    /// `lastPicks` maps a normalized query to the stable id he last committed
+    /// for exactly that query; that row leads when it is still offered.
+    public static func makeSections(
+        index: CommandCenterSearchIndex,
+        query: String,
+        lastPicks: [String: String] = [:],
+        narrowing: CommandCenterSearchNarrowing? = nil
+    ) -> [CommandCenterSection] {
+        rankedSections(from: searchItems(index: index, query: query, lastPicks: lastPicks, narrowing: narrowing))
+    }
+
+    public static func searchItems(
+        index: CommandCenterSearchIndex,
+        query: String,
+        lastPicks: [String: String] = [:],
+        narrowing: CommandCenterSearchNarrowing? = nil
+    ) -> [CommandCenterItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = normalizedPickQuery(trimmed)
+        guard !normalized.isEmpty else { return [] }
+        let tokens = normalized.split(separator: " ").map(String.init)
+        let intent = CommandCenterIntent.read(normalized, tokens: tokens, index: index)
+        let createTarget = intent.createStableID
+        // A create verb ("new term", "open api server") is not part of any
+        // row's name: rows also match, and rank, on what follows it.
+        let remainder = intent.remainder
+        let rankBytes = Array((remainder ?? normalized).utf8)
+        let learned = lastPicks[normalized]
+
+        // Plain integers only: sorting a thousand first-keystroke matches must
+        // not copy entries or compare strings.
+        struct Scored {
+            let boost: Int
+            let match: Int
+            let categoryRank: Int
+            let harnessOrder: Int
+            let titleOrder: Int
+            let position: Int
+        }
+        let targetPosition = createTarget.flatMap { index.positionByStableID[$0] } ?? -1
+        let learnedPosition = learned.flatMap { index.positionByStableID[$0] } ?? -1
+        let urlEntry = urlCandidate(from: trimmed).map { CommandCenterSearchIndex.Entry(row: .action(.openURL($0))) }
+        func entry(at position: Int) -> CommandCenterSearchIndex.Entry {
+            position < 0 ? urlEntry! : index.entries[position]
+        }
+        func score(_ entry: CommandCenterSearchIndex.Entry, position: Int, titleOrder: Int) -> Scored {
+            let boost = position >= 0 && position == learnedPosition ? 0 : (position >= 0 && position == targetPosition ? 1 : 2)
+            let title = entry.titleText
+            let match: Int
+            // The navigation shortcut searches for zones. Existing destinations
+            // precede creation even when only the Zone alias matches their name.
+            if normalized == "zone", case .jumpToZone = entry.item.row { match = -1 }
+            else if title.bytes == rankBytes { match = 0 }
+            else if title.hasPrefix(rankBytes) { match = 1 }
+            else if title.contains(rankBytes) { match = 2 }
+            else { match = 3 }
+            return Scored(boost: boost, match: match, categoryRank: entry.categoryRank,
+                          harnessOrder: entry.harnessOrder ?? -1, titleOrder: titleOrder, position: position)
+        }
+
+        var scored: [Scored] = []
+        if let urlEntry {
+            scored.append(score(urlEntry, position: -1, titleOrder: index.titleOrder(for: urlEntry.lowerTitle)))
+        }
+        var included = [Bool](repeating: false, count: index.entries.count)
+        let scratch = narrowing ?? CommandCenterSearchNarrowing()
+        for position in index.matchingPositions(normalized, cache: &scratch.typed) { included[position] = true }
+        if let remainder {
+            for position in index.matchingPositions(remainder, cache: &scratch.remainder) { included[position] = true }
+        }
+        if targetPosition >= 0 { included[targetPosition] = true }
+        for position in index.entries.indices where included[position] {
+            scored.append(score(index.entries[position], position: position, titleOrder: index.titleOrders[position]))
+        }
+        scored.sort { lhs, rhs in
+            if lhs.boost != rhs.boost { return lhs.boost < rhs.boost }
+            if lhs.match != rhs.match { return lhs.match < rhs.match }
+            if lhs.categoryRank != rhs.categoryRank { return lhs.categoryRank < rhs.categoryRank }
+            // New <Harness> Agent rows keep their given order — the Settings
+            // default first — rather than falling to alphabetical.
+            if lhs.harnessOrder >= 0, rhs.harnessOrder >= 0, lhs.harnessOrder != rhs.harnessOrder { return lhs.harnessOrder < rhs.harnessOrder }
+            if lhs.titleOrder != rhs.titleOrder { return lhs.titleOrder < rhs.titleOrder }
+            return lhs.position < rhs.position
+        }
+        return scored.map { scored in
+            let item = entry(at: scored.position).item
+            // The creation row says what Return will do: "New Terminal", not a
+            // second "Terminal" beside the one already on the canvas.
+            guard item.stableID == createTarget, !item.title.lowercased().hasPrefix("new ") else { return item }
+            return CommandCenterItem(
+                row: item.row, category: item.category, title: "New \(item.title)", subtitle: item.subtitle,
+                iconSystemName: item.iconSystemName, aliases: item.aliases, isDefaultVisible: item.isDefaultVisible,
+                isSafeRecent: item.isSafeRecent, stableID: item.stableID)
+        }
+    }
+
+    /// Lowercased, trimmed, single-spaced: the key a last pick is stored under.
+    public static func normalizedPickQuery(_ query: String) -> String {
+        query.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    public static let lastPickLimit = 64
+    private static let lastPickSeparator = "\u{1F}"
+
+    /// `entries` is most-recent-first "query␟stableID" strings (plist-safe).
+    public static func lastPicks(from entries: [String]) -> [String: String] {
+        entries.reversed().reduce(into: [String: String]()) { result, entry in
+            let parts = entry.components(separatedBy: lastPickSeparator)
+            if parts.count == 2, !parts[0].isEmpty { result[parts[0]] = parts[1] }
+        }
+    }
+
+    public static func recordingLastPick(_ stableID: String, query: String, in entries: [String]) -> [String] {
+        let key = normalizedPickQuery(query)
+        guard !key.isEmpty else { return entries }
+        let kept = entries.filter { $0.components(separatedBy: lastPickSeparator).first != key }
+        return Array(([key + lastPickSeparator + stableID] + kept).prefix(lastPickLimit))
+    }
+
     public static func presentation(for row: LaunchPaletteRow) -> CommandCenterItem {
         switch row {
         case let .profile(profile):
@@ -741,7 +922,7 @@ public enum LaunchPaletteModel {
                 ?? (harness.isDefault ? "Default · Start a \(name) session" : "Start a \(name) session")
             // The empty-query home pins the ready non-default rows under plain
             // New Agent (which is the default's); search finds all three, the
-            // default first (`rankPrecedes`).
+            // default first (`searchItems`).
             return item(row, .create, "\(name) Agent", subtitle, "sparkles", ["new", "agent", "managed"] + harness.keywords, false, true, harness.stableID)
         case let .project(project):
             let subtitle = project.worktreeOf == nil ? project.rootPath : "Worktree · \(project.rootPath)"
@@ -836,38 +1017,6 @@ public enum LaunchPaletteModel {
         return order.map { CommandCenterSection(category: $0, items: grouped[$0] ?? []) }
     }
 
-    private static func searchRank(for item: CommandCenterItem, query: String) -> (Int, Int, String) {
-        let normalized = query.lowercased()
-        let title = item.title.lowercased()
-        // The navigation shortcut searches for zones. Existing destinations
-        // precede creation even when only the Zone alias matches their name.
-        if normalized == "zone", case .jumpToZone = item.row {
-            return (-1, 0, title)
-        }
-        let match: Int
-        if title == normalized { match = 0 }
-        else if title.hasPrefix(normalized) { match = 1 }
-        else if title.contains(normalized) { match = 2 }
-        else { match = 3 }
-        let category = [CommandCenterCategory.needsYou, .agentsAndTiles, .workspacesAndProjects, .actions, .create, .models, .developer].firstIndex(of: item.category) ?? 99
-        return (match, category, title)
-    }
-
-    private static func rankPrecedes(_ lhs: CommandCenterItem, _ rhs: CommandCenterItem, query: String) -> Bool {
-        let left = searchRank(for: lhs, query: query)
-        let right = searchRank(for: rhs, query: query)
-        if left.0 != right.0 { return left.0 < right.0 }
-        if left.1 != right.1 { return left.1 < right.1 }
-        // New <Harness> Agent rows keep their given order — the Settings default
-        // first — rather than falling to alphabetical.
-        if case let .agentHarness(lhsRow) = lhs.row, case let .agentHarness(rhsRow) = rhs.row {
-            if lhsRow.isDefault != rhsRow.isDefault { return lhsRow.isDefault }
-            let order = AgentHarness.allCases
-            return (order.firstIndex(of: lhsRow.harness) ?? 0) < (order.firstIndex(of: rhsRow.harness) ?? 0)
-        }
-        return left.2 < right.2
-    }
-
     private static func actionPresentation(_ action: LaunchPaletteAction, row: LaunchPaletteRow) -> CommandCenterItem {
         switch action {
         case .newManagedAgent: return item(row, .create, "Agent", "Start a focused coding session", "sparkles", ["new", "managed", "assistant"], true, true, "action:new-agent")
@@ -952,5 +1101,219 @@ public enum LaunchPaletteModel {
         let rootComponents = projectRoot.standardizedFileURL.pathComponents
         guard fileComponents.count > rootComponents.count else { return false }
         return Array(fileComponents.prefix(rootComponents.count)) == rootComponents
+    }
+}
+
+/// Everything a keystroke needs, computed once when the palette opens:
+/// each row's presentation, its lowercased vocabulary and its rank inputs.
+/// A keystroke then costs one pass of `contains` over prepared strings.
+public struct CommandCenterSearchIndex: Sendable {
+    struct Entry: Sendable {
+        let item: CommandCenterItem
+        let lowerTitle: String
+        let titleText: CommandCenterSearchText
+        let categoryRank: Int
+        let matcher: CommandCenterRowMatcher
+        let presentationText: CommandCenterSearchText
+        /// Set for a find target (tile, zone, agent, project, workspace) whose
+        /// title is its own name rather than a kind's default ("Shell",
+        /// "Terminal 2", "Untitled Tile").
+        let specificTitle: String?
+        /// New <Harness> Agent rows: default first, then `AgentHarness` order.
+        let harnessOrder: Int?
+
+        init(row: LaunchPaletteRow) {
+            let item = LaunchPaletteModel.presentation(for: row)
+            self.item = item
+            lowerTitle = item.title.lowercased()
+            titleText = CommandCenterSearchText(bytes: Array(lowerTitle.utf8))
+            categoryRank = [CommandCenterCategory.needsYou, .agentsAndTiles, .workspacesAndProjects, .actions, .create, .models, .developer]
+                .firstIndex(of: item.category) ?? 99
+            matcher = row.matcher
+            presentationText = CommandCenterSearchText(([item.title, item.subtitle ?? ""] + item.aliases).map { $0.lowercased() })
+            switch row {
+            case .jumpToTile, .jumpToZone, .tilelessAgent, .project, .workspace:
+                specificTitle = CommandCenterIntent.isGenericTitle(lowerTitle) ? nil : lowerTitle
+            default:
+                specificTitle = nil
+            }
+            if case let .agentHarness(harness) = row {
+                harnessOrder = (harness.isDefault ? 0 : 1) * 100 + (AgentHarness.allCases.firstIndex(of: harness.harness) ?? 0)
+            } else {
+                harnessOrder = nil
+            }
+        }
+
+        func matches(_ query: CommandCenterSearchQuery) -> Bool {
+            matcher.matches(query) || query.tokens.allSatisfy(presentationText.contains)
+        }
+    }
+
+    let entries: [Entry]
+    /// UTF-8 of every find target's specific title (see `Entry.specificTitle`).
+    let specificTitles: [[UInt8]]
+    let sortedTitles: [String]
+    /// Odd numbers, so a title outside the index slots between two (`titleOrder(for:)`).
+    let titleOrders: [Int]
+    let positionByStableID: [String: Int]
+    /// Rows whose match can appear as a query grows: an action matches when a
+    /// typed word CONTAINS one of its words ("newx" ⊃ "new"), which "ne" does
+    /// not. Every other matcher only loses rows as a query is extended.
+    let actionPositions: [Int]
+
+    /// The rank a title not in the index would take: even, between neighbours.
+    func titleOrder(for lowerTitle: String) -> Int {
+        var low = 0, high = sortedTitles.count
+        while low < high {
+            let mid = (low + high) / 2
+            if sortedTitles[mid] < lowerTitle { low = mid + 1 } else { high = mid }
+        }
+        if low < sortedTitles.count, sortedTitles[low] == lowerTitle { return low * 2 + 1 }
+        return low * 2
+    }
+
+    /// Selectable creation rows by stable id: where an intent can point.
+    let creatable: Set<String>
+
+    public init(rows: [LaunchPaletteRow]) {
+        let built = rows.map(Entry.init(row:))
+        entries = built
+        specificTitles = built.compactMap { $0.specificTitle.map { Array($0.utf8) } }
+        // Alphabetical rank of every title, so ranking compares integers.
+        let titles = Array(Set(built.map(\.lowerTitle))).sorted()
+        sortedTitles = titles
+        let rankByTitle = Dictionary(uniqueKeysWithValues: titles.enumerated().map { ($1, $0 * 2 + 1) })
+        titleOrders = built.map { rankByTitle[$0.lowerTitle] ?? 0 }
+        actionPositions = built.indices.filter { if case .action = built[$0].matcher.kind { return true }; return false }
+        positionByStableID = built.enumerated().reduce(into: [String: Int]()) { result, pair in
+            if result[pair.element.item.stableID] == nil { result[pair.element.item.stableID] = pair.offset }
+        }
+        creatable = Set(zip(rows, built).compactMap { row, entry in
+            row.isSelectable && entry.item.category == .create ? entry.item.stableID : nil
+        })
+    }
+
+    public var count: Int { entries.count }
+
+    /// Positions of the rows matching `query`, in row order. When `query`
+    /// extends the cached one, only the cached matches (and the
+    /// non-monotonic rows) are tested again.
+    func matchingPositions(_ query: String, cache: inout CommandCenterSearchNarrowing.Matches?) -> [Int] {
+        let parsed = CommandCenterSearchQuery(query)
+        let candidates: [Int]
+        if let cached = cache, cached.indexCount == entries.count, query.hasPrefix(cached.query) {
+            candidates = Array(Set(cached.positions).union(actionPositions)).sorted()
+        } else {
+            candidates = Array(entries.indices)
+        }
+        var result: [Int] = []
+        result.reserveCapacity(candidates.count)
+        for position in candidates where entries[position].matches(parsed) { result.append(position) }
+        cache = .init(query: query, positions: result, indexCount: entries.count)
+        return result
+    }
+}
+
+/// What the last keystroke matched, so the next one (which usually extends
+/// it) re-tests those rows rather than every row. One per row set: the palette
+/// replaces it whenever its rows change.
+public final class CommandCenterSearchNarrowing {
+    struct Matches {
+        let query: String
+        let positions: [Int]
+        let indexCount: Int
+    }
+
+    var typed: Matches?
+    var remainder: Matches?
+
+    public init() {}
+}
+
+/// What a typed query is for. Deterministic, no model: a create verb or a bare
+/// kind noun means make one; a query that starts a specific tile's (or zone's,
+/// agent's, project's, workspace's) own name means find it.
+public struct CommandCenterIntent: Equatable, Sendable {
+    /// The creation row that leads; nil when the query is a search.
+    public let createStableID: String?
+    /// The query after a create verb ("new term" → "term"); nil without one.
+    public let remainder: String?
+
+    public static let createVerbs: Set<String> = ["new", "create", "add", "start", "make", "launch", "spawn", "open"]
+
+    /// Kind nouns, in priority order for a shared prefix, and the creation row
+    /// each one means.
+    public static let kindNouns: [(nouns: [String], stableID: String)] = [
+        (["agent", "agents"], "action:new-agent"),
+        (["claude", "claude code"], "action:new-agent:claude-code"),
+        (["codex"], "action:new-agent:codex"),
+        (["terminal", "terminals", "shell", "zsh", "bash", "console", "tty"], "profile:shell"),
+        (["browser", "browsers", "web", "website"], "action:new-browser"),
+        (["note", "notes"], "action:new-note"),
+        (["board", "kanban"], "action:new-board"),
+        (["workspace"], "action:new-workspace"),
+        (["diff", "diff review"], "action:diff-review"),
+        (["ios", "simulator", "iphone"], "action:ios-preview"),
+    ]
+
+    /// A bare noun needs this many letters to mean create ("te" could be
+    /// anything; "ter" is a terminal). After a verb, one letter is enough.
+    public static let bareNounMinimumLength = 3
+
+    private static let genericTitles: Set<String> = Set(kindNouns.flatMap(\.nouns))
+        .union(TileKind.allCases.map { $0.displayName.lowercased() })
+        .union(["untitled tile", "claude cli", "codex cli", "neovim", "custom", "new agent", "tile", "zone"])
+
+    /// A title that names a kind rather than a thing: "Shell", "Terminal 2",
+    /// "Untitled Tile". Typing it is asking for the kind.
+    public static func isGenericTitle(_ lowerTitle: String) -> Bool {
+        let stripped = lowerTitle.trimmingCharacters(in: CharacterSet.decimalDigits.union(.whitespaces).union(CharacterSet(charactersIn: "#")))
+        return stripped.isEmpty || genericTitles.contains(stripped)
+    }
+
+    public static func noun(for text: String, minimumLength: Int) -> String? {
+        guard text.count >= minimumLength else { return nil }
+        return kindNouns.first { $0.nouns.contains { $0.hasPrefix(text) } }?.stableID
+    }
+
+    static func read(_ normalized: String, tokens: [String], index: CommandCenterSearchIndex) -> CommandCenterIntent {
+        let search = CommandCenterIntent(createStableID: nil, remainder: nil)
+        // A specific name typed in full is always a find ("launch notes").
+        let needle = Array(normalized.utf8)
+        var startsSpecificName = false
+        for title in index.specificTitles where title.count >= needle.count {
+            let isPrefix = title.withUnsafeBytes { title in
+                needle.withUnsafeBytes { needle in memcmp(title.baseAddress, needle.baseAddress, needle.count) == 0 }
+            }
+            guard isPrefix else { continue }
+            if title.count == needle.count { return search }
+            startsSpecificName = true
+        }
+        var target: String?
+        var remainder: String?
+        if let verb = tokens.first, createVerbs.contains(verb), tokens.count > 1 {
+            guard !startsSpecificName else { return search }
+            let rest = tokens.dropFirst().joined(separator: " ")
+            // "open" finds before it makes: "open ter" with a "Terraform deploy"
+            // tile is that tile, though a whole noun ("open terminal") still makes.
+            if verb == "open", !kindNouns.contains(where: { $0.nouns.contains(rest) }),
+               index.specificTitles.contains(where: { $0.starts(with: Array(rest.utf8)) }) {
+                return CommandCenterIntent(createStableID: nil, remainder: rest)
+            }
+            target = noun(for: rest, minimumLength: 1)
+            remainder = rest
+        } else if let exact = kindNouns.first(where: { $0.nouns.contains(normalized) }) {
+            // A whole kind noun means the kind, even when a tile's name starts
+            // with it ("codex" with a "Codex review" tile on the canvas).
+            target = exact.stableID
+        } else {
+            // Part of a word: a specific name it starts wins, then a kind.
+            guard !startsSpecificName else { return search }
+            target = noun(for: normalized, minimumLength: bareNounMinimumLength)
+        }
+        guard let target, index.creatable.contains(target) else {
+            return CommandCenterIntent(createStableID: nil, remainder: remainder)
+        }
+        return CommandCenterIntent(createStableID: target, remainder: remainder)
     }
 }
