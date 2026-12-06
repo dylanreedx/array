@@ -429,6 +429,7 @@ check --sidebar-dogfood-check
 check --sidebar-event-cost-check
 check --sidebar-family-cap-check
 check --sidebar-fold-expand-check
+check --sidebar-footer-idle-check
 check --sidebar-halo-default-check
 check --sidebar-helper-hover-check
 check --sidebar-hidden-footer-check

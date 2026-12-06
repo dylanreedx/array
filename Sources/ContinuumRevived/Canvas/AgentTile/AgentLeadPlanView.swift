@@ -318,6 +318,8 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
 
     /// Checks only: the pile, front first.
     var qaPile: [PlanOrbView] { orbs }
+    /// The words the line draws now, in order.
+    var qaLineText: String { parts.map(\.0).joined(separator: separator) }
 
     override func draw(_ dirtyRect: NSRect) {
         let theme = effectiveTokenTheme

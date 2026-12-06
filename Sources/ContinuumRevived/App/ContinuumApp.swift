@@ -3066,6 +3066,20 @@ enum ContinuumApp {
             }
             NSApp.run()
         }
+        // The lead footer and the sidebar agree on helper state (2026-12-04).
+        if CommandLine.arguments.contains("--sidebar-footer-idle-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    print(try await SidebarFooterIdleChecks.run())
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
         // The plan drawer holds still while helpers stream (2026-11-22).
         if CommandLine.arguments.contains("--lead-plan-steady-check") {
             _ = NSApplication.shared

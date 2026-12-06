@@ -1,3 +1,4 @@
+import ContinuumRevivedAgentUI
 import ContinuumRevivedCore
 import Foundation
 
@@ -121,18 +122,21 @@ extension AgentSupervisor {
 
     /// A helper's state as Array observes it. The lead cannot write this.
     func liveLeadPlanState(of helper: AgentRecord) -> LeadPlanPresentation.State {
-        let status = derivedStreamStatus(for: helper.id)
-        if helper.helperWatchdogNeedsYou != nil || helper.declaredStatus?.needsYou != nil || status == .needsAttention {
+        // The helper's sidebar row state: the same turn snapshot, through the same
+        // mapping, so the footer, the rows and their chips cannot disagree. (It read
+        // the raw event history, whose `.running` falls out of the replay window in
+        // a long turn and which Codex sends once per session: "2 idle" under
+        // "2 working".)
+        let row = sidebarTurnSnapshot(for: helper.id).map(InboxState.state(forSnapshot:)) ?? .ready
+        if helper.helperWatchdogNeedsYou != nil || helper.declaredStatus?.needsYou != nil || row == .approval || row == .input {
             return .needsYou
-        } else if status == .working || status == .configuring {
-            // A runner restarting inside a turn reads `.configuring` for a moment;
-            // the helper is still at work, so its row must not drop out.
+        } else if row == .working {
             return .running
-        } else if helper.latestTerminalEvent?.outcome == .failed || helper.latestTerminalEvent?.outcome == .runtimeError
+        } else if row == .failed || helper.latestTerminalEvent?.outcome == .failed || helper.latestTerminalEvent?.outcome == .runtimeError
                     || helper.lastReport?.report.checks.contains(where: { $0.result == .fail }) == true
                     || helper.lastReport?.report.commandEvidence?.contains(where: { $0.outcome == .observedFailed }) == true {
             return .failed
-        } else if status == .done || helper.latestTerminalEvent?.outcome == .succeeded {
+        } else if helper.latestTerminalEvent?.outcome == .succeeded {
             // A turn ending is not the helper being done: it may have ended
             // without its report, or left a background command running. Done
             // needs a report filed in or after its latest turn and nothing of
