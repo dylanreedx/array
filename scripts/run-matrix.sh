@@ -2251,6 +2251,11 @@ run_app_check .build/debug/Array --composer-dictation-check
 run_app_check .build/debug/Array --palette-jump-check
 run_app_check .build/debug/Array --palette-zone-check
 run_app_check .build/debug/Array --palette-open-file-check
+# ⌘K create-vs-find: a bare kind noun or a create verb leads with New …,
+# a specific tile name leads with that tile, his last pick for the same
+# query wins; and a keystroke on an 800-tile workspace stays within budget.
+run_app_check .build/debug/Array --palette-intent-check
+run_app_check .build/debug/Array --palette-latency-check
 # Launch polish: hold-⌥ Quick Jump over text input, ⌥+arrow dock in the
 # mounted scene, leader recovery with no focused surface, per-harness ⌘K
 # agents, reveal in Finder, spawn-then-settle saves, and slide-between.

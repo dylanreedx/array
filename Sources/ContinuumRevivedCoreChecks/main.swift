@@ -15,6 +15,9 @@ if CommandLine.arguments.contains("--live-check-guard-check") {
         exit(0)
     } catch { print("FAIL live check guard: \(error)"); exit(1) }
 }
+if CommandLine.arguments.contains("--command-center-check") {
+    runCommandCenterChecks(); print("command center checks passed"); exit(0)
+}
 if CommandLine.arguments.contains("--sidebar-history-scope-check") {
     if let flag = CommandLine.arguments.firstIndex(of: "--records-copy"),
        CommandLine.arguments.indices.contains(flag + 1) {

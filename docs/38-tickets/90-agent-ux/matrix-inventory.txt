@@ -333,8 +333,10 @@ check --palette-browser-spawn-check
 check --palette-captures-keys-over-browser-check
 check --palette-duplicate-root-check
 check --palette-first-responder-restore-check
+check --palette-intent-check
 check --palette-jump-check
 check --palette-jump-framing-check
+check --palette-latency-check
 check --palette-open-file-check
 check --palette-zone-check
 check --parser-identity-prefix-check
@@ -989,8 +991,10 @@ leg run_app_check .build/debug/Array --palette-browser-spawn-check
 leg run_app_check .build/debug/Array --palette-captures-keys-over-browser-check
 leg run_app_check .build/debug/Array --palette-duplicate-root-check
 leg run_app_check .build/debug/Array --palette-first-responder-restore-check
+leg run_app_check .build/debug/Array --palette-intent-check
 leg run_app_check .build/debug/Array --palette-jump-check
 leg run_app_check .build/debug/Array --palette-jump-framing-check
+leg run_app_check .build/debug/Array --palette-latency-check
 leg run_app_check .build/debug/Array --palette-open-file-check
 leg run_app_check .build/debug/Array --palette-zone-check
 leg run_app_check .build/debug/Array --part-contract-check
