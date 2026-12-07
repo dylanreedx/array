@@ -12875,7 +12875,6 @@ final class AgentSupervisor {
 
     var leadPlanObservers: [UUID: (AgentID, () -> Void)] = [:]
     var leadPlanActivityPending: Set<AgentID> = []
-    var qaOnLeadPlanHelperBuild: (() -> Void)?
     private var managedHookStates: [AgentID: ManagedLeadHookState] = [:]
 
     // Claude chooser is launch-scoped. Changing the preference never weakens

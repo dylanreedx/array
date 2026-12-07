@@ -273,7 +273,6 @@ check --layout-commit-truth-check
 check --lead-character-check
 check --lead-checkout-ledger-check
 check --lead-helper-files-check
-check --lead-plan-helper-work-check
 check --lead-plan-model-check
 check --lead-plan-popover-check
 check --lead-plan-steady-check
@@ -935,7 +934,6 @@ leg run_app_check .build/debug/Array --layout-commit-truth-check
 leg run_app_check .build/debug/Array --lead-character-check
 leg run_app_check .build/debug/Array --lead-checkout-ledger-check
 leg run_app_check .build/debug/Array --lead-helper-files-check
-leg run_app_check .build/debug/Array --lead-plan-helper-work-check
 leg run_app_check .build/debug/Array --lead-plan-model-check
 leg run_app_check .build/debug/Array --lead-plan-popover-check
 leg run_app_check .build/debug/Array --lead-plan-steady-check

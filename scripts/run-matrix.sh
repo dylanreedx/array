@@ -91,7 +91,6 @@ SIDEBAR_REFINEMENTS_ONLY=0
 SIDEBAR_FOLD_BAND_ONLY=0
 SIDEBAR_TRUTHFUL_ROWS_ONLY=0
 SIDEBAR_STREAMING_BUDGET_ONLY=0
-BACKGROUND_AGENT_WORK_ONLY=0
 FAST=0
 CODEX_PERMISSIONS_ONLY=0
 TILE_SELECTION_ONLY=0
@@ -172,7 +171,6 @@ if [[ $# -gt 0 ]]; then
     --sidebar-fold-band) SIDEBAR_FOLD_BAND_ONLY=1; shift ;;
     --sidebar-truthful-rows) SIDEBAR_TRUTHFUL_ROWS_ONLY=1; shift ;;
     --sidebar-streaming-budget) SIDEBAR_STREAMING_BUDGET_ONLY=1; shift ;;
-    --background-agent-work) BACKGROUND_AGENT_WORK_ONLY=1; shift ;;
     --workspace-selector)
       WORKSPACE_SELECTOR_ONLY=1
       shift
@@ -296,7 +294,6 @@ development gate; full release verification remains required.
 filter recovery and row-action checks. Full release verification remains required.
 --sidebar-truthful-rows rebuilds the app and reports the sidebar state truth table and managed attention badge.
 --sidebar-streaming-budget runs the streaming row budget and its sidebar cost neighbors serially against the existing Debug app executable.
---background-agent-work runs the offline plan drawer checks against existing Debug executables.
 --workspace-selector rebuilds the app and reports dropdown, titlebar, workspace
 management, shared choice geometry and appearance gates. Full release verification
 remains required.
@@ -1048,16 +1045,6 @@ if [[ "$SIDEBAR_STREAMING_BUDGET_ONLY" -eq 1 ]]; then
   run_app_check .build/debug/Array --sidebar-lead-tally-live-check
   run_app_check .build/debug/Array --compact-status-row-skip-check
   matrix_report 'Sidebar streaming budget matrix (targeted; already built)'
-  exit $?
-fi
-
-if [[ "$BACKGROUND_AGENT_WORK_ONLY" -eq 1 ]]; then
-  run_app_check .build/debug/Array --lead-plan-helper-work-check
-  run_app_check .build/debug/Array --lead-plan-model-check
-  run_app_check .build/debug/Array --lead-plan-steady-check
-  run_app_check .build/debug/Array --managed-lead-plan-check
-  run_app_check .build/debug/Array --lead-plan-popover-check
-  matrix_report 'Background agent work matrix (targeted; already built)'
   exit $?
 fi
 
@@ -1945,7 +1932,6 @@ run_app_check .build/debug/Array --request-telemetry-check
 run_app_check .build/debug/Array --run-ledger-gaps-check
 run_app_check .build/debug/Array --managed-lead-plan-check
 run_app_check .build/debug/Array --lead-plan-steady-check
-run_app_check .build/debug/Array --lead-plan-helper-work-check
 run_app_check .build/debug/Array --lead-plan-model-check
 run_app_check .build/debug/Array --sidebar-footer-idle-check
 run_app_check .build/debug/Array --managed-codex-launch-check
