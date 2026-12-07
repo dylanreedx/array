@@ -157,6 +157,9 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         setAccessibilityRole(.popUpButton)
         setAccessibilityLabel(title)
         setAccessibilityHelp("Opens a list of choices")
+        // Every dropdown arrives with the shared panel motion: a fade, a soft
+        // blur and a short slide out of the trigger. Reduce Motion skips it.
+        popoverController.animatesPresentation = true
         applyTokens()
     }
 
@@ -164,6 +167,9 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var acceptsFirstResponder: Bool { isEnabled && items.contains(where: \.enabled) }
+    override var isEnabled: Bool {
+        didSet { if isEnabled != oldValue { window?.invalidateCursorRects(for: self) } }
+    }
 
     private static let chevronSize: CGFloat = 12
     private static func chevronSize(zoom: AgentPageZoom) -> CGFloat { CGFloat(zoom.scaled(12)) }
@@ -263,15 +269,38 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         trackingArea = area
     }
 
-    override func mouseEntered(with event: NSEvent) { isHovered = true; applyTokens() }
-    override func mouseExited(with event: NSEvent) { isHovered = false; applyTokens() }
+    override func mouseEntered(with event: NSEvent) { isHovered = true; applyTokens(easing: true) }
+    override func mouseExited(with event: NSEvent) { isHovered = false; applyTokens(easing: true) }
 
+    /// A live trigger says it is clickable under the pointer.
+    override func resetCursorRects() {
+        qaRegisteredCursors = []
+        super.resetCursorRects()
+        if isEnabled && items.contains(where: \.enabled) { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
+    override func addCursorRect(_ rect: NSRect, cursor object: NSCursor) {
+        qaRegisteredCursors.append(object)
+        super.addCursorRect(rect, cursor: object)
+    }
+
+    private(set) var qaRegisteredCursors: [NSCursor] = []
+    var qaIsHovered: Bool { isHovered }
+    var qaIsPressed: Bool { isPressed }
+
+    /// The press paints one step deeper than hover and holds until the button
+    /// is released. It used to be set and cleared inside this one call, so it
+    /// never reached the screen.
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isPressed = true
-        applyTokens()
-        defer { isPressed = false; applyTokens() }
         togglePopover()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isPressed else { return super.mouseUp(with: event) }
+        isPressed = false
+        applyTokens(easing: true)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -301,7 +330,7 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { dismissPresentedPopover() }
+        if window == nil { dismissPresentedPopover(); isHovered = false; isPressed = false }
         applyTokens()
     }
 
@@ -342,17 +371,34 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         applyTokens()
     }
 
-    func applyTokens() {
+    /// Fill changes under the pointer ease rather than snap.
+    static let fillEaseDuration: CFTimeInterval = 0.12
+
+    func applyTokens() { applyTokens(easing: false) }
+
+    private func applyTokens(easing: Bool) {
         layer?.applyCorner(.card, zoom: pageZoom)
         let theme = effectiveTokenTheme
+        let previousFill = layer?.presentation()?.backgroundColor ?? layer?.backgroundColor
         leadingIcon.contentTintColor = BrandMark96.foreground(in: self)
         let focused = window?.firstResponder === self
         let accented = focused || presentedPopoverIsVisible
         let engaged = isHovered || presentedPopoverIsVisible
-        let background: TokenColor = engaged ? AgentSurfaceRole.rowHover.color : AgentSurfaceRole.composer.color
+        let background: TokenColor = isPressed ? AgentSurfaceRole.rowSelected.color
+            : engaged ? AgentSurfaceRole.rowHover.color : AgentSurfaceRole.composer.color
         // A button on a card (Settings) paints nothing at rest; the composer keeps its fill.
         let restingFill = restingFillsComposer && !insideComposer
-        layer?.backgroundColor = (engaged || restingFill) ? background.cgColor(for: theme) : nil
+        let fill = (isPressed || engaged || restingFill) ? background.cgColor(for: theme) : nil
+        if easing, window != nil, let layer, fill != previousFill {
+            let ease = CABasicAnimation(keyPath: "backgroundColor")
+            // nil is clear: fade the hover tint out rather than cut it.
+            ease.fromValue = previousFill ?? fill?.copy(alpha: 0)
+            ease.toValue = fill ?? previousFill?.copy(alpha: 0)
+            ease.duration = Self.fillEaseDuration
+            ease.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(ease, forKey: "choiceButton.fill")
+        }
+        layer?.backgroundColor = fill
         swatchStack.ringColour = background.nsColor(for: theme)
         layer?.borderWidth = accented ? Self.focusBorderWidth : 0
         layer?.borderColor = AgentLineRole.focusRing.color.cgColor(for: theme)
@@ -370,7 +416,7 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
             titleLabel.textColor = (isEnabled ? TextToken.textPrimary : .textSecondary).color.nsColor(for: theme)
         }
         chevronView.contentTintColor = TextToken.textSecondary.color.nsColor(for: theme)
-        alphaValue = isPressed ? 0.78 : (isEnabled ? 1 : 0.58)
+        alphaValue = isEnabled ? 1 : 0.58
     }
 
     private func togglePopover() {
@@ -416,7 +462,11 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
                 self.handleSelection(item)
                 _ = self.sendAction(self.action, to: self.target)
             },
-            onDismiss: { [weak self] in self?.onPopoverDismiss?() },
+            onDismiss: { [weak self] in
+                self?.isPressed = false
+                self?.applyTokens()
+                self?.onPopoverDismiss?()
+            },
             onAccessory: { [weak self] item, accessory in self?.onAccessory?(item, accessory) },
             onFocusChange: { [weak self] id in self?.onFocusChange?(id) }
         )
@@ -440,6 +490,7 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
     var qaPresentedSurfaceFrame: NSRect? { popoverController.surfaceFrame }
 
     func handleSelection(_ item: ChoiceItem) {
+        isPressed = false
         if keepsSelectionForItem?(item) != true {
             selectedID = item.id
         }
@@ -497,6 +548,7 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
             setAccessibilityValue(item.title)
         }
         setAccessibilityEnabled(isEnabled && items.contains(where: \.enabled))
+        window?.invalidateCursorRects(for: self)
         invalidateIntrinsicContentSize()
         needsLayout = true
         applyTokens()

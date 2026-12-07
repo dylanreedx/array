@@ -8,11 +8,17 @@ enum ChoiceIcon: Equatable {
     case system(String)
     case asset(String)
     case provider(String)
+    /// A graded setting (reasoning effort): `of` rising bars, the first
+    /// `level` filled. Drawn from the option's place in the CLI's own list,
+    /// so no level names are written into the source.
+    case level(Int, of: Int)
 
     @MainActor
     func image() -> NSImage? {
         let source: NSImage?
         switch self {
+        case .level(let level, let count):
+            return Self.levelImage(level: level, count: count)
         case .system(let name):
             // Reuse the canvas-wide template bitmap cache. Command-menu icons
             // participate in the same backing cascade as the rest of the tile
@@ -30,6 +36,33 @@ enum ChoiceIcon: Equatable {
         }
         guard let source else { return nil }
         let image = (source.copy() as? NSImage) ?? source
+        image.isTemplate = true
+        return image
+    }
+
+    /// Rising bars on the 14pt glyph square every row icon occupies. A template:
+    /// filled bars are opaque, the rest faint, so the row's tint colours both.
+    private static func levelImage(level: Int, count: Int) -> NSImage {
+        let count = max(1, count)
+        let level = min(max(0, level), count)
+        let side: CGFloat = 14
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { _ in
+            let gap: CGFloat = count > 4 ? 1 : 1.5
+            let inset: CGFloat = 1.5
+            let barWidth = (side - inset * 2 - gap * CGFloat(count - 1)) / CGFloat(count)
+            let tallest: CGFloat = 10
+            let shortest: CGFloat = 4
+            let baseline = floor((side - tallest) / 2)
+            for index in 0..<count {
+                let step = count == 1 ? 1 : CGFloat(index) / CGFloat(count - 1)
+                let height = shortest + (tallest - shortest) * step
+                let bar = NSRect(x: inset + CGFloat(index) * (barWidth + gap), y: baseline,
+                                 width: barWidth, height: height)
+                NSColor.black.withAlphaComponent(index < level ? 1 : 0.25).setFill()
+                NSBezierPath(roundedRect: bar, xRadius: min(1, barWidth / 2), yRadius: min(1, barWidth / 2)).fill()
+            }
+            return true
+        }
         image.isTemplate = true
         return image
     }
@@ -515,6 +548,11 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     }
     var qaAccessibilityLabels: [String] {
         rows.compactMap { $0.accessibilityLabel() }
+    }
+    /// Rows that registered a pointing hand the last time the window reset
+    /// its cursor rects.
+    var qaPointingHandRowIDs: Set<String> {
+        Set(rows.compactMap { $0.qaRegisteredCursors.contains(.pointingHand) ? $0.item.id : nil })
     }
     var qaHasDestructiveSeparator: Bool { !destructiveSeparator.isHidden }
     var qaRenderedRowHeight: CGFloat { renderedRowHeight }
@@ -1157,6 +1195,20 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
         if item.enabled { onHover?(item.id) }
     }
 
+    /// Every enabled row is a click target, and says so under the pointer.
+    override func resetCursorRects() {
+        qaRegisteredCursors = []
+        super.resetCursorRects()
+        if item.enabled { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
+    override func addCursorRect(_ rect: NSRect, cursor object: NSCursor) {
+        qaRegisteredCursors.append(object)
+        super.addCursorRect(rect, cursor: object)
+    }
+
+    private(set) var qaRegisteredCursors: [NSCursor] = []
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
         // Decorative labels and images belong to the row's click target.
@@ -1252,8 +1304,11 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
         }
         detailLabel.textColor = TextToken.textSecondary.color.nsColor(for: theme)
         trailingLabel.textColor = TextToken.textSecondary.color.nsColor(for: theme)
+        // The accent belongs to the selection checkmark. A caller's icon is ink:
+        // secondary at rest, primary on the chosen or focused row.
         leadingImageView.contentTintColor = presentation.showsSelectionCheckmark
-            ? AgentLineRole.focusRing.color.nsColor(for: theme)
+            ? (item.icon == nil ? AgentLineRole.focusRing.color.nsColor(for: theme)
+                : ((selected || focused) && item.enabled ? TextToken.textPrimary : .textSecondary).color.nsColor(for: theme))
             : (item.destructive
                 ? AccentToken.accentFailed.color.nsColor(for: theme)
                 : TextToken.textSecondary.color.nsColor(for: theme))

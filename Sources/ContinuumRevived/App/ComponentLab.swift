@@ -5345,14 +5345,16 @@ final class ComponentLabPanel: NSObject, NSOutlineViewDataSource, NSOutlineViewD
             throw fail("composer provider footer focus did not paint the accent line and glow focus cue")
         }
         stateWindow.makeFirstResponder(nil)
-        let pressedAlpha = footer.qaPressModel(with: pointerEvent)
-        guard pressedAlpha.contains(where: { abs($0 - 0.78) < 0.001 }),
+        let pressedFill = footer.qaPressModel(with: pointerEvent)
+        let pressedToken = AgentSurfaceRole.rowSelected.color.cgColor(for: footer.modelButton.effectiveTokenTheme)
+        guard pressedFill?.components == pressedToken.components,
               stateWindow.childWindows?.isEmpty == false,
               let openBorder = footer.modelButton.layer?.borderWidth,
               openBorder > 0, openBorder <= 0.5,
               let openGlow = footer.modelButton.layer?.shadowOpacity, openGlow > 0 else {
-            throw fail("composer provider footer pressed/open path did not paint pressed alpha and the open focus cue")
+            throw fail("composer provider footer pressed/open path did not hold the pressed fill and the open focus cue")
         }
+        footer.modelButton.mouseUp(with: pointerEvent)
         _ = footer.modelButton.accessibilityPerformPress()
         stateWindow.orderOut(nil)
 

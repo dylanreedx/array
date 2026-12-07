@@ -6,10 +6,6 @@ import ContinuumRevivedCore
 /// and emits a partial write; the tile/supervisor remains the owner of agent state.
 /// Keeping the write partial is load-bearing for records created by an older build:
 /// changing effort must not resubmit (and therefore reject) an off-catalog model.
-private final class FooterAlphaSamples: @unchecked Sendable {
-    var values: [CGFloat] = []
-}
-
 @MainActor
 final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable {
     typealias SettingsWriter = (_ model: String?, _ thinking: String?) -> Bool
@@ -311,7 +307,10 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         }
         modelButton.selectedTitleOverride = overrides.model
         let efforts = AgentModelConfig.thinkingOptions(for: settings.model, harness: selectedHarness)
-        effortButton.items = efforts.map { effort in ChoiceItem(id: effort, title: effort.capitalized) }
+        // Each level wears rising bars, filled to its place in the CLI's own order.
+        effortButton.items = efforts.enumerated().map { index, effort in
+            ChoiceItem(id: effort, title: effort.capitalized, icon: .level(index + 1, of: efforts.count))
+        }
         effortButton.selectedTitleOverride = overrides.effort ?? (efforts.contains(settings.thinking) ? nil : settings.thinking.capitalized)
         // One provider mark, on the harness; the model reads as a name.
         modelButton.selectedIcon = nil
@@ -484,16 +483,11 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         return settings != before
     }
 
-    /// Exercises the real mouse-down path and records its transient alpha changes.
-    /// This makes the pressed paint state deterministic without adding a test-only
-    /// state setter that could diverge from actual pointer behavior.
-    func qaPressModel(with event: NSEvent) -> [CGFloat] {
-        let samples = FooterAlphaSamples()
-        let observation = modelButton.observe(\.alphaValue, options: [.new]) { _, change in
-            if let value = change.newValue { samples.values.append(value) }
-        }
+    /// Exercises the real mouse-down path and returns the fill the control
+    /// holds while the button is down. The press used to be an alpha dip set
+    /// and cleared inside one call, which this seam could see and no user could.
+    func qaPressModel(with event: NSEvent) -> CGColor? {
         modelButton.mouseDown(with: event)
-        withExtendedLifetime(observation) {}
-        return samples.values
+        return modelButton.qaIsPressed ? modelButton.layer?.backgroundColor : nil
     }
 }

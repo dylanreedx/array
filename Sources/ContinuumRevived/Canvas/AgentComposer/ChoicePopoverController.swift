@@ -545,6 +545,8 @@ final class ChoicePopoverController {
     /// Arrive and leave with `ChoicePanelMotion` (fade, slight blur, short rise)
     /// instead of appearing and vanishing. Off by default: a popover opts in.
     var animatesPresentation = false
+    /// Which way the open panel arrived, so it leaves back toward its anchor.
+    private var presentedBelowAnchor = false
     /// A panel still playing its exit. It is no longer this controller's: it
     /// takes no clicks and is ordered out when the exit ends.
     private(set) var qaLeavingPanel: NSPanel?
@@ -797,7 +799,11 @@ final class ChoicePopoverController {
                 panel: panel, surface: chrome, placedBelow: panel.frame.midY < screenAnchor.midY)
         }
         panel.orderFront(nil)
-        if animatesPresentation { ChoicePanelMotion.enter(chrome) }
+        if animatesPresentation {
+            // A list below its trigger drops down from it; one above rises.
+            presentedBelowAnchor = panel.frame.midY < screenAnchor.midY
+            ChoicePanelMotion.enter(chrome, descends: presentedBelowAnchor)
+        }
         if takesFocus {
             panel.makeKey()
             panel.makeFirstResponder((contentView as? CommandPopoverContentView)?.searchField ?? list)
@@ -878,7 +884,11 @@ final class ChoicePopoverController {
         window.addChildWindow(panel, ordered: .above)
         installDismissalObservers(for: window, anchor: view, takesFocus: takesFocus)
         panel.orderFront(nil)
-        if animatesPresentation { ChoicePanelMotion.enter(chrome) }
+        if animatesPresentation {
+            let screenAnchor = window.convertToScreen(view.convert(anchor, to: nil))
+            presentedBelowAnchor = panel.frame.midY < screenAnchor.midY
+            ChoicePanelMotion.enter(chrome, descends: presentedBelowAnchor)
+        }
         if takesFocus {
             panel.makeKey()
             panel.makeFirstResponder(initialFirstResponder ?? content)
@@ -1031,7 +1041,7 @@ final class ChoicePopoverController {
                     if self?.qaLeavingPanel === panel { self?.qaLeavingPanel = nil; self?.leavingRemoval = nil }
                 }
                 leavingRemoval = removal
-                ChoicePanelMotion.leave(chrome)
+                ChoicePanelMotion.leave(chrome, descends: presentedBelowAnchor)
                 DispatchQueue.main.asyncAfter(deadline: .now() + ChoicePanelMotion.leaveDuration, execute: removal)
             } else {
                 parentWindow?.removeChildWindow(panel)
@@ -1351,7 +1361,9 @@ enum ChoicePanelMotion {
     static let leaveDuration: TimeInterval = HoverCardMotion.dismissDuration
     /// The rise, and the blur it starts from.
     static let rise = CGFloat(Space.s)
-    static let blurRadius = CGFloat(Space.s)
+    /// Kept small and cleared early: a 4pt blur held for the whole entrance
+    /// read as a muddy smear for most of it in the frame strip.
+    static let blurRadius = CGFloat(Space.s) / 2
     static let enterKey = "choice-panel-enter"
     static let leaveKey = "choice-panel-leave"
 
@@ -1360,7 +1372,9 @@ enum ChoicePanelMotion {
     static var prefersReducedMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     static var shouldAnimate: Bool { !prefersReducedMotion() }
 
-    static func enter(_ view: NSView) {
+    /// `descends` is a panel placed BELOW its anchor: it drops down out of the
+    /// trigger. Otherwise it rises into place above it.
+    static func enter(_ view: NSView, descends: Bool = false) {
         guard shouldAnimate, let layer = prepare(view) else { return }
         layer.removeAnimation(forKey: leaveKey)
         CATransaction.begin()
@@ -1371,15 +1385,15 @@ enum ChoicePanelMotion {
                 layer.filters = nil
             }
         }
-        layer.add(group(opacity: (0, 1), rise: (-rise, 0), blur: (blurRadius, 0), duration: enterDuration,
+        layer.add(group(opacity: (0, 1), rise: (descends ? rise : -rise, 0), blur: (blurRadius, 0), duration: enterDuration,
                          timing: .easeOut, holds: false), forKey: enterKey)
         CATransaction.commit()
     }
 
-    static func leave(_ view: NSView) {
+    static func leave(_ view: NSView, descends: Bool = false) {
         guard let layer = prepare(view) else { return }
         layer.removeAnimation(forKey: enterKey)
-        layer.add(group(opacity: (1, 0), rise: (0, -rise / 2), blur: (0, blurRadius), duration: leaveDuration,
+        layer.add(group(opacity: (1, 0), rise: (0, descends ? rise / 2 : -rise / 2), blur: (0, blurRadius), duration: leaveDuration,
                          timing: .easeIn, holds: true), forKey: leaveKey)
     }
 
@@ -1407,6 +1421,9 @@ enum ChoicePanelMotion {
         let soften = CABasicAnimation(keyPath: "filters.blur.inputRadius")
         soften.fromValue = blur.0
         soften.toValue = blur.1
+        // The text is sharp well before the fade and slide finish.
+        soften.duration = duration * 0.6
+        soften.fillMode = .forwards
         let group = CAAnimationGroup()
         group.animations = [fade, move, soften]
         group.duration = duration
