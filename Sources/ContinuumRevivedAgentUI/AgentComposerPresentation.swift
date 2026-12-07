@@ -114,7 +114,7 @@ public struct AgentComposerPresentation: Equatable, Sendable {
             return Self(
                 primaryAction: .unavailable,
                 title: "Unavailable",
-                symbolName: "minus",
+                symbolName: "arrow.up",
                 accessibilityLabel: "Sending is unavailable",
                 isEnabled: false,
                 isLoading: false,
