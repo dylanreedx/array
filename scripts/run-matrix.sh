@@ -1920,6 +1920,7 @@ run_app_check .build/debug/Array --settings-usage-check
 run_app_check .build/debug/Array --cli-update-settings-check
 run_app_check .build/debug/Array --agent-awareness-check
 run_app_check .build/debug/Array --completion-awareness-check
+run_app_check .build/debug/Array --silent-check-audio-check
 run_app_check .build/debug/Array --throbber-timeline-check
 run_app_check .build/debug/Array --onboarding-panel-check
 run_app_check .build/debug/Array --provider-model-picker-check
