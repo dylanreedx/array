@@ -35,6 +35,10 @@ The current runner pins managed Codex to `workspace-write` and `approval_policy=
 
 [OpenAI’s app-server documentation](https://learn.chatgpt.com/docs/app-server) describes the integration protocol and CLI-owned authentication. Protocol support follows the installed Codex version.
 
+## Gemini
+
+Array starts the real `gemini` executable in **ACP** mode (`gemini --acp`), keeping a long-lived JSON-RPC 2.0 session across turns and resuming with `session/load`. Array passes the `array_workspace` MCP server through ACP `mcpServers` and observes CLI-owned Google OAuth readiness without asking for or storing API keys.
+
 ## Pi
 
 Pi is its own harness even when its chosen model comes from Anthropic or OpenAI. Its runner, model discovery, login, session data, role tools, and extension bridge remain Pi-owned.
