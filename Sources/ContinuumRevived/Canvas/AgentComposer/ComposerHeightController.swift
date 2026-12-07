@@ -63,6 +63,14 @@ final class ComposerHeightController {
         return measured
     }
 
+    /// While the box eases, AppKit scrolls the caret into the shorter viewport.
+    /// Text that will fit stays at the top and the new line is uncovered.
+    func keepFittingTextAtTop(in scrollView: NSScrollView) {
+        guard measurement?.isVerticallyScrollable == false, scrollView.contentView.bounds.origin != .zero else { return }
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
     func measure(
         textView: NSTextView,
         width: CGFloat,

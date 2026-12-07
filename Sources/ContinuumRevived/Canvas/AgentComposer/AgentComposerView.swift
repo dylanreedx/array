@@ -446,13 +446,63 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         let hintHeight = (keyHintHeightConstraint?.constant ?? 0) + (keyHintGapConstraint?.constant ?? 0)
         return NSSize(
             width: NSView.noIntrinsicMetric,
-            height: (taskContextHeight?.constant ?? 0) + editorHeight + (internalPadding * 2) + railHeight + fileRailHeight + (agentReferenceRail.isHidden ? 0 : ComposerFileReferenceRailView.railHeight(zoom: pageZoom)) + optionRailHeight + hintHeight
+            height: (taskContextHeight?.constant ?? 0) + editorHeight + (internalPadding * 2) + railHeight + fileRailHeight + (agentReferenceRail.isHidden ? 0 : ComposerFileReferenceRailView.railHeight(zoom: pageZoom)) + optionRailHeight + hintHeight - resizeLag.rounded()
         )
     }
 
     override func layout() {
         super.layout()
+        // A step of the height ease changes no text and no width, so the
+        // measurement it started from still holds (performance.md trap 2).
+        if resizeLag != 0, scrollView.contentSize.width == measuredEditorWidth {
+            heightController.keepFittingTextAtTop(in: scrollView)
+            return
+        }
         updateEditorGeometry()
+    }
+
+    // MARK: Height ease
+
+    /// How far the composer's height still trails what its text needs. The whole
+    /// column follows the real height on every step, so the transcript's edge
+    /// and its drawing stay in register with the box instead of snapping ahead.
+    @objc private dynamic var resizeLag: CGFloat = 0 {
+        didSet {
+            guard resizeLag != oldValue else { return }
+            // Whole points: the transcript holds sub-point moves, so a fractional
+            // last step would leave it short of the composer's edge.
+            if resizeLag.rounded() != oldValue.rounded() { invalidateIntrinsicContentSize() }
+            if resizeLag == 0 { needsLayout = true }
+        }
+    }
+    private var measuredEditorWidth: CGFloat = -1
+
+    override class func defaultAnimation(forKey key: NSAnimatablePropertyKey) -> Any? {
+        key == #keyPath(resizeLag) ? CABasicAnimation() : super.defaultAnimation(forKey: key)
+    }
+
+    /// Ease from the height on screen to the one the lines now need, with the
+    /// popover resize's curve and timing. `lag` includes what an ease in flight
+    /// had left, so a fast second line carries on from where the box is.
+    private func easeHeight(lag: CGFloat) {
+        guard abs(lag) >= 1, window != nil, !isHiddenOrHasHiddenAncestor,
+              ComposerPopoverMotion.animates, !ComposerPopoverMotion.reducesMotion else { return }
+        resizeLag = lag
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = ComposerPopoverMotion.resizeDuration
+            context.timingFunction = ComposerPopoverMotion.easeOut
+            animator().resizeLag = 0
+        }
+    }
+
+    /// Stop an ease in flight at its destination.
+    private func settleHeight() {
+        guard resizeLag != 0 else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            animator().resizeLag = 0
+        }
+        resizeLag = 0
     }
 
     override func viewDidMoveToWindow() {
@@ -2067,15 +2117,23 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     }
 
     private func editorContentsChanged() {
+        let lag = resizeLag
+        let before = heightController.measurement?.visibleEditorHeight
+        settleHeight()
         invalidateIntrinsicContentSize()
         needsLayout = true
         layoutSubtreeIfNeeded()
+        if let before, let after = heightController.measurement?.visibleEditorHeight {
+            easeHeight(lag: lag + after - before)
+        }
     }
 
     private func updateEditorGeometry() {
         let viewport = scrollView.contentSize
         guard viewport.width > 0, viewport.height > 0 else { return }
         let previousHeight = heightController.measurement?.visibleEditorHeight
+        measuredEditorWidth = viewport.width
+        qaMeasurementCount += 1
         let measurement = heightController.update(
             textView: textView, scrollView: scrollView, width: viewport.width,
             zoom: pageZoom
@@ -2094,6 +2152,8 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     func qaPressStallNotice(_ title: String) -> Bool { replyOptionRail.qaPressStall(title) }
     var qaReplyOptionChipsAcceptFocus: Bool { replyOptionRail.qaChipsAcceptFocus }
     var qaReplyOptionChipAccessibilityLabels: [String] { replyOptionRail.qaChipAccessibilityLabels }
+    private(set) var qaMeasurementCount = 0
+    var qaResizeLag: CGFloat { resizeLag }
     var qaDraftText: String { draft.text }
     /// Real editor paths, so a check drives the same delegate callbacks a user does.
     func qaMoveCaretForChecks(to location: Int) { textView.setSelectedRange(NSRange(location: location, length: 0)) }

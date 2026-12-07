@@ -384,5 +384,6 @@ enum ComposerPopoverMotionChecks {
             throw fail("Reduce Motion: the height eased (\(before.height) → \(landed.height) → \(calmPanel.frame.height))")
         }
         completion.dismiss()
+        try await ComposerGrowthProbe.check()
     }
 }

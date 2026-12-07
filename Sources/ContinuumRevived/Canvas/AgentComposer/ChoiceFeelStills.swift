@@ -33,6 +33,7 @@ enum ChoiceFeelStills {
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             NSApp.appearance = appearance
             written += try await capture(appearance: appearance, model: model, to: output)
+            try await ComposerGrowthProbe.film(to: output, appearance: appearance)
         }
         return "Choice feel rendered \(written.count) offscreen images in \(directory.path)"
     }
@@ -149,7 +150,7 @@ enum ChoiceFeelStills {
         return names
     }
 
-    private static func hstack(_ images: [CGImage]) throws -> CGImage {
+    static func hstack(_ images: [CGImage]) throws -> CGImage {
         guard let first = images.first else { throw Failure(description: "No frames.") }
         let gap = 12
         let width = images.reduce(0) { $0 + $1.width } + gap * (images.count - 1)
@@ -179,7 +180,7 @@ enum ChoiceFeelStills {
         return cut
     }
 
-    private static func image(of window: NSWindow, panel: NSWindow?) throws -> CGImage {
+    static func image(of window: NSWindow, panel: NSWindow?) throws -> CGImage {
         let frame = window.frame
         let frames = [frame] + (panel.map { [$0.frame] } ?? [])
         guard frames.allSatisfy({ rect in !NSScreen.screens.contains { $0.frame.intersects(rect) } }) else {
