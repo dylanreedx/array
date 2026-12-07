@@ -44,7 +44,12 @@ import ObjectiveC
 /// Gated on `--canvas-zoom-step-cost-check`. Diagnosis, never in the matrix:
 /// `CANVAS_ZOOM_STEP_COST_REPORT=1` prints the per-class table and the
 /// throughput (camera states per second at 120 Hz input);
-/// `CANVAS_ZOOM_STEP_COST_NO_HOOKS=1` times without the hooks.
+/// `CANVAS_ZOOM_STEP_COST_NO_HOOKS=1` times without the hooks. The report also
+/// splits repaints by why the view cannot be seen, with the instructions each
+/// group spends. `CANVAS_ZOOM_STEP_COST_PICTURES=1` lets quiet previews become
+/// pictures as in the app (an off-display window otherwise reads as covered).
+/// `CANVAS_ZOOM_STEP_COST_ROW_ROUNDS=N` (use with NO_HOOKS) prints instructions
+/// per camera state with the Markdown visible-rows switch off and on, N rounds.
 @MainActor
 enum CanvasZoomStepCostChecks {
     struct Failure: Error, CustomStringConvertible { let description: String }
@@ -56,6 +61,8 @@ enum CanvasZoomStepCostChecks {
     /// only (a backing layer's own `display` calls CALayer's).
     nonisolated(unsafe) static var displayNanos: [String: UInt64] = [:]
     nonisolated(unsafe) static var displayDepth = 0
+    nonisolated(unsafe) static var displayInstructions: [String: UInt64] = [:]
+    nonisolated(unsafe) static var countsInstructions = false
     nonisolated(unsafe) static var layouts: [String: Int] = [:]
     nonisolated(unsafe) static var tileRequests: [String: Int] = [:]
     nonisolated(unsafe) static var tiles: [String: Int] = [:]
@@ -81,7 +88,7 @@ enum CanvasZoomStepCostChecks {
 
     static func reset() {
         displays = [:]; layouts = [:]; tileRequests = [:]; tiles = [:]; gridOnlyRetiles = 0; subPixelClipResnaps = 0; clipOriginRequests = 0
-        displayNanos = [:]; displayDepth = 0
+        displayNanos = [:]; displayDepth = 0; displayInstructions = [:]
         clipOriginWrites = 0; clipSizeWrites = 0
     }
 
@@ -131,14 +138,18 @@ enum CanvasZoomStepCostChecks {
                     let unseen = owner.map { $0.visibleRect.isEmpty } ?? false
                     let key = (layer.delegate.map { name($0) }
                         ?? "layer:" + name(layer) + "<" + name(layer.superlayer?.delegate) + ">")
-                        + (unseen ? " [unseen]" : "")
+                        + (unseen ? " [unseen] " + MainActor.assumeIsolated { owner.map(reason) ?? "" } : "")
                     displays[key, default: 0] += 1
                     let outermost = displayDepth == 0
                     displayDepth += 1
                     let start = DispatchTime.now().uptimeNanoseconds
+                    let spentBefore = outermost && countsInstructions ? instructions() : 0
                     unsafeBitCast(original, to: VoidIMP.self)(layer, displaySel)
                     displayDepth -= 1
-                    if outermost { displayNanos[key, default: 0] &+= DispatchTime.now().uptimeNanoseconds &- start }
+                    if outermost {
+                        displayNanos[key, default: 0] &+= DispatchTime.now().uptimeNanoseconds &- start
+                        if countsInstructions { displayInstructions[key, default: 0] &+= instructions() &- spentBefore }
+                    }
                 }
                 return block
             }
@@ -256,6 +267,23 @@ enum CanvasZoomStepCostChecks {
                      clipOriginWrites: clipOriginWrites, clipSizeWrites: clipSizeWrites)
     }
 
+    /// Why a view with an empty `visibleRect` cannot be seen.
+    static func reason(_ view: NSView) -> String {
+        if sequence(first: view, next: \.superview).contains(where: { $0 is TileSurfaceParkView }) { return "parked" }
+        if view.isHiddenOrHasHiddenAncestor { return "hidden" }
+        guard let tile = tile(containing: view) else { return "no-tile" }
+        return tile.visibleRect.isEmpty ? "tile-off-viewport" : "clipped-in-visible-tile"
+    }
+
+    /// Instructions this process has retired: unlike time, steady on a busy Mac.
+    static func instructions() -> UInt64 {
+        var info = rusage_info_v4()
+        _ = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) }
+        }
+        return info.ri_instructions
+    }
+
     static func report(_ tally: Tally) {
         let f = { (value: Double) in String(format: "%.1f", value) }
         print("[zoom-step-cost] steps=\(tally.steps) statesPerSecond=\(f(Double(tally.steps) / (tally.milliseconds / 1_000))) "
@@ -266,6 +294,16 @@ enum CanvasZoomStepCostChecks {
               + "clipSizeWrites/step=\(f(tally.perStep(tally.clipSizeWrites))) "
               + "clipOriginWrites/step=\(f(tally.perStep(tally.clipOriginWrites)))")
         guard ProcessInfo.processInfo.environment["CANVAS_ZOOM_STEP_COST_REPORT"] == "1" else { return }
+        var groups: [String: (displays: Int, instructions: UInt64)] = [:]
+        for (key, count) in tally.displays {
+            let group = key.components(separatedBy: " [unseen] ").dropFirst().first ?? "seen"
+            groups[group, default: (0, 0)].displays += count
+            groups[group, default: (0, 0)].instructions += displayInstructions[key] ?? 0
+        }
+        for (group, total) in groups.sorted(by: { $0.value.displays > $1.value.displays }) {
+            print(String(format: "  why %8.1f/step  %6.1f Minstr/step  %@", tally.perStep(total.displays),
+                         Double(total.instructions) / 1e6 / Double(max(1, tally.steps)), group))
+        }
         for (title, table) in [("tile", tally.tiles), ("display", tally.displays), ("layout", tally.layouts)] {
             for (key, count) in table.sorted(by: { $0.value > $1.value }).prefix(30) {
                 print(String(format: "  %@ %8.2f/step  %@", title, tally.perStep(count), key))
@@ -292,7 +330,9 @@ enum CanvasZoomStepCostChecks {
             support: URL(fileURLWithPath: supportPath), markdownCount: 24, agentCount: 8, offscreen: true)
         defer { fixture.close() }
         let canvas = fixture.canvas
+        if env["CANVAS_ZOOM_STEP_COST_PICTURES"] == "1" { canvas.occlusionVisibilityProvider = { true } }
         let hooks = env["CANVAS_ZOOM_STEP_COST_NO_HOOKS"] != "1"
+        countsInstructions = env["CANVAS_ZOOM_STEP_COST_REPORT"] == "1"
         if hooks { installHooks() }
         // The boot mount's far-parking passes park the 24 off-view tiles' bodies,
         // as in the probe after its warmup and in any settled app.
@@ -311,6 +351,19 @@ enum CanvasZoomStepCostChecks {
             let posts = Int(env["CANVAS_ZOOM_STEP_COST_STEPS"] ?? "") ?? 240
             // A profiler attaches here, after warmup and parking.
             print("[zoom-step-cost] zoom phase starts pid=\(getpid())"); fflush(stdout)
+            if let rounds = env["CANVAS_ZOOM_STEP_COST_ROW_ROUNDS"].flatMap(Int.init) {
+                for round in 0..<rounds {
+                    for virtual in round.isMultiple(of: 2) ? [false, true] : [true, false] {
+                        for document in markdownDocuments(in: canvas) { document.setVirtualizesRows(virtual) }
+                        await spin(0.6)
+                        let before = instructions()
+                        let tally = await measure(canvas, posts: posts) { ($0 / 8) % 2 == 0 ? 1.03 : 1 / 1.03 }
+                        print("[zoom-step-cost] round=\(round) visibleRows=\(virtual) states=\(tally.steps) "
+                              + "Minstr/state=\((instructions() - before) / 1_000_000 / UInt64(max(1, tally.steps)))")
+                    }
+                }
+                return
+            }
             report(await measure(canvas, posts: posts) { ($0 / 8) % 2 == 0 ? 1.03 : 1 / 1.03 })
             return
         }
