@@ -11,6 +11,7 @@ func runAgentToolDetailStoreChecks() async throws {
     let completedPackedURLCommandsWithinBudget = await runAgentToolDetailURLDiscoveryCheck()
     expect(scannedEachFieldOnce && completedPackedCommandsWithinBudget && completedPackedURLCommandsWithinBudget,
            "AgentToolDetail discovery exceeded the field count or packed command CPU budget; see measurements above")
+    await runAgentToolDetailScanBoundaryChecks()
     try await runAgentToolDetailPrivacyChecks()
     try await runAgentToolDetailIdentityCollisionChecks()
     try await runAgentToolDetailImplicitSensitivityChecks()
@@ -54,6 +55,135 @@ private func runAgentToolDetailArgumentDiscoveryCheck() async -> Bool {
     let scanned = await store.qaScannedArgumentFieldCount
     print("AgentToolDetail discovery scanned \(scanned) values for \(arguments.count) incoming fields")
     return scanned == arguments.count
+}
+
+/// Discovery must read every byte of every field and of the output, not a
+/// prefix: a credential whose key or URL syntax sits past a display bound,
+/// past the provider observation cap, or in an omitted field still has to
+/// redact its echo in a field that is shown. Each case sits on both sides of
+/// a real bound. Failures are collected so a regression names every case.
+private func runAgentToolDetailScanBoundaryChecks() async {
+    let limits = AgentToolDetailLimits()
+    var failures: [String] = []
+    var cases = 0
+    /// One fixed-length credential per case, so byte offsets are exact.
+    func secret() -> String { "zq" + String(format: "%05d", cases) + "Q7cred" }
+    /// Single-line filler with no key, URL or option syntax.
+    func filler(_ bytes: Int) -> String {
+        String(String(repeating: "lorem ipsum ", count: bytes / 12 + 1).utf8.prefix(max(0, bytes)))!
+    }
+    func lines(_ count: Int) -> String { String(repeating: "lorem ipsum\n", count: count) }
+
+    /// A start whose field `long` (at `index`) carries `token=<secret>` with
+    /// `before` in front of it; field 0 echoes the bare value.
+    func argumentCase(_ name: String, key: String, before: String, index: Int = 1, maxArguments: Int = 100) async {
+        cases += 1
+        let value = secret()
+        let store = AgentToolDetailStore(limits: AgentToolDetailLimits(maxArguments: maxArguments))
+        var arguments = [AgentToolDetailField(key: "description", value: "deploy \(value) now")]
+        while arguments.count < index { arguments.append(AgentToolDetailField(key: "note\(arguments.count)", value: "ordinary")) }
+        arguments.append(AgentToolDetailField(key: key, value: before + " token=" + value))
+        let identity = testToolDetailKey(AgentToolDetailID("scan-boundary-\(name)")!)
+        let batch = await store.record([.start(.init(identity: identity, toolName: "exec_command", arguments: arguments))], changesSince: 0)
+        let shown = batch.changed.first?.arguments ?? []
+        if shown.first?.value.text != "deploy [REDACTED] now" {
+            failures.append("\(name): echo shown as \(shown.first.map { String($0.value.text.prefix(80)) } ?? "nothing")")
+        }
+        if shown.contains(where: { $0.value.text.contains(value) }) { failures.append("\(name): a shown field kept the credential") }
+        // The start's discovered credential must also make an end that does not
+        // supply it fail closed.
+        let end = await store.record([.end(.init(identity: identity, output: "done", status: .completed))], changesSince: 0)
+        if end.changed.first?.output?.text != AgentToolDetailSanitizer.redactionUnavailableMarker {
+            failures.append("\(name): end output was not withheld without the start's credential")
+        }
+    }
+
+    // Display bounds of an ordinary field (bytes, lines) and of a command, the
+    // provider observation cap, and a field far past all of them. "Inside"
+    // ends the credential just before the bound; "past" starts its key after it.
+    let context = " token=".utf8.count + secret().utf8.count
+    for (label, key, bound) in [("field-bytes", "description2", limits.maxFieldValueBytes),
+                                ("command-bytes", AgentToolDetailObservation.shellCommandKey, limits.maxCommandBytes),
+                                ("observation-cap", "description2", AgentToolDetailObservation.maxCommandCharacters)] {
+        await argumentCase("\(label)-inside", key: key, before: filler(bound - context - 1))
+        await argumentCase("\(label)-past", key: key, before: filler(bound + 1))
+    }
+    await argumentCase("field-lines-inside", key: "description2", before: lines(limits.maxFieldValueLines - 1))
+    await argumentCase("field-lines-past", key: "description2", before: lines(limits.maxFieldValueLines + 1))
+    await argumentCase("command-lines-inside", key: AgentToolDetailObservation.shellCommandKey, before: lines(limits.maxCommandLines - 1))
+    await argumentCase("command-lines-past", key: AgentToolDetailObservation.shellCommandKey, before: lines(limits.maxCommandLines + 1))
+    await argumentCase("far-single-line", key: AgentToolDetailObservation.shellCommandKey, before: filler(120_000))
+    await argumentCase("far-multi-line", key: "description2", before: lines(9_000))
+    // The argument display cap: the last shown field, the first omitted one,
+    // and a long omitted field whose credential is at its very end.
+    await argumentCase("last-shown-field", key: "detail", before: "x", index: 2, maxArguments: 3)
+    await argumentCase("first-omitted-field", key: "detail", before: "x", index: 3, maxArguments: 3)
+    await argumentCase("long-omitted-field", key: "detail", before: filler(60_000), index: 9, maxArguments: 3)
+
+    // Long single-line URL userinfo, after a long single-line prefix, echoed
+    // elsewhere. Its own field must also show the URL with userinfo replaced.
+    do {
+        cases += 1
+        let user = "u" + String(repeating: "s", count: 1_500)
+        let pass = "p" + String(repeating: "w", count: 2_400) + "Z9"
+        let userinfo = "\(user):\(pass)"
+        let store = AgentToolDetailStore()
+        let arguments = [
+            AgentToolDetailField(key: "description", value: "mirror \(userinfo) now"),
+            AgentToolDetailField(key: AgentToolDetailObservation.shellCommandKey, value: "git clone https://\(userinfo)@host.invalid/r.git"),
+            AgentToolDetailField(key: "detail", value: filler(40_000) + " https://\(userinfo)@host.invalid/r.git"),
+        ]
+        let batch = await store.record([.start(.init(identity: testToolDetailKey("scan-boundary-url"), toolName: "exec_command", arguments: arguments))], changesSince: 0)
+        let shown = batch.changed.first?.arguments ?? []
+        if shown.first?.value.text != "mirror [REDACTED] now" { failures.append("long-url: echoed userinfo not redacted") }
+        if shown.dropFirst().first?.value.text != "git clone https://[REDACTED]@host.invalid/r.git" {
+            failures.append("long-url: own field shown as \(String(shown.dropFirst().first?.value.text.prefix(80) ?? ""))")
+        }
+        if shown.contains(where: { $0.value.text.contains("wwwwZ9") || $0.value.text.contains("ssss") }) {
+            failures.append("long-url: a shown field kept userinfo")
+        }
+    }
+
+    // Long credentials on both sides of discovery's 4,096-byte value bound. At
+    // the bound the value is discovered and its echo redacted; one byte past
+    // it, the credential's own field is still redacted by its key syntax.
+    // (Cross-field echo of a value past 4,096 bytes is not discovered; that
+    // limit predates this change and is reported, not asserted.)
+    for length in [4_096, 4_097] {
+        cases += 1
+        let value = "L" + String(repeating: "k", count: length - 2) + "Z"
+        let store = AgentToolDetailStore()
+        let arguments = [
+            AgentToolDetailField(key: "description", value: "use \(value) now"),
+            AgentToolDetailField(key: AgentToolDetailObservation.shellCommandKey, value: "run token=\(value) --quiet"),
+        ]
+        let batch = await store.record([.start(.init(identity: testToolDetailKey(AgentToolDetailID("scan-boundary-long-\(length)")!), toolName: "exec_command", arguments: arguments))], changesSince: 0)
+        let shown = batch.changed.first?.arguments ?? []
+        if shown.dropFirst().first?.value.text != "run token=[REDACTED] --quiet" { failures.append("long-credential-\(length): own field not redacted") }
+        if length <= 4_096, shown.first?.value.text != "use [REDACTED] now" { failures.append("long-credential-\(length): echo not redacted") }
+    }
+
+    // Output: the whole output is scanned before it is bounded. The key
+    // syntax sits just inside and just past the byte and line bounds, and far
+    // past both; the bare echo is on the first line.
+    for (label, gap) in [("output-bytes-inside", filler(limits.maxOutputBytes - 200)),
+                         ("output-bytes-past", filler(limits.maxOutputBytes + 1)),
+                         ("output-lines-inside", lines(limits.maxOutputLines - 3)),
+                         ("output-lines-past", lines(limits.maxOutputLines + 1)),
+                         ("output-far", lines(20_000))] {
+        cases += 1
+        let value = secret()
+        let store = AgentToolDetailStore()
+        let output = "pushed \(value)\n" + gap + "\ntoken=\(value)\n"
+        let batch = await store.record([.end(.init(identity: testToolDetailKey(AgentToolDetailID("scan-boundary-\(label)")!), output: output, status: .completed))], changesSince: 0)
+        let text = batch.changed.first?.output?.text ?? ""
+        if !text.hasPrefix("pushed [REDACTED]\n") || text.contains(value) { failures.append("\(label): output echo shown as \(String(text.prefix(60)))") }
+    }
+
+    for failure in failures { fputs("FAIL: AgentToolDetail scan boundary \(failure)\n", stderr) }
+    let failedCases = Set(failures.map { $0.prefix { $0 != ":" } })
+    expect(failures.isEmpty, "AgentToolDetail scan boundary: \(failedCases.count) of \(cases) cases failed; see above")
+    print("AgentToolDetail scan boundary: \(cases) cases passed across field, command, line, argument, observation, discovery-value and output bounds")
 }
 
 /// Long packed command data must not repeatedly search suffixes of the same
