@@ -120,18 +120,22 @@ private func runAgentToolDetailScanBoundaryChecks() async {
     await argumentCase("first-omitted-field", key: "detail", before: "x", index: 3, maxArguments: 3)
     await argumentCase("long-omitted-field", key: "detail", before: filler(60_000), index: 9, maxArguments: 3)
 
-    // Long single-line URL userinfo, after a long single-line prefix, echoed
-    // elsewhere. Its own field must also show the URL with userinfo replaced.
+    // Long single-line URL userinfo, echoed elsewhere: once in a command,
+    // where its own field must show the URL with userinfo replaced, and once
+    // with its own credential after a long single-line prefix, so only a scan
+    // of that whole field can find it.
     do {
         cases += 1
         let user = "u" + String(repeating: "s", count: 1_500)
         let pass = "p" + String(repeating: "w", count: 2_400) + "Z9"
         let userinfo = "\(user):\(pass)"
+        let lateUserinfo = "late" + String(repeating: "v", count: 2_000) + ":" + String(repeating: "q", count: 1_800) + "Y8"
         let store = AgentToolDetailStore()
         let arguments = [
             AgentToolDetailField(key: "description", value: "mirror \(userinfo) now"),
             AgentToolDetailField(key: AgentToolDetailObservation.shellCommandKey, value: "git clone https://\(userinfo)@host.invalid/r.git"),
-            AgentToolDetailField(key: "detail", value: filler(40_000) + " https://\(userinfo)@host.invalid/r.git"),
+            AgentToolDetailField(key: "summary", value: "fetch \(lateUserinfo) now"),
+            AgentToolDetailField(key: "detail", value: filler(40_000) + " https://\(lateUserinfo)@host.invalid/r.git"),
         ]
         let batch = await store.record([.start(.init(identity: testToolDetailKey("scan-boundary-url"), toolName: "exec_command", arguments: arguments))], changesSince: 0)
         let shown = batch.changed.first?.arguments ?? []
@@ -139,7 +143,8 @@ private func runAgentToolDetailScanBoundaryChecks() async {
         if shown.dropFirst().first?.value.text != "git clone https://[REDACTED]@host.invalid/r.git" {
             failures.append("long-url: own field shown as \(String(shown.dropFirst().first?.value.text.prefix(80) ?? ""))")
         }
-        if shown.contains(where: { $0.value.text.contains("wwwwZ9") || $0.value.text.contains("ssss") }) {
+        if shown.dropFirst(2).first?.value.text != "fetch [REDACTED] now" { failures.append("long-url: late URL's echoed userinfo not redacted") }
+        if shown.contains(where: { ["wwwwZ9", "ssss", "vvvv", "qqqqY8"].contains(where: $0.value.text.contains) }) {
             failures.append("long-url: a shown field kept userinfo")
         }
     }
@@ -165,10 +170,11 @@ private func runAgentToolDetailScanBoundaryChecks() async {
 
     // Output: the whole output is scanned before it is bounded. The key
     // syntax sits just inside and just past the byte and line bounds, and far
-    // past both; the bare echo is on the first line.
+    // past both; the bare echo is on the first line. An inside case must also
+    // keep the identifying line, or it would be a second past case.
     for (label, gap) in [("output-bytes-inside", filler(limits.maxOutputBytes - 200)),
                          ("output-bytes-past", filler(limits.maxOutputBytes + 1)),
-                         ("output-lines-inside", lines(limits.maxOutputLines - 3)),
+                         ("output-lines-inside", lines(limits.maxOutputLines - 10)),
                          ("output-lines-past", lines(limits.maxOutputLines + 1)),
                          ("output-far", lines(20_000))] {
         cases += 1
@@ -178,6 +184,7 @@ private func runAgentToolDetailScanBoundaryChecks() async {
         let batch = await store.record([.end(.init(identity: testToolDetailKey(AgentToolDetailID("scan-boundary-\(label)")!), output: output, status: .completed))], changesSince: 0)
         let text = batch.changed.first?.output?.text ?? ""
         if !text.hasPrefix("pushed [REDACTED]\n") || text.contains(value) { failures.append("\(label): output echo shown as \(String(text.prefix(60)))") }
+        if label.hasSuffix("-inside"), !text.contains("token=[REDACTED]") { failures.append("\(label): the identifying line was not kept") }
     }
 
     for failure in failures { fputs("FAIL: AgentToolDetail scan boundary \(failure)\n", stderr) }
