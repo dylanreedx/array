@@ -183,6 +183,7 @@ extension AgentSupervisor {
     }
 
     private func leadPlanHelper(_ helper: AgentRecord, lead: AgentRecord, now: Date) -> LeadPlanPresentation.Helper {
+        qaOnLeadPlanHelperBuild?()
         let state = liveLeadPlanState(of: helper)
         let bucket = leadPlanBucket(of: helper, state: state, lead: lead, now: now)
         let model = helper.harness.flatMap { AgentModelCatalog.shared.displayName(for: helper.model, harness: $0) } ?? helper.model
@@ -192,22 +193,21 @@ extension AgentSupervisor {
                      endedAt: ended)
     }
 
-    /// Helpers of this lead a plan owner names: by ID, else by name (names may repeat).
-    private func leadPlanLinked(_ owner: String, among helpers: [AgentRecord]) -> [AgentRecord] {
-        let key = owner.trimmingCharacters(in: .whitespaces)
-        return helpers.filter {
-            $0.id.rawValue.uuidString.caseInsensitiveCompare(key) == .orderedSame
-                || $0.humanDisplayName.caseInsensitiveCompare(key) == .orderedSame
-        }
-    }
-
     func leadPlan(for id: AgentID, now: Date = Date()) -> LeadPlanPresentation? {
         guard let lead = records[id], lead.mode == .managed, lead.parentAgentID == nil else { return nil }
         let declared = lead.declaredStatus
         let plan = declared?.plan ?? []
         // Creation order, never activity: activity stamps move on every event.
         let helpers = records.values.filter { $0.parentAgentID == id && $0.archivedAt == nil }
-            .sorted { ($0.createdAt, $0.id.rawValue.uuidString) < ($1.createdAt, $1.id.rawValue.uuidString) }
+            .sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.id.rawValue.uuidString < rhs.id.rawValue.uuidString
+            }
+            .map { leadPlanHelper($0, lead: lead, now: now) }
+        // Linked steps and the roster read the same helper facts, including the
+        // display label and live status. A helper may own several steps.
+        let helperLinks = plan.contains { $0.owner != "lead" && $0.owner != "you" }
+            ? helpers.map { (id: $0.id.rawValue.uuidString, helper: $0) } : []
         let wrote = declared?.planDeclaredAt ?? declared?.declaredAt
         let age = wrote.flatMap { Self.relativeAge($0, now: now) }
         let stale = wrote.map { now.timeIntervalSince($0) > Self.leadPlanStaleAfter } ?? false
@@ -227,7 +227,12 @@ extension AgentSupervisor {
                     note: you && step.state != .done && stale ? "asked \(age ?? "")" : nil, helpers: []))
                 continue
             }
-            let linked = leadPlanLinked(step.owner, among: helpers).map { leadPlanHelper($0, lead: lead, now: now) }
+            let key = step.owner.trimmingCharacters(in: .whitespaces)
+            let linked = helperLinks.compactMap { link -> LeadPlanPresentation.Helper? in
+                guard link.id.caseInsensitiveCompare(key) == .orderedSame
+                    || link.helper.name.caseInsensitiveCompare(key) == .orderedSame else { return nil }
+                return link.helper
+            }
             for h in linked { linkedIDs.insert(h.id) }
             guard !linked.isEmpty else {
                 let unstarted = Self.isUnstartedHelperOwner(step.owner)
@@ -244,10 +249,11 @@ extension AgentSupervisor {
         }
 
         // 2. Helpers no step names: observed, never stale.
-        func finishedAt(_ hid: AgentID) -> Date { records[hid].map { $0.latestTerminalEvent?.endedAt ?? $0.lastActivityAt } ?? .distantPast }
-        let allHelpers = helpers.map { leadPlanHelper($0, lead: lead, now: now) }
+        let recentHelpers = helpers.filter {
+            $0.bucket != .finished || now.timeIntervalSince($0.endedAt ?? .distantPast) <= Self.leadPlanDoneWindow
+        }
         var counts = LeadPlanPresentation.Counts()
-        for h in allHelpers where h.bucket != .finished || now.timeIntervalSince(finishedAt(h.id)) <= Self.leadPlanDoneWindow {
+        for h in recentHelpers {
             switch h.bucket {
             case .needsYou: counts.needsYou += 1
             case .working: counts.working += 1
@@ -255,12 +261,11 @@ extension AgentSupervisor {
             case .finished: counts.finished += 1
             }
         }
-        let unplanned = allHelpers.filter { !linkedIDs.contains($0.id) }
+        let unplanned = recentHelpers.filter { !linkedIDs.contains($0.id) }
         let order: [LeadPlanPresentation.Bucket] = [.needsYou, .working, .waiting, .finished]
         var tail: [LeadPlanPresentation.Helper] = []
         for bucket in order {
-            tail += unplanned.filter { $0.bucket == bucket
-                && (bucket != .finished || now.timeIntervalSince(finishedAt($0.id)) <= Self.leadPlanDoneWindow) }
+            tail += unplanned.filter { $0.bucket == bucket }
         }
 
         // 3. Legacy flat rows for the current drawer view: bounded, grouped by bucket.

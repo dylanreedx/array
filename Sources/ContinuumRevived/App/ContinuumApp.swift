@@ -3094,6 +3094,20 @@ enum ContinuumApp {
             }
             NSApp.run()
         }
+        if CommandLine.arguments.contains("--lead-plan-helper-work-check") {
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                do {
+                    try await ManagedLeadPlanChecks.runHelperWork()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
         // The plan drawer's data model: links, stale failures, waiting (2026-11-23).
         if CommandLine.arguments.contains("--lead-plan-model-check") {
             _ = NSApplication.shared

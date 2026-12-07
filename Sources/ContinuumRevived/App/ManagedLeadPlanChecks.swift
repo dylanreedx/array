@@ -605,6 +605,71 @@ enum ManagedLeadPlanChecks {
     }
 
     /// The lead tile, managed and mounted through the production spawn/wiring route.
+    static func runHelperWork() async throws {
+        let b = try ManagedModeChecks.bench("lead-plan-helper-work")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor
+        supervisor.helperCompletionEnabled = { _ in false }
+        let lead = b.f.agentId
+        let view = try mountLead(b).qaLeadPlanView
+        let helpers = (1...11).map { index in
+            supervisor.spawn(role: nil, prompt: nil, cwd: b.f.pbRoot, harness: .claudeCode,
+                model: ManagedModeChecks.model, thinking: "high", projectId: b.f.projectPb,
+                projectRoot: b.f.pbRoot, parentAgentID: lead, displayName: "Review workspace item \(index)")
+        }
+        for id in helpers {
+            let now = Date()
+            supervisor.qaDeliver(.sessionStateChanged(.running), to: id, now: now)
+            supervisor.qaDeliver(.turnStarted(threadId: AgentSupervisor.threadId(for: id), turnId: "t1"), to: id, now: now)
+        }
+        let plan = helpers.enumerated().map { index, id in
+            AgentPlanStep(title: "Review item \(index + 1)", owner: id.rawValue.uuidString)
+        }
+        try expect(supervisor.declareStatus(.init(now: "Reviewing the workspace", plan: plan, declaredAt: Date()), for: lead),
+                   "fixture plan was refused")
+        try expect(view.presentation?.counts.working == helpers.count
+            && view.presentation?.entries.flatMap(\.helpers).map(\.id) == helpers, "fixture helpers were not linked and working")
+        try await Task.sleep(for: .milliseconds(350))
+
+        var projections = 0
+        var refreshes = 0
+        supervisor.qaOnLeadPlanHelperBuild = { projections += 1 }
+        let observer = supervisor.addLeadPlanObserver(for: lead) { refreshes += 1 }
+        defer {
+            supervisor.qaOnLeadPlanHelperBuild = nil
+            supervisor.removeLeadPlanObserver(observer)
+        }
+        let start = ContinuousClock.now
+        for _ in 0..<4 {
+            for id in helpers {
+                // Real runner lifecycle delivery persists the record and refreshes
+                // the mounted drawer even while its working state stays the same.
+                supervisor.qaDeliver(.sessionStateChanged(.running), to: id, now: Date())
+            }
+        }
+        let elapsed = start.duration(to: .now)
+        let busyProjections = projections
+        let busyRefreshes = refreshes
+        try expect(view.presentation?.counts.working == helpers.count
+            && view.presentation?.entries.flatMap(\.helpers).map(\.id) == helpers, "busy delivery changed the linked rows")
+        for id in helpers {
+            let now = Date()
+            supervisor.qaDeliver(.turnCompleted(threadId: AgentSupervisor.threadId(for: id), turnId: "t1",
+                outcome: .completed, errorMessage: nil), to: id, now: now)
+            supervisor.qaDeliver(.sessionStateChanged(.ready), to: id, now: now)
+        }
+        // Settle the last activity push before measuring the idle fixture.
+        try await Task.sleep(for: .milliseconds(350))
+        try expect(view.presentation?.counts.working == 0, "fixture helpers did not settle before the idle measurement")
+        projections = 0
+        refreshes = 0
+        try await Task.sleep(for: .milliseconds(350))
+        print("lead-plan-helper-work: 12 agents, busy \(busyRefreshes) refreshes / \(busyProjections) helper projections in \(elapsed), idle \(refreshes) refreshes / \(projections) helper projections over 350 ms")
+        try expect(busyRefreshes >= helpers.count && busyProjections == busyRefreshes * helpers.count,
+                   "each drawer refresh must build one presentation per helper")
+        try expect(refreshes == 0 && projections == 0, "idle drawer still projects helpers")
+    }
+
     static func mountLead(_ b: WorkspaceAgentReportChecks.Bench) throws -> ManagedAgentTileNSView {
         let supervisor = b.supervisor, lead = b.f.agentId
         try b.f.delegate.reconciledManagedSessionSource.reconcile(
