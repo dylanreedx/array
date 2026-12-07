@@ -474,11 +474,21 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
         }
 
         /// The part of `rect` that is safe to prepare: the clip plus the overscan,
-        /// limited to rows that are actually attached.
+        /// limited to the run of attached rows that is contiguous with the clip.
+        /// A pinned focused row elsewhere is attached but not part of that run, and a
+        /// bounding box around it would bridge the detached rows in between.
         func preparedRegion(requested rect: NSRect, visible: NSRect) -> NSRect {
-            var attached = visible
-            for index in mounted where rows[index].view.superview === self { attached = attached.union(rows[index].view.frame) }
-            let clamped = rect.intersection(attached.intersection(Self.attachedRegion(around: visible)).union(visible))
+            func isAttached(_ index: Int) -> Bool { rows[index].view.superview === self }
+            var run = rowIndices(intersecting: visible).filter(isAttached)
+            var covered = visible
+            if let first = run.first, let last = run.last {
+                var low = first, high = last
+                while low > 0, isAttached(low - 1) { low -= 1 }
+                while high < rows.count - 1, isAttached(high + 1) { high += 1 }
+                run = IndexSet(integersIn: low...high)
+                for index in run { covered = covered.union(rows[index].view.frame) }
+            }
+            let clamped = rect.intersection(covered.intersection(Self.attachedRegion(around: visible)).union(visible))
             return clamped.isEmpty ? visible : clamped
         }
 

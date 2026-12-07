@@ -580,7 +580,7 @@ enum CanvasZoomStepCostChecks {
         /// A capture is taken once two consecutive ones agree: a change of attached
         /// rows or zoom settles over a few layout turns, and a frame grabbed mid-way
         /// differs from the settled one whichever arm it belongs to.
-        func settledPixels(_ document: FileMarkdownDocumentView) async -> Data {
+        func settledPixels(_ document: FileMarkdownDocumentView) async -> Data? {
             var last = previewPixels(document)
             for _ in 0..<8 {
                 await spin(0.1)
@@ -588,7 +588,7 @@ enum CanvasZoomStepCostChecks {
                 if next == last { return next }
                 last = next
             }
-            return last
+            return nil
         }
         for zoom in [0.1, 0.2, 0.35, 0.5, 1.0, 2.0, 4.0] {
             canvas.setViewport(CanvasViewport(x: originalViewport.x, y: originalViewport.y, zoom: zoom))
@@ -597,14 +597,19 @@ enum CanvasZoomStepCostChecks {
                 throw Failure(description: "zoom \(zoom): no attached Markdown preview to compare")
             }
             document.setVirtualizesRows(false)
-            let reference = await settledPixels(document)
+            guard let reference = await settledPixels(document) else {
+                throw Failure(description: "zoom \(zoom): the fully attached preview never settled, so it cannot be a reference")
+            }
             document.setVirtualizesRows(true)
             await spin(0.1)
             let mounted = document.qaMountedRowIndices.count
             guard mounted > 0, mounted < document.qaRowCount else {
                 throw Failure(description: "zoom \(zoom): virtualization inactive (\(mounted)/\(document.qaRowCount))")
             }
-            guard await settledPixels(document) == reference else {
+            guard let candidate = await settledPixels(document) else {
+                throw Failure(description: "zoom \(zoom): the visible-row preview never settled to a stable frame")
+            }
+            guard candidate == reference else {
                 throw Failure(description: "zoom \(zoom): visible-row preview pixels differ from fully attached preview")
             }
             print("[visible-rows-zoom] pixel parity at \(zoom)x, \(mounted)/\(document.qaRowCount) rows attached")
