@@ -3,6 +3,18 @@
     <channel>
         <title>Array</title>
         <item>
+            <title>Array 0.7.66-tip.033cbf78474c</title>
+            <pubDate>Mon, 07 Dec 2026 06:57:02 -0500</pubDate>
+            <link>https://arrayapp.dev</link>
+            <sparkle:version>117</sparkle:version>
+            <sparkle:shortVersionString>0.7.66-tip.033cbf78474c</sparkle:shortVersionString>
+            <sparkle:channel>tip</sparkle:channel>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/dylanreedx/array-releases/releases/download/v0.7.66-tip.033cbf78474c/Array-0.7.66-tip.033cbf78474c.dmg" length="91457161" type="application/octet-stream" sparkle:edSignature="yOzPtE9rrAl0Q74gvILSyPF2cHEa6Xy1mweY1qwwI1QUGfL3US0zwp+mM8Lb1c5dOVuRVxEkXdJnpanJ6JefAg==" />
+            <sparkle:releaseNotesLink>https://github.com/dylanreedx/array-releases/releases/tag/v0.7.66-tip.033cbf78474c</sparkle:releaseNotesLink>
+        </item>
+        <item>
             <title>0.7.65</title>
             <pubDate>Tue, 01 Dec 2026 01:57:13 -0500</pubDate>
             <link>https://arrayapp.dev</link>
