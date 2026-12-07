@@ -1338,6 +1338,14 @@ final class AgentTranscriptReviewSurface: NSView {
     private(set) var renderError: Error?
     private var positionedInitialViewport = false
 
+    /// The review shows a request the way a live tile whose runner can answer
+    /// draws it: with its choices. Actions stay disabled, so a press goes nowhere.
+    private static func renderContext(_ theme: TokenTheme) -> AgentRenderContext {
+        var context = AgentRenderContext(actions: .disabled, tokens: .transcript, appearance: theme)
+        context.canRespondToRequests = true
+        return context
+    }
+
     init(state: AgentTranscriptReviewState, size: NSSize, theme: TokenTheme) {
         self.state = state
         // `.plans/45` S3/S4 — the replayed state renders with the SAME
@@ -1345,9 +1353,7 @@ final class AgentTranscriptReviewSurface: NSView {
         // sanitizer produced from the capture's observations, seeded as the
         // store snapshot (the trusted path production's async refresh fills),
         // bound per entry the way the tile binds.
-        transcript = AgentTranscriptListView(renderContext: AgentRenderContext(
-            actions: .disabled, tokens: .transcript, appearance: theme
-        ))
+        transcript = AgentTranscriptListView(renderContext: Self.renderContext(theme))
         if state == .realClaudeTurn {
             for binding in LabFixtures.realClaudeTurn.entryBindings {
                 _ = transcript.bindToolDetailIdentity(binding.identity, to: binding.entryID)
@@ -1406,9 +1412,7 @@ final class AgentTranscriptReviewSurface: NSView {
         let theme = effectiveTokenTheme
         applyTheme(theme)
         do {
-            try transcript.updateRenderContext(AgentRenderContext(
-                actions: .disabled, tokens: .transcript, appearance: theme
-            ))
+            try transcript.updateRenderContext(Self.renderContext(theme))
         } catch {
             renderError = error
         }
