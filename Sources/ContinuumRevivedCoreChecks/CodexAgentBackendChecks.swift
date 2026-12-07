@@ -497,7 +497,7 @@ private func runCodexBackendPolicyChecks() {
     expect(CodexCLIBackend.transportOverride(environment: ["CONTINUUM_CODEX_TRANSPORT": "app-server"]) == .appServer,
            "the former explicit app-server spelling must remain app-server")
     // Strict harness identity is independent of installed neighbours.
-    expect(AgentHarness.allCases == [.claudeCode, .codex, .pi], "harness order")
+    expect(AgentHarness.allCases == [.claudeCode, .codex, .gemini, .pi], "harness order")
     expect(AgentHarnessConfig.defaultHarness == .claudeCode, "Claude Code is the default")
     expect(AgentHarnessConfig.isProviderCompatible(model: "anthropic/claude-opus-5", harness: .claudeCode), "Claude owns anthropic")
     expect(AgentHarnessConfig.isProviderCompatible(model: "openai-codex/gpt-5.6-sol", harness: .codex), "Codex owns openai-codex")
