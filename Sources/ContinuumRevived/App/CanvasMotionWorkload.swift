@@ -802,7 +802,12 @@ final class CanvasMotionWorkload {
 /// no tile or parser is called directly.
 private final class CanvasMotionEmitter: @unchecked Sendable {
     private struct Entry {
-        let runner: ScriptedAgentRunner
+        var runners: [ScriptedAgentRunner]
+        // A capabilities read may prepare a runner without ever running it.
+        // Continue delivering to the held turn, not the newest preparation.
+        var runner: ScriptedAgentRunner {
+            runners.last(where: { $0.runCount > $0.completedRuns && $0.stopCount == 0 }) ?? runners.last!
+        }
         let thread: String
         var turn: String
         var started = false
@@ -836,9 +841,11 @@ private final class CanvasMotionEmitter: @unchecked Sendable {
 
     func runner(for id: AgentID) -> ScriptedAgentRunner {
         lock.withLock {
-            if let entry = entries[id] { return entry.runner }
             let runner = ScriptedAgentRunner(script: [.sessionStateChanged(.ready)], holdUntilStopped: true)
-            entries[id] = Entry(runner: runner, thread: "motion-\(id.rawValue.uuidString)", turn: "live-\(id.rawValue.uuidString)")
+            if entries[id] == nil {
+                entries[id] = Entry(runners: [], thread: "motion-\(id.rawValue.uuidString)", turn: "live-\(id.rawValue.uuidString)")
+            }
+            entries[id]!.runners.append(runner)
             return runner
         }
     }
