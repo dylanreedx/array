@@ -241,14 +241,23 @@ final class ComposerMenuChevronButton: NSControl, TokenThemed, AgentPageZoomScal
             width: side, height: side)
     }
 
+    /// The press holds until release. It used to be set and cleared inside
+    /// this one call, so it never reached the screen.
     override func mouseDown(with event: NSEvent) {
         isPressed = true
         applyTokens()
-        defer {
-            isPressed = false
-            applyTokens()
-        }
         _ = sendAction(action, to: target)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isPressed else { return super.mouseUp(with: event) }
+        isPressed = false
+        applyTokens()
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
     }
 
     override func keyDown(with event: NSEvent) {

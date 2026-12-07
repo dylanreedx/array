@@ -102,6 +102,9 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var acceptsFirstResponder: Bool { isEnabled }
+    override var isEnabled: Bool {
+        didSet { if isEnabled != oldValue { window?.invalidateCursorRects(for: self) } }
+    }
 
     override func accessibilityPerformPress() -> Bool {
         guard isEnabled else { return false }
@@ -174,6 +177,11 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
         let accepted = super.resignFirstResponder()
         applyTokens()
         return accepted
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isEnabled { addCursorRect(bounds, cursor: .pointingHand) }
     }
 
     override func mouseDown(with event: NSEvent) {
