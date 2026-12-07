@@ -3,6 +3,7 @@ import Foundation
 public enum AgentHarness: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
     case claudeCode = "Claude Code"
     case codex = "Codex"
+    case gemini = "Gemini"
     case pi = "Pi"
 }
 
@@ -81,6 +82,7 @@ public enum AgentHarnessConfig {
         switch raw {
         case AgentHarness.claudeCode.rawValue: return .claudeCode
         case AgentHarness.codex.rawValue: return .codex
+        case AgentHarness.gemini.rawValue, "Gemini CLI": return .gemini
         case AgentHarness.pi.rawValue, "pi (all providers)": return .pi
         default: return nil
         }
@@ -109,6 +111,7 @@ public enum AgentHarnessConfig {
         switch harness {
         case .claudeCode: return provider(forID: model) == "anthropic"
         case .codex: return provider(forID: model) == "openai-codex"
+        case .gemini: return provider(forID: model) == "google"
         case .pi: return model.contains("/") && !PiCatalogPolicy.excludes(model)
         }
     }

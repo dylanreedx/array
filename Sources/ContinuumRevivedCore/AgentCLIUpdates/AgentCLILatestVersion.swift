@@ -32,7 +32,7 @@ public enum AgentCLIUpdateOptOut {
         switch harness {
         case .claudeCode: return set("DISABLE_AUTOUPDATER") || set("DISABLE_UPDATES")
         case .pi: return set("PI_OFFLINE") || set("PI_SKIP_VERSION_CHECK")
-        case .codex: return false
+        case .codex, .gemini: return false
         }
     }
 }

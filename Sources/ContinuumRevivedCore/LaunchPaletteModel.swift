@@ -222,7 +222,7 @@ public enum LaunchPaletteAction: Equatable, Sendable {
         case .tidyCurrentZone: return ["this", "zone", "tidy", "arrange", "layout"]
         case .replayGettingStarted: return ["replay", "getting", "started", "onboarding", "learn", "tutorial"]
         case let .updateAgentCLI(harness): return ["update", "upgrade", "cli", "version", harness.rawValue.lowercased()]
-        case .checkAgentCLIUpdates: return ["check", "cli", "updates", "update", "upgrade", "version", "claude", "codex", "pi"]
+        case .checkAgentCLIUpdates: return ["check", "cli", "updates", "update", "upgrade", "version", "claude", "codex", "gemini", "pi"]
         }
     }
 }
@@ -351,6 +351,7 @@ public struct AgentHarnessPaletteRow: Equatable, Sendable {
         switch harness {
         case .claudeCode: return "claude-code"
         case .codex: return "codex"
+        case .gemini: return "gemini"
         case .pi: return "pi"
         }
     }
@@ -359,6 +360,7 @@ public struct AgentHarnessPaletteRow: Equatable, Sendable {
         switch harness {
         case .claudeCode: return ["claude", "code", "anthropic"]
         case .codex: return ["codex", "openai", "gpt"]
+        case .gemini: return ["gemini", "google"]
         case .pi: return ["pi"]
         }
     }
@@ -1077,7 +1079,7 @@ public enum LaunchPaletteModel {
         case .replayGettingStarted: return item(row, .actions, "Replay Getting Started", "Reset learning tasks without changing the canvas", "arrow.counterclockwise", ["onboarding", "tutorial", "learn"], false, false, "action:replay-getting-started")
         case .tidyCanvas: return item(row, .actions, "Tidy canvas", "Fill every zone and give each tile its shape", "rectangle.3.group", ["tidy", "arrange", "layout"], true, true, "action:tidy-canvas")
         case let .updateAgentCLI(harness): return item(row, .actions, "Update \(harness.rawValue)", "A newer version is available", "arrow.down.circle", ["upgrade", "cli", "version"], false, false, "cli-update:\(harness.rawValue)")
-        case .checkAgentCLIUpdates: return item(row, .actions, "Check for CLI Updates", "Claude Code, Codex and Pi", "arrow.triangle.2.circlepath", ["update", "upgrade", "version"], false, false, "action:check-cli-updates")
+        case .checkAgentCLIUpdates: return item(row, .actions, "Check for CLI Updates", "Claude Code, Codex, Gemini and Pi", "arrow.triangle.2.circlepath", ["update", "upgrade", "version"], false, false, "action:check-cli-updates")
         }
     }
 

@@ -141,6 +141,7 @@ public enum AgentCLIInstallOwnerResolver {
         switch harness {
         case .claudeCode: return "@anthropic-ai/claude-code"
         case .codex: return "@openai/codex"
+        case .gemini: return "@google/gemini-cli"
         case .pi: return "@earendil-works/pi-coding-agent"
         }
     }

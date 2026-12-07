@@ -56,6 +56,7 @@ public enum AgentCommandResourceDiscovery {
                     (projectRoot.appendingPathComponent(".pi/packages", isDirectory: true), .pi, .package),
                     (projectRoot.appendingPathComponent(".agents/skills", isDirectory: true), nil, .project),
                     (projectRoot.appendingPathComponent(".codex/skills", isDirectory: true), .codex, .project),
+                    (projectRoot.appendingPathComponent(".gemini/skills", isDirectory: true), .gemini, .project),
                 ]
             }
         }
@@ -68,6 +69,7 @@ public enum AgentCommandResourceDiscovery {
             (homeDirectory.appendingPathComponent(".pi/agent/extensions", isDirectory: true), .pi, .personal),
             (homeDirectory.appendingPathComponent(".pi/agent/packages", isDirectory: true), .pi, .package),
             (homeDirectory.appendingPathComponent(".codex/skills", isDirectory: true), .codex, .personal),
+            (homeDirectory.appendingPathComponent(".gemini/skills", isDirectory: true), .gemini, .personal),
         ]
 
         return roots
@@ -143,6 +145,7 @@ public enum AgentCommandResourceDiscovery {
         switch harness {
         case .claudeCode: prefix = "claude"
         case .codex: prefix = "codex"
+        case .gemini: prefix = "gemini"
         case .pi: prefix = "pi"
         case nil: prefix = "array"
         }

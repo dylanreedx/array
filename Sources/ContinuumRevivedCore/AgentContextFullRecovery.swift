@@ -28,7 +28,7 @@ public enum AgentContextFullRecovery {
     /// qualify.
     public static func isContextFull(provider: String, candidates: [String?]) -> Bool {
         let providerName = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard ["claude", "anthropic", "codex", "openai", "pi"].contains(providerName) else {
+        guard ["claude", "anthropic", "codex", "openai", "gemini", "google", "pi"].contains(providerName) else {
             return false
         }
 

@@ -295,6 +295,8 @@ public enum AgentCommandCatalog {
             return claudeBaseline
         case .codex:
             return codexBaseline
+        case .gemini:
+            return geminiBaseline
         case .pi:
             return piBaseline
         }
@@ -685,6 +687,14 @@ public enum AgentCommandCatalog {
         descriptor(.pi, "compact", "Compact the current context", arguments: true),
         descriptor(.pi, "copy", "Copy the latest assistant message", capabilities: [.readOnly], immediate: true),
     ]
+
+    private static let geminiBaseline: [AgentCommandDescriptor] = [
+        descriptor(.gemini, "memory", "Inspect or refresh loaded GEMINI.md memory", capabilities: [.readOnly], arguments: true, immediate: true),
+        descriptor(.gemini, "extensions", "List active Gemini CLI extensions", capabilities: [.readOnly], arguments: true, immediate: true),
+        descriptor(.gemini, "init", "Analyze the project and create a tailored GEMINI.md", capabilities: [.localWrite]),
+        descriptor(.gemini, "restore", "Restore project files to a checkpoint", capabilities: [.localWrite], arguments: true, immediate: true),
+        descriptor(.gemini, "about", "Show Gemini CLI version information", capabilities: [.readOnly], immediate: true),
+    ]
 }
 
 /// A safe, provider-neutral conversion from descriptors to the existing slash
@@ -784,6 +794,7 @@ public struct AgentCommandCompletionProvider: AgentCompletionProvider {
         switch harness {
         case .claudeCode: return "claude"
         case .codex: return "codex"
+        case .gemini: return "gemini"
         case .pi: return "pi"
         }
     }

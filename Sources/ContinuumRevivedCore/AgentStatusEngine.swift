@@ -439,11 +439,14 @@ public enum AgentContextWindowTelemetrySource: Equatable, Sendable, Codable {
     /// keeps showing the PRE-compaction percentage for the whole following
     /// interval: a number that is confidently wrong.
     case claudeCompactBoundary
+    /// Gemini CLI ACP `usage_update`: per-request occupancy (`used`) and
+    /// provider-stated `tokenLimit` (`size`).
+    case geminiUsageUpdate
     case unknown(String)
 
     public var isAuthoritativeForContextOccupancy: Bool {
         switch self {
-        case .providerSessionStats, .codexRolloutTokenCount, .claudeCompactBoundary:
+        case .providerSessionStats, .codexRolloutTokenCount, .claudeCompactBoundary, .geminiUsageUpdate:
             return true
         case .piMessageUsage, .claudeResultUsage, .claudeAssistantUsage, .codexTurnUsage, .unknown:
             return false
@@ -459,6 +462,7 @@ public enum AgentContextWindowTelemetrySource: Equatable, Sendable, Codable {
         case .codexRolloutTokenCount: return "codexRolloutTokenCount"
         case .providerSessionStats: return "providerSessionStats"
         case .claudeCompactBoundary: return "claudeCompactBoundary"
+        case .geminiUsageUpdate: return "geminiUsageUpdate"
         case .unknown(let raw): return raw
         }
     }
@@ -473,6 +477,7 @@ public enum AgentContextWindowTelemetrySource: Equatable, Sendable, Codable {
         case "codexRolloutTokenCount": self = .codexRolloutTokenCount
         case "providerSessionStats": self = .providerSessionStats
         case "claudeCompactBoundary": self = .claudeCompactBoundary
+        case "geminiUsageUpdate": self = .geminiUsageUpdate
         default: self = .unknown(raw)
         }
     }

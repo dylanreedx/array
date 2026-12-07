@@ -125,7 +125,7 @@ public enum AgentCLIProcess {
         let extraDirs = extraDirs ?? PiAgentRunner.liveExtraDirs()
         var environment: [String: String] = [:]
         for key in ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
-                    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"] {
+                    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "PI_CODING_AGENT_DIR"] {
             if let value = base[key], !value.isEmpty { environment[key] = value }
         }
         let leading = (executable as NSString).deletingLastPathComponent
@@ -135,6 +135,7 @@ public enum AgentCLIProcess {
             .joined(separator: ":")
         environment["NO_COLOR"] = "1"
         environment["TERM"] = "dumb"
+        environment["GEMINI_CLI_NO_RELAUNCH"] = "true"
         environment["npm_config_update_notifier"] = "false"
         environment["npm_config_fund"] = "false"
         environment["HOMEBREW_NO_ENV_HINTS"] = "1"

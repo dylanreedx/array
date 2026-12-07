@@ -16,7 +16,7 @@ import Foundation
 /// which are keyed by id and shared with the claude harness, stay whole.
 public enum PiCatalogPolicy {
     /// Provider segments (the part before the `/`) Pi must never offer.
-    public static let excludedProviders: Set<String> = ["anthropic"]
+    public static let excludedProviders: Set<String> = ["anthropic", "google"]
 
     public static func excludes(_ model: String) -> Bool {
         excludedProviders.contains(AgentHarnessConfig.provider(forID: model))

@@ -150,6 +150,7 @@ public enum AgentHarnessExecutableProbe {
         switch harness {
         case .claudeCode: name = "claude"
         case .codex: name = "codex"
+        case .gemini: name = "gemini"
         case .pi: name = "pi"
         }
         let path = environment["PATH"] ?? ""
@@ -301,7 +302,7 @@ public enum AgentHarnessCommandCache {
 
     private static func resourceFingerprint(context: AgentCompletionContext?) -> String {
         guard let checkout = context?.checkoutRoot else { return "no-checkout" }
-        let roots = [".claude", ".codex", ".pi", ".agents", ".array/commands"]
+        let roots = [".claude", ".codex", ".gemini", ".pi", ".agents", ".array/commands"]
         var values: [String] = []
         for relative in roots {
             let url = checkout.appendingPathComponent(relative)

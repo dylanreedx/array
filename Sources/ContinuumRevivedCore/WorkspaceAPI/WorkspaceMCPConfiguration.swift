@@ -184,6 +184,21 @@ public struct WorkspaceMCPConfiguration: Equatable, Sendable {
             }
     }
 
+    /// ACP `session/new` and `session/load` `mcpServers` stdio server entry for
+    /// Gemini CLI (`--acp`). The token stays in `tokenFilePath` (`0o600`), never
+    /// in the Gemini process environment or argv.
+    public var geminiACPMCPServers: [[String: Any]] {
+        let envPairs: [[String: String]] = environment.keys.sorted().map { key in
+            ["name": key, "value": environment[key] ?? ""]
+        }
+        return [[
+            "name": "array_workspace",
+            "command": serverExecutable,
+            "args": [String](),
+            "env": envPairs,
+        ]]
+    }
+
     private static func tomlString(_ value: String) -> String {
         "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }

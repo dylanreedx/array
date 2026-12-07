@@ -33,6 +33,7 @@ public struct RoleRegistry: Sendable {
         case .pi: return ".pi/agents"
         case .claudeCode: return ".claude/agents"
         case .codex: return ".codex/agents"
+        case .gemini: return ".gemini/agents"
         }
     }
 
@@ -64,6 +65,7 @@ public struct RoleRegistry: Sendable {
         case .pi: return ["spawn_agent", "delegate_agent"]
         case .claudeCode: return ["Agent", "Task"]
         case .codex: return ["spawn_agent"]
+        case .gemini: return []
         }
     }
 
@@ -77,7 +79,7 @@ public struct RoleRegistry: Sendable {
     public static func hostToolNames(for harness: AgentHarness, projectStandards: Bool) -> [String] {
         switch harness {
         case .pi: return WorkspaceMCPToolCatalog.tools(projectStandards: projectStandards).map(\.name)
-        case .claudeCode, .codex: return []
+        case .claudeCode, .codex, .gemini: return []
         }
     }
 
@@ -208,7 +210,7 @@ public struct RoleRegistry: Sendable {
         guard let role = byID[roleId] else { throw Failure.unknownRole(roleId) }
         var model = fallback.model
         if let declared = role.model {
-            guard AgentModelConfig.modelOptions(for: .pi).contains(declared) else {
+            guard AgentModelConfig.modelOptions(for: harness).contains(declared) else {
                 throw Failure.unqualifiedModel(role: roleId, model: declared)
             }
             model = declared

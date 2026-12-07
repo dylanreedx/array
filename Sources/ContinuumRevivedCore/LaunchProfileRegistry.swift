@@ -74,6 +74,12 @@ public struct LaunchProfileRegistry: Sendable {
             agentKind: .codex
         ),
         LaunchProfileSpec(
+            id: "gemini",
+            displayName: "Gemini CLI Terminal",
+            kind: .tool(executableName: "gemini", args: []),
+            title: "Gemini CLI"
+        ),
+        LaunchProfileSpec(
             id: "nvim",
             displayName: "Neovim",
             kind: .tool(executableName: "nvim", args: ["."]),

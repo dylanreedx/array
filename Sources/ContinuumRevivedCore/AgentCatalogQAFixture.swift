@@ -46,6 +46,22 @@ public enum AgentCatalogQAFixture {
         effortLevels: ["openai-codex/gpt-6-astra": ["low", "medium", "high", "xhigh"]],
         defaultModel: "openai-codex/gpt-6-astra")
 
+    /// A real `gemini --list-models -o json` response (gemini-cli 0.72.0),
+    /// parsed by the same `GeminiCLIBackend.parseListModelsJSON` production uses.
+    public static let geminiListModelsResponse = #"""
+[
+  {"modelId":"auto","id":"auto","name":"Auto","displayName":"Auto","description":"Let Gemini CLI decide the best model for the task","contextLimits":{"inputTokens":1048576,"outputTokens":65536}},
+  {"modelId":"gemini-3.1-pro-preview","id":"gemini-3.1-pro-preview","name":"Gemini 3.1 Pro","displayName":"Gemini 3.1 Pro","contextLimits":{"inputTokens":1048576,"outputTokens":65536}},
+  {"modelId":"gemini-3.5-flash","id":"gemini-3.5-flash","name":"Gemini 3.5 Flash","displayName":"Gemini 3.5 Flash","contextLimits":{"inputTokens":1048576,"outputTokens":65536}},
+  {"modelId":"gemini-2.5-pro","id":"gemini-2.5-pro","name":"Gemini 2.5 Pro","displayName":"Gemini 2.5 Pro","contextLimits":{"inputTokens":1048576,"outputTokens":65536}}
+]
+"""#
+
+    public static let gemini: AgentHarnessCatalogSnapshot = {
+        GeminiCLIBackend.parseListModelsJSON(Data(geminiListModelsResponse.utf8))
+            ?? AgentHarnessCatalogSnapshot(harness: .gemini, readiness: .ready, models: [])
+    }()
+
     public static let pi: [String] = [
         "openai-codex/gpt-5.6-sol",
         "openai-codex/gpt-5.6-luna",
