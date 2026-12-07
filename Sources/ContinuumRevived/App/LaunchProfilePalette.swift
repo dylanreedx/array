@@ -295,21 +295,30 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         hostView.subviews.filter { $0.accessibilityIdentifier() == rootAccessibilityIdentifier }.count
     }
 
-    /// Vertical centre, in points, of what `view` paints between two x positions.
-    private static func inkMidY(of view: NSView, from minX: CGFloat, to maxX: CGFloat) -> CGFloat? {
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds), view.bounds.width > 0 else { return nil }
-        view.cacheDisplay(in: view.bounds, to: rep)
-        let scale = CGFloat(rep.pixelsWide) / view.bounds.width
-        var top: Int?, bottom = 0
-        for y in 0..<rep.pixelsHigh {
-            for x in Int(minX * scale)..<min(rep.pixelsWide, Int(maxX * scale))
-            where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.1 {
-                top = top ?? y
-                bottom = y
+    /// Vertical centre, in view points (origin bottom-left), of what the window server shows
+    /// of `view` between two view-local x positions. The window's own pixels, not
+    /// `cacheDisplay`: drawing a search field offscreen paints its separate search-button
+    /// subview over the cell-drawn magnifier and gives a double that no window shows.
+    private static func inkMidY(in host: NSWindow, of view: NSView, from minX: CGFloat, to maxX: CGFloat) -> CGFloat? {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        guard let image = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(host.windowNumber), [.boundsIgnoreFraming]) else { return nil }
+        let rep = NSBitmapImageRep(cgImage: image)
+        let scale = CGFloat(image.width) / host.frame.width
+        let region = view.convert(NSRect(x: minX, y: 0, width: maxX - minX, height: view.bounds.height), to: nil)
+        let left = Int(region.minX * scale), right = min(image.width, Int(region.maxX * scale))
+        let top = Int((host.frame.height - region.maxY) * scale), bottom = min(image.height, Int((host.frame.height - region.minY) * scale))
+        guard left < right, top < bottom, let background = rep.colorAt(x: left, y: top)?.usingColorSpace(.deviceRGB) else { return nil }
+        var first: Int?, last = 0
+        for y in top..<bottom {
+            for x in left..<right {
+                guard let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                      abs(color.brightnessComponent - background.brightnessComponent) > 0.12 else { continue }
+                first = first ?? y
+                last = y
                 break
             }
         }
-        return top.map { CGFloat($0 + bottom + 1) / 2 / scale }
+        return first.map { view.bounds.height - CGFloat($0 - top + last - top + 1) / 2 / scale }
     }
 
     static func runDuplicateRootSelfCheck() throws {
@@ -394,16 +403,17 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         // Compare drawn ink, not cell rects: a full-height text rect has the same centre as
         // the magnifier while the text inside it draws near the top. Capitals, so the ink's
         // centre is the one the eye reads.
+        host.orderFrontOffscreenForChecks()
         let placeholder = field.placeholderString
         for (state, typed) in [("placeholder", ""), ("typed text", "HHHH")] {
             field.placeholderString = "HHHH"
             field.stringValue = typed
             field.needsDisplay = true
             let textRect = fieldCell.searchTextRect(forBounds: field.bounds)
-            guard let glyphY = Self.inkMidY(of: field, from: glyphRect.minX, to: glyphRect.maxX),
-                  let textY = Self.inkMidY(of: field, from: textRect.minX, to: textRect.minX + 40),
+            guard let glyphY = Self.inkMidY(in: host, of: field, from: glyphRect.minX, to: glyphRect.maxX),
+                  let textY = Self.inkMidY(in: host, of: field, from: textRect.minX, to: textRect.minX + 40),
                   abs(textY - glyphY) <= 1 else {
-                throw PaletteSelfCheckError.failed("search \(state) is centred at \(String(describing: Self.inkMidY(of: field, from: textRect.minX, to: textRect.minX + 40))) but the magnifier at \(String(describing: Self.inkMidY(of: field, from: glyphRect.minX, to: glyphRect.maxX)))")
+                throw PaletteSelfCheckError.failed("search \(state) is centred at \(String(describing: Self.inkMidY(in: host, of: field, from: textRect.minX, to: textRect.minX + 40))) but the magnifier at \(String(describing: Self.inkMidY(in: host, of: field, from: glyphRect.minX, to: glyphRect.maxX)))")
             }
         }
         field.stringValue = ""
@@ -416,7 +426,13 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         do {
             let flatHost = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
             flatHost.contentView = NSView(frame: flatHost.contentRect(forFrameRect: flatHost.frame))
-            let flat = LaunchProfilePalette(defaults: defaults)
+            // Its own suite: Return records a recent, which a later leg must not inherit.
+            let flatSuite = "dev.arrayapp.macos.dev.palette-flat-check-\(UUID().uuidString)"
+            guard let flatDefaults = UserDefaults(suiteName: flatSuite) else {
+                throw PaletteSelfCheckError.failed("could not open the private defaults suite the flat-list leg writes into")
+            }
+            defer { flatDefaults.removePersistentDomain(forName: flatSuite) }
+            let flat = LaunchProfilePalette(defaults: flatDefaults)
             flat.show(near: flatHost, profiles: [], contextualActions: [.changeCurrentZoneScope])
             flat.typeForQA("op")
             let titles = flat.displayedTitlesForQA
@@ -428,6 +444,14 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
             flat.typeForQA("")
             guard !flat.sectionTitlesForQA.isEmpty else {
                 throw PaletteSelfCheckError.failed("the empty-query home must keep its sections")
+            }
+            // Return runs the top row (it closes the palette, so it comes last). "op" leads with Open board…, so the query that
+            // names Open file… is the one pressed.
+            var ran: LaunchPaletteAction?
+            flat.onSelectAction = { ran = $0; return true }
+            flat.typeForQA("ope file")
+            guard flat.keyForQA(keyCode: 36), ran == .openFile else {
+                throw PaletteSelfCheckError.failed("Return on the ope file list must run Open file…, ran \(String(describing: ran))")
             }
             flat.close()
         }
