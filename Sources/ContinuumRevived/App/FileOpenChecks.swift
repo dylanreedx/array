@@ -1862,7 +1862,7 @@ enum FileOpenChecks {
         guard let modeControl = markdownTile.qaModeControl else {
             throw Failure(message: "a markdown tile must offer a Preview/Edit control")
         }
-        window.orderFrontRegardless()
+        window.orderFrontOffscreenForChecks()
         host.layoutSubtreeIfNeeded()
         markdownTile.layoutSubtreeIfNeeded()
         let editPoint = modeControl.convert(
