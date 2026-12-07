@@ -37,10 +37,9 @@ enum AgentSessionHandoffAction: String, Equatable {
     case showApp
 }
 
-/// A banner action, painted from tokens in `draw(_:)`. The stock `.rounded`
-/// bezel is a fixed-size native asset: inside a tile the canvas magnifies,
-/// AppKit stretches it unevenly, so the button went wonky when zoomed out.
-/// Geometry here is plain points, so any scale transform keeps its proportions.
+/// A banner action, painted from tokens like the banner around it. The stock
+/// `.rounded` bezel was reported stretched at a zoomed-out canvas; that was not
+/// reproduced, so the cause is unknown.
 @MainActor
 final class AgentSessionHandoffButton: NSButton {
     static let height: CGFloat = 26
@@ -52,7 +51,6 @@ final class AgentSessionHandoffButton: NSButton {
         self.action = action
         isBordered = false
         setButtonType(.momentaryPushIn)
-        focusRingType = .none
         font = NSFont.systemFont(ofSize: 12, weight: .medium)
     }
 
@@ -61,6 +59,12 @@ final class AgentSessionHandoffButton: NSButton {
     override var intrinsicContentSize: NSSize {
         let text = NSAttributedString(string: title, attributes: [.font: font ?? NSFont.systemFont(ofSize: 12)])
         return NSSize(width: ceil(text.size().width) + 2 * CGFloat(Space.m), height: Self.height)
+    }
+
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: CGFloat(Radius.card), yRadius: CGFloat(Radius.card)).fill()
     }
 
     override func viewDidChangeEffectiveAppearance() {
