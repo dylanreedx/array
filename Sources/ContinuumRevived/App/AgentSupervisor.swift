@@ -14764,7 +14764,11 @@ final class AgentSupervisor {
     /// The status a tile would derive from this agent's stream, derived from the
     /// supervisor's own buffer — so a headless agent gets the same answer.
     func derivedStreamStatus(for id: AgentID) -> AgentStatus {
-        deriveAgentStatus(signals: deriveStatusSignals(
+        // A live turn is owned by the turn presence, which does not forget. The
+        // replay buffer below holds 500 events, so a long turn's start can fall out
+        // of it and the fold would read Idle in the middle of the turn.
+        if let live = presenceRowStatus(for: id) { return live }
+        return deriveAgentStatus(signals: deriveStatusSignals(
             from: history[id] ?? [], threadId: Self.threadId(for: id), engineStatus: .idle))
     }
 

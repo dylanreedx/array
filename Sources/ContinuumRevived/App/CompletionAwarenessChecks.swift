@@ -328,6 +328,23 @@ enum CompletionAwarenessChecks {
                        && tileView.chromeSnapshot?.agentStatusLabel == AgentStatusVocabulary.label(for: .working),
                        "the next Codex turn must replace Done with a single Working pill and keep it through activity sweep \(pass)")
         }
+        // A long turn pushes its own start out of the supervisor's replay buffer.
+        // The next tool event must not read as Idle and clear the Working title.
+        for index in 0..<AgentSupervisor.replayCap {
+            supervisor.qaDeliver(.contentDelta(threadId: "ws4", turnId: directTurn, streamKind: .assistant,
+                                               delta: "chunk \(index)"), to: agentId)
+        }
+        supervisor.qaDeliver(.itemStarted(threadId: "ws4", itemId: "tool-after-overflow",
+                                          kind: .commandExecution, title: "tool"), to: agentId)
+        for pass in 1...3 {
+            delegate.qaApplyAgentStatusesToCanvas()
+            _ = await waitUntil(timeout: 0.15, pollInterval: 0.02) { false }
+            tileView.wakeChrome()
+            tileView.layoutSubtreeIfNeeded()
+            try expect(badgeFrame() == nil && tileView.qaStatusPillRectInBar()?.isEmpty == false
+                       && tileView.chromeSnapshot?.agentStatusLabel == AgentStatusVocabulary.label(for: .working),
+                       "a long turn must keep its Working title after its start leaves the replay buffer (sweep \(pass))")
+        }
         try expectValue(await deliverAndSettle(
             .turnCompleted(threadId: "ws4", turnId: directTurn, outcome: .completed, errorMessage: nil),
             expectingSignal: true), "direct-navigation completion")
