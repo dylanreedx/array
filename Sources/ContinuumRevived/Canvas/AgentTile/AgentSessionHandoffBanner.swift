@@ -37,6 +37,59 @@ enum AgentSessionHandoffAction: String, Equatable {
     case showApp
 }
 
+/// A banner action, painted from tokens like the banner around it. The stock
+/// `.rounded` bezel was reported stretched at a zoomed-out canvas; that was not
+/// reproduced, so the cause is unknown.
+@MainActor
+final class AgentSessionHandoffButton: NSButton {
+    static let height: CGFloat = 26
+
+    init(title: String, target: AnyObject?, action: Selector?) {
+        super.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+        isBordered = false
+        setButtonType(.momentaryPushIn)
+        font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var intrinsicContentSize: NSSize {
+        let text = NSAttributedString(string: title, attributes: [.font: font ?? NSFont.systemFont(ofSize: 12)])
+        return NSSize(width: ceil(text.size().width) + 2 * CGFloat(Space.m), height: Self.height)
+    }
+
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: CGFloat(Radius.card), yRadius: CGFloat(Radius.card)).fill()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let theme = effectiveTokenTheme
+        let body = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: body, xRadius: CGFloat(Radius.card), yRadius: CGFloat(Radius.card))
+        (isHighlighted ? AgentSurfaceRole.rowSelected.color : SurfaceToken.cardMessage.color).nsColor(for: theme).setFill()
+        path.fill()
+        LineToken.separator.color.nsColor(for: theme).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        let text = NSAttributedString(string: title, attributes: [
+            .font: font ?? NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: TextToken.textPrimary.color.nsColor(for: theme),
+        ])
+        let size = text.size()
+        text.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
+    }
+}
+
 /// The banner. Paints in `draw(_:)` from tokens, like the band and the flip
 /// banner beside it, so it adds no layer colour for the ui-probe census.
 @MainActor
@@ -120,9 +173,7 @@ final class AgentSessionHandoffBanner: NSView {
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         buttonRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
         buttons = actions.map { action, title in
-            let button = NSButton(title: title, target: self, action: #selector(pressed(_:)))
-            button.bezelStyle = .rounded
-            button.controlSize = .regular
+            let button = AgentSessionHandoffButton(title: title, target: self, action: #selector(pressed(_:)))
             button.identifier = NSUserInterfaceItemIdentifier("agentTile.sessionHandoff.\(action.rawValue)")
             buttonRow.addArrangedSubview(button)
             return (action, button)
