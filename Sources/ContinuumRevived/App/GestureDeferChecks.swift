@@ -271,9 +271,9 @@ enum GestureDeferChecks {
         guard motionSeen >= motionSamples / 2 else {
             throw Failure(description: "positive control: the canvas reported motion for \(motionSeen) of \(motionSamples) inputs; the gesture did not drive the camera")
         }
-        guard ingestAtEnd - ingestBefore > 0 || !on else {
-            throw Failure(description: "positive control: no event reached the supervisor during motion")
-        }
+        try PanStreamCostChecks.requireStreamingDelivery(seconds: motionSeconds, deltaMs: deltaMs,
+            streamingAgents: fixture.streamingAgentCount, ticks: ticksAtEnd - ticksBefore, tileEvents: tileAtEnd - tileBefore,
+            ingests: ingestAtEnd - ingestBefore)
         guard drained, delivered, orderErrors.isEmpty else {
             throw Failure(description: "delivery: drained=\(drained) delivered=\(delivered) order=\(orderErrors.prefix(3))")
         }

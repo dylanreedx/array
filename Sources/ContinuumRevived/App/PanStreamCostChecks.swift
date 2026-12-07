@@ -21,12 +21,30 @@ enum PanStreamCostChecks {
         return Double(value.tv_sec) + Double(value.tv_nsec) / 1e9
     }
 
+    /// A source tick is only an attempted send. Require a conservative fraction
+    /// of the configured cadence at both consumers as well: the runner can
+    /// coalesce deltas and off-screen tiles can defer work during a gesture.
+    /// At most four streaming tiles are assumed to be visible; supervisor
+    /// ingests should reflect the full configured set of streaming agents.
+    static func requireStreamingDelivery(seconds: Double, deltaMs: Int, streamingAgents: Int, ticks: Int,
+                                         tileEvents: Int, ingests: Int) throws {
+        let expectedTicks = max(1, seconds * 1_000 / Double(deltaMs))
+        let minTicks = max(1, Int((expectedTicks * 0.25).rounded(.down)))
+        let agents = max(1, streamingAgents)
+        let minTileEvents = max(1, Int((expectedTicks * 0.10 * Double(min(4, agents))).rounded(.down)))
+        let minIngests = max(1, Int((expectedTicks * 0.10 * Double(agents)).rounded(.down)))
+        guard ticks >= minTicks, tileEvents >= minTileEvents, ingests >= minIngests else {
+            throw Failure(description: "positive control: insufficient streaming delivery for \(seconds)s at \(deltaMs)ms cadence with \(streamingAgents) streaming agents: source ticks \(ticks) (minimum \(minTicks)), tile events \(tileEvents) (minimum \(minTileEvents)), supervisor ingests \(ingests) (minimum \(minIngests))")
+        }
+    }
+
     static func run() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let rootPath = env["CONTINUUM_PROJECT_ROOT"], let supportPath = env["CONTINUUM_APP_SUPPORT"] else {
             throw Failure(description: "requires isolated CONTINUUM_PROJECT_ROOT and CONTINUUM_APP_SUPPORT")
         }
         let seconds = Double(env["PAN_COST_SECONDS"] ?? "") ?? 6
+        let deltaMs = max(5, Int(env["CANVAS_MOTION_DELTA_MS"] ?? "") ?? 50)
         let streams = env["PAN_COST_STREAM"] != "0"
         let pans = env["PAN_COST_PAN"] != "0"
         FrameGovernor.shared.qaReset()
@@ -38,7 +56,7 @@ enum PanStreamCostChecks {
         await spin(4)
         fixture.prepareStreaming()
         await spin(1)
-        if streams { fixture.startStreaming(delay: 0, tickLimit: Int((seconds + 4) * 20)) }
+        if streams { fixture.startStreaming(delay: 0, tickLimit: Int((seconds + 4) * 1_000 / Double(deltaMs))) }
         await spin(2)
 
         print("[pan-stream-cost] motion starts pid=\(getpid())"); fflush(stdout)
@@ -68,13 +86,19 @@ enum PanStreamCostChecks {
         let elapsed = ProcessInfo.processInfo.systemUptime - started
         let spent = mainThreadCPUSeconds() - cpu
         let tickCount = fixture.qaSourceTicks - ticks
+        let tileEvents = ManagedAgentTileNSView.qaTailEventsApplied - applied
+        let supervisorIngests = fixture.qaSupervisorIngestCount - ingests
         print(String(format: "[pan-stream-cost] stream=%d pan=%d: %.1f s, %d steps (%d in motion), main thread %.0f ms CPU = %.1f ms per second, %.2f ms per step; source ticks %d, tile events %d, supervisor ingests %d",
                      streams ? 1 : 0, pans ? 1 : 0, elapsed, steps, moving, spent * 1_000, spent * 1_000 / elapsed,
                      spent * 1_000 / Double(max(1, steps)), tickCount,
-                     ManagedAgentTileNSView.qaTailEventsApplied - applied, fixture.qaSupervisorIngestCount - ingests))
+                     tileEvents, supervisorIngests))
         if pans, moving < steps / 2 || travelled < 100 {
             throw Failure(description: "positive control: the pan did not drive the camera (\(moving)/\(steps), start \(origin), end \(canvas.viewport))")
         }
-        if streams, tickCount == 0 { throw Failure(description: "positive control: nothing streamed") }
+        if streams {
+            try requireStreamingDelivery(seconds: seconds, deltaMs: deltaMs,
+                                         streamingAgents: fixture.streamingAgentCount, ticks: tickCount,
+                                         tileEvents: tileEvents, ingests: supervisorIngests)
+        }
     }
 }

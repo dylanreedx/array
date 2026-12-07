@@ -57,6 +57,8 @@ enum IdleFramesChecks {
         let slot = 1.0 / 120
         var beats: [(t: Double, c: [String: Double])] = []
         let start = counters()
+        let ticksBefore = fixture.qaSourceTicks
+        let ingestsBefore = fixture.qaSupervisorIngestCount
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: slot, leeway: .microseconds(100))
         timer.setEventHandler {
@@ -66,6 +68,8 @@ enum IdleFramesChecks {
         await spin(seconds)
         timer.cancel()
         let end = counters()
+        let ticksDuring = fixture.qaSourceTicks - ticksBefore
+        let ingestsDuring = fixture.qaSupervisorIngestCount - ingestsBefore
 
         // Return path: a parked, streaming tile comes back through the production
         // promote and must refresh its held row at once.
@@ -122,6 +126,8 @@ enum IdleFramesChecks {
         guard beats.count > Int(seconds * 20) else {
             throw Failure(description: "positive control: only \(beats.count) heartbeats in \(seconds)s")
         }
+        try PanStreamCostChecks.requireStreamingDelivery(seconds: seconds, deltaMs: deltaMs,
+            streamingAgents: fixture.streamingAgentCount, ticks: ticksDuring, tileEvents: Int(delta["tailEvents"] ?? 0), ingests: ingestsDuring)
         guard (delta["transcriptApplies"] ?? 0) > 0 else {
             throw Failure(description: "positive control: no transcript applied while agents streamed")
         }
