@@ -658,6 +658,29 @@ enum CompletionAwarenessChecks {
         _ = await deliverAndSettle(
             .requestResolved(threadId: "ws4", requestId: requestId, decision: "ok"), expectingSignal: false)
 
+        // A request raised inside a live turn dies with it: through the real feed
+        // the mounted tile must repaint from Action required to Completed.
+        let boundTurn = nextTurn()
+        _ = await deliverAndSettle(.turnStarted(threadId: "ws4", turnId: boundTurn), expectingSignal: false)
+        _ = await deliverAndSettle(
+            .userInputRequested(threadId: "ws4", requestId: "bound-\(UUID().uuidString)",
+                                questions: [.init(key: "choice", prompt: "Choose")]),
+            expectingSignal: true)
+        try expect(tileView.qaAwarenessSignal?.kind == .actionRequired,
+                   "setup: the mounted tile must show Action required for the in-turn request")
+        let acksBeforeBound = delegate.qaCompletionAcknowledgmentCount
+        _ = await deliverAndSettle(
+            .turnCompleted(threadId: "ws4", turnId: boundTurn, outcome: .completed, errorMessage: nil),
+            expectingSignal: true)
+        record("G2-action-required-retires-with-turn")
+        // This tile is watched, so its fresh Completed is acknowledged and retired
+        // at once: the repaint is away from Action required, and the success
+        // acknowledgment having played proves the completion really replaced it.
+        try expect(tileView.qaAwarenessSignal?.kind != .actionRequired,
+                   "the mounted tile must stop showing Action required when its turn ends — got \(String(describing: tileView.qaAwarenessSignal?.kind))")
+        try expect(delegate.qaCompletionAcknowledgmentCount == acksBeforeBound + 1,
+                   "the completion behind the retired request must be acknowledged")
+
         // =====================================================================
         // H · EVERY FACT IS LOAD-BEARING, driven through real state rather than
         //     asserted about the struct. Each of these leaves the focus scope and
