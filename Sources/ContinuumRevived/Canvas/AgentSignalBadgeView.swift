@@ -17,7 +17,7 @@ final class AgentSignalBadgeView: NSView, AgentPageZoomScalable {
 
     func applyPageZoom(_ zoom: AgentPageZoom) {
         pageZoom = zoom
-        label.font = .monospacedSystemFont(ofSize: CGFloat(zoom.scaled(10)), weight: .semibold)
+        label.font = .token(.label, zoom: zoom)
         layer?.cornerRadius = CGFloat(zoom.scaled(CornerRole.radius(base: 11)))
         updateSize()
     }
@@ -31,7 +31,7 @@ final class AgentSignalBadgeView: NSView, AgentPageZoomScalable {
         layer?.cornerRadius = CGFloat(CornerRole.radius(base: 11))
         layer?.borderWidth = CGFloat(LineWidth.hairline)
         icon.imageScaling = .scaleProportionallyDown
-        label.font = .monospacedSystemFont(ofSize: 10, weight: .semibold)
+        label.font = .token(.label)
         label.lineBreakMode = .byTruncatingTail
         addSubview(icon)
         addSubview(label)
