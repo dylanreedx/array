@@ -4932,6 +4932,20 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--codex-process-isolation-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runCodexProcessIsolationChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--managed-codex-launch-check") {
             _ = NSApplication.shared
             Task { @MainActor in

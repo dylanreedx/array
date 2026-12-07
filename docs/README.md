@@ -29,6 +29,7 @@ hard rules are the same file — `CLAUDE.md` symlinks to it.
 
 - [Architecture overview](./internals/architecture-overview.md)
 - [Agent providers (pi, claude, codex)](./internals/providers.md)
+- [Codex shared app-server review](./internals/codex-shared-host.md)
 - [Managed orchestration gap status](./internals/managed-orchestration-gap-status.md) —
   host-text delivery, evidence limits and remaining contract consumers
 - [QA: the matrix, self-checks, witnesses](./internals/qa.md)

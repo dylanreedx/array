@@ -970,6 +970,8 @@ fi
 if [[ "${CONTINUUM_AGENT_IDLE_LIFECYCLE_ONLY:-0}" == "1" ]]; then
   run_leg scripts/check-matrix-inventory.sh
   run_app_check .build/debug/Array --claude-idle-session-check
+  run_app_check .build/debug/Array --codex-process-isolation-check
+  run_app_check .build/debug/Array --managed-codex-launch-check
   run_app_check .build/debug/Array --agent-presence-check
   run_app_check .build/debug/Array --agent-steering-recovery-check
   run_app_check .build/debug/Array --agent-queue-drain-check
@@ -1950,6 +1952,7 @@ run_app_check .build/debug/Array --managed-lead-plan-check
 run_app_check .build/debug/Array --lead-plan-steady-check
 run_app_check .build/debug/Array --lead-plan-model-check
 run_app_check .build/debug/Array --sidebar-footer-idle-check
+run_app_check .build/debug/Array --codex-process-isolation-check
 run_app_check .build/debug/Array --managed-codex-launch-check
 run_app_check .build/debug/Array --managed-codex-hooks-check
 run_app_check .build/debug/Array --first-helper-isolation-check
