@@ -352,6 +352,9 @@ enum CompletionAwarenessChecks {
         try expectValue(await deliverAndSettle(
             .turnCompleted(threadId: "ws4", turnId: directTurn, outcome: .completed, errorMessage: nil),
             expectingSignal: true), "direct-navigation completion")
+        try expect(delegate.agentSignalCenter.currentByTile[tileId]?.kind != .actionRequired
+                   && tileView.qaAwarenessSignal?.kind == .completed,
+                   "the mounted tile must repaint from Action required to Completed when the turn ending an in-turn request completes — got \(String(describing: tileView.qaAwarenessSignal?.kind))")
         try expect(supervisor.records[agentId]?.isUnread == true
                    && delegate.agentSignalCenter.currentByTile[tileId]?.kind == .completed
                    && !tileView.qaAwarenessBorderIsHidden,
