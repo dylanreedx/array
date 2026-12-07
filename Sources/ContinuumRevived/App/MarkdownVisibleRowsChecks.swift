@@ -112,6 +112,47 @@ enum MarkdownVisibleRowsChecks {
         try accessibility(markdown: markdown)
         try findReport(markdown: markdown)
         try productionDefault()
+        try pinnedResponderPreparation(markdown: markdown)
+    }
+
+    /// A focused row far from the clip stays mounted, leaving a gap of detached
+    /// rows between it and the clip's own set. Responsive scrolling may prepare
+    /// content only where rows are attached, so the prepared region must not
+    /// bridge that gap.
+    static func pinnedResponderPreparation(markdown: String) throws {
+        let on = try Fixture(enabled: true, theme: .dark, markdown: markdown)
+        defer { on.close() }
+        on.scroll(toY: on.maxScrollY)
+        guard let focused = on.document.richInlineTextViewsInSelectionOrder()
+            .last(where: { $0.window != nil && !$0.string.isEmpty }),
+              on.window.makeFirstResponder(focused) else {
+            throw Failure(description: "pinned-row witness could not focus a late row")
+        }
+        on.scroll(toY: 0)
+        let attachedBefore = Set(on.document.qaMountedRowIndices)
+        let pinned = attachedBefore.max() ?? 0
+        let nearTop = on.document.qaBlockViews.indices.filter {
+            on.document.qaBlockViews[$0].frame.minY < on.document.qaClipHeight * 2
+        }
+        try expect(pinned > (nearTop.max() ?? 0) + 3 && on.window.firstResponder === focused,
+                   "positive control: the focused row must stay mounted far below the clip's own rows (row \(pinned))")
+        // Shift the clip by a quarter of its height: every visible row is still mounted.
+        on.scroll(toY: on.document.qaClipHeight / 4)
+        try expect(on.visibleButUnmounted().isEmpty, "positive control: the shifted clip must already be fully mounted")
+        let visible = on.document.qaDocumentVisibleRect
+        let requested = FileMarkdownDocumentView.qaAttachedRegion(around: visible)
+        let detachedInRequest = on.document.qaBlockViews.filter {
+            $0.superview == nil && $0.frame.maxY > requested.minY && $0.frame.minY < requested.maxY
+        }
+        try expect(!detachedInRequest.isEmpty,
+                   "positive control: the nominal overscan must reach detached rows, or the witness proves nothing")
+        let prepared = on.document.qaPreparedRegion(requested: requested)
+        let bridged = on.document.qaBlockViews.enumerated().filter { _, view in
+            view.superview == nil && view.frame.maxY > prepared.minY && view.frame.minY < prepared.maxY
+        }.map(\.offset)
+        try expect(bridged.isEmpty,
+                   "the prepared region y=\(Int(prepared.minY))...\(Int(prepared.maxY)) covers detached rows \(bridged); a pinned focused row must not stretch it across the gap")
+        print("[markdown-visible-rows] pinned responder: row \(pinned) stays mounted; prepared region y=\(Int(prepared.minY))...\(Int(prepared.maxY)) covers only attached rows")
     }
 
     /// The switch's production default: with no QA override and no stored

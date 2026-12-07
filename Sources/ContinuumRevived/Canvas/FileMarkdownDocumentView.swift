@@ -162,6 +162,12 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
     /// Positive control only: detach one row behind the mounting logic's back.
     func qaDetachRow(at index: Int) { body.qaDetachRow(at: index) }
     var qaDocumentVisibleRect: NSRect { scrollView.contentView.documentVisibleRect }
+    /// What the body would let AppKit prepare for `requested` right now.
+    func qaPreparedRegion(requested: NSRect) -> NSRect {
+        body.updateMountedRows()
+        return body.preparedRegion(requested: requested, visible: scrollView.contentView.documentVisibleRect)
+    }
+    static func qaAttachedRegion(around visible: NSRect) -> NSRect { BodyView.attachedRegion(around: visible) }
     var qaScrollView: NSScrollView { scrollView }
 
     /// Every string the rendered document actually shows, walked out of the live
@@ -464,13 +470,16 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
                 return
             }
             updateMountedRows()
-            // The region AppKit may prepare is what is actually attached: the rows
-            // `mounted` holds, not the nominal overscan, which can reach past them
-            // when a scroll stays inside the already-mounted set.
+            super.prepareContent(in: preparedRegion(requested: rect, visible: visible))
+        }
+
+        /// The part of `rect` that is safe to prepare: the clip plus the overscan,
+        /// limited to rows that are actually attached.
+        func preparedRegion(requested rect: NSRect, visible: NSRect) -> NSRect {
             var attached = visible
             for index in mounted where rows[index].view.superview === self { attached = attached.union(rows[index].view.frame) }
             let clamped = rect.intersection(attached.intersection(Self.attachedRegion(around: visible)).union(visible))
-            super.prepareContent(in: clamped.isEmpty ? visible : clamped)
+            return clamped.isEmpty ? visible : clamped
         }
 
         func qaDetachRow(at index: Int) {
