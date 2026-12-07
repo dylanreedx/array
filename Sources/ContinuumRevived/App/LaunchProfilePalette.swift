@@ -365,6 +365,17 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         guard palette.paletteView is CommandCenterSurfaceView else {
             throw PaletteSelfCheckError.failed("palette root is not the glass command-center surface")
         }
+        // The magnifier is drawn into the cell's search-button rect; a rect whose aspect
+        // differs from the glyph's stretches it.
+        palette.paletteView?.layoutSubtreeIfNeeded()
+        guard let field = palette.searchField, let fieldCell = field.cell as? NSSearchFieldCell,
+              let glyph = fieldCell.searchButtonCell?.image, glyph.size.height > 0 else {
+            throw PaletteSelfCheckError.failed("the palette search field has no magnifier glyph to measure")
+        }
+        let glyphRect = fieldCell.searchButtonRect(forBounds: field.bounds)
+        guard glyphRect.height > 0, abs(glyphRect.width / glyphRect.height - glyph.size.width / glyph.size.height) < 0.05 else {
+            throw PaletteSelfCheckError.failed("the search magnifier is drawn in \(glyphRect.size) but its glyph is \(glyph.size): stretched")
+        }
         guard palette.displayEntries.contains(where: {
             if case CommandCenterDisplayEntry.section(CommandCenterCategory.create.rawValue) = $0 { return true }
             return false
@@ -1791,6 +1802,14 @@ final class PaletteSearchField: NSSearchField {
             let left = searchButtonRect(forBounds: rect).maxX + 6
             let right = cancelButtonRect(forBounds: rect).minX - 6
             return NSRect(x: left, y: rect.minY, width: max(0, right - left), height: rect.height)
+        }
+        /// The stock rect is as tall as the 28pt field, so AppKit stretches the glyph to
+        /// fill it. Draw it at the row-icon height with the glyph's own aspect, centred.
+        static let glyphHeight: CGFloat = 14
+        override func searchButtonRect(forBounds rect: NSRect) -> NSRect {
+            let size = searchButtonCell?.image?.size ?? NSSize(width: 1, height: 1)
+            let width = size.height > 0 ? Self.glyphHeight * size.width / size.height : Self.glyphHeight
+            return NSRect(x: rect.minX + 2, y: rect.midY - Self.glyphHeight / 2, width: width, height: Self.glyphHeight)
         }
         override func searchTextRect(forBounds rect: NSRect) -> NSRect { textBounds(rect) }
         override func drawingRect(forBounds rect: NSRect) -> NSRect { textBounds(rect) }
