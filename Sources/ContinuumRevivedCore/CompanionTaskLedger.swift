@@ -145,6 +145,14 @@ public final class CompanionTaskLedger: @unchecked Sendable {
     private var journalNeedsReset = false
     private let writer: AtomicWriter
     private var file: File
+    private struct CachedSnapshot {
+        let batch: CompanionTaskSnapshotBatch
+        let cutoff: Double
+        let nextExpiry: Double
+    }
+    private var cachedSnapshot: CachedSnapshot?
+    private let snapshotBuilds = QACounter()
+    public var snapshotBuildsForQA: Int { snapshotBuilds.value }
     private let clock: @Sendable () -> Date
     /// A task with no live run leaves the published batch this long after its
     /// last change. Far longer than the relay's one-hour alert lifetime, so a
@@ -308,6 +316,7 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         guard let base = batchBase else { return }
         batchBase = nil
         guard file != base else { return }
+        cachedSnapshot = nil
         Self.stamp(&file, against: base, at: clock().timeIntervalSince1970)
         guard base.revision < UInt64.max else { throw CompanionTaskLedgerError.revisionExhausted }
         file.revision = max(file.revision, base.revision + 1)
@@ -661,6 +670,15 @@ public final class CompanionTaskLedger: @unchecked Sendable {
             }
         }
         lock.lock(); defer { lock.unlock() }
+        let cutoff = clock().timeIntervalSince1970 - Self.quietTaskWindow
+        // Batched edits are visible before their revision changes. A quiet
+        // task also ages out with no ledger change; a clock rollback can
+        // bring previously expired history back into the batch.
+        if batchBase == nil, let cachedSnapshot, cachedSnapshot.batch.revision == file.revision,
+           cutoff >= cachedSnapshot.cutoff, cutoff < cachedSnapshot.nextExpiry {
+            return cachedSnapshot.batch
+        }
+        snapshotBuilds.increment()
         // Never truncate live/unknown membership to make a payload fit. A host
         // that exhausts the bounded wire contract withholds publication instead.
         let runsByTask = Dictionary(grouping: file.runs.values, by: \.task)
@@ -680,7 +698,6 @@ public final class CompanionTaskLedger: @unchecked Sendable {
                 [.running, .queued, .needsInput, .needsApproval].contains($0.member.state)
             }
         })
-        let cutoff = clock().timeIntervalSince1970 - Self.quietTaskWindow
         let taskTable = file.tasks
         let recent = { (id: UUID) in (taskTable[id]!.touchedAt ?? 0) > cutoff }
         // Retain local provenance/tombstones, but bound settled wire history.
@@ -692,12 +709,16 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         let selected = live.union(unsettled.filter(recent)).union(history.prefix(128))
         guard selected.count <= 512, selected.reduce(0, { $0 + (runsByTask[$1]?.count ?? 0) }) <= 4096,
               selected.allSatisfy({ (runsByTask[$0]?.count ?? 0) <= 1000 }) else { throw CompanionTaskLedgerError.capacityExceeded }
+        var nextExpiry = Double.infinity
         let tasks = selected.sorted { $0.uuidString < $1.uuidString }.map { id in
             let task = file.tasks[id]!
+            if !live.contains(id) { nextExpiry = min(nextExpiry, task.touchedAt ?? 0) }
             let members = (runsByTask[id] ?? []).map(\.member).sorted { $0.runID.uuidString < $1.runID.uuidString }
             return CompanionTaskSnapshot(taskID: id, rootRunID: task.root, membershipComplete: task.complete && task.admissions.isEmpty && task.unknownBackground.isEmpty && task.unknownProviderRuns.isEmpty,
                                          members: members)
         }
-        return .init(publisherID: file.publisherID, revision: file.revision, tasks: tasks)
+        let batch = CompanionTaskSnapshotBatch(publisherID: file.publisherID, revision: file.revision, tasks: tasks)
+        if batchBase == nil { cachedSnapshot = .init(batch: batch, cutoff: cutoff, nextExpiry: nextExpiry) }
+        return batch
     }
 }

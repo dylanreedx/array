@@ -53,6 +53,10 @@ if CommandLine.arguments.contains("--companion-task-ledger-check") {
     do { try runCompanionTaskLedgerChecks(); exit(0) }
     catch { print("FAIL companion task ledger: \(error)"); exit(1) }
 }
+if CommandLine.arguments.contains("--companion-task-snapshot-work-check") {
+    do { print(try runCompanionTaskSnapshotWorkChecks()); exit(0) }
+    catch { print("FAIL companion task snapshot work: \(error)"); exit(1) }
+}
 
 if CommandLine.arguments.contains("--slash-command-data-check") {
     do {

@@ -296,7 +296,7 @@ development gate; full release verification remains required.
 filter recovery and row-action checks. Full release verification remains required.
 --sidebar-truthful-rows rebuilds the app and reports the sidebar state truth table and managed attention badge.
 --sidebar-streaming-budget runs the streaming row budget and its sidebar cost neighbors serially against the existing Debug app executable.
---background-agent-work runs the offline plan drawer checks against existing Debug executables.
+--background-agent-work runs the offline plan drawer and companion task checks against existing Debug executables.
 --workspace-selector rebuilds the app and reports dropdown, titlebar, workspace
 management, shared choice geometry and appearance gates. Full release verification
 remains required.
@@ -1057,6 +1057,10 @@ if [[ "$BACKGROUND_AGENT_WORK_ONLY" -eq 1 ]]; then
   run_app_check .build/debug/Array --lead-plan-steady-check
   run_app_check .build/debug/Array --managed-lead-plan-check
   run_app_check .build/debug/Array --lead-plan-popover-check
+  run_leg .build/debug/ContinuumRevivedCoreChecks --companion-task-snapshot-work-check
+  run_leg .build/debug/ContinuumRevivedCoreChecks --companion-task-ledger-check
+  run_leg .build/debug/ContinuumRevivedSyncChecks --companion-task-publication-check
+  run_app_check .build/debug/Array --companion-task-host-check
   matrix_report 'Background agent work matrix (targeted; already built)'
   exit $?
 fi
@@ -1463,6 +1467,7 @@ if [[ "$COMPANION_TASKS_ONLY" -eq 1 ]]; then
   run swift build --disable-sandbox --skip-update --product continuum-relay-legacy
   run swift build --disable-sandbox --skip-update --product ContinuumRevivedRelayChecks
   run_leg .build/debug/ContinuumRevivedCoreChecks --companion-task-ledger-check
+  run_leg .build/debug/ContinuumRevivedCoreChecks --companion-task-snapshot-work-check
   run_leg .build/debug/ContinuumRevivedCoreChecks --companion-agent-destination-check
   run_leg .build/debug/ContinuumRevivedSyncChecks --companion-task-publication-check
   run_app_check .build/debug/Array --companion-task-host-check
@@ -2067,6 +2072,7 @@ run_app_check .build/debug/Array --ui-test-support-check
 # PiAgentRunner and become a second owner.
 run_app_check .build/debug/Array --agent-supervisor-check
 run_leg .build/debug/ContinuumRevivedSyncChecks --companion-task-publication-check
+run_leg .build/debug/ContinuumRevivedCoreChecks --companion-task-snapshot-work-check
 run_app_check .build/debug/Array --companion-task-host-check
 run_app_check .build/debug/Array --agent-notify-check
 run_app_check .build/debug/Array --companion-command-check
