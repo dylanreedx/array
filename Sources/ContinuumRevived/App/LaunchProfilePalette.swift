@@ -416,7 +416,13 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         do {
             let flatHost = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
             flatHost.contentView = NSView(frame: flatHost.contentRect(forFrameRect: flatHost.frame))
-            let flat = LaunchProfilePalette(defaults: defaults)
+            // Its own suite: Return records a recent, which a later leg must not inherit.
+            let flatSuite = "dev.arrayapp.macos.dev.palette-flat-check-\(UUID().uuidString)"
+            guard let flatDefaults = UserDefaults(suiteName: flatSuite) else {
+                throw PaletteSelfCheckError.failed("could not open the private defaults suite the flat-list leg writes into")
+            }
+            defer { flatDefaults.removePersistentDomain(forName: flatSuite) }
+            let flat = LaunchProfilePalette(defaults: flatDefaults)
             flat.show(near: flatHost, profiles: [], contextualActions: [.changeCurrentZoneScope])
             flat.typeForQA("op")
             let titles = flat.displayedTitlesForQA
@@ -428,6 +434,14 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
             flat.typeForQA("")
             guard !flat.sectionTitlesForQA.isEmpty else {
                 throw PaletteSelfCheckError.failed("the empty-query home must keep its sections")
+            }
+            // Return runs the top row (it closes the palette, so it comes last). "op" leads with Open board…, so the query that
+            // names Open file… is the one pressed.
+            var ran: LaunchPaletteAction?
+            flat.onSelectAction = { ran = $0; return true }
+            flat.typeForQA("ope file")
+            guard flat.keyForQA(keyCode: 36), ran == .openFile else {
+                throw PaletteSelfCheckError.failed("Return on the ope file list must run Open file…, ran \(String(describing: ran))")
             }
             flat.close()
         }
