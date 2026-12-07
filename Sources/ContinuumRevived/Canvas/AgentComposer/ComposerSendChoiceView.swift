@@ -203,7 +203,8 @@ final class ComposerSendChoiceView: NSView, AgentPageZoomScalable {
 @MainActor
 final class ComposerMenuChevronButton: NSControl, TokenThemed, AgentPageZoomScalable {
     private let iconView = NSImageView(frame: .zero)
-    private var isPressed = false
+    private lazy var press = ControlPressHold { [weak self] in self?.applyTokens() }
+    var qaIsPressed: Bool { press.isPressed }
     private(set) var pageZoom: AgentPageZoom = .default
 
     override init(frame frameRect: NSRect) {
@@ -244,20 +245,32 @@ final class ComposerMenuChevronButton: NSControl, TokenThemed, AgentPageZoomScal
     /// The press holds until release. It used to be set and cleared inside
     /// this one call, so it never reached the screen.
     override func mouseDown(with event: NSEvent) {
-        isPressed = true
-        applyTokens()
+        press.begin()
         _ = sendAction(action, to: target)
     }
 
-    override func mouseUp(with event: NSEvent) {
-        guard isPressed else { return super.mouseUp(with: event) }
-        isPressed = false
-        applyTokens()
+    override func mouseDragged(with event: NSEvent) { press.drag(event, in: self) }
+    override func mouseUp(with event: NSEvent) { press.end() }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        window?.invalidateCursorRects(for: self)
+        press.end()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { press.end() }
     }
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
+        if isEnabled, !isHiddenOrHasHiddenAncestor { addCursorRect(bounds, cursor: .pointingHand) }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -293,7 +306,7 @@ final class ComposerMenuChevronButton: NSControl, TokenThemed, AgentPageZoomScal
         layer?.borderWidth = focused ? CGFloat(LineWidth.hairline) : 0
         layer?.borderColor = AgentLineRole.focusRing.color.cgColor(for: theme)
         iconView.contentTintColor = TextToken.textOnAccent.color.nsColor(for: theme)
-        alphaValue = isPressed ? 0.78 : 1
+        alphaValue = press.isPressed ? 0.78 : 1
     }
 
     func applyPageZoom(_ zoom: AgentPageZoom) {

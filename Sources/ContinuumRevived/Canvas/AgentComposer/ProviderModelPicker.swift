@@ -704,10 +704,19 @@ extension ProviderModelButton {
         guard let button = footer.modelButton as? ProviderModelButton else {
             throw SelfCheckError.message("footer's model trigger must be the ProviderModelButton")
         }
+        let previousReduced = ChoicePanelMotion.prefersReducedMotion
+        ChoicePanelMotion.prefersReducedMotion = { false }
+        defer { ChoicePanelMotion.prefersReducedMotion = previousReduced }
         button.presentPopover()
         guard let picker = button.qaPickerView else {
             throw SelfCheckError.message("presenting must install the picker surface")
         }
+        // The picker plays the shared entrance and rests with no blur filter.
+        let chromeLayer = picker.window?.contentView?.layer
+        try expect(chromeLayer?.animation(forKey: ChoicePanelMotion.enterKey) != nil, "the picker appeared without the shared entrance")
+        RunLoop.current.run(until: Date().addingTimeInterval(ChoicePanelMotion.enterDuration + 0.2))
+        try expect(chromeLayer?.animation(forKey: ChoicePanelMotion.enterKey) == nil && chromeLayer?.filters?.isEmpty ?? true,
+                   "the settled picker still carries its entrance blur")
         try expect(button.presentedPopoverIsVisible, "picker panel should be visible after present")
         try expect(picker.qaProviderIDs == ["openai-codex", "anthropic"],
                    "rail lists the catalogue's providers, got \(picker.qaProviderIDs)")
