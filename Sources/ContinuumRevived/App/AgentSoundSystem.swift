@@ -459,6 +459,30 @@ enum AgentAwarenessSelfCheck {
             try expect(endCenter.currentByTile[endTile]?.kind != .actionRequired,
                        "\(label): Action required must retire when the turn settles")
         }
+        // Boundary order. A request raised in a live turn and ended by the very
+        // next event retires; one raised after the turn settled is kept; a
+        // non-terminal event never retires it. The reducer dedupes by event id
+        // across tiles, so each case carries its own request and turn ids.
+        let orderCenter = AgentSignalCenter(defaults: defaults, library: library, player: AgentSoundPlayer())
+        func order(_ name: String, _ events: (String) -> [AgentRuntimeEvent]) -> AgentSignalKind? {
+            let tile = UUID()
+            for event in [AgentRuntimeEvent.turnStarted(threadId: "qa", turnId: name)] + events(name) {
+                _ = orderCenter.ingest(event: event, agentID: nil, tileID: tile)
+            }
+            return orderCenter.currentByTile[tile]?.kind
+        }
+        func ask(_ name: String) -> AgentRuntimeEvent {
+            .userInputRequested(threadId: "qa", requestId: name, questions: [.init(key: "choice", prompt: "Choose")])
+        }
+        func finish(_ name: String) -> AgentRuntimeEvent {
+            .turnCompleted(threadId: "qa", turnId: name, outcome: .completed, errorMessage: nil)
+        }
+        try expect(order("request-then-done") { [ask($0), finish($0)] } == .completed,
+                   "request then completion: the completion must become current")
+        try expect(order("done-then-request") { [finish($0), ask($0)] } == .actionRequired,
+                   "completion then request: the request must keep its badge")
+        try expect(order("non-terminal") { [ask($0), .semanticSignal(threadId: "qa", itemId: $0, kind: .gitPushSucceeded)] } == .actionRequired,
+                   "a non-terminal event must not retire Action required")
         _ = AgentSoundSettingsView(defaults: defaults, library: library)
 
         // Sound on by default (decisions pass): the master switch reads ON when
