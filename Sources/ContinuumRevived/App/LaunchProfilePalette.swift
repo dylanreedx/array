@@ -266,6 +266,7 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
     }
     var sectionTitlesForQA: [String] { displayEntries.compactMap { if case let .section(title) = $0 { return title }; return nil } }
     var footerTextForQA: String { footerLabel?.stringValue ?? "" }
+    var displayedTitlesForQA: [String] { displayEntries.compactMap { if case let .item(item) = $0 { return item.title }; return nil } }
     var filteredDisplayNamesForQA: [String] { filtered.map(\.displayName) }
 
     var selectedDisplayNameForQA: String? {
@@ -292,6 +293,23 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
 
     static func paletteRootCount(in hostView: NSView) -> Int {
         hostView.subviews.filter { $0.accessibilityIdentifier() == rootAccessibilityIdentifier }.count
+    }
+
+    /// Vertical centre, in points, of what `view` paints between two x positions.
+    private static func inkMidY(of view: NSView, from minX: CGFloat, to maxX: CGFloat) -> CGFloat? {
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds), view.bounds.width > 0 else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let scale = CGFloat(rep.pixelsWide) / view.bounds.width
+        var top: Int?, bottom = 0
+        for y in 0..<rep.pixelsHigh {
+            for x in Int(minX * scale)..<min(rep.pixelsWide, Int(maxX * scale))
+            where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.1 {
+                top = top ?? y
+                bottom = y
+                break
+            }
+        }
+        return top.map { CGFloat($0 + bottom + 1) / 2 / scale }
     }
 
     static func runDuplicateRootSelfCheck() throws {
@@ -373,8 +391,45 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
             throw PaletteSelfCheckError.failed("the palette search field has no magnifier glyph to measure")
         }
         let glyphRect = fieldCell.searchButtonRect(forBounds: field.bounds)
+        // Compare drawn ink, not cell rects: a full-height text rect has the same centre as
+        // the magnifier while the text inside it draws near the top. Capitals, so the ink's
+        // centre is the one the eye reads.
+        let placeholder = field.placeholderString
+        for (state, typed) in [("placeholder", ""), ("typed text", "HHHH")] {
+            field.placeholderString = "HHHH"
+            field.stringValue = typed
+            field.needsDisplay = true
+            let textRect = fieldCell.searchTextRect(forBounds: field.bounds)
+            guard let glyphY = Self.inkMidY(of: field, from: glyphRect.minX, to: glyphRect.maxX),
+                  let textY = Self.inkMidY(of: field, from: textRect.minX, to: textRect.minX + 40),
+                  abs(textY - glyphY) <= 1 else {
+                throw PaletteSelfCheckError.failed("search \(state) is centred at \(String(describing: Self.inkMidY(of: field, from: textRect.minX, to: textRect.minX + 40))) but the magnifier at \(String(describing: Self.inkMidY(of: field, from: glyphRect.minX, to: glyphRect.maxX)))")
+            }
+        }
+        field.stringValue = ""
+        field.placeholderString = placeholder
         guard glyphRect.height > 0, abs(glyphRect.width / glyphRect.height - glyph.size.width / glyph.size.height) < 0.05 else {
             throw PaletteSelfCheckError.failed("the search magnifier is drawn in \(glyphRect.size) but its glyph is \(glyph.size): stretched")
+        }
+        // A typed search is one flat list in rank order: no section header may seat a weak
+        // hit (Change Project/Home, whose subtitle holds "scope") above Open file….
+        do {
+            let flatHost = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
+            flatHost.contentView = NSView(frame: flatHost.contentRect(forFrameRect: flatHost.frame))
+            let flat = LaunchProfilePalette(defaults: defaults)
+            flat.show(near: flatHost, profiles: [], contextualActions: [.changeCurrentZoneScope])
+            flat.typeForQA("op")
+            let titles = flat.displayedTitlesForQA
+            guard flat.sectionTitlesForQA.isEmpty,
+                  let open = titles.firstIndex(of: "Open file…"), let change = titles.firstIndex(of: "Change Project/Home"),
+                  open < change else {
+                throw PaletteSelfCheckError.failed("a typed search must be one flat ranked list with Open file… above Change Project/Home, got headers \(flat.sectionTitlesForQA) titles \(titles)")
+            }
+            flat.typeForQA("")
+            guard !flat.sectionTitlesForQA.isEmpty else {
+                throw PaletteSelfCheckError.failed("the empty-query home must keep its sections")
+            }
+            flat.close()
         }
         guard palette.displayEntries.contains(where: {
             if case CommandCenterDisplayEntry.section(CommandCenterCategory.create.rawValue) = $0 { return true }
@@ -1348,9 +1403,18 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
                 defaults.set(recentIDs, forKey: Self.recentDefaultsKey)
             }
             sections = LaunchPaletteModel.makeSections(rows: rows, query: query, recentIDs: recentIDs)
+        } else if navigationLevel == .root {
+            // A typed search is one list in rank order. Section headers would pull a
+            // weak hit in an earlier section above a strong one in a later one.
+            let ranked = LaunchPaletteModel.searchItems(
+                index: searchIndex, query: query, lastPicks: lastPicks, narrowing: searchNarrowing)
+            displayEntries = ranked.map(CommandCenterDisplayEntry.item)
+            filtered = ranked.map(\.row)
+            selectFirstSelectableAfterFilter()
+            return
         } else {
             sections = LaunchPaletteModel.makeSections(
-                index: searchIndex, query: query, lastPicks: navigationLevel == .root ? lastPicks : [:],
+                index: searchIndex, query: query, lastPicks: [:],
                 narrowing: searchNarrowing)
         }
         displayEntries = sections.flatMap { section -> [CommandCenterDisplayEntry] in
@@ -1417,6 +1481,10 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
             return [.section(section.category.rawValue)] + section.items.map(CommandCenterDisplayEntry.item)
         }
         filtered = sections.flatMap(\.items).map(\.row)
+        selectFirstSelectableAfterFilter()
+    }
+
+    private func selectFirstSelectableAfterFilter() {
         tableView?.reloadData()
         if let first = displayEntries.indices.first(where: { index in
             guard case let .item(item) = displayEntries[index] else { return false }
@@ -1798,10 +1866,14 @@ private enum CommandCenterDisplayEntry {
 /// and ends before the clear button, and the editor is given that rect.
 final class PaletteSearchField: NSSearchField {
     private final class Cell: NSSearchFieldCell {
+        /// One line tall and centred on the field, like the magnifier: the stock rect is
+        /// the full field height and the text drew in its upper part.
         private func textBounds(_ rect: NSRect) -> NSRect {
             let left = searchButtonRect(forBounds: rect).maxX + 6
             let right = cancelButtonRect(forBounds: rect).minX - 6
-            return NSRect(x: left, y: rect.minY, width: max(0, right - left), height: rect.height)
+            let font = self.font ?? .systemFont(ofSize: 16, weight: .medium)
+            let line = ceil(font.ascender - font.descender)
+            return NSRect(x: left, y: rect.midY - line / 2, width: max(0, right - left), height: line)
         }
         /// The stock rect is as tall as the 28pt field, so AppKit stretches the glyph to
         /// fill it. Draw it at the row-icon height with the glyph's own aspect, centred.
