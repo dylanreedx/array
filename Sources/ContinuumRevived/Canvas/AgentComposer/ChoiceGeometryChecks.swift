@@ -80,6 +80,7 @@ enum ChoiceGeometryChecks {
         try checkCatalogRefreshRerunsTheFitDecision()
         try checkShortRowShortensOneTriggerAndNoMenu()
         try checkSubPointRoundingKeepsTheTitle()
+        try ChoiceFeelChecks.run()
         let touched = standardGuard.finish()
         guard touched.isEmpty else {
             throw CheckError.message("the leg wrote the owner's agent keys in the standard defaults domain: \(touched)")

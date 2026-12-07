@@ -71,13 +71,15 @@ enum ProviderModelGrouping {
     }
 }
 
-/// One square rail button: provider glyph (first letter of the display name),
+/// One square rail button: the provider's mark (the same CLI marks the harness
+/// rows and sidebar draw; the display name's first letter when Array has none),
 /// tooltip with the full name, hover/selected painted with the same surface
 /// roles as choice rows.
 @MainActor
 private final class ProviderRailButton: NSControl, TokenThemed, AgentPageZoomScalable {
     let groupID: String
     private let glyphLabel = NSTextField(labelWithString: "")
+    private let markView = NSImageView(frame: .zero)
     private var isHovered = false
     private var trackingArea: NSTrackingArea?
     var isSelectedProvider = false { didSet { applyTokens() } }
@@ -101,6 +103,15 @@ private final class ProviderRailButton: NSControl, TokenThemed, AgentPageZoomSca
         glyphLabel.font = .token(.body, zoom: pageZoom)
         glyphLabel.alignment = .center
         addSubview(glyphLabel)
+        if let mark = BrandMark96.mark(forModel: group.id + "/") {
+            let image = (mark.copy() as? NSImage) ?? mark
+            image.isTemplate = true
+            markView.image = image
+            markView.imageScaling = .scaleProportionallyUpOrDown
+            markView.setAccessibilityElement(false)
+            glyphLabel.isHidden = true
+            addSubview(markView)
+        }
         toolTip = group.title
         setAccessibilityRole(.button)
         setAccessibilityLabel(group.title)
@@ -126,6 +137,9 @@ private final class ProviderRailButton: NSControl, TokenThemed, AgentPageZoomSca
 
     override func layout() {
         super.layout()
+        let markSide = CGFloat(pageZoom.scaled(16))
+        markView.frame = NSRect(x: floor((bounds.width - markSide) / 2), y: floor((bounds.height - markSide) / 2),
+                                width: markSide, height: markSide)
         glyphLabel.sizeToFit()
         glyphLabel.frame = NSRect(
             x: floor((bounds.width - glyphLabel.frame.width) / 2),
@@ -146,6 +160,11 @@ private final class ProviderRailButton: NSControl, TokenThemed, AgentPageZoomSca
     override func mouseEntered(with event: NSEvent) { isHovered = true; applyTokens() }
     override func mouseExited(with event: NSEvent) { isHovered = false; applyTokens() }
     override func mouseDown(with event: NSEvent) { onPick?(groupID) }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+    var qaShowsMark: Bool { markView.image != nil && !markView.isHidden }
     override func accessibilityPerformPress() -> Bool {
         onPick?(groupID)
         return true
@@ -162,6 +181,7 @@ private final class ProviderRailButton: NSControl, TokenThemed, AgentPageZoomSca
         // gate as an unregistered literal.
         layer?.backgroundColor = background?.cgColor(for: theme)
         glyphLabel.textColor = (isSelectedProvider ? TextToken.textPrimary : .textSecondary).color.nsColor(for: theme)
+        markView.contentTintColor = (isSelectedProvider || isHovered ? TextToken.textPrimary : .textSecondary).color.nsColor(for: theme)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -379,6 +399,8 @@ final class ProviderModelPickerView: NSView, TokenThemed, AgentPageZoomScalable 
     var qaProviderIDs: [String] { groups.map(\.id) }
     var qaProviderTitles: [String] { groups.map(\.title) }
     var qaSelectedProviderID: String { selectedGroupID }
+    /// Providers whose rail button draws a mark rather than a letter.
+    var qaProvidersWithMarks: [String] { railButtons.filter(\.qaShowsMark).map(\.groupID) }
     var qaVisibleModelIDs: [String] { listView?.qaItems.map(\.id) ?? [] }
 
     /// Every row the pane holds must actually FIT it.
@@ -424,6 +446,8 @@ final class ProviderModelPopoverController {
     var pageZoom: AgentPageZoom = .default
 
     var isPresented: Bool { panel?.isVisible == true }
+    /// Which way the open panel arrived, so it leaves back toward its anchor.
+    private var descends = false
 
     deinit {
         MainActor.assumeIsolated { dismiss() }
@@ -480,6 +504,11 @@ final class ProviderModelPopoverController {
         window.addChildWindow(panel, ordered: .above)
         installDismissalObservers(for: window, anchor: view)
         panel.orderFront(nil)
+        if let chrome = panel.contentView {
+            let screenAnchor = window.convertToScreen(view.convert(anchor, to: nil))
+            descends = panel.frame.midY < screenAnchor.midY
+            ChoicePanelMotion.enter(chrome, descends: descends)
+        }
         panel.makeKey()
         if let target = picker.keyboardTarget { panel.makeFirstResponder(target) }
         NSAccessibility.post(
@@ -491,8 +520,19 @@ final class ProviderModelPopoverController {
     func dismiss() {
         removeDismissalObservers()
         if let panel {
-            parentWindow?.removeChildWindow(panel)
-            panel.orderOut(nil)
+            let parent = parentWindow
+            if panel.isVisible, ChoicePanelMotion.shouldAnimate, let chrome = panel.contentView {
+                // Let go now; the panel plays the shared exit, taking no clicks.
+                panel.ignoresMouseEvents = true
+                ChoicePanelMotion.leave(chrome, descends: descends)
+                DispatchQueue.main.asyncAfter(deadline: .now() + ChoicePanelMotion.leaveDuration) { [weak parent] in
+                    parent?.removeChildWindow(panel)
+                    panel.orderOut(nil)
+                }
+            } else {
+                parent?.removeChildWindow(panel)
+                panel.orderOut(nil)
+            }
         }
         panel = nil
         pickerView = nil
@@ -664,10 +704,19 @@ extension ProviderModelButton {
         guard let button = footer.modelButton as? ProviderModelButton else {
             throw SelfCheckError.message("footer's model trigger must be the ProviderModelButton")
         }
+        let previousReduced = ChoicePanelMotion.prefersReducedMotion
+        ChoicePanelMotion.prefersReducedMotion = { false }
+        defer { ChoicePanelMotion.prefersReducedMotion = previousReduced }
         button.presentPopover()
         guard let picker = button.qaPickerView else {
             throw SelfCheckError.message("presenting must install the picker surface")
         }
+        // The picker plays the shared entrance and rests with no blur filter.
+        let chromeLayer = picker.window?.contentView?.layer
+        try expect(chromeLayer?.animation(forKey: ChoicePanelMotion.enterKey) != nil, "the picker appeared without the shared entrance")
+        RunLoop.current.run(until: Date().addingTimeInterval(ChoicePanelMotion.enterDuration + 0.2))
+        try expect(chromeLayer?.animation(forKey: ChoicePanelMotion.enterKey) == nil && chromeLayer?.filters?.isEmpty ?? true,
+                   "the settled picker still carries its entrance blur")
         try expect(button.presentedPopoverIsVisible, "picker panel should be visible after present")
         try expect(picker.qaProviderIDs == ["openai-codex", "anthropic"],
                    "rail lists the catalogue's providers, got \(picker.qaProviderIDs)")
@@ -711,6 +760,8 @@ extension ProviderModelButton {
         try expect(footer.qaSettings.model == "anthropic/claude-x",
                    "footer settings must reflect the chosen model, got \(footer.qaSettings.model)")
         try expect(!button.presentedPopoverIsVisible, "choose must dismiss the picker")
+        // The panel plays the shared exit (taking no clicks), then is ordered out.
+        RunLoop.current.run(until: Date().addingTimeInterval(ChoicePanelMotion.leaveDuration + 0.12))
         if let panelWindowNumber,
            NSApp.windows.contains(where: { $0.windowNumber == panelWindowNumber && $0.isVisible }) {
             throw SelfCheckError.message("picker panel window leaked after choose")

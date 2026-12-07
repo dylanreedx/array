@@ -40,7 +40,7 @@ enum ComposerPopoverMotion {
         return true
     }
 
-    private static let easeOut = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+    static let easeOut = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
 
     /// Fade the panel in and, unless motion is reduced, rise the surface into
     /// place. `placedBelow` says which way the panel opened from its anchor: a

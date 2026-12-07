@@ -6249,6 +6249,24 @@ enum ContinuumApp {
             }
         }
 
+        if CommandLine.arguments.contains("--choice-feel-film-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    let out = ProcessInfo.processInfo.environment["CONTINUUM_QA_CAPTURE"].map {
+                        URL(fileURLWithPath: $0, isDirectory: true)
+                    } ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                        .appendingPathComponent("qa-runs/choice-feel-film", isDirectory: true)
+                    print(try await ChoiceFeelStills.render(to: out))
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--composer-popover-film-check") {
             _ = NSApplication.shared
             Task { @MainActor in

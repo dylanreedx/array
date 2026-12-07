@@ -13,7 +13,8 @@ import ContinuumRevivedCore
 @MainActor
 final class ComposerDictationButton: NSControl, TokenThemed, AgentPageZoomScalable {
     private let iconView = NSImageView(frame: .zero)
-    private var isPressed = false
+    private lazy var press = ControlPressHold { [weak self] in self?.applyTokens() }
+    var qaIsPressed: Bool { press.isPressed }
     private var isHovered = false
     private var trackingArea: NSTrackingArea?
     private(set) var pageZoom: AgentPageZoom = .default
@@ -67,14 +68,37 @@ final class ComposerDictationButton: NSControl, TokenThemed, AgentPageZoomScalab
     override func mouseEntered(with event: NSEvent) { isHovered = true; applyTokens() }
     override func mouseExited(with event: NSEvent) { isHovered = false; applyTokens() }
 
+    /// The press holds until release. It used to be set and cleared inside
+    /// this one call, so it never reached the screen.
     override func mouseDown(with event: NSEvent) {
-        isPressed = true
-        applyTokens()
-        defer {
-            isPressed = false
-            applyTokens()
-        }
+        press.begin()
         _ = sendAction(action, to: target)
+    }
+
+    override func mouseDragged(with event: NSEvent) { press.drag(event, in: self) }
+    override func mouseUp(with event: NSEvent) { press.end() }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        window?.invalidateCursorRects(for: self)
+        isHovered = false
+        applyTokens()
+        press.end()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { isHovered = false; press.end() }
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isEnabled, !isHiddenOrHasHiddenAncestor { addCursorRect(bounds, cursor: .pointingHand) }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -112,7 +136,7 @@ final class ComposerDictationButton: NSControl, TokenThemed, AgentPageZoomScalab
         layer?.borderWidth = live ? CGFloat(LineWidth.hairline) : 0
         layer?.borderColor = (live ? AccentToken.accentInput.color : AgentLineRole.controlBoundary.color).cgColor(for: theme)
         iconView.contentTintColor = (live ? AccentToken.accentInput.color : TextToken.textSecondary.color).nsColor(for: theme)
-        alphaValue = isPressed ? 0.78 : 1
+        alphaValue = press.isPressed ? 0.78 : 1
     }
 
     func applyPageZoom(_ zoom: AgentPageZoom) {

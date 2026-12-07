@@ -8,6 +8,10 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
     private let iconView = NSImageView(frame: .zero)
     private let titleLabel = NSTextField(labelWithString: "")
     private var isPressed = false
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
+    var qaIsHovered: Bool { isHovered }
+    var qaIsPressed: Bool { isPressed }
     /// Fade when disabled, as a disabled `ChoiceButton` does. Off for the
     /// local composer, whose disabled Send (no draft yet) is a resting state;
     /// on where the action cannot be used at all (a shared agent seen view-only).
@@ -102,6 +106,9 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var acceptsFirstResponder: Bool { isEnabled }
+    override var isEnabled: Bool {
+        didSet { if isEnabled != oldValue { window?.invalidateCursorRects(for: self) } }
+    }
 
     override func accessibilityPerformPress() -> Bool {
         guard isEnabled else { return false }
@@ -176,6 +183,64 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
         return accepted
     }
 
+    override func resetCursorRects() {
+        qaRegisteredCursors = []
+        super.resetCursorRects()
+        if isEnabled, !isHiddenOrHasHiddenAncestor { addCursorRect(bounds, cursor: .pointingHand) }
+    }
+
+    override func addCursorRect(_ rect: NSRect, cursor object: NSCursor) {
+        qaRegisteredCursors.append(object)
+        super.addCursorRect(rect, cursor: object)
+    }
+
+    private(set) var qaRegisteredCursors: [NSCursor] = []
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.activeInKeyWindow, .mouseEnteredAndExited], owner: self)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true; applyTokens() }
+    override func mouseExited(with event: NSEvent) { isHovered = false; applyTokens() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { isHovered = false; isPressed = false }
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    /// Send and Stop swap under the pointer; a control that comes back must
+    /// not come back hovered.
+    override func viewDidHide() {
+        super.viewDidHide()
+        window?.invalidateCursorRects(for: self)
+        isHovered = false
+        applyTokens()
+    }
+
+    /// Hover and press shades come from the fill's own token, blended toward the
+    /// label ink — darker on light, lighter on dark — so no colour is invented.
+    static let hoverBlend: CGFloat = 0.10
+    static let pressBlend: CGFloat = 0.20
+
+    private func interactionShade(of fill: TokenColor, theme: TokenTheme) -> CGColor {
+        let base = fill.nsColor(for: theme)
+        let fraction = isPressed ? Self.pressBlend : (isHovered ? Self.hoverBlend : 0)
+        guard fraction > 0, let ink = TextToken.textPrimary.color.nsColor(for: theme).usingColorSpace(.sRGB),
+              let shaded = base.usingColorSpace(.sRGB)?.blended(withFraction: fraction, of: ink) else {
+            return fill.cgColor(for: theme)
+        }
+        return shaded.cgColor
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isPressed = true
@@ -186,10 +251,14 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
         }
         guard let window else { return }
         while let next = window.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
+            let inside = bounds.contains(convert(next.locationInWindow, from: nil))
             if next.type == .leftMouseUp {
-                let point = convert(next.locationInWindow, from: nil)
-                if bounds.contains(point) { _ = sendAction(action, to: target) }
+                if inside { _ = sendAction(action, to: target) }
                 return
+            }
+            if inside != isPressed {
+                isPressed = inside
+                applyTokens()
             }
         }
     }
@@ -240,7 +309,7 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
         let isStop = presentation.primaryAction == .stop
         let accentFill = active && !isStop
         let fill: TokenColor = accentFill ? AccentToken.accentInput.color : AgentSurfaceRole.rowSelected.color
-        layer?.backgroundColor = fill.cgColor(for: theme)
+        layer?.backgroundColor = active ? interactionShade(of: fill, theme: theme) : fill.cgColor(for: theme)
         let focused = window?.firstResponder === self
         layer?.borderWidth = focused ? CGFloat(LineWidth.hairline) : 0
         layer?.borderColor = AgentLineRole.focusRing.color.cgColor(for: theme)
@@ -250,7 +319,7 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
         iconView.contentTintColor = foreground.nsColor(for: theme)
         let symbol = isStop ? "stop.fill" : presentation.symbolName
         iconView.image = CanvasSymbolImage.image(named: symbol, pointSize: CGFloat(pageZoom.scaled(isStop ? 9 : 11)), weight: .semibold)
-        alphaValue = isPressed ? 0.78 : (dimsWhenDisabled && !isEnabled ? Self.disabledAlpha : 1)
+        alphaValue = dimsWhenDisabled && !isEnabled ? Self.disabledAlpha : 1
     }
 
     /// A disabled `ChoiceButton`'s fade.
