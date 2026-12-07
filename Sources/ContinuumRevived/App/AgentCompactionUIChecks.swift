@@ -468,13 +468,57 @@ func runAgentCompactionUIChecks() async throws {
         throw Failure(description: "unknown-post seed refused")
     }
     try await expectEventually("unknown-post seed did not finish") { !unknownSupervisor.isRunning(unknownID) }
+    // A manual compaction has no user turn: the status stamped when it succeeds
+    // must not read Working just because the operation latch is still set.
+    var workingAtCompactionEnd = false
+    let compactionObserver = unknownSupervisor.addDeliveredEventObserver { agent, event in
+        if case let .compactionChanged(_, lifecycle) = event, lifecycle.phase == .succeeded,
+           unknownSupervisor.derivedStreamStatus(for: agent) == .working { workingAtCompactionEnd = true }
+    }
+    defer { unknownSupervisor.removeDeliveredEventObserver(compactionObserver) }
     guard await unknownSupervisor.accept(.compact(AgentCompactionRequest()), for: unknownID) == .accepted else {
         throw Failure(description: "unknown-post compaction refused")
     }
     try await expectEventually("unknown-post compaction did not finish") { !unknownSupervisor.isRunning(unknownID) }
+    guard !workingAtCompactionEnd else {
+        throw Failure(description: "a successful manual compaction stamped Working on a ready agent")
+    }
     guard unknownSupervisor.records[unknownID]?.contextEpoch == 1,
           unknownSupervisor.contextWindowSnapshot(for: unknownID)?.usedTokens == nil else {
         throw Failure(description: "missing post-compaction occupancy was rendered as a number")
+    }
+
+    // A turn that ends with a request still open (Stop, or an abnormal exit) must
+    // not read Needs Attention from the request its replay still holds. This is
+    // the status the activity draft stamps, which the canvas sweep then paints.
+    for (label, ending) in [
+        ("stop", [AgentRuntimeEvent.turnCompleted(threadId: "", turnId: "t1", outcome: .interrupted, errorMessage: nil),
+                  .sessionStateChanged(.stopped)]),
+        ("abnormal exit", [AgentRuntimeEvent.runtimeError(threadId: nil, message: "exited"),
+                           .turnCompleted(threadId: "", turnId: "t1", outcome: .failed, errorMessage: "exited"),
+                           .sessionStateChanged(.error)]),
+    ] {
+        let endRoot = root.appendingPathComponent("open-request-\(label.replacingOccurrences(of: " ", with: "-"))", isDirectory: true)
+        let endSupervisor = AgentSupervisor(
+            store: AgentStore(applicationSupportDirectory: endRoot),
+            makeRunner: { _ in CompactionScriptRunner() })
+        let endID = endSupervisor.spawn(
+            role: nil, prompt: nil,
+            cwd: URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true),
+            harness: .pi, model: config.model, thinking: config.thinking)
+        let thread = AgentSupervisor.threadId(for: endID)
+        endSupervisor.qaDeliver(.sessionStateChanged(.running), to: endID)
+        endSupervisor.qaDeliver(.turnStarted(threadId: thread, turnId: "t1"), to: endID)
+        endSupervisor.qaDeliver(.requestOpened(threadId: thread, requestId: "r1", kind: .commandExecutionApproval), to: endID)
+        guard endSupervisor.derivedStreamStatus(for: endID) == .needsAttention else {
+            throw Failure(description: "\(label): an open request must read Needs Attention before the turn ends")
+        }
+        for event in ending { endSupervisor.qaDeliver(event.withThreadId(thread), to: endID) }
+        let settled = endSupervisor.derivedStreamStatus(for: endID)
+        guard settled != .needsAttention, settled != .working else {
+            throw Failure(description: "\(label): a turn that ended with an open request must not read \(settled)")
+        }
+        endSupervisor.stopAll()
     }
 
     guard var interrupted = supervisor.records[id] else {

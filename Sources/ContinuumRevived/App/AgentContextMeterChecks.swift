@@ -1,4 +1,5 @@
 import AppKit
+import ContinuumRevivedAgentUI
 import ContinuumRevivedCore
 import Foundation
 
@@ -439,6 +440,13 @@ func runAgentContextMeterChecks(root: URL) async throws {
         store: AgentStore(applicationSupportDirectory: root.appendingPathComponent("meter-stuck")),
         makeRunner: { _ in stuckRunner })
     let (stuckID, _) = spawnWithTile(stuckSupervisor, harness: .claudeCode, model: claudeModel)
+    // The status the activity draft stamps at the turn's end is the agent's
+    // derived status at that moment; the compaction flag is still set then.
+    var statusAtTurnEnd: AgentStatus?
+    let stuckObserver = stuckSupervisor.addDeliveredEventObserver { agent, event in
+        if case .turnCompleted = event { statusAtTurnEnd = stuckSupervisor.derivedStreamStatus(for: agent) }
+    }
+    defer { stuckSupervisor.removeDeliveredEventObserver(stuckObserver) }
     guard stuckSupervisor.send("go", to: stuckID) else { throw Failure(description: "(f) send refused") }
     try await expectEventually("(f) turn did not finish") {
         stuckRunner.finishedRunCount == 1 && !stuckSupervisor.isRunning(stuckID)
@@ -446,5 +454,8 @@ func runAgentContextMeterChecks(root: URL) async throws {
     try await expectEventually("(f) a completed turn must not leave the agent compacting (state \(String(describing: stuckSupervisor.turnSnapshot(for: stuckID)?.state)), journal \(String(describing: stuckSupervisor.records[stuckID]?.inFlightCompaction?.phase)))") {
         stuckSupervisor.turnSnapshot(for: stuckID)?.state != .compacting
             && stuckSupervisor.records[stuckID]?.inFlightCompaction == nil
+    }
+    guard let stamped = statusAtTurnEnd, stamped != .working else {
+        throw Failure(description: "(f) a turn that ended mid-compaction must stamp a settled status, not \(String(describing: statusAtTurnEnd))")
     }
 }

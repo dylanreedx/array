@@ -14866,7 +14866,17 @@ final class AgentSupervisor {
     /// The status a tile would derive from this agent's stream, derived from the
     /// supervisor's own buffer — so a headless agent gets the same answer.
     func derivedStreamStatus(for id: AgentID) -> AgentStatus {
-        deriveAgentStatus(signals: deriveStatusSignals(
+        // A live turn is owned by the turn presence, which does not forget. The
+        // replay buffer below holds 500 events, so a long turn's start can fall out
+        // of it and the fold would read Idle in the middle of the turn.
+        // Only the turn itself counts. A compaction flag can still be set when the
+        // turn's terminal event is delivered, and a manual compaction has no user
+        // turn at all, so neither may stamp Working over a settled agent.
+        if let facts = turnFacts[id] {
+            if facts.requestOrder.contains(where: { facts.pendingRequests[$0] != nil }) { return .needsAttention }
+            if facts.execution == .working, !facts.didFail { return .working }
+        }
+        return deriveAgentStatus(signals: deriveStatusSignals(
             from: history[id] ?? [], threadId: Self.threadId(for: id), engineStatus: .idle))
     }
 

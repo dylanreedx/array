@@ -1,4 +1,5 @@
 import AppKit
+import ContinuumRevivedAgentUI
 import ContinuumRevivedCore
 import Foundation
 
@@ -8,9 +9,8 @@ import Foundation
 /// `AppDelegate`, its own `AgentSupervisor`, a real `CanvasNSView` in a real
 /// `NSWindow`, a real `ManagedAgentTileNSView` wired by the production
 /// `wireManagedAgentTile`, and events pushed through `AgentSupervisor.deliver`.
-/// The live half therefore arrives the way it does in the app — asynchronously,
-/// off the tile's own multicast subscription into `recordManagedActivity` —
-/// rather than by this file calling the app's internals in the right order.
+/// The activity observer publishes awareness as it observes supervisor events.
+/// The mounted tile consumes those same events on its own subscription.
 ///
 /// The app's activation state is moved by delivering the REAL
 /// `applicationDidBecomeActive` / `applicationDidResignActive` delegate methods,
@@ -54,16 +54,17 @@ enum CompletionAwarenessChecks {
         let tileId = UUID(uuidString: "W54A0000-0000-4000-8000-000000000001".replacingOccurrences(of: "W54A", with: "0540"))!
         let agentId = AgentID(rawValue: UUID(uuidString: "05400000-0000-4000-8000-0000000000A1")!)
         let projectId = UUID(uuidString: "05400000-0000-4000-8000-0000000000C1")!
+        let thread = AgentSupervisor.threadId(for: agentId)
 
         let agentStore = AgentStore(applicationSupportDirectory: agentsSupport)
         try agentStore.upsert(AgentRecord(
-            id: agentId, displayName: "ws4 agent", role: "reviewer",
+            id: agentId, displayName: "Download tests", role: "reviewer", harness: .codex,
             model: "openai-codex/gpt-5.6-sol", thinking: "medium", cwd: projectRoot.path,
             projectId: projectId, createdAt: now, lastActivityAt: now, tileId: tileId))
 
         // --- the real canvas, window and tile -------------------------------
         let tile = Tile(
-            id: tileId, kind: .managedAgent, title: "ws4 agent",
+            id: tileId, kind: .managedAgent, title: "Download tests",
             frame: TileFrame(x: 40, y: 40, width: 420, height: 320),
             zPosition: .fromLegacyRank(1), runtimeRef: nil,
             metadata: TileMetadata(launchProfileId: "managed-agent", projectRelativeCwd: "."))
@@ -93,10 +94,12 @@ enum CompletionAwarenessChecks {
 
         delegate.canvasView = canvas
         delegate.registryStore = RegistryStore(applicationSupportDirectory: appSupport)
+        try delegate.reconciledManagedSessionSource.reconcile(registry: .empty(), reason: .continuumRestarted, now: now)
         delegate.agentSupervisor = AgentSupervisor(
             store: agentStore,
             makeRunner: { _ in ScriptedAgentRunner(script: [], holdUntilStopped: true) })
         let supervisor = delegate.agentSupervisor
+        supervisor.accountUsageReader = { _ in nil }
         supervisor.restore()
         var reduceMotion = false
         delegate.reduceMotionProvider = { reduceMotion }
@@ -105,8 +108,7 @@ enum CompletionAwarenessChecks {
         // and forget the other.
         delegate.installAcceptedTileFocusHook()
         // The production wiring: attaches the agent to the tile, subscribes the
-        // tile to the supervisor's stream and installs `onIngestedEvent`, which is
-        // how the live half reaches `recordManagedActivity`.
+        // tile to the supervisor's stream for its own turn presentation.
         delegate.wireManagedAgentTile(tileId, agentID: agentId)
 
         try expect(supervisor.records[agentId]?.tileId == tileId,
@@ -118,12 +120,11 @@ enum CompletionAwarenessChecks {
         var turn = 0
         func nextTurn() -> String { turn += 1; return "t\(turn)" }
 
-        /// Push one event through the REAL supervisor delivery, then wait for the
-        /// tile's own subscription to carry it into `recordManagedActivity`. The
-        /// wait is on the observable consequence, never on a fixed sleep.
+        /// Push a runtime event through the same supervisor delivery that feeds
+        /// both the activity observer and the tile's subscription.
         func deliverAndSettle(_ event: AgentRuntimeEvent, expectingSignal: Bool) async -> Bool {
             let signalsBefore = delegate.agentSignalCenter.history.count
-            supervisor.qaDeliver(event, to: agentId)
+            supervisor.qaDeliver(event.withThreadId(thread), to: agentId)
             guard expectingSignal else {
                 // Still drain a few main-queue turns so any consequence that WOULD
                 // have happened has had the chance to.
@@ -183,12 +184,61 @@ enum CompletionAwarenessChecks {
         try expect(!delegate.applicationIsActiveForAwareness,
                    "setup: a delegate built with Array inactive must start inactive")
         let awayTurn = nextTurn()
+        supervisor.qaDeliver(.sessionStateChanged(.running), to: agentId)
         try expectValue(await deliverAndSettle(
             .turnStarted(threadId: "ws4", turnId: awayTurn), expectingSignal: false), "away turnStarted")
-        try expectValue(await deliverAndSettle(
-            .turnCompleted(threadId: "ws4", turnId: awayTurn, outcome: .completed, errorMessage: nil),
-            expectingSignal: true),
-                   "the away completion must still publish a live signal")
+        delegate.qaRefreshAgentSurfaces()
+        tileView.wakeChrome()
+        tileView.layoutSubtreeIfNeeded()
+        try expect(tileView.chromeSnapshot?.agentStatusLabel == AgentStatusVocabulary.label(for: .working)
+                   && tileView.qaStatusPillRectInBar()?.isEmpty == false,
+                   "Codex must draw a working pill before it completes")
+
+        var translator = CodexAppServerEventTranslator()
+        let completion = translator.translate(line: """
+            {"method":"turn/completed","params":{"threadId":"codex-provider","turn":{"id":"\(awayTurn)","status":"completed"}}}
+            """)
+        try expect(completion == [.turnCompleted(threadId: "codex-provider", turnId: awayTurn, outcome: .completed, errorMessage: nil),
+                                  .sessionStateChanged(.ready)], "Codex completion must deliver the terminal event and a ready session")
+
+        var completionDisplays: [(phase: String, pill: NSRect?, label: String?, badge: NSRect?)] = []
+        func badgeFrame() -> NSRect? {
+            let views = tileView.qaPageZoomHeaderView.subviews.flatMap(\.subviews)
+            guard let badge = views.compactMap({ $0 as? AgentSignalBadgeView })
+                .first(where: { !$0.isHiddenOrHasHiddenAncestor && $0.signal?.kind == .completed }) else { return nil }
+            return tileView.qaUnderBarRect(badge.bounds, in: badge)
+        }
+        func sampleCompletion(_ phase: String) {
+            tileView.wakeChrome()
+            tileView.layoutSubtreeIfNeeded()
+            let sample = (phase, tileView.qaStatusPillRectInBar(), tileView.chromeSnapshot?.agentStatusLabel, badgeFrame())
+            completionDisplays.append(sample)
+            print("Codex completion \(phase): pill \(String(describing: sample.1)), label \(sample.2 ?? "none"), badge \(String(describing: sample.3))")
+        }
+
+        let beforeCompletion = tileView.qaTurnSnapshotRefreshCount
+        supervisor.qaDeliver(completion[0].withThreadId(thread), to: agentId)
+        try expect(delegate.agentSignalCenter.currentByTile[tileId]?.kind == .completed,
+                   "the away completion must publish a live signal")
+        sampleCompletion("signal publication")
+        try expectValue(await waitUntil(timeout: 6, pollInterval: 0.02) {
+            tileView.qaTurnSnapshotRefreshCount > beforeCompletion && tileView.currentAgentStatus == .idle
+        }, "the mounted tile must finish ingesting the Codex terminal event")
+        sampleCompletion("terminal event")
+        delegate.qaRefreshAgentSurfaces()
+        sampleCompletion("aggregate refresh")
+        let beforeReady = tileView.qaTurnSnapshotRefreshCount
+        supervisor.qaDeliver(completion[1], to: agentId)
+        try expectValue(await waitUntil(timeout: 6, pollInterval: 0.02) {
+            tileView.qaTurnSnapshotRefreshCount > beforeReady
+        }, "Codex's ready event must refresh the mounted tile")
+        sampleCompletion("ready event")
+        try captureCodexCompletion(tileView, in: window)
+        try expect(tileView.currentAgentStatus == .idle && tileView.qaV2CanSend,
+                   "the completed Codex tile must stay operationally idle and accept another prompt")
+        let duplicateDisplays = completionDisplays.filter { $0.pill != nil || $0.badge?.isEmpty != false }
+        try expect(duplicateDisplays.isEmpty,
+                   "Codex must draw only Completed before and after refresh: \(duplicateDisplays.map(\.phase))")
         record("A-away-completion")
         try expect(supervisor.qaTerminalArrivalCount == 1,
                    "POSITIVE CONTROL: the arrival really reached the awareness decision — count is \(supervisor.qaTerminalArrivalCount)")
@@ -251,6 +301,11 @@ enum CompletionAwarenessChecks {
                    "a deliberate visit must clear the live signal")
         try expect(tileView.qaAwarenessSignal == nil && tileView.qaAwarenessBorderIsHidden,
                    "a deliberate visit must clear the rendered completion signal and green border")
+        delegate.qaRefreshAgentSurfaces()
+        tileView.layoutSubtreeIfNeeded()
+        try expect(badgeFrame() == nil && tileView.qaStatusPillRectInBar()?.isEmpty == false
+                   && tileView.chromeSnapshot?.agentStatusLabel == AgentStatusVocabulary.label(for: .done),
+                   "the read completion must draw a single Done title pill")
 
         // C2 · DIRECT KEYBOARD NAVIGATION IS ALSO A VISIT. Agent-cycle and
         // spatial-navigation routes historically updated only the durable
@@ -261,9 +316,45 @@ enum CompletionAwarenessChecks {
         let directTurn = nextTurn()
         try expectValue(await deliverAndSettle(
             .turnStarted(threadId: "ws4", turnId: directTurn), expectingSignal: false), "direct-navigation turnStarted")
+        // Codex says Running once per thread: this second turn is a bare turn
+        // boundary. The activity sweep must keep the Working title through every
+        // pass, not only the first one after the turn starts.
+        for pass in 1...3 {
+            delegate.qaApplyAgentStatusesToCanvas()
+            _ = await waitUntil(timeout: 0.15, pollInterval: 0.02) { false }
+            tileView.wakeChrome()
+            tileView.layoutSubtreeIfNeeded()
+            try expect(badgeFrame() == nil && tileView.qaStatusPillRectInBar()?.isEmpty == false
+                       && tileView.chromeSnapshot?.agentStatusLabel == AgentStatusVocabulary.label(for: .working),
+                       "the next Codex turn must replace Done with a single Working pill and keep it through activity sweep \(pass)")
+        }
+        // A long turn pushes its own start out of the supervisor's replay buffer.
+        // The next tool event must not read as Idle and clear the Working title.
+        for index in 0..<AgentSupervisor.replayCap {
+            supervisor.qaDeliver(.contentDelta(threadId: "ws4", turnId: directTurn, streamKind: .assistant,
+                                               delta: "chunk \(index)"), to: agentId)
+        }
+        supervisor.qaDeliver(.itemStarted(threadId: "ws4", itemId: "tool-after-overflow",
+                                          kind: .commandExecution, title: "tool"), to: agentId)
+        for pass in 1...3 {
+            delegate.qaApplyAgentStatusesToCanvas()
+            _ = await waitUntil(timeout: 0.15, pollInterval: 0.02) { false }
+            tileView.wakeChrome()
+            tileView.layoutSubtreeIfNeeded()
+            try expect(badgeFrame() == nil && tileView.qaStatusPillRectInBar()?.isEmpty == false
+                       && tileView.chromeSnapshot?.agentStatusLabel == AgentStatusVocabulary.label(for: .working),
+                       "a long turn must keep its Working title after its start leaves the replay buffer (sweep \(pass))")
+        }
+        // A request left open when the turn settles must not keep its badge.
+        supervisor.qaDeliver(.requestOpened(threadId: thread, requestId: "open-at-end", kind: .commandExecutionApproval), to: agentId)
+        try expect(delegate.agentSignalCenter.currentByTile[tileId]?.kind == .actionRequired,
+                   "setup: an open request must raise Action required on the mounted tile")
         try expectValue(await deliverAndSettle(
             .turnCompleted(threadId: "ws4", turnId: directTurn, outcome: .completed, errorMessage: nil),
             expectingSignal: true), "direct-navigation completion")
+        try expect(delegate.agentSignalCenter.currentByTile[tileId]?.kind != .actionRequired
+                   && tileView.qaAwarenessSignal?.kind == .completed,
+                   "the mounted tile must repaint from Action required to Completed when the turn ending an in-turn request completes — got \(String(describing: tileView.qaAwarenessSignal?.kind))")
         try expect(supervisor.records[agentId]?.isUnread == true
                    && delegate.agentSignalCenter.currentByTile[tileId]?.kind == .completed
                    && !tileView.qaAwarenessBorderIsHidden,
@@ -570,6 +661,29 @@ enum CompletionAwarenessChecks {
         _ = await deliverAndSettle(
             .requestResolved(threadId: "ws4", requestId: requestId, decision: "ok"), expectingSignal: false)
 
+        // A request raised inside a live turn dies with it: through the real feed
+        // the mounted tile must repaint from Action required to Completed.
+        let boundTurn = nextTurn()
+        _ = await deliverAndSettle(.turnStarted(threadId: "ws4", turnId: boundTurn), expectingSignal: false)
+        _ = await deliverAndSettle(
+            .userInputRequested(threadId: "ws4", requestId: "bound-\(UUID().uuidString)",
+                                questions: [.init(key: "choice", prompt: "Choose")]),
+            expectingSignal: true)
+        try expect(tileView.qaAwarenessSignal?.kind == .actionRequired,
+                   "setup: the mounted tile must show Action required for the in-turn request")
+        let acksBeforeBound = delegate.qaCompletionAcknowledgmentCount
+        _ = await deliverAndSettle(
+            .turnCompleted(threadId: "ws4", turnId: boundTurn, outcome: .completed, errorMessage: nil),
+            expectingSignal: true)
+        record("G2-action-required-retires-with-turn")
+        // This tile is watched, so its fresh Completed is acknowledged and retired
+        // at once: the repaint is away from Action required, and the success
+        // acknowledgment having played proves the completion really replaced it.
+        try expect(tileView.qaAwarenessSignal?.kind != .actionRequired,
+                   "the mounted tile must stop showing Action required when its turn ends — got \(String(describing: tileView.qaAwarenessSignal?.kind))")
+        try expect(delegate.qaCompletionAcknowledgmentCount == acksBeforeBound + 1,
+                   "the completion behind the retired request must be acknowledged")
+
         // =====================================================================
         // H · EVERY FACT IS LOAD-BEARING, driven through real state rather than
         //     asserted about the struct. Each of these leaves the focus scope and
@@ -692,5 +806,26 @@ enum CompletionAwarenessChecks {
         try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
             .write(to: artifact, options: .atomic)
         return artifact
+    }
+
+    private static func captureCodexCompletion(_ tile: ManagedAgentTileNSView, in window: NSWindow) throws {
+        guard let directory = ProcessInfo.processInfo.environment["ARRAY_COMPLETION_CHROME_PNG_DIR"] else { return }
+        let destination = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let previous = window.appearance
+        defer { window.appearance = previous; tile.layoutSubtreeIfNeeded() }
+        for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            window.appearance = NSAppearance(named: appearance)
+            tile.layoutSubtreeIfNeeded()
+            let header = NSRect(x: 0, y: 0, width: tile.bounds.width, height: 102)
+            guard let bitmap = tile.bitmapImageRepForCachingDisplay(in: header) else {
+                throw CheckError(description: "could not capture the refreshed Codex header in \(name)")
+            }
+            tile.cacheDisplay(in: header, to: bitmap)
+            guard let png = bitmap.representation(using: .png, properties: [:]) else {
+                throw CheckError(description: "could not encode the refreshed Codex header in \(name)")
+            }
+            try png.write(to: destination.appendingPathComponent("codex-refresh-\(name).png"))
+        }
     }
 }

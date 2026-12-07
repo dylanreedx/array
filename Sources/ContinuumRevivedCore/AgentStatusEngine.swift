@@ -1102,10 +1102,21 @@ public func deriveStatusSignals(
         switch event {
         case .sessionStateChanged(let state):
             sessionState = state
+            if state == .stopped || state == .error {
+                pendingApprovalIds.removeAll()
+                pendingUserInputIds.removeAll()
+            }
         case .turnStarted(let tid, _) where tid == threadId:
             latestTurnOutcome = nil
+            // A persistent session reports `running` once, so a follow-up turn
+            // arrives while the last state is still the previous turn's `ready`.
+            sessionState = .running
         case .turnCompleted(let tid, _, let outcome, _) where tid == threadId:
             latestTurnOutcome = outcome
+            // A request still open in replay died with its turn; the live request
+            // table is cleared the same way on terminal delivery.
+            pendingApprovalIds.removeAll()
+            pendingUserInputIds.removeAll()
         case .requestOpened(let tid, let requestId, _) where tid == threadId:
             pendingApprovalIds.insert(requestId)
         case .requestResolved(let tid, let requestId, _) where tid == threadId:

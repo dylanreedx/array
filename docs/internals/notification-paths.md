@@ -800,7 +800,7 @@ step 6c. The full permission inventory is in
 | MAC-01 | Human ask count changes during an agent-surface push | The Dock counts one managed lead with an unresolved provider request or current declared ask, regardless of how many helpers in that family ask. Terminal-hosted agents retain the observer's count. If notify=true, app inactive and count 0→positive, a local needs-attention banner carries the count and default sound | Completion, operational failures, watchdog messages, usage holds, and helper declarations are quiet. Ending a turn clears any provider request left open. Active app, notify=false, unchanged-positive/increasing-positive count: no banner. Fixed request ID; OS permission and real bundle required. `--agent-inventory-wiring-check` witnesses the Dock policy through the real host push |
 | MAC-02 | Observed installed CLI version differs from persisted prior observation | AgentCLIUpdateCenter → AgentCLIVersionNotice → local banner titled harness/version | First observation records only; same version quiet; Array-performed update records version to avoid duplicate notice; real bundle+permission required |
 | MAC-03 | Managed turn completed/failed or runtimeError | AgentSignalReducer → persistent completed/failed awareness; optional configured sound | Runtime identities deduped in memory; cancellation/interruption generate no completion signal |
-| MAC-04 | Approval/user-input request opens | Persistent actionRequired awareness + optional configured sound | Resolved request clears action signal; actionRequired outranks success/achievements |
+| MAC-04 | Approval/user-input request opens | Persistent actionRequired awareness + optional configured sound | Resolved request clears action signal; actionRequired outranks success/achievements. Implemented, witnessed by `--agent-awareness-check` and `--completion-awareness-check`: Action required also retires when a turn settles, but only for a request raised during a live turn: turn completion, failure or Stop. A stopped session or an error retires it unconditionally, bound to a turn or not. Only a completed or failed turn leaves its Completed or Failed badge current (before, Action required outranked it and stayed); Stop, a stopped session and an error leave no replacement badge. Quiet case: a request raised with no live turn keeps its badge. Limit: one Action required slot per tile, so a no-turn request can be retired along with an in-turn one. Sound unchanged |
 | MAC-05 | Semantic Git push or merge succeeded | Transient awareness (3 s) + optional configured sound | Runtime event identity deduped; lower priority than action/failure/completion |
 | MAC-06 | Observed terminal status changes to needsAttention/done | Observed-status signal → same awareness/sound surfaces | Repeated unchanged status ignored; other statuses no signal |
 | MAC-07 | Completion arrives while authoritatively actively viewed | Completion-awareness policy can advance read watermark, clear success signal, and acknowledge visually | Failure retains stronger semantics; unknown visibility means away. Does not suppress hosted push |
@@ -825,9 +825,13 @@ and the read watermark across restores.
 
 On a finished managed tile, the unread completion appears as a single
 Completed badge. After the completion is read, the title bar shows Done.
+Ready events from the provider and canvas refreshes keep that completion
+display stable while the composer can accept the next prompt.
 The pinned title bar shows Done once it covers the Completed badge.
 `--agent-tile-chrome-consolidation-check` renders both states, along with
-working and failed states, in light and dark appearances.
+working and failed states, in light and dark appearances. The Codex case in
+`--completion-awareness-check` also drives provider completion and Ready
+events around a canvas refresh.
 
 Character sounds (MAC-10…13) are Settings › Notifications & Sounds › Sounds from agent icons
 (formerly Icon sounds), off by default, under the same master switch and volume, through the same
