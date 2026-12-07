@@ -479,14 +479,13 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
         /// bounding box around it would bridge the detached rows in between.
         func preparedRegion(requested rect: NSRect, visible: NSRect) -> NSRect {
             func isAttached(_ index: Int) -> Bool { rows[index].view.superview === self }
-            var run = rowIndices(intersecting: visible).filter(isAttached)
+            let shown = rowIndices(intersecting: visible).filter(isAttached)
             var covered = visible
-            if let first = run.first, let last = run.last {
+            if let first = shown.first, let last = shown.last {
                 var low = first, high = last
                 while low > 0, isAttached(low - 1) { low -= 1 }
                 while high < rows.count - 1, isAttached(high + 1) { high += 1 }
-                run = IndexSet(integersIn: low...high)
-                for index in run { covered = covered.union(rows[index].view.frame) }
+                for index in low...high { covered = covered.union(rows[index].view.frame) }
             }
             let clamped = rect.intersection(covered.intersection(Self.attachedRegion(around: visible)).union(visible))
             return clamped.isEmpty ? visible : clamped
