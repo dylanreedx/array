@@ -142,6 +142,12 @@ enum FileFormatsChecks {
         try expect(initial.qaRenderer == nil && !initial.qaRichLoading,
                    "\(name): workspace departure retained a renderer or request")
         try f.runtime.switchWorkspace(to: f.workspaceWA)
+        // A cold switch builds the focused zone at once and the rest across
+        // later turns, so give the paced hydration a moment to land.
+        let hydrationDeadline = Date().addingTimeInterval(10)
+        while !(f.canvas.tileView(for: tileID) is FileTileNSView), Date() < hydrationDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         guard let restored = f.canvas.tileView(for: tileID) as? FileTileNSView else {
             throw Failure(description: "\(name): workspace round trip lost the file tile")
         }
