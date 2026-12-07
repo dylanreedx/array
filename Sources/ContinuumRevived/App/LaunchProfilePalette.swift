@@ -2416,6 +2416,99 @@ extension LaunchProfilePalette {
             palette.close()
         }
 
+        // Exercise every production command against every parser verb. A
+        // literal title (or title prefix) in the combined query takes priority
+        // over the command named by the argument, e.g. "open" + "Board".
+        let commands = LaunchPaletteModel.makeRows(profiles: []).map(LaunchPaletteModel.presentation(for:))
+        let commandTitles = commands.map { (id: $0.stableID, title: $0.title.lowercased()) }
+        func literalCommands(for query: String) -> [String] {
+            let exact = commandTitles.filter { $0.title == query }
+            return (exact.isEmpty ? commandTitles.filter { $0.title.hasPrefix(query) } : exact).map(\.id)
+        }
+        let verbs = CommandCenterIntent.createVerbs.sorted()
+        let commandsPalette = LaunchProfilePalette(defaults: defaults)
+        commandsPalette.show(near: host, profiles: qaBuiltInProfiles())
+        func expectCommand(_ query: String, among expected: [String]) {
+            commandsPalette.typeKeystrokesForQA(query)
+            let got = commandsPalette.selectedStableIDForQA ?? "nil"
+            if !expected.contains(got) { failures.append("'\(query)' selects \(got), want \(expected)") }
+        }
+        var commandQueries = 0
+        for command in commandTitles {
+            for verb in verbs {
+                let query = "\(verb) \(command.title)"
+                let literal = literalCommands(for: query)
+                expectCommand(query, among: literal.isEmpty ? [command.id] : literal)
+                commandQueries += 1
+            }
+            // Include the typed prefixes of commands that themselves start
+            // with a verb, even where the prefix could mean a kind noun.
+            guard let space = command.title.firstIndex(of: " "),
+                  verbs.contains(String(command.title[..<space])) else { continue }
+            for end in command.title.indices where end > command.title.index(after: space) {
+                let query = String(command.title[..<end])
+                expectCommand(query, among: literalCommands(for: query))
+                commandQueries += 1
+            }
+        }
+        print("  checked \(commandQueries) command/verb queries and literal prefixes")
+
+        var committed: LaunchPaletteAction?
+        commandsPalette.onSelectAction = { committed = $0; return false }
+        commandsPalette.typeKeystrokesForQA("open board")
+        commandsPalette.keyForQA(keyCode: 36)
+        print("  Return on 'open board' dispatched \(String(describing: committed))")
+        if committed != .openBoard { failures.append("'open board' + Return must dispatch the saved-board picker, got \(String(describing: committed))") }
+
+        committed = nil
+        commandsPalette.onSearchFiles = { _, complete in complete([]) }
+        commandsPalette.show(near: host, profiles: qaBuiltInProfiles())
+        commandsPalette.typeKeystrokesForQA("open file")
+        commandsPalette.keyForQA(keyCode: 36)
+        print("  Return on 'open file': file picker=\(commandsPalette.isChoosingFileForQA), action=\(String(describing: committed))")
+        if !commandsPalette.isChoosingFileForQA || committed != nil {
+            failures.append("'open file' + Return must enter the file picker, got \(String(describing: committed))")
+        }
+        commandsPalette.close()
+
+        // Picks learned under the old ranking must not hide a literal title.
+        var oldPicks = LaunchPaletteModel.recordingLastPick("action:new-board", query: "open board", in: [])
+        oldPicks = LaunchPaletteModel.recordingLastPick("action:file-tree", query: "open file", in: oldPicks)
+        defaults.set(oldPicks, forKey: lastPickDefaultsKey)
+        commandsPalette.show(near: host, profiles: qaBuiltInProfiles())
+        expectCommand("open board", among: ["action:open-board"])
+        expectCommand("open file", among: ["action:open-file"])
+        commandsPalette.close()
+        defaults.removeObject(forKey: lastPickDefaultsKey)
+
+        let destinations = [
+            ("open codex", JumpTileRow(id: id(15), title: "Codex review", kind: .managedAgent, contextTitle: "Array")),
+            ("add notes", JumpTileRow(id: id(16), title: "Add notes from QA", kind: .note, contextTitle: "Array")),
+            ("open note", JumpTileRow(id: id(17), title: "Release notes", kind: .note, contextTitle: "Array")),
+        ]
+        for (query, destination) in destinations {
+            commandsPalette.show(near: host, profiles: qaBuiltInProfiles(), jumpTiles: [destination])
+            expectCommand(query, among: ["tile:\(destination.id.uuidString)"])
+            commandsPalette.close()
+        }
+
+        // An editor can replace the whole query during composition. Observe
+        // what is selected with a warm cache and from a fresh palette.
+        let unicodeTile = JumpTileRow(id: id(14), title: "e\u{0301}clair", kind: .note, contextTitle: "Array")
+        commandsPalette.show(near: host, profiles: qaBuiltInProfiles(), jumpTiles: [unicodeTile])
+        commandsPalette.typeForQA("é")
+        let precomposed = commandsPalette.selectedStableIDForQA
+        commandsPalette.typeForQA("e\u{0301}c")
+        let narrowed = commandsPalette.selectedStableIDForQA
+        commandsPalette.close()
+        commandsPalette.show(near: host, profiles: qaBuiltInProfiles(), jumpTiles: [unicodeTile], initialQuery: "e\u{0301}c")
+        let fresh = commandsPalette.selectedStableIDForQA
+        print("  decomposed title: precomposed=\(precomposed ?? "nil"), narrowed=\(narrowed ?? "nil"), fresh=\(fresh ?? "nil")")
+        if precomposed != tile(14) || narrowed != tile(14) || fresh != tile(14) {
+            failures.append("the decomposed title must be selected with either spelling and after a cached replacement")
+        }
+        commandsPalette.close()
+
         // His last pick for the SAME query wins next time; any other query is
         // untouched. Commit the existing "Terminal" tile for "terminal", reopen.
         let learn = LaunchProfilePalette(defaults: defaults)
@@ -2501,7 +2594,7 @@ extension LaunchProfilePalette {
             }
         }
 
-        let queries = ["terminal", "new terminal", "fix palette ranking 7", "zoom", "api server"]
+        let queries = ["terminal", "new terminal", "fix palette ranking 7", "zoom", "api server", "open file", "open api"]
         var keystrokes: [Double] = []
         var opens: [Double] = []
         var modelOnly: [Double] = []
@@ -2572,8 +2665,12 @@ extension LaunchProfilePalette {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.set(AgentHarness.claudeCode.rawValue, forKey: AgentHarnessConfig.key)
         qaServeAgentCatalogues()
+        let queries = [
+            ("terminal", "terminal"), ("new-term", "new term"), ("tile-name", "api server"),
+            ("open-board", "open board"), ("open-file", "open file"),
+        ]
         for dark in [false, true] {
-            for (name, query) in [("terminal", "terminal"), ("new-term", "new term"), ("tile-name", "api server")] {
+            for (name, query) in queries {
                 let host = StillsKeyWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 620), styleMask: [.borderless], backing: .buffered, defer: false)
                 host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
                 host.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 760, height: 620))

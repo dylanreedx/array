@@ -55,7 +55,12 @@ enum PaletteOpenFileChecks {
     }
 
     static func run() throws {
-        let f = try WorkspaceAPIChecks.makeFixture()
+        // A remembered "open file" selection could hide a ranking regression.
+        guard let defaults = QAIsolatedDefaults(isolatedSuiteName: "array.qa.palette-open-file.\(UUID())") else {
+            throw Failure(description: "could not create isolated palette defaults")
+        }
+        defer { defaults.removePersistentDomain(forName: defaults.suiteDomainName) }
+        let f = try WorkspaceAPIChecks.makeFixture(settings: defaults)
         defer { f.tearDown() }
         let delegate = f.delegate
         // `openProfilePalette` needs a window; a check must never take the screen.

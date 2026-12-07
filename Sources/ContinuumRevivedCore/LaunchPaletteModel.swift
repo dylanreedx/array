@@ -532,7 +532,9 @@ struct CommandCenterSearchText: Sendable {
 
     /// Haystacks joined by a newline, which no query token can contain, so
     /// "the joined text contains the token" means "some haystack does".
-    init(_ haystacks: [String]) { bytes = Array(haystacks.joined(separator: "\n").utf8) }
+    init(_ haystacks: [String]) {
+        bytes = Array(haystacks.joined(separator: "\n").precomposedStringWithCanonicalMapping.utf8)
+    }
 
     func contains(_ needle: [UInt8]) -> Bool {
         guard !needle.isEmpty else { return true }
@@ -552,8 +554,9 @@ struct CommandCenterSearchQuery {
     let words: [String]
 
     init(_ lowercasedQuery: String) {
-        whole = Array(lowercasedQuery.utf8)
-        words = lowercasedQuery.split(separator: " ").map(String.init)
+        let canonical = lowercasedQuery.precomposedStringWithCanonicalMapping
+        whole = Array(canonical.utf8)
+        words = canonical.split(separator: " ").map(String.init)
         tokens = words.map { Array($0.utf8) }
     }
 }
@@ -577,7 +580,8 @@ struct CommandCenterRowMatcher: Sendable {
     init(wholeQuery haystacks: [String]) { kind = .wholeQuery; text = CommandCenterSearchText(haystacks) }
     init(allTokens haystacks: [String]) { kind = .allTokens; text = CommandCenterSearchText(haystacks) }
     init(displayName: String, filterTokens: [String], requiresBackWord: Bool) {
-        kind = .action(filterTokens: filterTokens.map { Array($0.utf8) }, requiresBackWord: requiresBackWord)
+        kind = .action(filterTokens: filterTokens.map { Array($0.precomposedStringWithCanonicalMapping.utf8) },
+                       requiresBackWord: requiresBackWord)
         text = CommandCenterSearchText([displayName])
     }
 
@@ -809,18 +813,17 @@ public enum LaunchPaletteModel {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = normalizedPickQuery(trimmed)
         guard !normalized.isEmpty else { return [] }
-        let tokens = normalized.split(separator: " ").map(String.init)
-        let intent = CommandCenterIntent.read(normalized, tokens: tokens, index: index)
+        let typed = CommandCenterSearchQuery(normalized)
+        let intent = CommandCenterIntent.read(normalized, query: typed, index: index)
         let createTarget = intent.createStableID
-        // A create verb ("new term", "open api server") is not part of any
-        // row's name: rows also match, and rank, on what follows it.
-        let remainder = intent.remainder
-        let rankBytes = Array((remainder ?? normalized).utf8)
+        let remainder = intent.remainder.map(CommandCenterSearchQuery.init)
+        let rankBytes = remainder?.whole ?? typed.whole
         let learned = lastPicks[normalized]
 
         // Plain integers only: sorting a thousand first-keystroke matches must
         // not copy entries or compare strings.
         struct Scored {
+            let preferredTitle: Bool
             let boost: Int
             let match: Int
             let categoryRank: Int
@@ -837,6 +840,15 @@ public enum LaunchPaletteModel {
         func score(_ entry: CommandCenterSearchIndex.Entry, position: Int, titleOrder: Int) -> Scored {
             let boost = position >= 0 && position == learnedPosition ? 0 : (position >= 0 && position == targetPosition ? 1 : 2)
             let title = entry.titleText
+            let preferredTitle: Bool
+            switch intent.titlePriority {
+            case .none:
+                preferredTitle = false
+            case .typed:
+                preferredTitle = title.hasPrefix(rankBytes) && entry.item.row.isSelectable
+            case .openDestination:
+                preferredTitle = entry.specificTitle?.contains(rankBytes) == true
+            }
             let match: Int
             // The navigation shortcut searches for zones. Existing destinations
             // precede creation even when only the Zone alias matches their name.
@@ -845,7 +857,7 @@ public enum LaunchPaletteModel {
             else if title.hasPrefix(rankBytes) { match = 1 }
             else if title.contains(rankBytes) { match = 2 }
             else { match = 3 }
-            return Scored(boost: boost, match: match, categoryRank: entry.categoryRank,
+            return Scored(preferredTitle: preferredTitle, boost: boost, match: match, categoryRank: entry.categoryRank,
                           harnessOrder: entry.harnessOrder ?? -1, titleOrder: titleOrder, position: position)
         }
 
@@ -855,7 +867,7 @@ public enum LaunchPaletteModel {
         }
         var included = [Bool](repeating: false, count: index.entries.count)
         let scratch = narrowing ?? CommandCenterSearchNarrowing()
-        for position in index.matchingPositions(normalized, cache: &scratch.typed) { included[position] = true }
+        for position in index.matchingPositions(typed, cache: &scratch.typed) { included[position] = true }
         if let remainder {
             for position in index.matchingPositions(remainder, cache: &scratch.remainder) { included[position] = true }
         }
@@ -864,6 +876,7 @@ public enum LaunchPaletteModel {
             scored.append(score(index.entries[position], position: position, titleOrder: index.titleOrders[position]))
         }
         scored.sort { lhs, rhs in
+            if lhs.preferredTitle != rhs.preferredTitle { return lhs.preferredTitle }
             if lhs.boost != rhs.boost { return lhs.boost < rhs.boost }
             if lhs.match != rhs.match { return lhs.match < rhs.match }
             if lhs.categoryRank != rhs.categoryRank { return lhs.categoryRank < rhs.categoryRank }
@@ -1118,7 +1131,7 @@ public struct CommandCenterSearchIndex: Sendable {
         /// Set for a find target (tile, zone, agent, project, workspace) whose
         /// title is its own name rather than a kind's default ("Shell",
         /// "Terminal 2", "Untitled Tile").
-        let specificTitle: String?
+        let specificTitle: CommandCenterSearchText?
         /// New <Harness> Agent rows: default first, then `AgentHarness` order.
         let harnessOrder: Int?
 
@@ -1126,14 +1139,14 @@ public struct CommandCenterSearchIndex: Sendable {
             let item = LaunchPaletteModel.presentation(for: row)
             self.item = item
             lowerTitle = item.title.lowercased()
-            titleText = CommandCenterSearchText(bytes: Array(lowerTitle.utf8))
+            titleText = CommandCenterSearchText([LaunchPaletteModel.normalizedPickQuery(item.title)])
             categoryRank = [CommandCenterCategory.needsYou, .agentsAndTiles, .workspacesAndProjects, .actions, .create, .models, .developer]
                 .firstIndex(of: item.category) ?? 99
             matcher = row.matcher
             presentationText = CommandCenterSearchText(([item.title, item.subtitle ?? ""] + item.aliases).map { $0.lowercased() })
             switch row {
             case .jumpToTile, .jumpToZone, .tilelessAgent, .project, .workspace:
-                specificTitle = CommandCenterIntent.isGenericTitle(lowerTitle) ? nil : lowerTitle
+                specificTitle = row.isSelectable && !CommandCenterIntent.isGenericTitle(lowerTitle) ? titleText : nil
             default:
                 specificTitle = nil
             }
@@ -1151,7 +1164,7 @@ public struct CommandCenterSearchIndex: Sendable {
 
     let entries: [Entry]
     /// UTF-8 of every find target's specific title (see `Entry.specificTitle`).
-    let specificTitles: [[UInt8]]
+    let specificTitles: [CommandCenterSearchText]
     let sortedTitles: [String]
     /// Odd numbers, so a title outside the index slots between two (`titleOrder(for:)`).
     let titleOrders: [Int]
@@ -1178,7 +1191,7 @@ public struct CommandCenterSearchIndex: Sendable {
     public init(rows: [LaunchPaletteRow]) {
         let built = rows.map(Entry.init(row:))
         entries = built
-        specificTitles = built.compactMap { $0.specificTitle.map { Array($0.utf8) } }
+        specificTitles = built.compactMap(\.specificTitle)
         // Alphabetical rank of every title, so ranking compares integers.
         let titles = Array(Set(built.map(\.lowerTitle))).sorted()
         sortedTitles = titles
@@ -1198,18 +1211,20 @@ public struct CommandCenterSearchIndex: Sendable {
     /// Positions of the rows matching `query`, in row order. When `query`
     /// extends the cached one, only the cached matches (and the
     /// non-monotonic rows) are tested again.
-    func matchingPositions(_ query: String, cache: inout CommandCenterSearchNarrowing.Matches?) -> [Int] {
-        let parsed = CommandCenterSearchQuery(query)
+    func matchingPositions(_ query: CommandCenterSearchQuery, cache: inout CommandCenterSearchNarrowing.Matches?) -> [Int] {
         let candidates: [Int]
-        if let cached = cache, cached.indexCount == entries.count, query.hasPrefix(cached.query) {
+        // The matchers use normalized bytes. Composition can replace the last
+        // character, so narrow only when those bytes really extend the cache.
+        if let cached = cache, cached.indexCount == entries.count,
+           CommandCenterSearchText(bytes: query.whole).hasPrefix(cached.query) {
             candidates = Array(Set(cached.positions).union(actionPositions)).sorted()
         } else {
             candidates = Array(entries.indices)
         }
         var result: [Int] = []
         result.reserveCapacity(candidates.count)
-        for position in candidates where entries[position].matches(parsed) { result.append(position) }
-        cache = .init(query: query, positions: result, indexCount: entries.count)
+        for position in candidates where entries[position].matches(query) { result.append(position) }
+        cache = .init(query: query.whole, positions: result, indexCount: entries.count)
         return result
     }
 }
@@ -1219,7 +1234,7 @@ public struct CommandCenterSearchIndex: Sendable {
 /// replaces it whenever its rows change.
 public final class CommandCenterSearchNarrowing {
     struct Matches {
-        let query: String
+        let query: [UInt8]
         let positions: [Int]
         let indexCount: Int
     }
@@ -1236,8 +1251,15 @@ public final class CommandCenterSearchNarrowing {
 public struct CommandCenterIntent: Equatable, Sendable {
     /// The creation row that leads; nil when the query is a search.
     public let createStableID: String?
-    /// The query after a create verb ("new term" → "term"); nil without one.
+    /// The argument to a verb when interpreted as intent ("new term" → "term").
     public let remainder: String?
+
+    enum TitlePriority: Equatable, Sendable {
+        case none
+        case typed
+        case openDestination
+    }
+    let titlePriority: TitlePriority
 
     public static let createVerbs: Set<String> = ["new", "create", "add", "start", "make", "launch", "spawn", "open"]
 
@@ -1276,44 +1298,39 @@ public struct CommandCenterIntent: Equatable, Sendable {
         return kindNouns.first { $0.nouns.contains { $0.hasPrefix(text) } }?.stableID
     }
 
-    static func read(_ normalized: String, tokens: [String], index: CommandCenterSearchIndex) -> CommandCenterIntent {
-        let search = CommandCenterIntent(createStableID: nil, remainder: nil)
-        // A specific name typed in full is always a find ("launch notes").
-        let needle = Array(normalized.utf8)
-        var startsSpecificName = false
-        for title in index.specificTitles where title.count >= needle.count {
-            let isPrefix = title.withUnsafeBytes { title in
-                needle.withUnsafeBytes { needle in memcmp(title.baseAddress, needle.baseAddress, needle.count) == 0 }
+    static func read(_ normalized: String, query: CommandCenterSearchQuery, index: CommandCenterSearchIndex) -> CommandCenterIntent {
+        if let verb = query.words.first, createVerbs.contains(verb), query.words.count > 1 {
+            // The verb is part of the text the user meant when the whole query
+            // starts an existing title ("open board", "launch notes").
+            if index.entries.contains(where: { $0.titleText.hasPrefix(query.whole) && $0.item.row.isSelectable }) {
+                return CommandCenterIntent(createStableID: nil, remainder: nil, titlePriority: .typed)
             }
-            guard isPrefix else { continue }
-            if title.count == needle.count { return search }
+
+            let rest = query.words.dropFirst().joined(separator: " ")
+            let bytes = Array(rest.utf8)
+            if verb == "open", index.specificTitles.contains(where: { $0.contains(bytes) }) {
+                return CommandCenterIntent(createStableID: nil, remainder: rest, titlePriority: .openDestination)
+            }
+            let target = noun(for: rest, minimumLength: 1).flatMap { index.creatable.contains($0) ? $0 : nil }
+            return CommandCenterIntent(createStableID: target, remainder: rest, titlePriority: .none)
+        }
+
+        let search = CommandCenterIntent(createStableID: nil, remainder: nil, titlePriority: .none)
+        var startsSpecificName = false
+        for title in index.specificTitles where title.hasPrefix(query.whole) {
+            if title.bytes.count == query.whole.count { return search }
             startsSpecificName = true
         }
-        var target: String?
-        var remainder: String?
-        if let verb = tokens.first, createVerbs.contains(verb), tokens.count > 1 {
-            guard !startsSpecificName else { return search }
-            let rest = tokens.dropFirst().joined(separator: " ")
-            // "open" finds before it makes: "open ter" with a "Terraform deploy"
-            // tile is that tile, though a whole noun ("open terminal") still makes.
-            if verb == "open", !kindNouns.contains(where: { $0.nouns.contains(rest) }),
-               index.specificTitles.contains(where: { $0.starts(with: Array(rest.utf8)) }) {
-                return CommandCenterIntent(createStableID: nil, remainder: rest)
-            }
-            target = noun(for: rest, minimumLength: 1)
-            remainder = rest
-        } else if let exact = kindNouns.first(where: { $0.nouns.contains(normalized) }) {
+        let target: String?
+        if let exact = kindNouns.first(where: { $0.nouns.contains(normalized) }) {
             // A whole kind noun means the kind, even when a tile's name starts
             // with it ("codex" with a "Codex review" tile on the canvas).
             target = exact.stableID
         } else {
-            // Part of a word: a specific name it starts wins, then a kind.
             guard !startsSpecificName else { return search }
             target = noun(for: normalized, minimumLength: bareNounMinimumLength)
         }
-        guard let target, index.creatable.contains(target) else {
-            return CommandCenterIntent(createStableID: nil, remainder: remainder)
-        }
-        return CommandCenterIntent(createStableID: target, remainder: remainder)
+        guard let target, index.creatable.contains(target) else { return search }
+        return CommandCenterIntent(createStableID: target, remainder: nil, titlePriority: .none)
     }
 }
