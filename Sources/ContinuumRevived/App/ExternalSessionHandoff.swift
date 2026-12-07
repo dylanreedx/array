@@ -241,7 +241,7 @@ extension AppDelegate {
             return (.claude, [AgentSupervisor.claudeSessionLocation(for: record).sessionId])
         case .codex:
             return record.codexThreadId.map { (.codex, [$0]) }
-        case .pi, nil:
+        case .gemini, .pi, nil:
             return nil
         }
     }

@@ -290,10 +290,19 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         applyTokens()
     }
 
+    private static func providerIconKey(for harness: AgentHarness) -> String {
+        switch harness {
+        case .claudeCode: return "anthropic/"
+        case .codex: return "openai/"
+        case .gemini: return "google/"
+        case .pi: return "pi"
+        }
+    }
+
     private func rebuildChoices() {
-        harnessButton.selectedIcon = .provider(selectedHarness == .claudeCode ? "anthropic/" : selectedHarness == .codex ? "openai/" : "pi")
+        harnessButton.selectedIcon = .provider(Self.providerIconKey(for: selectedHarness))
         harnessButton.items = AgentHarness.allCases.map { harness in
-            ChoiceItem(id: harness.rawValue, title: harness.rawValue, icon: .provider(harness == .claudeCode ? "anthropic/" : harness == .codex ? "openai/" : "pi"))
+            ChoiceItem(id: harness.rawValue, title: harness.rawValue, icon: .provider(Self.providerIconKey(for: harness)))
         }
         harnessButton.selectedID = selectedHarness.rawValue
         let overrides = triggerOverrides(for: fitTier)
@@ -405,6 +414,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         switch harness {
         case .claudeCode: return "Claude"
         case .codex: return "Codex"
+        case .gemini: return "Gemini"
         case .pi: return "Pi"
         }
     }

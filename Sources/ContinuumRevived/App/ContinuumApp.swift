@@ -18382,6 +18382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         switch harness {
         case .claudeCode: command = ("claude", [])
         case .codex: command = ("codex", ["login"])
+        case .gemini: command = ("gemini", [])
         case .pi: command = ("pi", [])
         }
         switch spawner.spawnSignInTerminal(executableName: command.executable, arguments: command.arguments,
@@ -28083,7 +28084,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// the supervisor's, by capability, so the server and the host agree on
     /// whether `wait_agents` exists for this agent.
     func workspaceMCPConfiguration(for agentID: AgentID, harness: AgentHarness, projectStandards: Bool) -> WorkspaceMCPConfiguration? {
-        guard harness == .claudeCode || harness == .codex,
+        guard harness == .claudeCode || harness == .codex || harness == .gemini,
               let executable = Self.workspaceMCPExecutablePath() else { return nil }
         return workspaceMCPHost.configuration(for: agentID, serverExecutable: executable,
                                               resultDelivery: agentSupervisor.resultDelivery(for: agentID),

@@ -851,6 +851,7 @@ private struct SettingsHarnessRows: View {
         switch harness {
         case .claudeCode: return "Signs in with your Claude account."
         case .codex: return "Signs in with your ChatGPT account."
+        case .gemini: return "Signs in with your Google account."
         case .pi: return "Signs in per provider with pi's /login."
         }
     }

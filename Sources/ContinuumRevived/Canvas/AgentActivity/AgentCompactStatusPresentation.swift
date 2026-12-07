@@ -768,6 +768,7 @@ enum AgentRadialContextMeterPresenter {
         case .codexTurnUsage: return "per-turn usage"
         case .codexRolloutTokenCount: return "Codex last request usage"
         case .claudeCompactBoundary: return "after compaction"
+        case .geminiUsageUpdate: return "Gemini request usage"
         case .unknown("compaction"): return "after compaction"
         case .unknown("fresh-session"): return "no requests yet"
         case .unknown(let raw): return "unknown (\(raw))"

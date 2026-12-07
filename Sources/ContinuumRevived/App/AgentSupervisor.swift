@@ -276,6 +276,19 @@ extension CodexAgentRunner: AgentCompactionRunning {}
 extension CodexAgentRunner: AgentSteeringRunning {
     var hasBackgroundWork: Bool { false }
 }
+extension GeminiAgentRunner: AgentRunning {}
+extension GeminiAgentRunner: AgentRequestResponding {}
+extension GeminiAgentRunner: AgentSteeringRunning {}
+extension GeminiAgentRunner {
+    var keepsSessionAliveBetweenTurns: Bool { true }
+    var canAcceptAnotherTurn: Bool { isSessionRunning }
+    var commandCapabilities: AgentSessionCommandCapabilities {
+        AgentSessionCommandCapabilities(
+            interpretsLeadingSlash: false,
+            canDelegateCommands: true,
+            advertisedNames: advertisedCommandNames)
+    }
+}
 
 private final class RefusingAgentRunner: AgentRunning,  Sendable {
     struct Refusal: Error, CustomStringConvertible { let description: String }
@@ -320,6 +333,7 @@ struct AgentNameTitler: Equatable, Sendable {
         switch harness {
         case .claudeCode: model = ClaudeCLIBackend.modelArgument(forCatalogId: record.model)
         case .codex: model = CodexCLIBackend.modelArgument(forCatalogId: record.model)
+        case .gemini: model = GeminiCLIBackend.modelArgument(forCatalogId: record.model)
         case .pi: model = record.model
         }
         return AgentNameTitler(harness: harness, command: resolved, model: model)
@@ -334,6 +348,7 @@ struct AgentNameTitler: Equatable, Sendable {
         switch harness {
         case .claudeCode: command = ClaudeAgentRunner.liveResolvedCommand()
         case .codex: command = CodexAgentRunner.liveResolvedCommand()
+        case .gemini: command = GeminiAgentRunner.liveResolvedCommand()
         case .pi: command = PiAgentRunner.liveResolvedCommand()
         }
         return command.prefixArgs.isEmpty ? command : nil
@@ -433,6 +448,9 @@ enum AgentNameOneShot {
                     "--output-schema", schemaFile.path, "-o", lastMessageFile.path,
                     "-m", titler.model]
                 + (CodexCLIBackend.effortArgument(forThinking: "low", model: titler.model).map { ["-c", "model_reasoning_effort=\($0)"] } ?? [])
+        case .gemini:
+            return ["-p", "", "--output-format", "json", "--approval-mode", "plan",
+                    "--model", titler.model]
         case .pi:
             return ["--no-session", "--print", "--mode", "text",
                     "--model", titler.model,
@@ -441,9 +459,9 @@ enum AgentNameOneShot {
         }
     }
 
-    /// codex exec has no system-prompt flag, so its rules ride in the prompt.
+    /// codex exec and gemini -p have no system-prompt flag, so their rules ride in the prompt.
     static func standardInput(for harness: AgentHarness, prompt: String, rules: String = titleRules) -> String {
-        harness == .codex ? rules + "\n\n" + prompt : prompt
+        (harness == .codex || harness == .gemini) ? rules + "\n\n" + prompt : prompt
     }
 
     /// The model's `name` value out of one harness's output, or nil.
@@ -2966,8 +2984,11 @@ final class AgentSupervisor {
         case .codex:
             return codexRunner(for: record, workspaceMCP: launch.workspaceMCP,
                                codexHome: launch.accountConfigDirectory, hostInstructions: hostInstructions)
+        case .gemini:
+            // Gemini has no append-system-prompt option; host rules are not carried (v1).
+            return geminiRunner(for: record, workspaceMCP: launch.workspaceMCP)
         case .pi: return piRunner(for: launch, hostInstructions: hostInstructions)
-        case nil: return RefusingAgentRunner(reason: "This agent has unresolved harness ownership. Choose Claude Code, Codex, or Pi in the agent composer. Help → Environment Setup…")
+        case nil: return RefusingAgentRunner(reason: "This agent has unresolved harness ownership. Choose Claude Code, Codex, Gemini, or Pi in the agent composer. Help → Environment Setup…")
         }
     }
 
@@ -3015,6 +3036,20 @@ final class AgentSupervisor {
         // Resolved per process launch, off the main thread (see codexRunnerConfig).
         config.hostInstructions = { hostInstructions.claudeText() }
         return ClaudeAgentRunner(config: config)
+    }
+
+    nonisolated static func geminiRunner(for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil) -> AgentRunning {
+        GeminiAgentRunner(config: geminiRunnerConfig(for: record, workspaceMCP: workspaceMCP))
+    }
+
+    nonisolated static func geminiRunnerConfig(for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil) -> GeminiAgentRunner.Config {
+        GeminiAgentRunner.Config(
+            model: GeminiCLIBackend.modelArgument(forCatalogId: record.model),
+            cwd: URL(fileURLWithPath: record.lastObservedWhere, isDirectory: true),
+            sessionId: record.providerSessionId,
+            workspaceMCP: workspaceMCP,
+            processOwner: AgentProcessAttribution.ownerTag(for: record.id)
+        )
     }
 
     /// What a claude-backed runner is built with. The catalogue's provider
@@ -6244,6 +6279,7 @@ final class AgentSupervisor {
         switch harness {
         case .claudeCode: return "run `claude` in a terminal and use /login"
         case .codex: return "run `codex login` in a terminal"
+        case .gemini: return "run `gemini` in a terminal and sign in with Google"
         case .pi: return "run `pi` in a terminal and use /login <provider>"
         }
     }
@@ -9100,6 +9136,9 @@ final class AgentSupervisor {
         }) == true {
             return unavailable("Context compaction is already queued")
         }
+        if record.harness == .gemini {
+            return unavailable("Gemini CLI does not support manual compaction in ACP mode")
+        }
         if record.harness == .codex {
             guard CodexCLIBackend.transportOverride() == .appServer else {
                 return unavailable("Codex compaction requires app-server transport")
@@ -10887,7 +10926,7 @@ final class AgentSupervisor {
         switch record.harness {
         case .claudeCode:
             refreshClaudeHarnessTitle(for: id, record: record)
-        case .codex, .pi:
+        case .codex, .gemini, .pi:
             requestAutomaticGeneratedName(for: id, record: record)
         case nil:
             return
@@ -24015,6 +24054,7 @@ struct FakeTitlerCLI {
         switch harness {
         case .claudeCode: name = "claude"
         case .codex: name = "codex"
+        case .gemini: name = "gemini"
         case .pi: name = "pi"
         }
         executable = binDirectory.appendingPathComponent(name, isDirectory: false)
@@ -24029,6 +24069,10 @@ struct FakeTitlerCLI {
             emit = #"printf '%s\n' '{"type":"thread.started"}'; printf '{"name":"%s"}' "\#(title)" > "$out""#
         case (.codex, .fail):
             emit = #"printf 'not json at all' > "$out""#
+        case (.gemini, .succeed(let title)):
+            emit = #"printf '{"name":"%s"}\n' "\#(title)""#
+        case (.gemini, .fail):
+            emit = #"printf 'not a json name at all\n'"#
         case (.pi, .succeed(let title)):
             emit = #"printf '{"name":"%s"}\n' "\#(title)""#
         case (.pi, .fail):
@@ -24090,6 +24134,8 @@ private func titlerCommands(in directory: URL) -> @Sendable (AgentHarness) -> Pi
             command = ClaudeAgentRunner.resolvedCommand(pathDirs: [path], extraDirs: [], fileExists: fileExists)
         case .codex:
             command = CodexAgentRunner.resolvedCommand(pathDirs: [path], extraDirs: [], fileExists: fileExists)
+        case .gemini:
+            command = GeminiAgentRunner.resolvedCommand(pathDirs: [path], extraDirs: [], fileExists: fileExists)
         case .pi:
             command = PiAgentRunner.resolvedCommand(pathDirs: [path], extraDirs: [], fileExists: fileExists)
         }

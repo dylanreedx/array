@@ -47,6 +47,7 @@ final class AgentCLIUpdateCenter {
                     switch harness {
                     case .claudeCode: command = ClaudeAgentRunner.liveResolvedCommand()
                     case .codex: command = CodexAgentRunner.liveResolvedCommand()
+                    case .gemini: command = GeminiAgentRunner.liveResolvedCommand()
                     case .pi: command = PiAgentRunner.liveResolvedCommand()
                     }
                     // `/usr/bin/env <name>` is a fallback, not an install anyone owns.

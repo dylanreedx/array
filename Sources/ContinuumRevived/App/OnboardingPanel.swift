@@ -125,12 +125,18 @@ final class OnboardingPanel {
                 return "signed in (ChatGPT)"
             }
         }
+        func geminiAuthStatus() -> (() -> String?) {
+            {
+                guard locateOnPath("gemini")() != nil else { return nil }
+                guard GeminiCLIBackend.isLoggedIn(environment: environment()) else { return nil }
+                return "signed in (Google)"
+            }
+        }
         // At least one agent CLI must be installed for managed agents to run;
-        // any one satisfies it, and all three can coexist and be chosen per
-        // agent via the agent composer harness control. Ready as soon as any
-        // of claude/codex/pi resolves on PATH.
+        // any one satisfies it, and all can coexist and be chosen per
+        // agent via the agent composer harness control.
         func anyAgentBackendPresent() -> String? {
-            for name in ["claude", "codex", "pi"] where locateOnPath(name)() != nil {
+            for name in ["claude", "codex", "gemini", "pi"] where locateOnPath(name)() != nil {
                 return "ready"
             }
             return nil
@@ -175,6 +181,22 @@ final class OnboardingPanel {
                 missingGuidance: "Sign in: run codex in a terminal and follow its login (OAuth — no API keys)",
                 connectProfileId: nil,
                 locate: codexAuthStatus()
+            ),
+            Probe(
+                id: "gemini",
+                title: "Gemini",
+                detail: "Managed agents run Google Gemini models through your own Gemini CLI sign-in — no API keys.",
+                missingGuidance: "Install: npm install -g @google/gemini-cli",
+                connectProfileId: "gemini",
+                locate: locateOnPath("gemini")
+            ),
+            Probe(
+                id: "gemini-auth",
+                title: "Google models (Gemini)",
+                detail: "Managed agents run Gemini models through your own Gemini CLI Google sign-in — no API keys.",
+                missingGuidance: "Sign in: run gemini in a terminal and sign in with Google (OAuth — no API keys)",
+                connectProfileId: nil,
+                locate: geminiAuthStatus()
             ),
             Probe(
                 id: "pi",

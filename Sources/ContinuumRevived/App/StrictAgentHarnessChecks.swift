@@ -24,10 +24,12 @@ func runStrictAgentHarnessChecks() throws {
     }
     let claude = AgentSupervisor.productionRunner(for: launch(record(.claudeCode, model: "anthropic/claude-opus-5")))
     let codex = AgentSupervisor.productionRunner(for: launch(record(.codex, model: "openai-codex/gpt-5.6-sol")))
+    let gemini = AgentSupervisor.productionRunner(for: launch(record(.gemini, model: "google/gemini-3.5-flash")))
     let piRecord = record(.pi, model: "openai-codex/gpt-5.6-sol")
     let pi = AgentSupervisor.productionRunner(for: launch(piRecord))
     try expect(claude is ClaudeAgentRunner, "Claude Code did not construct ClaudeAgentRunner")
     try expect(codex is CodexAgentRunner, "Codex did not construct CodexAgentRunner")
+    try expect(gemini is GeminiAgentRunner, "Gemini did not construct GeminiAgentRunner")
     try expect(pi is PiRpcAgentRunner, "Pi + OpenAI model did not construct PiRpcAgentRunner")
     let piConfig = AgentSupervisor.runnerConfig(for: piRecord, spawnDepth: 0)
     let piArgs = PiRpcAgentRunner.processArguments(
@@ -198,6 +200,7 @@ func runStrictAgentHarnessChecks() throws {
         case ["--list-models"]: return "provider model context max-out thinking images\nopenai-codex gpt-test 1 1 yes no"
         case ["auth", "status", "--json"]: return #"{"loggedIn":true}"#
         case ["login", "status"]: return "Logged in using ChatGPT"
+        case ["--list-models", "-o", "json"]: return AgentCatalogQAFixture.geminiListModelsResponse
         default: return nil
         }
     })
@@ -205,12 +208,11 @@ func runStrictAgentHarnessChecks() throws {
     try expect(!countable.requestRefresh(), "an in-flight catalogue refresh was not coalesced")
     for _ in 0..<100 where countable.refreshInFlightForQA { Thread.sleep(forTimeInterval: 0.01) }
     let completedProbeCount = countable.probeLaunchCountForQA
-    // Three, not four: dropping the `claude --help` scrape dropped a subprocess
-    // off every catalogue refresh.
-    try expect(completedProbeCount == 3, "one refresh did not run exactly the Pi list, Claude auth and Codex auth probes: \(completedProbeCount)")
+    try expect(completedProbeCount == 4, "one refresh did not run exactly the Pi list, Claude auth, Codex auth, and Gemini list probes: \(completedProbeCount)")
     try expect(!countable.requestRefresh(now: Date()), "the 15-second refresh throttle was bypassed")
     _ = countable.snapshot(for: .claudeCode)
     _ = countable.snapshot(for: .codex)
+    _ = countable.snapshot(for: .gemini)
     _ = countable.snapshot(for: .pi)
     try expect(countable.probeLaunchCountForQA == completedProbeCount, "snapshot rendering spawned a probe")
 }

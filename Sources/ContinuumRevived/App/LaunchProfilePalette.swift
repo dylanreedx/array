@@ -700,6 +700,7 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         func serveFixtureCatalogues(piReadiness: HarnessReadiness = .ready) {
             AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.claude)
             AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.codex)
+            AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.gemini)
             AgentModelCatalog.shared.resetForQA(snapshot: AgentHarnessCatalogSnapshot(
                 harness: .pi, readiness: piReadiness, models: AgentCatalogQAFixture.pi))
         }
@@ -714,7 +715,7 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
         host.contentView = NSView(frame: host.contentRect(forFrameRect: host.frame))
         let names: [AgentHarness: String] = [
-            .claudeCode: "New Claude Code Agent…", .codex: "New Codex Agent…", .pi: "New Pi Agent…",
+            .claudeCode: "New Claude Code Agent…", .codex: "New Codex Agent…", .gemini: "New Gemini Agent…", .pi: "New Pi Agent…",
         ]
         func harnessRows(_ palette: LaunchProfilePalette) -> [AgentHarnessPaletteRow] {
             palette.rootRows.compactMap { if case let .agentHarness(row) = $0 { return row }; return nil }
@@ -831,7 +832,7 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
             if !order.contains(harness) { order.append(harness) }
         }
         guard plainStep.first?.harness == .codex, plainStep.first?.kind == .configuredDefault,
-              harnessOrder == [.codex, .claudeCode, .pi],
+              harnessOrder == [.codex, .claudeCode, .gemini, .pi],
               Set(plainStep.filter { $0.harness == .claudeCode && $0.kind == .catalog }.map(\.id))
                 == Set(AgentModelConfig.modelOptions(for: .claudeCode)) else {
             throw fail("plain New Agent… must open on the default's Default row and then list every ready CLI, default first: \(plainStep.map { "\($0.kind)|\($0.harness?.rawValue ?? "nil")|\($0.id)" })")
