@@ -9,8 +9,8 @@ import ContinuumRevivedCore
 /// repaint, re-back and re-track every row in every visible tile, including the
 /// rows scrolled far out of the tile's clip. With the switch on, the body keeps
 /// all row views built but attaches only those intersecting the scroll clip plus
-/// an overscan. OFF by default, and never read on the prod channel:
-/// `defaults write dev.arrayapp.macos.dev markdownVisibleRows -bool YES`.
+/// an overscan. ON by default on every channel; turn it off with
+/// `defaults write <domain> markdownVisibleRows -bool NO`.
 @MainActor
 enum MarkdownVisibleRowsConfig {
     static let enabledKey = "markdownVisibleRows"
@@ -26,8 +26,9 @@ enum MarkdownVisibleRowsConfig {
 
     static var isEnabled: Bool {
         if let qaOverride { return qaOverride }
-        guard Bundle.main.bundleIdentifier != AppChannel.prodBundleIdentifier else { return false }
-        return UserDefaults.standard.bool(forKey: enabledKey)
+        let defaults = qaDefaults ?? .standard
+        guard defaults.object(forKey: enabledKey) != nil else { return true }
+        return defaults.bool(forKey: enabledKey)
     }
 }
 
@@ -463,7 +464,12 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
                 return
             }
             updateMountedRows()
-            let clamped = rect.intersection(Self.attachedRegion(around: visible))
+            // The region AppKit may prepare is what is actually attached: the rows
+            // `mounted` holds, not the nominal overscan, which can reach past them
+            // when a scroll stays inside the already-mounted set.
+            var attached = visible
+            for index in mounted where rows[index].view.superview === self { attached = attached.union(rows[index].view.frame) }
+            let clamped = rect.intersection(attached.intersection(Self.attachedRegion(around: visible)).union(visible))
             super.prepareContent(in: clamped.isEmpty ? visible : clamped)
         }
 
