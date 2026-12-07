@@ -316,9 +316,18 @@ enum CompletionAwarenessChecks {
         let directTurn = nextTurn()
         try expectValue(await deliverAndSettle(
             .turnStarted(threadId: "ws4", turnId: directTurn), expectingSignal: false), "direct-navigation turnStarted")
-        try expect(badgeFrame() == nil && tileView.qaStatusPillRectInBar()?.isEmpty == false
-                   && tileView.chromeSnapshot?.agentStatusLabel == AgentStatusVocabulary.label(for: .working),
-                   "the next Codex turn must replace Done with a single Working pill")
+        // Codex says Running once per thread: this second turn is a bare turn
+        // boundary. The activity sweep must keep the Working title through every
+        // pass, not only the first one after the turn starts.
+        for pass in 1...3 {
+            delegate.qaApplyAgentStatusesToCanvas()
+            _ = await waitUntil(timeout: 0.15, pollInterval: 0.02) { false }
+            tileView.wakeChrome()
+            tileView.layoutSubtreeIfNeeded()
+            try expect(badgeFrame() == nil && tileView.qaStatusPillRectInBar()?.isEmpty == false
+                       && tileView.chromeSnapshot?.agentStatusLabel == AgentStatusVocabulary.label(for: .working),
+                       "the next Codex turn must replace Done with a single Working pill and keep it through activity sweep \(pass)")
+        }
         try expectValue(await deliverAndSettle(
             .turnCompleted(threadId: "ws4", turnId: directTurn, outcome: .completed, errorMessage: nil),
             expectingSignal: true), "direct-navigation completion")

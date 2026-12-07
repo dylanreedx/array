@@ -1104,6 +1104,9 @@ public func deriveStatusSignals(
             sessionState = state
         case .turnStarted(let tid, _) where tid == threadId:
             latestTurnOutcome = nil
+            // A persistent session reports `running` once, so a follow-up turn
+            // arrives while the last state is still the previous turn's `ready`.
+            sessionState = .running
         case .turnCompleted(let tid, _, let outcome, _) where tid == threadId:
             latestTurnOutcome = outcome
         case .requestOpened(let tid, let requestId, _) where tid == threadId:
