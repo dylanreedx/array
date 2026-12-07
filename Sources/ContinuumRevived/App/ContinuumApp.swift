@@ -1381,6 +1381,16 @@ enum ContinuumApp {
                 }
             }
         }
+        if CommandLine.arguments.contains("--silent-check-audio-check") {
+            do {
+                _ = NSApplication.shared
+                try SilentCheckAudioSelfCheck.run()
+                Foundation.exit(0)
+            } catch {
+                fputs("FAIL: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
         if CommandLine.arguments.contains("--agent-awareness-check") {
             do {
                 _ = NSApplication.shared

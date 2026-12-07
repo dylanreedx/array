@@ -454,6 +454,7 @@ check --sidebar-truth-check
 check --sidebar-truthful-rows-check
 check --sidebar-ux-check
 check --sidebar-workspace-treatment-check
+check --silent-check-audio-check
 check --single-zone-compat-check
 check --spawn-arrange-commit-check
 check --spawn-focus-policy-check
@@ -1090,6 +1091,7 @@ leg run_app_check .build/debug/Array --sidebar-truth-check
 leg run_app_check .build/debug/Array --sidebar-truthful-rows-check
 leg run_app_check .build/debug/Array --sidebar-ux-check
 leg run_app_check .build/debug/Array --sidebar-workspace-treatment-check
+leg run_app_check .build/debug/Array --silent-check-audio-check
 leg run_app_check .build/debug/Array --single-zone-compat-check
 leg run_app_check .build/debug/Array --spawn-arrange-commit-check
 leg run_app_check .build/debug/Array --spawn-focus-policy-check
