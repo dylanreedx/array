@@ -309,7 +309,14 @@ enum FileOpenChecks {
             preview.layoutSubtreeIfNeeded()
             preview.qaRelayout()
         }
+        func revealEnd() {
+            preview.qaScroll(toY: max(0, preview.qaDocumentHeight - preview.qaClipHeight))
+            settle()
+        }
         settle()
+        // A virtualized preview must render its last row when scrolled there;
+        // inspecting only the initially mounted view tree would miss it.
+        revealEnd()
         try expect(preview.qaBlockViews.count == 100 && preview.qaVisibleText().contains("Surface item 99"),
                    "initial Markdown surface did not render the complete draft")
         let blocks = preview.qaBlockViews
@@ -329,6 +336,7 @@ enum FileOpenChecks {
         let changed = source + "\n\nChanged draft sentinel."
         surface.replaceDraft(changed)
         settle()
+        revealEnd()
         try expect(preview.qaVisibleText().contains("Changed draft sentinel.")
                    && preview.qaMeasurementCount > measurements,
                    "changed Markdown draft was hidden by the refresh cache")
@@ -354,6 +362,7 @@ enum FileOpenChecks {
             try expect(preview.qaMeasurementCount == afterTheme
                        && zip(themedBlocks, preview.qaBlockViews).allSatisfy { $0 === $1 },
                        "owner theme application caused a duplicate preview rebuild")
+            revealEnd()
             try expect(preview.qaVisibleText().contains("Changed draft sentinel."),
                        "theme update lost the current Markdown draft")
         }
@@ -379,6 +388,7 @@ enum FileOpenChecks {
         surface.setMode(.preview, sourceDraft: edited)
         _ = surface.previewBody()
         settle()
+        revealEnd()
         try expect(preview.qaVisibleText().contains("Edited while source-only."),
                    "returning from Edit reused a stale preview")
 
@@ -741,6 +751,8 @@ enum FileOpenChecks {
                    "a huge document must render at most \(budget) blocks plus one notice; it built \(huge.qaBlockViews.count) views")
         try expect(huge.qaTruncatedBlockCount > 1_000,
                    "the huge fixture must actually exceed the budget; only \(huge.qaTruncatedBlockCount) block(s) were held back")
+        huge.qaScroll(toY: max(0, huge.qaDocumentHeight - huge.qaClipHeight))
+        huge.layoutSubtreeIfNeeded()
         try expect(huge.qaVisibleText().contains("Switch to Source"),
                    "a truncated preview must SAY it stopped and point at Source")
         try expect(hugeSeconds < 1.5,
