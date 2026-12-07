@@ -577,6 +577,19 @@ enum CanvasZoomStepCostChecks {
             document.cacheDisplay(in: document.bounds, to: rep)
             return Data(bytes: rep.bitmapData!, count: rep.bytesPerPlane)
         }
+        /// A capture is taken once two consecutive ones agree: a change of attached
+        /// rows or zoom settles over a few layout turns, and a frame grabbed mid-way
+        /// differs from the settled one whichever arm it belongs to.
+        func settledPixels(_ document: FileMarkdownDocumentView) async -> Data {
+            var last = previewPixels(document)
+            for _ in 0..<8 {
+                await spin(0.1)
+                let next = previewPixels(document)
+                if next == last { return next }
+                last = next
+            }
+            return last
+        }
         for zoom in [0.1, 0.2, 0.35, 0.5, 1.0, 2.0, 4.0] {
             canvas.setViewport(CanvasViewport(x: originalViewport.x, y: originalViewport.y, zoom: zoom))
             await spin(0.2)
@@ -584,15 +597,14 @@ enum CanvasZoomStepCostChecks {
                 throw Failure(description: "zoom \(zoom): no attached Markdown preview to compare")
             }
             document.setVirtualizesRows(false)
-            await spin(0.1)
-            let reference = previewPixels(document)
+            let reference = await settledPixels(document)
             document.setVirtualizesRows(true)
             await spin(0.1)
             let mounted = document.qaMountedRowIndices.count
             guard mounted > 0, mounted < document.qaRowCount else {
                 throw Failure(description: "zoom \(zoom): virtualization inactive (\(mounted)/\(document.qaRowCount))")
             }
-            guard previewPixels(document) == reference else {
+            guard await settledPixels(document) == reference else {
                 throw Failure(description: "zoom \(zoom): visible-row preview pixels differ from fully attached preview")
             }
             print("[visible-rows-zoom] pixel parity at \(zoom)x, \(mounted)/\(document.qaRowCount) rows attached")
