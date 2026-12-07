@@ -336,6 +336,38 @@ def run_turn(msg):
     out({"type": "system", "subtype": "init", "session_id": SID, "cwd": os.getcwd(), "model": "fake-claude", "slash_commands": ["compact"]})
     replay(msg)
     kind = shape(text)
+    if os.path.exists(os.path.join(HERE, "remember-session")):
+        history = os.path.join(HERE, "history-" + SID)
+        if "helper follow-up" in text:
+            if os.path.exists(history):
+                with open(history) as f:
+                    first_turn = f.read()
+                if "helper first turn" in first_turn:
+                    out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                         "delta": {"type": "text_delta", "text": "remembered the first turn"}},
+                         "parent_tool_use_id": None, "session_id": SID})
+                    result()
+                    return
+            result(True, "error_during_execution")
+            return
+        with open(history, "a") as f:
+            f.write(text + "\n")
+    if text == "tool finishing after result":
+        tool_id = "toolu_draining"
+        out({"type": "assistant", "message": {"role": "assistant", "content": [
+             {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": "true"}}]},
+             "parent_tool_use_id": None, "session_id": SID})
+        result()
+
+        def finish_tool():
+            release = os.path.join(HERE, "finish-tool")
+            while not os.path.exists(release):
+                time.sleep(0.02)
+            out({"type": "user", "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": tool_id, "is_error": False, "content": "done"}]},
+                 "parent_tool_use_id": None, "session_id": SID})
+        threading.Thread(target=finish_tool, daemon=True).start()
+        return
     if account_exhausted():
         line = read_beside("limit-line.txt", "You've hit your 5-hour limit \u00b7 resets 1:40am (America/Toronto)")
         reset = int(read_beside("limit-reset.txt", "0") or "0")

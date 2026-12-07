@@ -966,6 +966,22 @@ if [[ "${CONTINUUM_AGENT_CHARACTER_SURFACES_ONLY:-0}" == "1" ]]; then
   exit $?
 fi
 
+# Offline supervisor lifecycle gate for hosts that admit builds separately.
+if [[ "${CONTINUUM_AGENT_IDLE_LIFECYCLE_ONLY:-0}" == "1" ]]; then
+  run_leg scripts/check-matrix-inventory.sh
+  run_app_check .build/debug/Array --claude-idle-session-check
+  run_app_check .build/debug/Array --agent-presence-check
+  run_app_check .build/debug/Array --agent-steering-recovery-check
+  run_app_check .build/debug/Array --agent-queue-drain-check
+  run_app_check .build/debug/Array --agent-compaction-ui-check
+  run_app_check .build/debug/Array --compaction-stall-check
+  run_app_check .build/debug/Array --helper-completion-check
+  run_app_check .build/debug/Array --fake-cli-lifecycle-check
+  matrix_finish_jobs
+  matrix_report "Agent idle lifecycle matrix (targeted; already built)"
+  exit $?
+fi
+
 # Already-built zone hydration gate. Build separately under the shared lock.
 if [[ "${CONTINUUM_ZONE_HYDRATION_ONLY:-0}" == "1" ]]; then
   run_app_check .build/debug/Array --sidebar-row-reveal-check
@@ -2404,6 +2420,7 @@ run_app_check .build/debug/Array --hidden-agent-ingest-check
 # header, which used to paint Idle with Send disabled.
 run_app_check .build/debug/Array --agent-steering-recovery-check
 run_app_check .build/debug/Array --agent-presence-check
+run_app_check .build/debug/Array --claude-idle-session-check
 # A browser screenshot published while events are still queued for the tile
 # lands in the tile where the saved transcript (and so a guest or a reload)
 # has it, not ahead of the events the tile had not read yet.

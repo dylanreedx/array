@@ -149,6 +149,7 @@ check --child-crash-isolation-check
 check --choice-geometry-check
 check --claude-adopted-turn-check
 check --claude-hook-bridge-check
+check --claude-idle-session-check
 check --cli-install-owner-check
 check --cli-probe-hang-check
 check --cli-update-settings-check
@@ -823,6 +824,7 @@ leg run_app_check .build/debug/Array --checks-never-take-focus-check
 leg run_app_check .build/debug/Array --child-crash-isolation-check
 leg run_app_check .build/debug/Array --choice-geometry-check
 leg run_app_check .build/debug/Array --claude-adopted-turn-check
+leg run_app_check .build/debug/Array --claude-idle-session-check
 leg run_app_check .build/debug/Array --cli-probe-hang-check
 leg run_app_check .build/debug/Array --cli-update-settings-check
 leg run_app_check .build/debug/Array --codex-silent-child-check

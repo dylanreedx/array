@@ -784,6 +784,7 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
             let wasWarm = queue.sync { child != nil }
             try ensureStarted(mode: mode)
             let waiter: TurnWaiter = try queue.sync {
+                guard !stopRequested else { throw AgentRunStopped(detail: nil) }
                 guard turn == nil else { throw RunError.launchFailed("a claude turn is already in flight") }
                 // S3: a failure reports only its own turn's stderr. The buffer
                 // used to reset per PROCESS, so turn N's error carried every
@@ -906,6 +907,21 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         queue.sync { finishTurn(.stopped) }
     }
 
+    /// Claim an idle shutdown on the same queue that accepts provider frames.
+    /// A background task, a buffered turn or an unread steer must win that race.
+    public func stopIfIdle() -> Bool {
+        let (accepted, running) = queue.sync { () -> (Bool, ProcessGroupChild?) in
+            guard turn == nil, unsolicited == nil, pendingSteers.isEmpty,
+                  backgroundTaskCount == 0, !nativeSchedules.hasWork(),
+                  !translator.subagents.hasRunningChildren,
+                  !translator.hasOpenToolCalls else { return (false, nil) }
+            stopRequested = true
+            return (true, child)
+        }
+        running?.terminateGroup(graceSeconds: ProcessGroupChild.Grace.interactive)
+        return accepted
+    }
+
     // MARK: - Side channels
 
     /// C7 — this was a no-op, so every claude subagent announcement was dropped
@@ -950,7 +966,11 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
 
     private func ensureStarted(mode: SessionMode) throws {
         startupLock.lock(); defer { startupLock.unlock() }
-        if queue.sync(execute: { child != nil }) { return }
+        let alreadyStarted = try queue.sync {
+            guard !stopRequested else { throw AgentRunStopped(detail: nil) }
+            return child != nil
+        }
+        if alreadyStarted { return }
         // `--strict-mcp-config --mcp-config <path>` names a file Array writes;
         // (re)write it now and refuse the launch with the real reason if that
         // fails, rather than start claude against a file that is not there.
@@ -1007,12 +1027,18 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         if let stdin = spawned.standardInput {
             _ = fcntl(stdin.fileDescriptor, F_SETNOSIGPIPE, 1)
         }
-        queue.sync {
+        let installed = queue.sync {
+            guard !stopRequested else { return false }
             child = spawned
             processSawInit = false
             buffer.removeAll()
             stderrBuffer.removeAll()
             if mode == .fork { forkConsumed = true }
+            return true
+        }
+        guard installed else {
+            spawned.terminateGroup(graceSeconds: ProcessGroupChild.Grace.interactive)
+            throw AgentRunStopped(detail: nil)
         }
         spawned.standardOutput.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData

@@ -10,11 +10,14 @@ public enum AgentIdleSessionConfig {
     public static let defaultMinutes: Double = 10
     public static let supportedRange: ClosedRange<Double> = 1...120
 
-    /// Read at every turn end, so a change applies from the next idle period.
-    /// Any positive stored value is honoured; nothing else falls back to the
-    /// default.
+    /// A stored choice overrides the automatic timeout. An unset or invalid
+    /// value keeps the provider's default behavior.
+    public static func explicitTimeout(defaults: UserDefaults = .standard) -> TimeInterval? {
+        let seconds = defaults.double(forKey: minutesKey) * 60
+        return seconds > 0 && seconds.isFinite ? seconds : nil
+    }
+
     public static func timeout(defaults: UserDefaults = .standard) -> TimeInterval {
-        let minutes = defaults.object(forKey: minutesKey) == nil ? defaultMinutes : defaults.double(forKey: minutesKey)
-        return (minutes > 0 && minutes.isFinite ? minutes : defaultMinutes) * 60
+        explicitTimeout(defaults: defaults) ?? defaultMinutes * 60
     }
 }
