@@ -624,7 +624,9 @@ enum AgentPresenceChecks {
             let supervisor = AgentSupervisor(
                 store: AgentStore(applicationSupportDirectory: root),
                 makeRunner: AgentSupervisor.productionRunner,
-                idleRunnerTimeout: mode == "shell-job-keeps-session" ? 0.1 : 60)
+                // The replay's child notification arrives 0.3 seconds after
+                // the lead result. A short timeout forces a reap while it works.
+                idleRunnerTimeout: mode == "shell-job-holds-no-child" ? 60 : 0.1)
             defer { supervisor.stopAll() }
             let parent = supervisor.spawn(role: nil, prompt: nil, cwd: work,
                 harness: .claudeCode, model: "anthropic/claude-haiku-4-5-20251001", thinking: "low")

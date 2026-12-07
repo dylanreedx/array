@@ -4791,6 +4791,20 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--claude-light-helper-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runClaudeLightHelperChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--claude-idle-session-check") {
             _ = NSApplication.shared
             Task { @MainActor in

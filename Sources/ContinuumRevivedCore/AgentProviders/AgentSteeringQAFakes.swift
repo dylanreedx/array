@@ -320,7 +320,8 @@ def run_turn(msg):
             out(frame)
         result()
         return
-    if shape(text) == "REPLAY":
+    light_review = "LIGHTREVIEW" in text and "--agents" in sys.argv
+    if light_review or shape(text) == "REPLAY":
         with open(os.path.join(HERE, "replay.jsonl")) as f:
             lines = [l for l in f if l.strip()]
         cut = next(i for i, l in enumerate(lines) if json.loads(l).get("type") == "result") + 1

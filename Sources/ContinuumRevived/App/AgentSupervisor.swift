@@ -3052,6 +3052,8 @@ final class AgentSupervisor {
     nonisolated static func claudeRunnerConfig(for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil) -> ClaudeAgentRunner.Config {
         var config = claudeRunnerBaseConfig(for: record, workspaceMCP: workspaceMCP)
         config.disableAutoMemory = HelperContextDiet.disablesClaudeAutoMemory(record)
+        config.lightHelpers = record.parentAgentID == nil && record.mode == .free
+            && ProcessInfo.processInfo.environment["CONTINUUM_CLAUDE_LIGHT_HELPERS"] == "1"
         return config
     }
 

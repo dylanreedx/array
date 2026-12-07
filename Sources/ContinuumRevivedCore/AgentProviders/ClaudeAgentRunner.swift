@@ -246,6 +246,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         /// the personal memory index is not loaded. Delegated helpers only
         /// (`HelperContextDiet.disablesClaudeAutoMemory`). Not an auth setting.
         public var disableAutoMemory = false
+        /// Registers the optional read-only worker in a Free root session.
+        public var lightHelpers = false
 
         public init(
             model: String,
@@ -280,6 +282,25 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
     /// claude policy in `ClaudeCLIBackend` and be witnessed without a process.
     public typealias SessionMode = ClaudeSessionMode
 
+    private static let lightHelperDefinition = #"""
+    {
+      "array-light-reviewer": {
+        "description": "Short read-only research, code review, and static checks in the current checkout. Returns findings to the lead.",
+        "prompt": "Read only the files needed for the task. Report concise findings with file references. The lead owns communication and follow-up.",
+        "tools": ["Read", "Grep", "Glob"],
+        "model": "inherit",
+        "maxTurns": 8
+      }
+    }
+    """#
+
+    private static let lightHelperGuidance = """
+        The Agent tool's array-light-reviewer is for brief read-only research, review, or static checks \
+        in your current checkout on your account and model. Its result comes back through Agent, and \
+        Array can show its read-only transcript. Use array_delegate for builds, edits, a different model, \
+        CLI, account or worktree, board assignments, or a helper the user needs to message or control directly.
+        """
+
     /// The claude args after the executable — the ONE place the argv is built.
     /// `--verbose` is required by the CLI for stream-json in print mode. No
     /// positional prompt: every prompt is a stdin message, so there is nothing
@@ -302,7 +323,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         hookSurfaceAvailable: Bool = true,
         duckherdPluginKeys: [String] = [],
         hostInstructions: String? = nil,
-        strictWriteRoot: String? = nil
+        strictWriteRoot: String? = nil,
+        lightHelpers: Bool = false
     ) -> [String] {
         let sessionArgs: [String]
         switch sessionMode {
@@ -326,6 +348,10 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
             + ["--permission-mode", "bypassPermissions"]
             + sessionArgs
             + extraArgs
+        let registersLightHelper = lightHelpers && mode == .free && workspaceMCP?.chooser != true
+        if registersLightHelper {
+            args += ["--agents", lightHelperDefinition]
+        }
         // A Managed session is Array's conductor, so Duckherd starts off in it
         // (`ClaudeDuckherd`). The switch rides in the one `--settings` value;
         // a Free session's settings are untouched.
@@ -335,7 +361,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         // same one `--settings` value (`ManagedStrictLead`).
         let sandbox = mode == .managed ? strictWriteRoot.map(ManagedStrictLead.claudeSandbox(checkoutRoot:)) : nil
         // The strict lead is told its limit in the same launch that sets it.
-        let hostInstructions = [hostInstructions, sandbox == nil ? nil : ManagedStrictLead.leadLine]
+        let hostInstructions = [hostInstructions, sandbox == nil ? nil : ManagedStrictLead.leadLine,
+                                registersLightHelper ? lightHelperGuidance : nil]
             .compactMap { $0 }.joined(separator: "\n\n").nilIfEmptyText
         if mode == .managed {
             if workspaceMCP?.chooser == true && hookSurfaceAvailable {
@@ -365,7 +392,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
             // `--append-system-prompt` replaces the first (claude 2.1.321).
             // A lean helper's one text rides the MCP instructions, which Claude
             // shows even while it defers the tools: no second copy here.
-            let guidance = workspaceMCP.leanHelper ? [] : [WorkspaceMCPConfiguration.agentGuidance]
+            let guidance = workspaceMCP.leanHelper ? [] : [WorkspaceMCPConfiguration.agentGuidance(
+                lightHelpers: registersLightHelper)]
             let appended = (guidance + (hostInstructions.map { [$0] } ?? [])).joined(separator: "\n\n")
             args += (appended.isEmpty ? [] : ["--append-system-prompt", appended])
                 + ["--allowedTools", "mcp__array_workspace"]
@@ -998,7 +1026,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
             duckherdPluginKeys: config.mode == .managed
                 ? ClaudeDuckherd.installedPluginKeys(configDirectory: ClaudeDuckherd.configDirectory(config.configDirectory)) : [],
             hostInstructions: config.hostInstructions?(),
-            strictWriteRoot: config.strictWriteRoot
+            strictWriteRoot: config.strictWriteRoot,
+            lightHelpers: config.lightHelpers
         )
         let spawned: ProcessGroupChild
         do {

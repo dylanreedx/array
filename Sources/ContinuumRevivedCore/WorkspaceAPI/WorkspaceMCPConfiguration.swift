@@ -60,8 +60,17 @@ public struct WorkspaceMCPConfiguration: Equatable, Sendable {
     /// One line for the provider's own system/developer prompt, beside the MCP
     /// server's `initialize` instructions: Claude defers MCP tools behind tool
     /// search, so without it the model never learns Array's tools exist.
-    public static let agentGuidance =
-        "You are running in a tile on the user's Array canvas. Use the array_* tools of the array_workspace MCP server (in Claude Code, mcp__array_workspace__*; load them with tool search if they are deferred) to see and manage the canvas. To run work in a visible tile, use array_delegate: your built-in subagent tool runs inside this tile and never creates one. array_delegate accepts optional harness (Claude Code, Codex or Pi) and exact catalogue model; omitted fields inherit, except a different harness uses its own catalogue default. Use array_message_agent to start a turn on a helper you created (to your parent or a peer it is a note that starts no turn unless you pass wake: true; never message only to acknowledge), array_stop_agent to stop helpers you created (one, or all=true), and end your turn after delegating: Array delivers each helper's result to you by itself. If your title is wrong or your task has clearly changed, retitle yourself with array_update_agent (nameIntent proactive), but never replace a name the user typed (nameSource user or requested in array_workspace_context); when the user or another agent asks for a rename, use nameIntent requested."
+    public static let agentGuidance = agentGuidance(lightHelpers: false)
+
+    static func agentGuidance(lightHelpers: Bool) -> String {
+        let delegateGuidance: String
+        if lightHelpers {
+            delegateGuidance = "Use array_delegate for independently managed helpers. Claude's native light reviewer stays inside your session and its transcript is viewable in Array."
+        } else {
+            delegateGuidance = "To run work in a visible tile, use array_delegate: your built-in subagent tool runs inside this tile and never creates one."
+        }
+        return "You are running in a tile on the user's Array canvas. Use the array_* tools of the array_workspace MCP server (in Claude Code, mcp__array_workspace__*; load them with tool search if they are deferred) to see and manage the canvas. \(delegateGuidance) array_delegate accepts optional harness (Claude Code, Codex or Pi) and exact catalogue model; omitted fields inherit, except a different harness uses its own catalogue default. Use array_message_agent to start a turn on a helper you created (to your parent or a peer it is a note that starts no turn unless you pass wake: true; never message only to acknowledge), array_stop_agent to stop helpers you created (one, or all=true), and end your turn after delegating: Array delivers each helper's result to you by itself. If your title is wrong or your task has clearly changed, retitle yourself with array_update_agent (nameIntent proactive), but never replace a name the user typed (nameSource user or requested in array_workspace_context); when the user or another agent asks for a rename, use nameIntent requested."
+    }
 
     public init(
         serverExecutable: String,

@@ -970,6 +970,8 @@ fi
 if [[ "${CONTINUUM_AGENT_IDLE_LIFECYCLE_ONLY:-0}" == "1" ]]; then
   run_leg scripts/check-matrix-inventory.sh
   run_app_check .build/debug/Array --claude-idle-session-check
+  run_app_check .build/debug/Array --claude-light-helper-check
+  run_app_check .build/debug/Array --subagent-sidebar-open-check
   run_app_check .build/debug/Array --codex-process-isolation-check
   run_app_check .build/debug/Array --managed-codex-launch-check
   run_app_check .build/debug/Array --agent-presence-check
@@ -2424,6 +2426,7 @@ run_app_check .build/debug/Array --hidden-agent-ingest-check
 run_app_check .build/debug/Array --agent-steering-recovery-check
 run_app_check .build/debug/Array --agent-presence-check
 run_app_check .build/debug/Array --claude-idle-session-check
+run_app_check .build/debug/Array --claude-light-helper-check
 # A browser screenshot published while events are still queued for the tile
 # lands in the tile where the saved transcript (and so a guest or a reload)
 # has it, not ahead of the events the tile had not read yet.
