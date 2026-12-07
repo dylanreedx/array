@@ -166,6 +166,16 @@ final class AgentSoundPlayer: NSObject, AVAudioPlayerDelegate, AgentSoundPlaying
     static let shared = AgentSoundPlayer()
     private var player: AVAudioPlayer?
     private var currentPriority = 0
+    /// A check, probe or QA run never makes a sound on the user's Mac.
+    private let isSilent: Bool
+    /// The one call that makes audio; a witness replaces it with a counter.
+    var output: (AVAudioPlayer) -> Void = { $0.play() }
+
+    init(arguments: [String] = CommandLine.arguments,
+         environment: [String: String] = ProcessInfo.processInfo.environment) {
+        isSilent = LiveCheckGate.isAutomatedRun(arguments: arguments, environment: environment)
+        super.init()
+    }
 
     func play(_ reference: AgentSoundReference, priority: Int, volume: Double,
               library: AgentSoundLibrary = .shared) {
@@ -187,6 +197,7 @@ final class AgentSoundPlayer: NSObject, AVAudioPlayerDelegate, AgentSoundPlaying
     }
 
     private func start(_ url: URL, priority: Int, volume: Double) {
+        if isSilent { return }
         if let player, player.isPlaying, priority < currentPriority { return }
         player?.stop()
         do {
@@ -194,7 +205,7 @@ final class AgentSoundPlayer: NSObject, AVAudioPlayerDelegate, AgentSoundPlaying
             next.volume = Float(min(1, max(0, volume)))
             next.delegate = self
             next.prepareToPlay()
-            next.play()
+            output(next)
             player = next
             currentPriority = priority
         } catch {
@@ -487,6 +498,37 @@ enum AgentAwarenessSelfCheck {
         try expect(offPlayer.played.isEmpty,
                    "an explicit OFF master switch must silence an enabled event — played \(offPlayer.played.map(\.rawValue))")
         print("Agent awareness checks passed: 20 assets, import lifecycle, accessible visuals, deduped completion, master sound ON when unset and OFF when set off, an existing install stays silent, a new install hears finished, failed and needs-you, saved choices win")
+    }
+}
+
+/// `--silent-check-audio-check`: the production player stays quiet in this run
+/// and still plays for a normal launch. Attempts are counted at `output`, so
+/// neither a pass nor a failure makes a sound.
+@MainActor
+enum SilentCheckAudioSelfCheck {
+    struct Failure: Error, CustomStringConvertible { let description: String }
+
+    static func run() throws {
+        let library = AgentSoundLibrary.shared
+        let bloom = AgentSoundReference(rawValue: "bloom")
+        guard let url = library.url(for: bloom) else { throw Failure(description: "bundled bloom sound is missing") }
+        func attempts(_ player: AgentSoundPlayer) -> Int {
+            var count = 0
+            player.output = { _ in count += 1 }
+            player.play(bloom, priority: 1, volume: 0, library: library)
+            player.preview(bloom, library: library)
+            player.playCharacterSound(url, priority: 1, volume: 0)
+            return count
+        }
+        let automated = attempts(AgentSoundPlayer.shared)
+        guard automated == 0 else { throw Failure(description: "an automated run attempted \(automated) playbacks") }
+        let probe = attempts(AgentSoundPlayer(arguments: ["Array", "--canvas-motion-probe"], environment: [:]))
+        guard probe == 0 else { throw Failure(description: "a probe run attempted \(probe) playbacks") }
+        let qa = attempts(AgentSoundPlayer(arguments: ["Array"], environment: ["CONTINUUM_QA_FLOW": "1"]))
+        guard qa == 0 else { throw Failure(description: "a QA run attempted \(qa) playbacks") }
+        let normal = attempts(AgentSoundPlayer(arguments: ["Array"], environment: [:]))
+        guard normal == 3 else { throw Failure(description: "a normal launch attempted \(normal) of 3 playbacks") }
+        print("Silent check audio checks passed: check, probe and QA runs attempt 0 playbacks, a normal launch 3")
     }
 }
 
