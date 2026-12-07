@@ -70,6 +70,7 @@ public actor AgentTranscriptStore {
     private let root: URL
     private let compactionMutationCount: Int
     private let afterSnapshotWriteForQA: (@Sendable () throws -> Void)?
+    public private(set) var snapshotEncodingPassesForQA = 0
 
     public init(root: URL, compactionMutationCount: Int = defaultCompactionMutationCount,
                 afterSnapshotWriteForQA: (@Sendable () throws -> Void)? = nil) {
@@ -101,13 +102,25 @@ public actor AgentTranscriptStore {
         document: AgentDocument,
         at date: Date = Date()
     ) throws -> UUID {
+        try saveSnapshot(agentID: agentID, sessionID: sessionID, document: document, at: date,
+                         validateDecoded: { _ in })
+    }
+
+    private func saveSnapshot(
+        agentID: AgentID,
+        sessionID: String,
+        document: AgentDocument,
+        at date: Date,
+        validateDecoded: (AgentDocument) throws -> Void
+    ) throws -> UUID {
         let writer = writer(agentID: agentID, sessionID: sessionID)
         let generation = UUID()
         try document.validateIdentityInvariants()
+        snapshotEncodingPassesForQA += 1
         try writer.write(
             AgentTranscriptArchive(agentID: agentID, sessionID: sessionID, document: document, savedAt: date, saveGeneration: generation),
-            to: snapshotURL(agentID: agentID, sessionID: sessionID)
-        )
+            to: snapshotURL(agentID: agentID, sessionID: sessionID),
+            validateDecoded: { try validateDecoded($0.document) })
         try afterSnapshotWriteForQA?()
         try writer.write(
             AgentTranscriptJournal(agentID: agentID, sessionID: sessionID, baseVersion: document.version),
@@ -149,18 +162,18 @@ public actor AgentTranscriptStore {
         case let (version?, generation?):
             let prior = try loadReleased(agentID: agentID, sessionID: sessionID,
                                          expectedVersion: version, expectedGeneration: generation)
-            // Compare at the same precision as the actual archive: JSONCodec
-            // round-trips dates to whole seconds, while the live model can
-            // retain subsecond dates (including dates inside block payloads).
-            let encoded = try JSONCodec.makeEncoder().encode(document)
-            let normalized = try JSONCodec.makeDecoder().decode(AgentDocument.self, from: encoded)
-            guard Self.preservesSavedEntries(prior, in: normalized) else {
-                throw AgentTranscriptStoreError.unownedArchive
-            }
-            if let count = protectedPrefixCount {
-                guard count >= 0, prior.entries.count >= count, document.entries.count >= count,
-                      prior.entries.prefix(count).elementsEqual(document.entries.prefix(count)) else {
+            // AtomicWriter already round-trips the bytes before touching disk.
+            // Check that representation, including its whole-second dates,
+            // and keep the stronger in-memory comparison for protected rows.
+            return try saveSnapshot(agentID: agentID, sessionID: sessionID, document: document, at: Date()) { decoded in
+                guard Self.preservesSavedEntries(prior, in: decoded) else {
                     throw AgentTranscriptStoreError.unownedArchive
+                }
+                if let count = protectedPrefixCount {
+                    guard count >= 0, prior.entries.count >= count, document.entries.count >= count,
+                          prior.entries.prefix(count).elementsEqual(document.entries.prefix(count)) else {
+                        throw AgentTranscriptStoreError.unownedArchive
+                    }
                 }
             }
         case (nil, nil):

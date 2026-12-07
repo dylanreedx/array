@@ -2,6 +2,77 @@ import ContinuumRevivedAgentContent
 import ContinuumRevivedCore
 import Foundation
 
+func runTranscriptSnapshotEncodingWorkChecks() async throws {
+    struct Failure: Error, CustomStringConvertible { let description: String }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("array-transcript-encoding-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = AgentTranscriptStore(root: root)
+    let agents = (0..<12).map { _ in AgentID(rawValue: UUID()) }
+    let date = Date(timeIntervalSince1970: 1_800_000_000.250)
+    func entry(_ number: Int) -> AgentEntry {
+        let block = AgentBlock(id: AgentNodeID(rawValue: "block-\(number)")!, kind: .paragraph,
+            payload: .paragraph([.text(String(repeating: "Stored transcript paragraph. ", count: 8))]))
+        return AgentEntry(id: AgentNodeID(rawValue: "entry-\(number)")!, role: .assistant,
+            provenance: .localNotice(reason: "snapshot-work"), lifecycle: .finished, blocks: [block],
+            createdAt: date, finishedAt: date.addingTimeInterval(1.625),
+            turnTiming: .init(startedAt: date, completedAt: date.addingTimeInterval(2.125)))
+    }
+    let baseline = AgentDocument(version: 80, entries: (0..<80).map(entry))
+    var generations: [UUID] = []
+    for agent in agents {
+        let generation = try await store.saveSnapshot(agentID: agent,
+            sessionID: AgentTranscriptStore.canonicalSessionID(for: agent), document: baseline)
+        generations.append(generation)
+    }
+    let initialPasses = await store.snapshotEncodingPassesForQA
+    var next = baseline
+    var busyMS: [Double] = []
+    for round in 0..<3 {
+        next.version += 1
+        next.entries.append(entry(80 + round))
+        let started = DispatchTime.now().uptimeNanoseconds
+        for (index, agent) in agents.enumerated() {
+            let session = AgentTranscriptStore.canonicalSessionID(for: agent)
+            generations[index] = try await store.saveGuardedSnapshot(agentID: agent, sessionID: session,
+                document: next, expectedVersion: next.version - 1, expectedGeneration: generations[index])
+        }
+        busyMS.append(Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+    }
+    let busyPasses = await store.snapshotEncodingPassesForQA - initialPasses
+    let expected = try JSONCodec.makeDecoder().decode(AgentDocument.self, from: JSONCodec.makeEncoder().encode(next))
+    let idlePassesBefore = await store.snapshotEncodingPassesForQA
+    var idleMS: [Double] = []
+    for _ in 0..<3 {
+        let started = DispatchTime.now().uptimeNanoseconds
+        for (index, agent) in agents.enumerated() {
+            let restored = try await store.loadReleased(agentID: agent, sessionID: AgentTranscriptStore.canonicalSessionID(for: agent),
+                expectedVersion: next.version, expectedGeneration: generations[index])
+            guard restored == expected else { throw Failure(description: "guarded snapshot changed the normalized transcript") }
+        }
+        idleMS.append(Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+    }
+    let idlePasses = await store.snapshotEncodingPassesForQA - idlePassesBefore
+
+    let first = agents[0]
+    let session = AgentTranscriptStore.canonicalSessionID(for: first)
+    var overwritten = next
+    overwritten.entries[0].blocks[0].payload = .paragraph([.text("Unrelated replacement")])
+    do {
+        _ = try await store.saveGuardedSnapshot(agentID: first, sessionID: session, document: overwritten,
+            expectedVersion: next.version, expectedGeneration: generations[0])
+        throw Failure(description: "the guarded write replaced a previously saved finished row")
+    } catch AgentTranscriptStoreError.unownedArchive {}
+    let surviving = try await store.loadReleased(agentID: first, sessionID: session,
+        expectedVersion: next.version, expectedGeneration: generations[0])
+    guard surviving == expected else { throw Failure(description: "a refused write changed the durable snapshot") }
+
+    print(String(format: "transcript-snapshot-encoding-work: 12 agents, 36 saves / %d encoding passes, %.3f ms median per busy round, idle reads / %d encodings, %.3f ms median per idle round",
+                 busyPasses, busyMS.sorted()[1], idlePasses, idleMS.sorted()[1]))
+    guard busyPasses == 36 && idlePasses == 0 else {
+        throw Failure(description: "each guarded save must encode once, while idle reads must not encode")
+    }
+}
+
 func runAgentTranscriptStoreChecks() async throws {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("array-transcript-store-\(UUID().uuidString)", isDirectory: true)

@@ -296,7 +296,7 @@ development gate; full release verification remains required.
 filter recovery and row-action checks. Full release verification remains required.
 --sidebar-truthful-rows rebuilds the app and reports the sidebar state truth table and managed attention badge.
 --sidebar-streaming-budget runs the streaming row budget and its sidebar cost neighbors serially against the existing Debug app executable.
---background-agent-work runs the offline plan drawer and companion task checks against existing Debug executables.
+--background-agent-work runs the offline plan drawer, companion task and transcript save checks against existing Debug executables.
 --workspace-selector rebuilds the app and reports dropdown, titlebar, workspace
 management, shared choice geometry and appearance gates. Full release verification
 remains required.
@@ -1061,6 +1061,8 @@ if [[ "$BACKGROUND_AGENT_WORK_ONLY" -eq 1 ]]; then
   run_leg .build/debug/ContinuumRevivedCoreChecks --companion-task-ledger-check
   run_leg .build/debug/ContinuumRevivedSyncChecks --companion-task-publication-check
   run_app_check .build/debug/Array --companion-task-host-check
+  run_leg .build/debug/ContinuumRevivedCoreChecks --transcript-snapshot-encoding-work-check
+  run_app_check .build/debug/Array --transcript-save-perf-check
   matrix_report 'Background agent work matrix (targeted; already built)'
   exit $?
 fi
@@ -3034,6 +3036,7 @@ run_app_check .build/debug/Array --tool-detail-refresh-perf-check
 # A burst of finished turns: transcript saves stay under 4 ms of main-thread time
 # per frame during and after it, and save exactly the supervisor's document.
 run_app_check .build/debug/Array --transcript-save-perf-check
+run_leg .build/debug/ContinuumRevivedCoreChecks --transcript-snapshot-encoding-work-check
 # 2,300 agents: finished agents no view follows release their decoded
 # transcripts, reopen with the same transcript, and keep history across a turn.
 run_app_check .build/debug/Array --transcript-retention-check
