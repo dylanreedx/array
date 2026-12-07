@@ -32,7 +32,7 @@ enum CheckFocusGuard {
     static let parkedOrigin = CGPoint(x: -60_000, y: -60_000)
 
     /// Legs that deliberately present on a real display.
-    nonisolated static let displayDependentFlags: Set<String> = ["--ui-baseline-check", "--component-lab-check"]
+    nonisolated static let displayDependentFlags: Set<String> = ["--ui-baseline-check"]
 
     private(set) static var isInstalled = false
     /// Activation attempts the guard swallowed, in order (for diagnostics and the witness).

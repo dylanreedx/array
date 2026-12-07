@@ -14,10 +14,33 @@ enum ChoiceFeelChecks {
         if !condition { throw Failure(description: "choice feel: \(message())") }
     }
 
-    /// A check window that can be key, so a posted click lands on its view
-    /// rather than activating the window.
-    private final class KeyWindow: NSWindow {
+    /// A check process is never the active app, so AppKit spends a click on
+    /// activating the window instead of delivering it. This window hit-tests and
+    /// routes the mouse itself, without ever taking the user's keyboard focus.
+    private final class ClickThroughWindow: NSWindow {
         override var canBecomeKey: Bool { true }
+        private weak var held: NSView?
+
+        override func sendEvent(_ event: NSEvent) {
+            switch event.type {
+            case .leftMouseDown:
+                held = contentView?.hitTest(event.locationInWindow)
+                held?.mouseDown(with: event)
+            case .leftMouseDragged:
+                if held?.window === self { held?.mouseDragged(with: event) }
+            case .leftMouseUp:
+                if held?.window === self { held?.mouseUp(with: event) }
+                held = nil
+            default:
+                super.sendEvent(event)
+            }
+        }
+    }
+
+    private final class SendProbe: NSObject {
+        let onFire: () -> Void
+        init(_ onFire: @escaping () -> Void) { self.onFire = onFire }
+        @objc func fire() { onFire() }
     }
 
     static func run() throws {
@@ -41,7 +64,7 @@ enum ChoiceFeelChecks {
         let previousReduced = ChoicePanelMotion.prefersReducedMotion
         defer { ChoicePanelMotion.prefersReducedMotion = previousReduced }
 
-        let window = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 420),
+        let window = ClickThroughWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 420),
                                styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.orderOut(nil) }
@@ -149,6 +172,88 @@ enum ChoiceFeelChecks {
         try expect(still.animation(forKey: ChoicePanelMotion.enterKey) == nil,
                    "Reduce Motion still animated the list in")
         button.dismissPopoverForQA()
+
+        // 6b. A press whose release never comes does not stick: disabled, hidden
+        // or the app left mid-press. Dragging off lets go of the look.
+        func point(_ type: NSEvent.EventType, _ location: NSPoint) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(
+                with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else {
+                throw Failure(description: "choice feel: could not create a mouse event")
+            }
+            return event
+        }
+        NSApp.sendEvent(try mouse(.leftMouseDown))
+        NSApp.sendEvent(try point(.leftMouseDragged, NSPoint(x: 2, y: 2)))
+        try expect(!button.qaIsPressed, "dragging off the trigger kept the pressed fill")
+        NSApp.sendEvent(try point(.leftMouseDragged, centre))
+        try expect(button.qaIsPressed, "dragging back did not restore the pressed fill")
+        button.isEnabled = false
+        try expect(!button.qaIsPressed, "a trigger disabled mid-press stayed pressed")
+        window.resetCursorRects()
+        try expect(button.qaRegisteredCursors.isEmpty, "a disabled trigger still shows a hand")
+        button.isEnabled = true
+        button.isHidden = true
+        window.resetCursorRects()
+        try expect(!button.qaRegisteredCursors.contains(.pointingHand),
+                   "a hidden trigger still shows a hand")
+        button.isHidden = false
+        window.resetCursorRects()
+        try expect(button.qaRegisteredCursors.contains(.pointingHand), "an unhidden trigger lost its hand")
+        button.dismissPopoverForQA()
+        NSApp.sendEvent(try mouse(.leftMouseUp))
+
+        let mic = ComposerDictationButton(frame: NSRect(x: 20, y: 40, width: 28, height: 28))
+        let chevron = ComposerMenuChevronButton(frame: NSRect(x: 60, y: 40, width: 28, height: 28))
+        for view in [mic, chevron] as [NSControl] { window.contentView?.addSubview(view) }
+        for (name, view, pressed) in [("mic", mic as NSControl, { mic.qaIsPressed }),
+                                      ("send-menu chevron", chevron, { chevron.qaIsPressed })] {
+            let middle = NSPoint(x: view.frame.midX, y: view.frame.midY)
+            for (how, interrupt, restore) in [
+                ("hidden", { view.isHidden = true }, { view.isHidden = false }),
+                ("removed", { view.removeFromSuperview() }, { window.contentView?.addSubview(view) }),
+                ("left for another app", {
+                    NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+                }, {}),
+            ] as [(String, () -> Void, () -> Void)] {
+                NSApp.sendEvent(try point(.leftMouseDown, middle))
+                try expect(pressed(), "the \(name) does not hold its press (before being \(how))")
+                interrupt()
+                restore()
+                try expect(!pressed() && view.alphaValue == 1, "the \(name) came back pressed after being \(how) mid-press")
+                NSApp.sendEvent(try point(.leftMouseUp, middle))
+            }
+        }
+
+        // 6c. Send: hand, then a hover and a deeper press shade of its own accent.
+        let send = ComposerActionButton(presentation: AgentComposerPresentation(
+            primaryAction: .send, title: "Send", symbolName: "arrow.up", accessibilityLabel: "Send prompt",
+            isEnabled: true, isLoading: false, secondaryActions: []))
+        send.insideShape = .circle
+        send.frame = NSRect(x: 100, y: 40, width: 28, height: 28)
+        window.contentView?.addSubview(send)
+        window.resetCursorRects()
+        try expect(send.qaRegisteredCursors.contains(.pointingHand), "Send has no pointing hand")
+        let restFill = send.layer?.backgroundColor
+        try expect(restFill?.components == AccentToken.accentInput.color.cgColor(for: theme).components,
+                   "a resting Send is not the plain accent")
+        send.mouseEntered(with: enter)
+        let hoverFill = send.layer?.backgroundColor
+        try expect(hoverFill != restFill, "hovering Send did not change its fill")
+        var heldFill: CGColor?
+        let probe = SendProbe { heldFill = send.layer?.backgroundColor }
+        send.target = probe
+        send.action = #selector(SendProbe.fire)
+        let sendCentre = NSPoint(x: send.frame.midX, y: send.frame.midY)
+        NSApp.postEvent(try point(.leftMouseUp, sendCentre), atStart: true)
+        NSApp.sendEvent(try point(.leftMouseDown, sendCentre))
+        try expect(heldFill != nil && heldFill != hoverFill && heldFill != restFill,
+                   "a held Send did not paint its own press shade")
+        try expect(send.layer?.backgroundColor == hoverFill && send.alphaValue == 1, "Send did not return to hover on release")
+        send.isHidden = true
+        send.isHidden = false
+        try expect(send.layer?.backgroundColor == restFill, "a Send swapped out under the pointer came back hovered")
+        _ = probe
 
         // 7. The model picker's provider rail draws the CLI marks, not letters.
         // Two providers Array has marks for, qualified the way the catalogue is.
