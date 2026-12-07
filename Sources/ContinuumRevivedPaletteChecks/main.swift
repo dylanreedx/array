@@ -391,6 +391,32 @@ for (query, expected) in [("ope file", "Open file…"), ("opn fil", "Open file�
     expect(titles.first == expected, "\"\(query)\" must lead with \(expected), got \(titles.prefix(4))")
 }
 
+let richRows = fuzzyRows
+    + [LaunchPaletteRow.jumpToTile(JumpTileRow(id: UUID(), title: "Tanimal")),
+       .jumpToTile(JumpTileRow(id: UUID(), title: "Eadwitzor"))]
+let richIndex = CommandCenterSearchIndex(rows: richRows)
+func richTitles(_ query: String, narrowing: CommandCenterSearchNarrowing? = nil) -> [String] {
+    LaunchPaletteModel.makeSections(index: richIndex, query: query, narrowing: narrowing).flatMap(\.items).map(\.title)
+}
+// Typing "tml" a letter at a time must find what pasting it finds: a tile that only matches
+// as a subsequence ("t…m…l" in Tanimal) is absent from the "tm" matches the narrowing cache holds.
+let typedNarrowing = CommandCenterSearchNarrowing()
+var typedResult: [String] = []
+for query in ["t", "tm", "tml"] { typedResult = richTitles(query, narrowing: typedNarrowing) }
+expect(typedResult == richTitles("tml"), "typing tml letter by letter gave \(typedResult), pasting gave \(richTitles("tml"))")
+expect(richTitles("tml").contains("Tanimal"), "tml must reach the Tanimal tile as a subsequence")
+// An alias is a deliberate nickname; a loose subsequence is not, so the alias leads even
+// though the decoy tile's section sorts first.
+expect(richTitles("editor").first == "Open file…", "alias-only editor must lead with Open file…, got \(richTitles("editor").prefix(3))")
+expect(richTitles("eadwit").first == "Eadwitzor", "a title prefix still leads, got \(richTitles("eadwit").prefix(3))")
+expect(Array(richTitles("ope file").prefix(3)) == ["Open file…", "File tree", "Change Project/Home"],
+       "ope file must order Open file…, File tree, Change Project/Home, got \(richTitles("ope file").prefix(3))")
+expect(Array(richTitles("file").prefix(2)) == ["File tree", "Open file…"], "single word file, got \(richTitles("file").prefix(2))")
+expect(richTitles("note") == ["New Note"], "an exact kind noun is the create row alone, got \(richTitles("note"))")
+expect(richTitles("o").first?.hasPrefix("Open") == true, "one letter o leads with a title starting with it, got \(richTitles("o").prefix(3))")
+expect(richTitles("op").first?.hasPrefix("Open") == true, "op leads with a title starting with it, got \(richTitles("op").prefix(3))")
+expect(richTitles("").isEmpty && richTitles("   ").isEmpty, "an empty query searches nothing")
+
 let appPath: URL
 if ProcessInfo.processInfo.environment["ARRAY_MATRIX_PREBUILT"] == "1" {
     appPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".build/debug/Array")

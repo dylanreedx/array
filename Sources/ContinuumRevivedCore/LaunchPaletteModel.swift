@@ -860,7 +860,7 @@ public enum LaunchPaletteModel {
             // Word-aware fuzzy: query words that start the title's words beat
             // scattered typos, and both beat a hit that is only in the
             // subtitle or an alias ("ope" inside "scope").
-            else { match = entry.fuzzyTitleTier(rankQuery) ?? 5 }
+            else { match = entry.fuzzyTier(rankQuery) ?? 6 }
             return Scored(preferredTitle: preferredTitle, boost: boost, match: match, categoryRank: entry.categoryRank,
                           harnessOrder: entry.harnessOrder ?? -1, titleOrder: titleOrder, position: position)
         }
@@ -1150,6 +1150,10 @@ public struct CommandCenterSearchIndex: Sendable {
             titleWords = item.title.lowercased().precomposedStringWithCanonicalMapping
                 .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
                 .map { Array($0.utf8) }
+            aliasWords = item.aliases.flatMap {
+                $0.lowercased().precomposedStringWithCanonicalMapping
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map { Array($0.utf8) }
+            }
             presentationText = CommandCenterSearchText(([item.title, item.subtitle ?? ""] + item.aliases).map { $0.lowercased() })
             switch row {
             case .jumpToTile, .jumpToZone, .tilelessAgent, .project, .workspace:
@@ -1167,15 +1171,21 @@ public struct CommandCenterSearchIndex: Sendable {
         /// The title split into words ("Change Project/Home" → change, project, home).
         let titleWords: [[UInt8]]
 
-        /// 3 when every query word starts some title word ("ope file" → "Open
-        /// file"); 4 when each is a prefix or, from three letters, a typo-tolerant
-        /// in-order subsequence of one ("opn fil"); nil otherwise. Extending the
-        /// query can only lose matches, so the search narrowing stays valid.
-        func fuzzyTitleTier(_ query: CommandCenterSearchQuery) -> Int? {
-            guard !query.tokens.isEmpty, !titleWords.isEmpty else { return nil }
+        /// The words of the row's aliases, its deliberate nicknames.
+        let aliasWords: [[UInt8]]
+
+        /// How well the query's words fit this row, worst word wins: 3 when each starts
+        /// a title word ("ope file" → "Open file"), 4 when one starts an alias word
+        /// instead ("editor" → "Open file"), 5 when one is, from three letters, an
+        /// in-order subsequence of a title word ("opn fil"); nil when any fits none.
+        /// Extending a word can only lose rows, except that a word reaching three
+        /// letters gains subsequence matches (`matchingPositions` accounts for it).
+        func fuzzyTier(_ query: CommandCenterSearchQuery) -> Int? {
+            guard !query.tokens.isEmpty else { return nil }
             var tier = 3
             for token in query.tokens {
                 if titleWords.contains(where: { $0.starts(with: token) }) { continue }
+                if aliasWords.contains(where: { $0.starts(with: token) }) { tier = max(tier, 4); continue }
                 guard token.count >= 3,
                       titleWords.contains(where: { word in
                           guard word.first == token.first else { return false }
@@ -1184,13 +1194,13 @@ public struct CommandCenterSearchIndex: Sendable {
                           for byte in word where byte == next { next = rest.next() }
                           return next == nil
                       }) else { return nil }
-                tier = 4
+                tier = 5
             }
             return tier
         }
 
         func matches(_ query: CommandCenterSearchQuery) -> Bool {
-            matcher.matches(query) || query.tokens.allSatisfy(presentationText.contains) || fuzzyTitleTier(query) != nil
+            matcher.matches(query) || query.tokens.allSatisfy(presentationText.contains) || fuzzyTier(query) != nil
         }
     }
 
@@ -1247,8 +1257,12 @@ public struct CommandCenterSearchIndex: Sendable {
         let candidates: [Int]
         // The matchers use normalized bytes. Composition can replace the last
         // character, so narrow only when those bytes really extend the cache.
+        // A word of three letters or more may match as a typo-tolerant subsequence, which
+        // a shorter word did not: "tm" can fail a row that "tml" matches. Narrow only
+        // while no cached word grows across that line.
         if let cached = cache, cached.indexCount == entries.count,
-           CommandCenterSearchText(bytes: query.whole).hasPrefix(cached.query) {
+           CommandCenterSearchText(bytes: query.whole).hasPrefix(cached.query),
+           !zip(cached.query.split(separator: 32), query.tokens).contains(where: { $0.count < 3 && $1.count >= 3 }) {
             candidates = Array(Set(cached.positions).union(actionPositions)).sorted()
         } else {
             candidates = Array(entries.indices)
