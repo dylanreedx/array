@@ -143,7 +143,8 @@ private func runInboxFoldCountReconciliationCheck() {
            "an all-done fold counts nested helpers too")
     let single = InboxSort.boundedForInbox(
         rows: InboxSort.sortForInbox(rows: [lead, children[0]]), now: now)
-    expect(single.remainderByParent[leadID]?.holdsAllDone == true
+    expect(single.remainderByParent[leadID]?.title == "Show done"
+        && single.remainderByParent[leadID]?.accessibilityTitle == "done agents"
         && single.remainderByParent[leadID]?.hiddenDescendantCount == 1,
            "a one-agent all-done fold reads Show done too")
 

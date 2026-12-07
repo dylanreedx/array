@@ -98,15 +98,26 @@ enum TileCharacterChecks {
                 turnSnapshot: supervisor.turnSnapshot(for: agentID), record: supervisor.records[agentID], now: now)])
             inbox.layoutForQA()
             guard let cell = inbox.cellForQA(id: agentID.rawValue) else { throw Failure(description: "\(label): no row") }
-            // A top-level row draws its character on the lead plate.
-            let plate = cell.leadPlateForQA.spriteForQA
-            let rowLayer = plate.sprite != nil ? plate : cell.characterLayerForQA
+            // A top-level row draws its character on the lead plate, which must be
+            // mounted in the row and show this agent's own image, not just any
+            // atlas with the same frames.
+            let rowLayer: CharacterSpriteLayer
+            if AgentInbox96CellView.leadPlateOn {
+                let plate = cell.leadPlateForQA
+                try expect(cell.leadPlateShownForQA && plate.isDescendant(of: cell) && plate.window === inboxWindow,
+                           "\(label): the row's lead plate is mounted and shown (\(cell.leadPlateStateForQA))")
+                rowLayer = plate.spriteForQA
+            } else {
+                rowLayer = cell.characterLayerForQA
+            }
             let rowPlan = rowLayer.plan, tilePlan = view.qaCharacterLayer?.plan
             try expect(rowPlan?.segments == tilePlan?.segments && rowPlan?.still == tilePlan?.still,
                        "\(label): the row plays what the tile plays (\(String(describing: rowPlan?.segments)) vs \(String(describing: tilePlan?.segments)))")
-            try expect(rowLayer.sprite?.atlas.frames == view.qaCharacterLayer?.sprite?.atlas.frames
-                       && controller.characterIndex(for: agentID.rawValue) != nil,
-                       "\(label): the row and the tile show the same character")
+            let rowImage = controller.atlas(for: agentID.rawValue, appearance: AgentCharacterController.appearance(of: cell))?.image
+            let tileImage = controller.atlas(for: agentID.rawValue, appearance: AgentCharacterController.appearance(of: view))?.image
+            try expect(rowImage != nil && (rowLayer.contents as AnyObject?) === rowImage
+                       && tileImage != nil && (view.qaCharacterLayer?.contents as AnyObject?) === tileImage,
+                       "\(label): the row and the tile both show this agent's own character image")
         }
         try mirrored("working")
 
