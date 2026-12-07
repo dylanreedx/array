@@ -1,0 +1,262 @@
+# 119 — Observable intent: asks, not counts
+
+Written 2026-12-07. Design only; nothing here is built. Evidence: [replay.md](replay.md),
+which replays the lead's night of 2026-12-06/07 (session `f4264edc`).
+
+## 1. The problem in plain words
+
+The strip above a lead's composer reads like `0 of 6 · 3 running · 29 idle · 1 needs you`.
+Dylan stopped looking at it, because none of the four parts tells him what is happening.
+
+- **"0 of 6"** is a plan the lead typed. It moves only if the lead re-posts it.
+  Last night the 03:02 re-post was *rejected* (comma-separated owners) and the lead
+  never noticed. So from 00:07 to the next afternoon the strip showed the 00:07 plan.
+  That covered a shipped Tip release.
+- **"29 idle"** counts every live helper the lead ever started, across all its sessions.
+  "Done" needs a report filed after the helper's last turn. Overnight, 75 of 138 helper
+  turns ended without one, mostly short acknowledgements of the lead's own messages.
+  So every helper that was ever messaged once more stays "idle". Nothing archives them.
+- **"1 needs you"** adds up a lead decision, failed steps and failed helpers from the
+  last 24 hours. The pill doesn't say which one it is. At 11:53 it was a 08:17 decision
+  that held three separate questions.
+- **Nothing says what anything is for.** `array_delegate` carries a title, a task and
+  a contract, but the strip reads none of them. Helper names also drift away from
+  the delegate title: 14 of 22 overnight helpers were renamed from their brief, so
+  "Combine and test tonight's build" showed as "Read first RELEASE step 1".
+
+The root cause is not the UI. **The lead's intent never exists as data.** It lives only
+in chat text. The app knows that children exist and whether each is mid-turn. It can count
+them, but it can't say why they exist.
+
+## 2. The model
+
+An **ask** is something Dylan asked for: a question, a fix, a release, a preview build,
+or "what did we do last night". Each ask has three parts:
+
+- an **intent**, which the lead states and Dylan can correct
+- **work**: the assignments given to helpers for it
+- **evidence**: reports, commits, checks and builds
+
+### What the replay changed in the direction
+
+Three findings from the replay reshape the brief's direction.
+
+1. **A message is not an ask.** Some messages hold several asks: the 00:05 message held
+   three (sidebar switching, cleanup, compaction) and the 00:15 message held four. Other
+   messages only amend an existing ask: the zoom/pan ask took three (23:46, 00:15, 00:26).
+   - A user message **anchors** a *provisional* ask.
+   - The lead's intent statement can split it into several asks or merge it into an open one.
+2. **A helper is not tied to one ask; an assignment is.** Helper 20F6B950 did six jobs
+   for three asks. The reviewer 902AA0FE reviewed work for five asks. EAB766A5 was
+   started on 4 December and given new work overnight. The lead brief says
+   "Follow up with an existing helper via array_message_agent instead of delegating again",
+   so this is the intended pattern, not a quirk.
+   - The link is therefore per **assignment**: one `array_delegate`, or one
+     `array_message_agent` that hands over new work.
+3. **"The user turn being handled" misfiles about half the delegations.**
+   - 8 of 26 delegations (night and morning) ran in turns Dylan did not start: a helper result,
+     a task notification, or the lead's own scheduled 03:00 prompt.
+   - 6 more ran in the turn answering "I'm going to bed, max 8 Claude agents", which
+     is about staffing, not a request for work.
+   - The turn is only a default. `retryOf` and an explicit `askId` take precedence over it.
+
+### Records
+
+| Record | Fields | Persisted | One writer |
+|---|---|---|---|
+| **Ask** | `id`; `leadId`; `openedAt`; `anchors`: the user sends that opened or amended it (companion task / run-ledger submission ids, not text); `words`: Dylan's first ~200 characters, local only and prompt-tainted, like `displayNameSource.prompt`; `intent?`: `understood`, `doing` (1–4 lines), `doneWhen`, `statedAt`; `correction?`: Dylan's correction, `at`; `decision?`: `question`, `options`; `closed?`: `done` / `notMet(reason)` / `dropped` / `mergedInto(id)`, `at`, `by` (`lead`, `user` or `rule`) | `Application Support/<channel>/lead-asks/<leadId>.json` via `AtomicWriter`. Separate from `AgentRecord`, because it grows per message and agent records are rewritten often. Bounded: every open ask plus the last 50 closed. | `AgentSupervisor+LeadAsks` on the main actor. It is the only code that mutates asks, and every API op and host seam calls into it. |
+| **Assignment** | `id`; `askId`; `helperId`; `title`: the lead's delegate title, never the namer's; `source`: `delegate(requestId)` or `message(handle)`; `startedAt`; `retryOf?`; `reportedAt?`; `ended?` | Inside the same file, under its ask | Same writer |
+| **Evidence** | Not stored. Read at display time from the helper's `lastReport` (checks, `commandEvidence`), the run ledger's `helperEvidence` rows (files, base), and `worktreeBranch` commits | Existing stores | Existing writers |
+
+**State is never stored. It is derived from facts each time it is read** (section 3).
+Only the lead's or Dylan's explicit choices are stored: intent, decision, close, merge.
+
+### Relation to the two ledgers that already exist
+
+Both existing ledgers have a "task". Neither one is an ask.
+
+- **`ManagedRunLedger`** (`App/ManagedRunLedger.swift`):
+  - A task opens on a user submission. A later submission while it is open **joins it**.
+  - The task closes only when the lead's turn ends with no helper part open.
+  - Overnight, helpers were always open, so the whole night is one task. That suits
+    usage accounting, and it is the wrong grain for asks.
+- **`CompanionTaskLedger`** (Core; commit 982d241e2, HOST-01…07):
+  - It keeps one task per accepted user send, and helper runs bind to their parent's run.
+  - It is always on, persisted, and owns the "one alert per finished task" rules
+    (T-01…T-07).
+  - It is the right **anchor**: an ask's `anchors` are companion task ids.
+  - It cannot be the ask itself, because it has no intent, can't split or merge, and
+    closes as soon as its runs settle.
+
+## 3. Deriving state
+
+An ask is in one of four states: **working**, **needs you**, **paused** or **done**.
+There is no "idle". Each state is shown with one live line.
+
+Facts used:
+
+- **Turn:** `sidebarTurnSnapshot` mapped through `InboxState`, as `liveLeadPlanState` does today
+- **Report:** `lastReport.filedAt` compared with the assignment's `startedAt` and the latest turn
+- **Request:** a provider approval or input request
+- **Usage:** `usagePauses[helper]`
+- **Process:** `idleWaitingFact` (a child process still alive)
+- **Stop:** the helper was stopped (`array_stop_agent`, Stop, or a usage stop)
+- **Lead turn:** whether the lead is running, and when its turn ended
+
+| State | Produced by (first match wins) | Live line |
+|---|---|---|
+| **needs you** | (a) the ask's `decision` is open; or (b) a helper on an open assignment has an approval or input request; or (c) an assignment failed (failed or runtime-error turn, a failing check in its report, or a "blocked" report), the lead has since **ended a turn** and has added no new assignment or decision for this ask | Names it: `Needs you: Stable 0.7.66 or keep on Tip?`, `Approve: helper wants to run git push`, `Compaction fix failed; nothing replaced it` |
+| **working** | Any open assignment's helper turn is running; or the lead's turn is running and was started by a send anchored to this ask; or a helper has a live child process | The newest running assignment: its title and the helper's latest `array_status now`, else its latest tool line. Example: `Benchmark: pair 3 of 5 (Release)` |
+| ↳ **waiting** (shown inside working) | Every open assignment is blocked by a fact Array can see: usage pause (with its date), paused queue, only a live child process (`waiting on lockf`), or a dependency the helper declared through `array_status` | `Waiting: Codex out of usage until Dec 10 02:37` |
+| **paused** | The ask is open, no assignment is running, and every unreported assignment was stopped | `Paused 08:44 — 3 jobs unfinished` |
+| **done** | (a) `closed` was set by the lead or by Dylan; or (b) **the rule**: every assignment has a report filed after it started; nothing is running or waiting; the lead has ended one turn after the last report without adding work or a decision. A question answered inline needs no assignment: the lead turn ends, so the ask is done | `Done 07:00 — Tip 0.7.66-tip live`, or `Ended, not met: zoom −52%, pan −49%; target was 50% late frames` |
+
+Rules that come straight from the replay:
+
+- **A turn that ends without a report does not reopen an assignment.** An assignment
+  stays open from its start until its report. Short "Understood" turns after that change
+  nothing. Only a new assignment reopens work.
+- **A report ends one assignment, not the helper.** The helper is "free" when it has
+  no open assignment on any ask.
+- **`retryOf` inherits the ask**, and the superseded assignment folds into the
+  replacement. It is not counted again.
+- **A failure goes to the lead first.** It becomes "needs you" only once the lead has
+  had a turn and done nothing about it (c). That replaces today's blunt 24-hour window.
+
+## 4. Lifecycle and auto-archive
+
+1. **Open (provisional).** Every accepted user send to a Managed lead opens an ask, at
+   the same seam as `runLedger.submission` (`AgentSupervisor.swift` ~13630) and
+   HOST-01. Its title is Dylan's words, shortened.
+2. **Stated.** The lead's intent statement replaces the title and can do one of three things:
+   - split the ask into several asks
+   - merge it into an open ask (the send becomes an extra anchor)
+   - close it as a plain reply ("answered")
+3. **Corrected.** Dylan can edit the intent in the popover. The correction goes to the
+   lead as an ordinary message quoting the ask. It is stored in `correction`, and the
+   intent shows "corrected" until the lead restates it.
+4. **Done or closed.** See the table above. A closed ask leaves the strip after
+   2 minutes, or as soon as Dylan has seen it.
+5. **Archive.** A helper with **no open assignment on any open ask** is archived
+   (`archivedAt` set; the session and transcript are kept; it can be found in History).
+   This happens when its last ask closes. A stopped helper shows as "paused" only while
+   its ask is open. When the ask closes, it is archived too.
+6. **Legacy helpers** (those started before asks existed) have no assignment.
+   - They show once, under "Earlier work", with one action: archive all finished.
+   - Nothing is archived without that click (question 2 below).
+
+## 5. Surfaces
+
+- **Strip** (replaces `candidates()` in `AgentLeadPlanView`). It shows open asks, most
+  pressing first, and no counts:
+  - Wide: `Needs you: Stable 0.7.66? · Zoom/pan: benchmark pair 3/5 · +2`
+  - Narrow: the "needs you" item, otherwise the working one.
+  - The orb pile shows the helpers on the shown ask, not every helper.
+- **Popover** (`LeadPlanPopover`). One card per open ask, then the asks closed today:
+  - Dylan's words
+  - The intent, as "I understood… / Doing… / Done when…", with a Correct control
+  - The assignments, each with its live line and helper orb (click to reveal)
+  - Evidence: report summary, checks pass/fail, commits and branch, build/Tip ids
+  - The decision chips (existing `options`) on the ask they belong to
+- **Sidebar.** Helpers leave the roster once archived, so the list shrinks by itself.
+  The lead's row says `2 asks open` or names its "needs you". This slots into the
+  sidebar auto-tidy prototype (`array/sidebar-auto-tidy`, 44ddd481b), which needs
+  exactly a "finished" fact to act on.
+- **Phone.** One alert per **finished ask**, and one per "needs you" on an ask (below).
+
+## 6. Lead behaviour and tools
+
+- **Hook brief** (`ManagedLeadHookState.brief`). Replace "Plan first: 1–6 steps …
+  post it with array_status and update it" with:
+  "When a user message asks for something, state your intent with array_status `ask`:
+  what you understood, what you're doing, and when it's done. Use one per distinct
+  thing asked, or attach to an open ask. Answer questions directly; no ask is needed.
+  Array tracks progress from your helpers; don't post progress."
+- **`array_status`:**
+  - New `ask` op: `{ askId?, understood, doing[], doneWhen, mergeInto?, close? (done | notMet + reason | dropped) }`.
+    Without `askId`, it applies to the provisional ask of the send being handled.
+    It returns the ask ids.
+  - `needsYou` and `options` gain `askId`. A decision belongs to an ask.
+  - `plan` is **removed**. In the transition, it is accepted and ignored, and the reply
+    explains why. Today a rejected plan leaves the old one showing, which is worse than none.
+  - `now` stays as the lead's own live line.
+- **`array_delegate`:** new optional `askId`. The default chain is: `retryOf`'s ask,
+  then the provisional ask of a user-started turn, then the lead's only open ask, then
+  **unfiled**. Unfiled work is shown as such, never guessed. `title` becomes the
+  assignment title and is never renamed.
+- **`array_message_agent`:** new optional `assign: { title, askId? }`. That marks the
+  message as new work and opens an assignment. Without it, the message is a follow-up
+  inside the helper's current assignment. "Thanks", reviews returned for fixes, and
+  "carry on" all stay inside it.
+- **`array_stop_agent`:** unchanged. Stopping leaves the assignment open and paused.
+
+## 7. Notification paths that change
+
+All of this is **proposed**, not implemented. The map must be updated in the same
+change that builds it.
+
+- **T-05 / T-06** (hosted task completion and failure): for a Managed lead, one
+  completion alert per **closed ask**, instead of one per settled companion task.
+  A companion task that settles while its ask is still open stays quiet.
+  Plain agents are unchanged.
+- **T-04** (blocker alert): unchanged for provider requests. Add: an ask's `decision`
+  alerts once, naming the ask.
+- **MAC-01** (Dock count): count open asks in "needs you", instead of "a declared ask"
+  per lead family.
+- **MAC-11** (helper done sound): unchanged. Possibly a new MAC path for "ask done",
+  using the "over to you" voice. Decide this when building slice 5.
+- **MAC-15** (sidebar announcement): the announcement names the ask when a lead row
+  changes state.
+- **SUR-02 / SUR-03** (Live Activity): one per open ask, instead of one agent. That
+  fixes the noted weakness that it "can end while others run".
+
+## 8. Witnesses
+
+Each witness must drive production paths. `fixture` means a fixture runner behind the
+real supervisor.
+
+| Leg | Drives | Asserts (outcome) |
+|---|---|---|
+| `--lead-ask-anchor-check` | The real send path into a Managed lead (`sendPrepared` → submission seam), then `array_delegate` through `WorkspaceAPIService` | The assignment's `askId` equals the ask that the send opened. A delegation in a helper-wake turn is linked by `retryOf`, otherwise it is unfiled. `title` survives the namer's rename |
+| `--lead-ask-state-check` | The same supervisor: report, stop, usage pause, a failed turn followed by a lead turn | working → done; paused; a waiting line that names the usage date; needs you only after the lead's turn ends. An acknowledgement turn after a report does **not** reopen |
+| `--lead-ask-replay-check` | The night of 2026-12-07 as a scripted fixture through production: 15 sends, 26 delegations, the work-bearing messages, 138 turn ends, 75 without a report, the stops and the pause | At each hour, the derived strip text matches the "new model" column of [replay.md](replay.md). **This is the leg that proves the design** |
+| `--lead-ask-strip-check` | `AgentLeadPlanView`, offscreen, fed by `supervisor.leadAsks(for:)` and never by a constructed presentation | The text has no "idle" and no "N of M"; it names the ask and its live line; it renders in light and dark |
+| `--lead-ask-archive-check` | The ask closes through the rule | The helper gets `archivedAt` and its session file still exists; a helper with another open assignment is not archived; the sidebar row is gone |
+| CompanionTaskHost arm | The companion task batch with asks | One phone completion per closed ask; quiet while the ask is open (T-05/T-06 as changed) |
+
+## 9. Build slices, smallest valuable first
+
+1. **S1 — Asks from facts, no lead changes.**
+   - Open a provisional ask per send.
+   - Link delegations by turn and `retryOf`; the rest is unfiled.
+   - Keep the delegate title.
+   - The strip shows open asks and live lines, with no counts.
+   - Witnesses: anchor, strip.
+   - Value: the strip stops lying tonight. The replay shows it's still misfiled
+     about half the time without S2.
+2. **S2 — Intent.**
+   - The `array_status ask` op, the hook brief, split and merge.
+   - The popover intent card and Correct.
+   - Remove `plan`.
+3. **S3 — Done and archive.** The done rule, closed asks leaving the strip, auto-archive,
+   and the "Earlier work" sweep. Witnesses: state, archive.
+4. **S4 — Needs you and waits per ask.** Decisions scoped to an ask, rule (c) for
+   failures, usage and process waits in the line.
+5. **S5 — Reassignment.** `array_message_agent assign`, cross-ask reviewers, and
+   `askId` on delegate. Witness: replay.
+6. **S6 — Alerts.** Phone and Mac paths (section 7), and the notification-paths map.
+
+## 10. Open questions for Dylan
+
+1. **Should every message you send to a lead open an ask on its own?** Or only when
+   the lead states one?
+   - My recommendation: open one on every message, then let the lead split it, merge
+     it, or close it as answered.
+   - The risk: if the lead skips the statement, staffing notes like "maybe a little
+     less sonnets" will flash briefly as asks.
+2. **When should finished helpers be archived?** The options are as soon as the ask
+   closes, or once you've seen the "done" line. And may the one-time sweep archive the
+   ~29 leftovers without a click?
+   - My recommendation: archive once seen or after 1 hour, and sweep only with one click.
+3. **On the phone, should one alert per finished ask replace the per-task alerts for
+   Managed leads?** My recommendation: yes. Plain agents keep today's alerts.
