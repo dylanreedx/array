@@ -324,10 +324,10 @@ extension AgentSupervisor {
         return token
     }
     func removeLeadPlanObserver(_ token: UUID) { leadPlanObservers[token] = nil }
-    /// Helper stream events arrive per token. They mark the drawer dirty and it
-    /// repaints once per `leadPlanActivityCadence`, not once per event; status,
-    /// reports and watchdog changes still repaint at once.
+    /// Stream events and supervisor state changes share one coalesced refresh.
+    /// An observer attached later reads the current presentation on attachment.
     func noteLeadPlanActivity(_ id: AgentID) {
+        guard !leadPlanObservers.isEmpty else { return }
         let wasIdle = leadPlanActivityPending.isEmpty
         leadPlanActivityPending.insert(id)
         if let parent = records[id]?.parentAgentID { leadPlanActivityPending.insert(parent) }

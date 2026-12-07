@@ -24,6 +24,9 @@ enum SidebarFooterIdleChecks {
         defer { b.tearDown() }
         b.f.delegate.qaStubCompanionPublish()
         let supervisor = b.supervisor, lead = b.f.agentId
+        // Keep helper results in the collect channel. A wake would start a
+        // fake lead turn and could repaint the footer during a queue-only edit.
+        supervisor.helperCompletionEnabled = { _ in false }
         let tile = try ManagedLeadPlanChecks.mountLead(b)
         let footer = tile.qaLeadPlanView
 
@@ -126,6 +129,102 @@ enum SidebarFooterIdleChecks {
         report.append("finished: sidebar \"\(end.line)\" chips \(end.chips), footer \"\(endFooter)\"")
         guard end.working == 0, end.done == 2, !endFooter.contains("running"), !endFooter.contains("idle") else {
             throw Failure(description: "finished: the footer and sidebar disagree: \(report.joined(separator: "; "))")
+        }
+        var unexpectedEvents: [String] = []
+        let eventObserver = supervisor.addDeliveredEventObserver { id, event in
+            if id == lead || id == claude || id == codex {
+                let kind = String(describing: event).prefix { $0 != "(" }
+                unexpectedEvents.append("\(id == lead ? "lead" : id == claude ? "Claude" : "Codex") \(kind)")
+            }
+        }
+        defer { supervisor.removeDeliveredEventObserver(eventObserver) }
+
+        func seedFooter(working: Int) async throws {
+            // Drain old coalesced refreshes, then set the visible precondition
+            // through the plan observer. The next mutation gets no provider event.
+            try await AgentPresenceChecks.eventually("earlier plan refresh did not settle") {
+                supervisor.leadPlanActivityPending.isEmpty
+            }
+            supervisor.notifyLeadPlanChanged(lead)
+            guard footer.presentation?.counts.working == working else {
+                throw Failure(description: "footer fixture expected \(working) running, drew \(footer.qaLineText)")
+            }
+        }
+
+        // The ready helper still has a runner slot while its turn drains.
+        // Queue through the composer, then let a session hold block execution
+        // after the slot is freed. The queue is its only source of Running.
+        supervisor.qaBindRunnerForCapabilities(ScriptedAgentRunner(script: []), for: codex)
+        try await seedFooter(working: 0)
+        guard await supervisor.accept(.queue(AgentPrompt("One last follow-up")), for: codex) == .accepted,
+              let queued = supervisor.queuedMessages(for: codex).first else {
+            throw Failure(description: "queue: the fixture follow-up was refused")
+        }
+        var stale: [String] = []
+        func verifyRunning(_ phase: String, _ running: Bool, for helper: AgentID) async throws {
+            guard let snapshot = supervisor.sidebarTurnSnapshot(for: helper),
+                  (InboxState.state(forSnapshot: snapshot) == .working) == running else {
+                throw Failure(description: "\(phase): the supervisor snapshot did not change as expected")
+            }
+            do {
+                try await AgentPresenceChecks.eventually("\(phase): footer did not refresh", timeout: 2) {
+                    footer.presentation?.counts.working == (running ? 1 : 0)
+                }
+            } catch {
+                // Capture both effects of the queue, even when the first
+                // mutation failed to wake the presentation on the baseline.
+            }
+            let line = try footerLine(phase)
+            report.append("\(phase): \(line)")
+            if footer.presentation?.counts.working != (running ? 1 : 0)
+                || line.contains("running") != running {
+                stale.append("\(phase) expected Running=\(running), got \"\(line)\"")
+            }
+        }
+        try await verifyRunning("queue-added", true, for: codex)
+        guard supervisor.beginExternalHold(for: codex, hostName: "Fixture session owner") else {
+            throw Failure(description: "queue: could not hold the session")
+        }
+        supervisor.qaBindRunnerForCapabilities(nil, for: codex)
+        supervisor.qaDrainQueueForChecks(codex)
+        await supervisor.qaQueueWritesSettled(for: codex)
+        guard supervisor.queuedMessages(for: codex).map(\.id) == [queued.id] else {
+            throw Failure(description: "queue: the follow-up escaped the session hold")
+        }
+        try await seedFooter(working: 1)
+        supervisor.cancelQueuedMessage(queued.id, for: codex)
+        await supervisor.qaQueueWritesSettled(for: codex)
+        try await verifyRunning("queue-cancelled", false, for: codex)
+
+        // Usage auto-resume projects a queued turn even with an empty queue.
+        // Its toggle and removal also have no provider event of their own.
+        let now = Date()
+        let stop = AgentUsageLimitStop(window: "weekly", resetsAt: now.addingTimeInterval(3600))
+        supervisor.qaSetUsagePause(AgentUsagePause(harness: .codex, accountId: nil, stop: stop,
+                                                  stoppedAt: now, resumesAutomatically: false), for: codex)
+        try await seedFooter(working: 0)
+        supervisor.setUsageAutoResume(true, for: codex)
+        try await verifyRunning("usage-auto-resume-on", true, for: codex)
+        try await seedFooter(working: 1)
+        supervisor.setUsageAutoResume(false, for: codex)
+        try await verifyRunning("usage-auto-resume-off", false, for: codex)
+
+        // The Terminal face reports busy independently of provider events.
+        guard supervisor.beginTerminalFace(for: claude, reattaching: true) != nil else {
+            throw Failure(description: "terminal face: could not prepare the status-only fixture")
+        }
+        try await seedFooter(working: 0)
+        supervisor.noteTerminalFaceBusy(claude, busy: true)
+        try await verifyRunning("terminal-face-busy", true, for: claude)
+        try await seedFooter(working: 1)
+        supervisor.endTerminalFace(for: claude, sessionId: nil, model: nil, tookTurns: false)
+        try await verifyRunning("terminal-face-ended", false, for: claude)
+
+        guard unexpectedEvents.isEmpty else {
+            throw Failure(description: "unexpected runtime events: \(unexpectedEvents), footer mismatches: \(stale)")
+        }
+        guard stale.isEmpty else {
+            throw Failure(description: "snapshot refresh: " + stale.joined(separator: "; "))
         }
         return "sidebar-footer-idle: footer, rows and chips agree for Claude and Codex helpers: " + report.joined(separator: "; ")
     }

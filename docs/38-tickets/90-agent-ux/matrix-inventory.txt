@@ -1078,6 +1078,7 @@ leg run_app_check .build/debug/Array --sidebar-dogfood-check
 leg run_app_check .build/debug/Array --sidebar-event-cost-check
 leg run_app_check .build/debug/Array --sidebar-family-cap-check
 leg run_app_check .build/debug/Array --sidebar-fold-expand-check
+leg run_app_check .build/debug/Array --sidebar-footer-idle-check
 leg run_app_check .build/debug/Array --sidebar-halo-default-check
 leg run_app_check .build/debug/Array --sidebar-helper-hover-check
 leg run_app_check .build/debug/Array --sidebar-hidden-footer-check

@@ -1417,26 +1417,29 @@ final class AgentSupervisor {
     /// message card reads avoids capturing/copying the complete dictionary on
     /// every agent event while still covering restore, removal and retargeting.
     private func setRecord(_ record: AgentRecord?, for id: AgentID) {
+        let previous = recordStorage[id]
+        let membershipChanged = (previous == nil) != (record == nil)
         // The display order depends on membership and `createdAt` only.
-        if orderedRecordIDsCache != nil {
-            let before = recordStorage[id]
-            if (before == nil) != (record == nil) || before?.createdAt != record?.createdAt {
-                orderedRecordIDsCache = nil
-            }
+        if orderedRecordIDsCache != nil, membershipChanged || previous?.createdAt != record?.createdAt {
+            orderedRecordIDsCache = nil
         }
-        if runtimeObservationObservers[id] != nil,
-           (records[id] == nil) != (record == nil) || records[id]?.harness != record?.harness {
+        if runtimeObservationObservers[id] != nil, membershipChanged || previous?.harness != record?.harness {
             quotaObservationIndexDirty = true
         }
-        guard let observers = messageSenderObservers[id], !observers.isEmpty else {
-            recordStorage[id] = record
-            notifyReferenceStatusIfChanged(id)
-            return
-        }
-        let previous = records[id]
+        let observers = messageSenderObservers[id]
         recordStorage[id] = record
+        // A record owns the helper's plan membership and whether its queue
+        // can run locally. A restore, detach or adoption may arrive out of band.
+        if previous?.capabilities.locallyManaged != record?.capabilities.locallyManaged
+            || previous?.parentAgentID != record?.parentAgentID {
+            noteLeadPlanActivity(id)
+            if let oldParent = previous?.parentAgentID, oldParent != record?.parentAgentID {
+                noteLeadPlanActivity(oldParent)
+            }
+        }
         notifyReferenceStatusIfChanged(id)
-        let changed = (previous == nil) != (record == nil)
+        guard let observers, !observers.isEmpty else { return }
+        let changed = membershipChanged
             || previous?.identityColor != record?.identityColor
             || (previous?.tileId != nil) != (record?.tileId != nil)
         guard changed else { return }
@@ -2494,6 +2497,8 @@ final class AgentSupervisor {
     /// Cleared by the next explicit `.send`/`.sendPrompt` or `resumeQueue`.
     private var pausedQueues: Set<AgentID> = [] {
         didSet {
+            // Some recovery paths hold a queue without changing the runner.
+            for id in oldValue.symmetricDifference(pausedQueues) { noteLeadPlanActivity(id) }
             // Every release of a held queue leaves a line, whoever released it:
             // a stranded queue used to be provable only by its absence.
             for id in oldValue.subtracting(pausedQueues) {
@@ -9254,6 +9259,10 @@ final class AgentSupervisor {
         }
         for observe in turnCapabilityObservers.values { observe(id) }
         notifyReferenceStatusIfChanged(id)
+        // The lead plan reads the same operational state as the sidebar.
+        // Runner/compaction, readiness holds, queue, usage and Terminal face
+        // changes can all arrive between provider events.
+        noteLeadPlanActivity(id)
     }
 
     private func updateCompanionTasks(_ body: (CompanionTaskLedger) throws -> Void) {
@@ -9572,7 +9581,7 @@ final class AgentSupervisor {
             watch.end(appendedTurns: 0)
         }
         terminalFaceAgents.remove(id)
-        terminalFaceBusyAgents.remove(id)
+        if terminalFaceBusyAgents.remove(id) != nil { noteLeadPlanActivity(id) }
         endingTerminalFaces.remove(id)
     }
 
@@ -15123,6 +15132,7 @@ final class AgentSupervisor {
         //    `record.lastContextWindow` cleared in step 2).
         history[id] = []
         contextWindowSnapshots[id] = nil
+        if restoredIDs.contains(id) { noteLeadPlanActivity(id) }
 
         // 6. The boundary, as a Tier A notice — the transcript keeps its
         //    history and says where the model's memory ends.
@@ -16477,6 +16487,7 @@ final class AgentSupervisor {
             // Read last, with no await between this and the cache write: a
             // message queued during the repair above must not be overwritten.
             let messages = await store.queuedWorkItems(for: id)
+            let previousQueuedAt = self.sidebarQueuedTurnStart(for: id)
             self.queuedWorkItemsCache[id] = self.agentMessageQueueCache(messages, for: id, restoredOutbox: revision == self.agentMessageOutbox.writeRevision ? restoredOutbox : nil)
             if messages.contains(where: { if case .prompt(let m) = $0 { return m.steerUncertain }; return false }) {
                 self.pauseQueue(id, .unconfirmed)
@@ -16495,7 +16506,9 @@ final class AgentSupervisor {
                 }
             }
             self.companionQueueHydrationPending.remove(id)
-            if !messages.isEmpty { self.notifyTurnCapabilitiesChanged(id) }
+            if !messages.isEmpty || previousQueuedAt != self.sidebarQueuedTurnStart(for: id) {
+                self.notifyTurnCapabilitiesChanged(id)
+            }
         }
     }
 
