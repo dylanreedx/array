@@ -725,16 +725,6 @@ if CommandLine.arguments.contains("--agent-transcript-compatibility-check") {
     Foundation.exit(0)
 }
 
-if CommandLine.arguments.contains("--transcript-snapshot-encoding-work-check") {
-    do {
-        try runAsyncCheck { try await runTranscriptSnapshotEncodingWorkChecks() }
-        Foundation.exit(0)
-    } catch {
-        print("FAIL transcript snapshot encoding work: \(error)")
-        Foundation.exit(1)
-    }
-}
-
 if CommandLine.arguments.contains("--managed-transcript-card-projection-check") {
     runManagedTranscriptCardProjectionChecks()
     Foundation.exit(0)

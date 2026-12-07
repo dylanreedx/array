@@ -145,18 +145,11 @@ public struct AtomicWriter: Sendable {
     /// `backupsDirectory` before the new content lands; old backups beyond
     /// `retainedBackups` are pruned.
     public func write<T: Codable>(_ value: T, to url: URL, retentionTimestamp: ((T) -> Date?)? = nil) throws {
-        try write(value, to: url, retentionTimestamp: retentionTimestamp, validateDecoded: { _ in })
-    }
-
-    /// Validate the Codable round trip before any backup or replacement. The
-    /// caller can inspect the exact representation that will be stored.
-    func write<T: Codable>(_ value: T, to url: URL, retentionTimestamp: ((T) -> Date?)? = nil,
-                           validateDecoded: (T) throws -> Void) throws {
         let encoder = JSONCodec.makeEncoder(prettyPrinted: prettyPrint)
         let data = try encoder.encode(value)
         // Validate the encoded bytes round-trip into the same type before we
         // touch the filesystem. If decode throws, the existing file is intact.
-        try validateDecoded(JSONCodec.makeDecoder().decode(T.self, from: data))
+        _ = try JSONCodec.makeDecoder().decode(T.self, from: data)
 
         let parentDir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
