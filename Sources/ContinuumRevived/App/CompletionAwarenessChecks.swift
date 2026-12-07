@@ -345,6 +345,10 @@ enum CompletionAwarenessChecks {
                        && tileView.chromeSnapshot?.agentStatusLabel == AgentStatusVocabulary.label(for: .working),
                        "a long turn must keep its Working title after its start leaves the replay buffer (sweep \(pass))")
         }
+        // A request left open when the turn settles must not keep its badge.
+        supervisor.qaDeliver(.requestOpened(threadId: thread, requestId: "open-at-end", kind: .commandExecutionApproval), to: agentId)
+        try expect(delegate.agentSignalCenter.currentByTile[tileId]?.kind == .actionRequired,
+                   "setup: an open request must raise Action required on the mounted tile")
         try expectValue(await deliverAndSettle(
             .turnCompleted(threadId: "ws4", turnId: directTurn, outcome: .completed, errorMessage: nil),
             expectingSignal: true), "direct-navigation completion")

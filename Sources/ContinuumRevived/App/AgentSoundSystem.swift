@@ -227,6 +227,8 @@ final class AgentSignalCenter {
     private var reducer = AgentSignalReducer()
     private(set) var currentByTile: [UUID: AgentSignal] = [:]
     private(set) var history: [AgentSignal] = []
+    private var liveTurnTiles: Set<UUID> = []
+    private var requestBoundTiles: Set<UUID> = []
     private let defaults: UserDefaults
     private let library: AgentSoundLibrary
     private let player: any AgentSoundPlaying
@@ -249,6 +251,26 @@ final class AgentSignalCenter {
                 overrides: AgentSoundOverrides? = nil, at now: Date = Date()) -> AgentSignal? {
         if case .turnStarted = event { clearSettledSignal(for: tileID) }
         if case .requestResolved = event { clearActionSignal(for: tileID) }
+        // A request raised during a turn cannot outlive it: that turn's terminal
+        // outcome, or a stopped or errored session, retires the Action required
+        // badge even though no request resolution was ever delivered. A request
+        // raised while no turn was live is not that turn's, and keeps its badge.
+        if let tileID {
+            switch event {
+            case .turnStarted: liveTurnTiles.insert(tileID)
+            case .requestOpened, .userInputRequested:
+                if liveTurnTiles.contains(tileID) { requestBoundTiles.insert(tileID) }
+            case .requestResolved, .userInputResolved: requestBoundTiles.remove(tileID)
+            case .turnCompleted:
+                liveTurnTiles.remove(tileID)
+                if requestBoundTiles.remove(tileID) != nil { clearActionSignal(for: tileID) }
+            case .sessionStateChanged(.stopped), .sessionStateChanged(.error):
+                liveTurnTiles.remove(tileID)
+                requestBoundTiles.remove(tileID)
+                clearActionSignal(for: tileID)
+            default: break
+            }
+        }
         if case .userInputResolved = event { clearActionSignal(for: tileID) }
         guard let signal = reducer.ingest(event: event, agentID: agentID, tileID: tileID, at: now) else { return nil }
         publish(signal, overrides: overrides)
@@ -419,6 +441,24 @@ enum AgentAwarenessSelfCheck {
                           agentID: nil, tileID: tileID)
         try expect(center.currentByTile[tileID]?.kind == .actionRequired,
                    "a Git achievement displaced persistent action-required attention")
+        // A request cannot outlive its turn: completion, failure, Stop and an
+        // abnormal exit all retire the Action required badge.
+        for (label, ending) in [
+            ("completion", AgentRuntimeEvent.turnCompleted(threadId: "qa", turnId: "end", outcome: .completed, errorMessage: nil)),
+            ("failure", .turnCompleted(threadId: "qa", turnId: "end", outcome: .failed, errorMessage: "boom")),
+            ("stop", .turnCompleted(threadId: "qa", turnId: "end", outcome: .interrupted, errorMessage: nil)),
+            ("stopped session", .sessionStateChanged(.stopped)),
+            ("abnormal exit", .sessionStateChanged(.error)),
+        ] {
+            let endCenter = AgentSignalCenter(defaults: defaults, library: library, player: AgentSoundPlayer())
+            let endTile = UUID()
+            _ = endCenter.ingest(event: .turnStarted(threadId: "qa", turnId: "end"), agentID: nil, tileID: endTile)
+            _ = endCenter.ingest(event: request, agentID: nil, tileID: endTile)
+            try expect(endCenter.currentByTile[endTile]?.kind == .actionRequired, "\(label): the request must raise Action required")
+            _ = endCenter.ingest(event: ending, agentID: nil, tileID: endTile)
+            try expect(endCenter.currentByTile[endTile]?.kind != .actionRequired,
+                       "\(label): Action required must retire when the turn settles")
+        }
         _ = AgentSoundSettingsView(defaults: defaults, library: library)
 
         // Sound on by default (decisions pass): the master switch reads ON when
