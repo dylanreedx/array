@@ -468,10 +468,21 @@ func runAgentCompactionUIChecks() async throws {
         throw Failure(description: "unknown-post seed refused")
     }
     try await expectEventually("unknown-post seed did not finish") { !unknownSupervisor.isRunning(unknownID) }
+    // A manual compaction has no user turn: the status stamped when it succeeds
+    // must not read Working just because the operation latch is still set.
+    var workingAtCompactionEnd = false
+    let compactionObserver = unknownSupervisor.addDeliveredEventObserver { agent, event in
+        if case let .compactionChanged(_, lifecycle) = event, lifecycle.phase == .succeeded,
+           unknownSupervisor.derivedStreamStatus(for: agent) == .working { workingAtCompactionEnd = true }
+    }
+    defer { unknownSupervisor.removeDeliveredEventObserver(compactionObserver) }
     guard await unknownSupervisor.accept(.compact(AgentCompactionRequest()), for: unknownID) == .accepted else {
         throw Failure(description: "unknown-post compaction refused")
     }
     try await expectEventually("unknown-post compaction did not finish") { !unknownSupervisor.isRunning(unknownID) }
+    guard !workingAtCompactionEnd else {
+        throw Failure(description: "a successful manual compaction stamped Working on a ready agent")
+    }
     guard unknownSupervisor.records[unknownID]?.contextEpoch == 1,
           unknownSupervisor.contextWindowSnapshot(for: unknownID)?.usedTokens == nil else {
         throw Failure(description: "missing post-compaction occupancy was rendered as a number")

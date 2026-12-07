@@ -14767,7 +14767,13 @@ final class AgentSupervisor {
         // A live turn is owned by the turn presence, which does not forget. The
         // replay buffer below holds 500 events, so a long turn's start can fall out
         // of it and the fold would read Idle in the middle of the turn.
-        if let live = presenceRowStatus(for: id) { return live }
+        // Only the turn itself counts. A compaction flag can still be set when the
+        // turn's terminal event is delivered, and a manual compaction has no user
+        // turn at all, so neither may stamp Working over a settled agent.
+        if let facts = turnFacts[id] {
+            if facts.requestOrder.contains(where: { facts.pendingRequests[$0] != nil }) { return .needsAttention }
+            if facts.execution == .working, !facts.didFail { return .working }
+        }
         return deriveAgentStatus(signals: deriveStatusSignals(
             from: history[id] ?? [], threadId: Self.threadId(for: id), engineStatus: .idle))
     }
