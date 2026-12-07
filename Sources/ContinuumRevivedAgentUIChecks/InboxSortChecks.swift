@@ -110,11 +110,12 @@ private func runInboxFoldCountReconciliationCheck() {
     expect(rollup.children == 18 && bounded.rows.map(\.id) == [leadID]
         && fold.hiddenChildCount == 16 && fold.hiddenDescendantCount == 18 && fold.hiddenFailed == 1,
            "fold count fixture must reproduce 18 total, 16 direct children, two nested helpers, one included failure, and no visible helpers")
-    expect(fold.title == "18 more" && !fold.hasAttention,
-           "the fold includes the failed helper in its ordinary count: '\(fold.title)'")
+    // The lead's count line already says "18 done" about exactly these rows.
+    expect(fold.title == "Show done" && !fold.hasAttention,
+           "the fold holds every finished helper, the failed one included: '\(fold.title)'")
     expect(rollup.summary == "18 done", "a fully completed family reads as 18 done")
-    expect(fold.accessibilityTitle == "18 more agents",
-           "VoiceOver must count the same hidden descendants as the fold: '\(fold.accessibilityTitle)'")
+    expect(fold.accessibilityTitle == "done agents",
+           "VoiceOver must describe the fold the way it reads: '\(fold.accessibilityTitle)'")
     expect(bounded.accountedIDs(for: sorted) == Set(sorted.map(\.id)),
            "every descendant remains accounted by the fold")
 
@@ -128,21 +129,23 @@ private func runInboxFoldCountReconciliationCheck() {
         && largerFold.hiddenFailed == fold.hiddenFailed && largerFold.hiddenWorking == fold.hiddenWorking
         && largerFold.hiddenNeedsYou == fold.hiddenNeedsYou,
            "quiet nested arrival changes only the hidden descendant count")
-    expect(largerFold.title == "19 more" && largerFold.identity != fold.identity,
+    expect(largerFold.hiddenDescendantCount == 19 && largerFold.identity != fold.identity,
            "quiet nested arrival must refresh the fold's count and render identity")
 
     let flat = InboxSort.boundedForInbox(rows: InboxSort.sortForInbox(rows: [lead] + children), now: now)
-    expect(flat.remainderByParent[leadID]?.title == "16 more"
-        && flat.remainderByParent[leadID]?.accessibilityTitle == "16 more agents",
-           "flat groups keep the count in their visible and spoken affordances")
+    expect(flat.remainderByParent[leadID]?.title == "Show done"
+        && flat.remainderByParent[leadID]?.hiddenDescendantCount == 16,
+           "a flat all-done group reads Show done and still holds all 16")
     let successful = InboxSort.boundedForInbox(
         rows: InboxSort.sortForInbox(rows: [lead, children[0], grandchild(17), grandchild(18)]), now: now)
-    expect(successful.remainderByParent[leadID]?.title == "3 more",
+    expect(successful.remainderByParent[leadID]?.title == "Show done"
+        && successful.remainderByParent[leadID]?.hiddenDescendantCount == 3,
            "an all-done fold counts nested helpers too")
     let single = InboxSort.boundedForInbox(
         rows: InboxSort.sortForInbox(rows: [lead, children[0]]), now: now)
-    expect(single.remainderByParent[leadID]?.accessibilityTitle == "1 more agent",
-           "a one-agent fold retains singular accessibility copy")
+    expect(single.remainderByParent[leadID]?.holdsAllDone == true
+        && single.remainderByParent[leadID]?.hiddenDescendantCount == 1,
+           "a one-agent all-done fold reads Show done too")
 
     // One recent child stays visible; only the remaining 18 belong in N more.
     let recent = AgentInboxRow(id: id(20), title: "Visible helper", state: .ready,
@@ -153,6 +156,7 @@ private func runInboxFoldCountReconciliationCheck() {
     let mixed = InboxSort.boundedForInbox(rows: mixedSorted, now: now)
     expect(mixed.rows.map(\.id) == [leadID, recent.id]
         && mixed.remainderByParent[leadID]?.title == "18 more"
+        && mixed.remainderByParent[leadID]?.accessibilityTitle == "18 more agents"
         && InboxSort.rollups(in: mixedSorted)[leadID]?.children == 1 + fold.hiddenDescendantCount,
            "19 total reconciles as 1 visible + 18 hidden; the included failure adds nothing")
 

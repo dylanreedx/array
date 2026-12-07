@@ -98,10 +98,13 @@ enum TileCharacterChecks {
                 turnSnapshot: supervisor.turnSnapshot(for: agentID), record: supervisor.records[agentID], now: now)])
             inbox.layoutForQA()
             guard let cell = inbox.cellForQA(id: agentID.rawValue) else { throw Failure(description: "\(label): no row") }
-            let rowPlan = cell.characterLayerForQA.plan, tilePlan = view.qaCharacterLayer?.plan
+            // A top-level row draws its character on the lead plate.
+            let plate = cell.leadPlateForQA.spriteForQA
+            let rowLayer = plate.sprite != nil ? plate : cell.characterLayerForQA
+            let rowPlan = rowLayer.plan, tilePlan = view.qaCharacterLayer?.plan
             try expect(rowPlan?.segments == tilePlan?.segments && rowPlan?.still == tilePlan?.still,
                        "\(label): the row plays what the tile plays (\(String(describing: rowPlan?.segments)) vs \(String(describing: tilePlan?.segments)))")
-            try expect(cell.characterLayerForQA.sprite?.atlas.frames == view.qaCharacterLayer?.sprite?.atlas.frames
+            try expect(rowLayer.sprite?.atlas.frames == view.qaCharacterLayer?.sprite?.atlas.frames
                        && controller.characterIndex(for: agentID.rawValue) != nil,
                        "\(label): the row and the tile show the same character")
         }
