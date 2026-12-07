@@ -479,10 +479,13 @@ enum AgentAwarenessSelfCheck {
         }
         try expect(order("request-then-done") { [ask($0), finish($0)] } == .completed,
                    "request then completion: the completion must become current")
-        try expect(order("done-then-request") { [finish($0), ask($0)] } == .actionRequired,
-                   "completion then request: the request must keep its badge")
-        try expect(order("non-terminal") { [ask($0), .semanticSignal(threadId: "qa", itemId: $0, kind: .gitPushSucceeded)] } == .actionRequired,
-                   "a non-terminal event must not retire Action required")
+        // The second terminal event proves the late request was never bound to
+        // the finished turn: a bound request would retire here.
+        try expect(order("done-then-request") { [finish($0), ask($0), .turnCompleted(threadId: "qa", turnId: $0 + "-later", outcome: .failed, errorMessage: "boom")] } == .actionRequired,
+                   "completion then request then another terminal event: the request must keep its badge")
+        try expect(order("non-terminal") { [ask($0), .itemStarted(threadId: "qa", itemId: $0, kind: .commandExecution, title: nil),
+                                            .contentDelta(threadId: "qa", turnId: $0, streamKind: .assistant, delta: "x")] } == .actionRequired,
+                   "item and content events must not retire Action required")
         _ = AgentSoundSettingsView(defaults: defaults, library: library)
 
         // Sound on by default (decisions pass): the master switch reads ON when
