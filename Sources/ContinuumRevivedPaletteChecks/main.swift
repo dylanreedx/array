@@ -376,6 +376,21 @@ let zoneNavigationRows: [LaunchPaletteRow] = [
 expect(LaunchPaletteModel.makeSections(rows: zoneNavigationRows, query: "zone").flatMap(\.items).first?.title == "Alpha",
        "zone navigation must rank existing Alpha before Create Zone")
 
+// Fuzzy search ranks by title-word match quality, never by section. "ope file" used to
+// lead with Change Project/Home, whose subtitle holds "scope" and "filesystem".
+let fuzzyRows = LaunchPaletteModel.makeRows(
+    profiles: [profile(id: "shell", displayName: "Shell")],
+    contextualActions: [.changeCurrentZoneScope])
+let fuzzyIndex = CommandCenterSearchIndex(rows: fuzzyRows)
+func fuzzyTitles(_ query: String) -> [String] {
+    LaunchPaletteModel.makeSections(index: fuzzyIndex, query: query).flatMap(\.items).map(\.title)
+}
+for (query, expected) in [("ope file", "Open file…"), ("opn fil", "Open file…"),
+                          ("file tree", "File tree"), ("change project", "Change Project/Home")] {
+    let titles = fuzzyTitles(query)
+    expect(titles.first == expected, "\"\(query)\" must lead with \(expected), got \(titles.prefix(4))")
+}
+
 let appPath: URL
 if ProcessInfo.processInfo.environment["ARRAY_MATRIX_PREBUILT"] == "1" {
     appPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".build/debug/Array")

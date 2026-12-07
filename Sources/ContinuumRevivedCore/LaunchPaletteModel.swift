@@ -817,7 +817,8 @@ public enum LaunchPaletteModel {
         let intent = CommandCenterIntent.read(normalized, query: typed, index: index)
         let createTarget = intent.createStableID
         let remainder = intent.remainder.map(CommandCenterSearchQuery.init)
-        let rankBytes = remainder?.whole ?? typed.whole
+        let rankQuery = remainder ?? typed
+        let rankBytes = rankQuery.whole
         let learned = lastPicks[normalized]
 
         // Plain integers only: sorting a thousand first-keystroke matches must
@@ -856,7 +857,10 @@ public enum LaunchPaletteModel {
             else if title.bytes == rankBytes { match = 0 }
             else if title.hasPrefix(rankBytes) { match = 1 }
             else if title.contains(rankBytes) { match = 2 }
-            else { match = 3 }
+            // Word-aware fuzzy: query words that start the title's words beat
+            // scattered typos, and both beat a hit that is only in the
+            // subtitle or an alias ("ope" inside "scope").
+            else { match = entry.fuzzyTitleTier(rankQuery) ?? 5 }
             return Scored(preferredTitle: preferredTitle, boost: boost, match: match, categoryRank: entry.categoryRank,
                           harnessOrder: entry.harnessOrder ?? -1, titleOrder: titleOrder, position: position)
         }
@@ -1143,6 +1147,9 @@ public struct CommandCenterSearchIndex: Sendable {
             categoryRank = [CommandCenterCategory.needsYou, .agentsAndTiles, .workspacesAndProjects, .actions, .create, .models, .developer]
                 .firstIndex(of: item.category) ?? 99
             matcher = row.matcher
+            titleWords = item.title.lowercased().precomposedStringWithCanonicalMapping
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map { Array($0.utf8) }
             presentationText = CommandCenterSearchText(([item.title, item.subtitle ?? ""] + item.aliases).map { $0.lowercased() })
             switch row {
             case .jumpToTile, .jumpToZone, .tilelessAgent, .project, .workspace:
@@ -1157,8 +1164,33 @@ public struct CommandCenterSearchIndex: Sendable {
             }
         }
 
+        /// The title split into words ("Change Project/Home" → change, project, home).
+        let titleWords: [[UInt8]]
+
+        /// 3 when every query word starts some title word ("ope file" → "Open
+        /// file"); 4 when each is a prefix or, from three letters, a typo-tolerant
+        /// in-order subsequence of one ("opn fil"); nil otherwise. Extending the
+        /// query can only lose matches, so the search narrowing stays valid.
+        func fuzzyTitleTier(_ query: CommandCenterSearchQuery) -> Int? {
+            guard !query.tokens.isEmpty, !titleWords.isEmpty else { return nil }
+            var tier = 3
+            for token in query.tokens {
+                if titleWords.contains(where: { $0.starts(with: token) }) { continue }
+                guard token.count >= 3,
+                      titleWords.contains(where: { word in
+                          guard word.first == token.first else { return false }
+                          var rest = token.makeIterator()
+                          var next = rest.next()
+                          for byte in word where byte == next { next = rest.next() }
+                          return next == nil
+                      }) else { return nil }
+                tier = 4
+            }
+            return tier
+        }
+
         func matches(_ query: CommandCenterSearchQuery) -> Bool {
-            matcher.matches(query) || query.tokens.allSatisfy(presentationText.contains)
+            matcher.matches(query) || query.tokens.allSatisfy(presentationText.contains) || fuzzyTitleTier(query) != nil
         }
     }
 
