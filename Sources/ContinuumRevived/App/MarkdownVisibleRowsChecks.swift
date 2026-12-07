@@ -111,6 +111,32 @@ enum MarkdownVisibleRowsChecks {
         try selectionAndCopy(markdown: markdown)
         try accessibility(markdown: markdown)
         try findReport(markdown: markdown)
+        try productionDefault()
+    }
+
+    /// The switch's production default: with no QA override and no stored
+    /// preference a new preview attaches only the rows its clip shows, and an
+    /// explicit `markdownVisibleRows = NO` turns that off. Uses a private suite,
+    /// never the real defaults domain.
+    static func productionDefault() throws {
+        MarkdownVisibleRowsConfig.qaOverride = nil
+        let suite = "dev.arrayapp.visible-rows-default-check.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { throw Failure(description: "no private defaults suite") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        MarkdownVisibleRowsConfig.qaDefaults = defaults
+        defer { MarkdownVisibleRowsConfig.qaDefaults = nil }
+        func mounted() -> Bool {
+            FileMarkdownDocumentView(frame: NSRect(x: 0, y: 0, width: 620, height: 460)).virtualizesRows
+        }
+        let unset = mounted()
+        defaults.set(false, forKey: MarkdownVisibleRowsConfig.enabledKey)
+        let explicitOff = mounted()
+        defaults.set(true, forKey: MarkdownVisibleRowsConfig.enabledKey)
+        let explicitOn = mounted()
+        try expect(unset, "with no preference the preview must attach only visible rows")
+        try expect(!explicitOff, "markdownVisibleRows = NO must turn the switch off")
+        try expect(explicitOn, "markdownVisibleRows = YES must keep the switch on")
+        print("[markdown-visible-rows] default: on with no preference, off with an explicit NO")
     }
 
     /// Exercise the preview's real link delegate after jumping to rows that

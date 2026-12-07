@@ -21,6 +21,8 @@ enum MarkdownVisibleRowsConfig {
     #else
     static let qaNativeCopyTitle = false
     #endif
+    /// Checks point this at a private suite instead of touching a defaults domain.
+    static var qaDefaults: UserDefaults?
 
     static var isEnabled: Bool {
         if let qaOverride { return qaOverride }
