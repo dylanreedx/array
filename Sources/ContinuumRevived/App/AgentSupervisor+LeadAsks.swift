@@ -46,6 +46,9 @@ struct LeadAsk: Codable, Equatable {
     var anchors: [UUID]?
     /// A turn of the lead's that answered it ended well.
     var answeredAt: Date?
+    /// The companion tasks its lead's turns ran in (S6). Each stays unfinished
+    /// on the phone until this ask closes.
+    var tasks: [UUID]?
 }
 
 struct LeadAskIntent: Codable, Equatable {
@@ -164,6 +167,11 @@ extension AgentSupervisor {
         var file = before
         body(&file)
         guard file != before else { return }
+        // S6: an ask closing (or reopening) releases (or holds) its tasks.
+        let tasks = Set(file.asks.flatMap { $0.tasks ?? [] })
+        for task in tasks where Self.leadTaskReleased(task, in: before) != Self.leadTaskReleased(task, in: file) {
+            holdCompanionTask(task, !Self.leadTaskReleased(task, in: file))
+        }
         file.asks = file.asks.suffix(Self.leadAskFileLimit)
         file.unfiled = file.unfiled.suffix(Self.leadAskFileLimit)
         leadAskFiles[lead] = file
@@ -320,6 +328,42 @@ extension AgentSupervisor {
 
     private func currentLeadAsk(_ lead: AgentID) -> UUID? {
         leadsOnAskTurn.contains(lead) ? leadAskFile(for: lead).turnAsk : nil
+    }
+
+    // MARK: Phone (S6)
+
+    /// A lead's turn began in a companion task. Its ask holds the task: the
+    /// phone hears once, when the ask closes. A turn that started a task and
+    /// answers no ask (a helper's result, an alert) stays quiet: what it does
+    /// reaches Dylan through the ask it works for.
+    func noteLeadTaskRun(_ lead: AgentID, task: UUID, isRoot: Bool) {
+        guard isAskLead(lead) else { return }
+        let ask = currentLeadAsk(lead)
+        if let ask { updateLeadAsks(lead) { f in
+            if let i = f.asks.firstIndex(where: { $0.id == ask }), f.asks[i].tasks?.contains(task) != true {
+                f.asks[i].tasks = (f.asks[i].tasks ?? []) + [task]
+            }
+        } }
+        guard ask != nil || isRoot else { return }
+        holdCompanionTask(task, !Self.leadTaskReleased(task, in: leadAskFile(for: lead)))
+    }
+
+    /// Every ask the task served has closed as done, not met or ended. A
+    /// merged ask follows the one it joined; a dropped one never alerts.
+    static func leadTaskReleased(_ task: UUID, in file: LeadAskFile) -> Bool {
+        let serving = file.asks.filter { $0.tasks?.contains(task) == true }
+        guard !serving.isEmpty else { return false }
+        func released(_ ask: LeadAsk, depth: Int = 0) -> Bool {
+            guard let closed = ask.closed else { return false }
+            switch closed.how {
+            case .done, .notMet, .ended: return true
+            case .dropped: return false
+            case .merged:
+                guard depth < 8, let into = file.asks.first(where: { $0.id == closed.into }) else { return false }
+                return released(into, depth: depth + 1)
+            }
+        }
+        return serving.allSatisfy { released($0) }
     }
 
     // MARK: Assignments

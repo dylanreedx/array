@@ -68,6 +68,10 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         /// ledger's decoder (and every older build's) cannot read. Nil only in
         /// ledgers written before it existed; load stamps those with load time.
         var touchedAt: Double?
+        /// `.plans/119` S6: a Managed lead's ask that this task serves is still
+        /// open, so the task is not finished whatever its runs say. Optional
+        /// so ledgers written before it still decode.
+        var heldOpen: Bool?
     }
     private struct Run: Codable, Equatable {
         var task: UUID
@@ -635,6 +639,15 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         try change { next in next.tasks[run.taskID]?.complete = false }
     }
 
+    /// `.plans/119` S6: hold a task as unfinished while the lead's ask it
+    /// serves is open; release it when the ask closes. Quiet while held.
+    public func holdOpen(taskID: UUID, _ held: Bool) throws {
+        try change { next in
+            guard next.tasks[taskID] != nil, (next.tasks[taskID]!.heldOpen ?? false) != held else { return }
+            next.tasks[taskID]!.heldOpen = held ? true : nil
+        }
+    }
+
     public func setBackgroundUnknown(_ run: CompanionTaskRunHandle, unknown: Bool) throws {
         try change { next in
             if unknown { next.tasks[run.taskID]?.unknownBackground.insert(run.runID) }
@@ -666,7 +679,7 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         let runsByTask = Dictionary(grouping: file.runs.values, by: \.task)
         let unsettled = Set(file.tasks.keys.filter { id in
             let task = file.tasks[id]!
-            return !task.complete || !task.admissions.isEmpty || !task.unknownBackground.isEmpty || !task.unknownProviderRuns.isEmpty
+            return !task.complete || task.heldOpen == true || !task.admissions.isEmpty || !task.unknownBackground.isEmpty || !task.unknownProviderRuns.isEmpty
                 || (runsByTask[id] ?? []).contains { !$0.member.state.terminal }
         })
         // Live work always rides: a run working, queued or waiting on a person,
@@ -695,7 +708,7 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         let tasks = selected.sorted { $0.uuidString < $1.uuidString }.map { id in
             let task = file.tasks[id]!
             let members = (runsByTask[id] ?? []).map(\.member).sorted { $0.runID.uuidString < $1.runID.uuidString }
-            return CompanionTaskSnapshot(taskID: id, rootRunID: task.root, membershipComplete: task.complete && task.admissions.isEmpty && task.unknownBackground.isEmpty && task.unknownProviderRuns.isEmpty,
+            return CompanionTaskSnapshot(taskID: id, rootRunID: task.root, membershipComplete: task.complete && task.heldOpen != true && task.admissions.isEmpty && task.unknownBackground.isEmpty && task.unknownProviderRuns.isEmpty,
                                          members: members)
         }
         return .init(publisherID: file.publisherID, revision: file.revision, tasks: tasks)

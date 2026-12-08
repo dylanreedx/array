@@ -17,6 +17,15 @@ func runCompanionTaskLedgerChecks() throws {
     let b = try ledger.begin(agentID: agent)
     try ledger.observe(.turnStarted(threadId: "private", turnId: "b"), run: b)
     try ledger.observe(.turnCompleted(threadId: "private", turnId: "child", outcome: .completed, errorMessage: nil), run: child)
+    // `.plans/119` S6: an open ask holds a settled task unfinished, across a reload.
+    let completeA = { try ledger.snapshot().tasks.first { $0.taskID == a.taskID }?.membershipComplete }
+    try taskExpect(try completeA() == true, "nonvacuity: the settled task is complete before it is held")
+    try ledger.holdOpen(taskID: a.taskID, true)
+    try taskExpect(try completeA() == false, "a held task must publish as unfinished")
+    try taskExpect(try CompanionTaskLedger(applicationSupportDirectory: root).snapshot().tasks.first { $0.taskID == a.taskID }?.membershipComplete == false,
+                   "the hold must survive a reload")
+    try ledger.holdOpen(taskID: a.taskID, false)
+    try taskExpect(try completeA() == true, "releasing the hold must complete the task again")
     let two = try ledger.snapshot()
     try taskExpect(a.taskID != b.taskID && two.tasks.first { $0.taskID == b.taskID }?.members.first?.state == .running,
                    "old child terminal must not complete a reused parent's new task")

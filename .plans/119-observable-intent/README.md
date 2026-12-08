@@ -391,8 +391,8 @@ rows in `LeadPlanPopover.swift`. Witness: `--lead-ask-needs-you-check`.
   ends the job.
 - **Waits are named**: "Codex out of usage until …", "waiting on swift build".
 - **Not built:** a "paused" state for stopped jobs, and waits a helper declares itself.
-- **Unchanged until S6:** the Dock count, the sidebar and the phone still read the lead's latest
-  status, so they know of one question at a time. Helpers from before asks keep the old failure
+- **Unchanged after S6 too:** the Dock count and the sidebar still read the lead's latest status,
+  so they know of one question at a time. The phone waits for the ask (S6). Helpers from before asks keep the old failure
   rule.
 
 ### S5
@@ -425,6 +425,31 @@ Code: `askId` and `assign` in the delegation contracts and `WorkspaceAPIService+
   the 11:53 strip) through production, not all 138 turn ends of the night. Scheduled prompts,
   stops, the usage pause and "Paused" are not replayed; S1 to S4's own witnesses cover what was
   built of them.
+
+### S6
+
+Code: `CompanionTaskLedger.holdOpen`, the S6 part of `AgentSupervisor+LeadAsks.swift`, and HOST-08 in
+`docs/internals/notification-paths.md`. Witnesses: `--lead-ask-phone-check`, and the hold arm of
+`--companion-task-ledger-check`.
+
+- **One phone alert per finished ask, built on the Mac alone.** The relay already keeps quiet
+  about a task whose membership is incomplete. A lead's turn records its task on the ask it
+  answers, and that task stays incomplete while the ask is open. When the ask closes as done,
+  not met or ended, the task is released and the relay decides once: "Task finished", or "Task
+  failed" if a run in it failed. No relay change, so it works with the relay already deployed.
+- **Quiet for good:** a dropped ask, and a lead turn that answers no ask (a helper's result, an
+  alert). What such a turn does reaches Dylan through the ask it works for. A merged ask follows
+  the one it joined.
+- **Unchanged:** provider approvals and questions (T-04) still alert while held. Plain agents and
+  helpers messaged directly keep today's per-task alerts.
+- **Not built, and why.** The Dock count (MAC-01), the sidebar announcement (MAC-15) and one Live
+  Activity per ask (SUR-02/03) still read the lead's latest status. None has a witness this bench
+  can drive, and a notification change ships only with one. Also not built: the alert names the
+  task ("Task finished"), not the ask; an ask's question does not reach the phone; and a failure
+  that needs Dylan (S4 rule c) no longer alerts the phone until its ask closes, because the task is
+  held. The Mac shows it.
+- **Two messages on one task:** a message queued behind a running turn joins that turn's task, so
+  the task waits for both asks to close.
 
 ### Left over from the S1 review
 

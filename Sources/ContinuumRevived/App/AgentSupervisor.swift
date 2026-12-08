@@ -5619,6 +5619,7 @@ final class AgentSupervisor {
                 companionAcceptedStarts.insert(id)
                 if companionQueueHydrationPending.contains(id), let run = companionRunBindings[id] { try ledger.markIncomplete(run) }
             }
+            if let run = companionRunBindings[id] { noteLeadTaskRun(id, task: run.taskID, isRoot: taskParent == nil) }
         }
         // A teammate's prompt is named by what they typed, never by the
         // "From Sam" envelope it travels in.
@@ -9401,6 +9402,11 @@ final class AgentSupervisor {
             warn("Companion task tracking failed; task notifications remain withheld.")
             onCompanionTasksChanged?()
         }
+    }
+
+    /// `.plans/119` S6: a lead's task stays unfinished while its ask is open.
+    func holdCompanionTask(_ taskID: UUID, _ held: Bool) {
+        updateCompanionTasks { try $0.holdOpen(taskID: taskID, held) }
     }
 
     private func companionParentRun(for id: AgentID) -> CompanionTaskRunHandle? {

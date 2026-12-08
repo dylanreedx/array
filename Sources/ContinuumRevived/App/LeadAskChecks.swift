@@ -898,6 +898,60 @@ extension LeadAskChecks {
         print("Lead ask replay passed: two asks in one message file apart, askId files the bedtime and helper-started turns' work and a wrong one creates nothing, unfiled work names the open asks, a reviewer's tile id hands it a second ask's job, its first job stays done, the first ask closes while it works on the second, the strip names asks")
     }
 
+    /// `--lead-ask-phone-check` (S6). What the Mac publishes to the relay for a
+    /// lead's task: unfinished while the ask is open, whatever its runs say,
+    /// finished once when the rule closes the ask. The relay's policy (T-02
+    /// quiet, T-06 one completion) is its own witness's.
+    static func runPhone() async throws {
+        let b = try bench("lead-ask-phone")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+        /// Read from what the relay is sent, not from the asks file.
+        func task(with agent: AgentID, besides old: Set<UUID> = []) throws -> CompanionTaskSnapshot? {
+            try supervisor.companionTaskSnapshot().tasks.first { !old.contains($0.taskID) && $0.members.contains { $0.agentID == agent.rawValue } }
+        }
+        func says(_ t: CompanionTaskSnapshot?) -> String { t.map { "complete \($0.membershipComplete), \($0.members.map(\.state.rawValue))" } ?? "no task" }
+
+        try await send(b, .sendPrompt(AgentPrompt("Fix the zoom lag\nHOLD-one")))
+        try await running(b, lead, "the first turn")
+        let helper = try await delegate(b, "Benchmark zoom", task: "HOLD-bench measure zoom")
+        try await running(b, helper, "the helper")
+        try release(b, "one")
+        try await AgentPresenceChecks.eventually("lead-ask: the lead's turn did not end: \(supervisor.derivedStreamStatus(for: lead)) queued \(supervisor.queuedMessages(for: lead).count) helper \(supervisor.derivedStreamStatus(for: helper))", timeout: 15) { !supervisor.isRunning(lead) }
+        let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: helper), "array_report", ["summary": "Zoom holds 60 fps"])
+        try expect(!reply.isError, "the report was refused: \(reply.reply)")
+        try release(b, "bench")
+        try await ManagedModeChecks.settled(b, helper)
+        // Every run has settled, but the lead has not had its say: the ask is open.
+        let open = try task(with: helper)
+        try expect(open?.members.count == 2 && open?.members.allSatisfy({ $0.state == .succeeded }) == true,
+                   "nonvacuity: the lead's task should hold both settled runs: \(says(open))")
+        try expect(open?.membershipComplete == false, "the phone would hear of the task before its ask closed: \(says(open))")
+
+        // The lead's next turn ends: the rule closes the first ask, and its task finishes once.
+        try await send(b, .sendPrompt(AgentPrompt("Thanks. Is that all?")))
+        try await AgentPresenceChecks.eventually("lead-ask: the rule did not close the first ask", timeout: 15) {
+            !supervisor.isRunning(lead) && ((try? rawAsks(b))?.first?["closed"] as? [String: Any])?["how"] as? String == "done"
+        }
+        let done = try task(with: helper)
+        try expect(done?.membershipComplete == true && done?.members.allSatisfy({ $0.state == .succeeded }) == true,
+                   "the closed ask's task did not finish: \(says(done))")
+
+        // A dropped ask never reaches the phone.
+        let earlier = Set(try supervisor.companionTaskSnapshot().tasks.map(\.taskID))
+        try await send(b, .sendPrompt(AgentPrompt("Also look at pan HOLD-pan")))
+        try await running(b, lead, "the pan turn")
+        let dropped = try await WorkspaceAgentReportChecks.call(b.configuration(for: lead), "array_status", ["now": "Dropping", "ask": ["close": "dropped", "reason": "Dylan withdrew it"]])
+        try expect(!dropped.isError, "the drop was refused: \(dropped.reply)")
+        try release(b, "pan")
+        try await AgentPresenceChecks.eventually("lead-ask: the pan turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        let quiet = try task(with: lead, besides: earlier)
+        try expect(quiet != nil && quiet?.membershipComplete == false, "a dropped ask's task would alert: \(says(quiet))")
+        print("Lead ask phone passed: a lead's task stays unfinished while its ask is open, though every run settled; it finishes once when the rule closes the ask; a dropped ask's task stays quiet")
+    }
+
     static func rawAsks(_ b: Bench) throws -> [[String: Any]] {
         let url = AgentStore(smokeTest: false).layout.applicationSupportDirectory
             .appendingPathComponent("lead-asks/\(b.f.agentId.rawValue.uuidString).json")
