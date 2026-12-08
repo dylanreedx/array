@@ -2342,8 +2342,8 @@ enum LabCatalog {
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard
         defaults.removePersistentDomain(forName: suiteName)
         let preferences = PersistedPushCategoryPreferences(defaults: defaults)
-        let agents = SettingsSchema.sections().first { $0.id == "agents" }
-        let toggleFields = agents?.fields.compactMap { field -> SettingsField? in
+        let iPhone = SettingsSchema.sections().first { $0.id == "companion" }
+        let toggleFields = iPhone?.fields.compactMap { field -> SettingsField? in
             if case .toggle = field { return field }
             return nil
         } ?? []
