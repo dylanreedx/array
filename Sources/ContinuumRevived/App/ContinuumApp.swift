@@ -1764,6 +1764,20 @@ enum ContinuumApp {
             }
         }
 
+        if CommandLine.arguments.contains("--gemini-stop-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await GeminiStopChecks.run()
+                    print("ContinuumRevivedGeminiStopChecks passed")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
         if CommandLine.arguments.contains("--agent-stop-outcome-check") {
             do {
                 _ = NSApplication.shared

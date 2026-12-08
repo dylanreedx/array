@@ -2982,6 +2982,7 @@ run_app_check .build/debug/Array --zone-spawn-containment-check
 # stop(), so none of them could observe the throw; M1.9's stopError seam is that
 # shape. Act 3 is the guard against laundering every error into an interruption.
 run_app_check .build/debug/Array --agent-stop-outcome-check
+run_app_check .build/debug/Array --gemini-stop-check
 # .plans/15: opening a project file resolves the ACTIVE project/zone at invocation
 # time. Before the repair, an open after an in-process workspace switch installed
 # into the departed zone's model and persisted through the boot project's store.

@@ -171,7 +171,8 @@ public final class GeminiACPTransport: @unchecked Sendable {
     public func sendRequest(
         method: String,
         params: [String: Any],
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        onSent: () -> Void = {}
     ) throws -> [String: Any] {
         let (id, semaphore): (Int, DispatchSemaphore) = try queue.sync {
             guard !closed else { throw TransportClosedError() }
@@ -191,6 +192,7 @@ public final class GeminiACPTransport: @unchecked Sendable {
             }
             throw error
         }
+        onSent()
 
         guard semaphore.wait(timeout: .now() + timeout) == .success else {
             queue.sync {

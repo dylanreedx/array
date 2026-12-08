@@ -41,9 +41,9 @@ Gemini agents run on Antigravity's agy, Google's Antigravity CLI. Gemini CLI sto
 
 - **Install:** `curl -fsSL https://antigravity.google/cli/install.sh | bash` puts `agy` in `~/.local/bin`.
 - **Sign in:** run `agy` in a terminal and sign in there. Array never asks for an API key and never reads agy's credentials.
-- **Ready:** Array runs `agy models` at startup. A list means ready; agy's "Please sign in" means signed out.
+- **Ready:** Array runs `agy models` at startup. A list means ready; agy's "Please sign in" means signed out. Any other failure reads as agy not answering, which can be offline or signed out.
 - **Models:** Array offers the `gemini-*` ids `agy models` lists, verbatim. The effort is part of the id (`gemini-4-hydrogen-low`), so Gemini agents have no separate effort picker. agy's Claude models stay on Claude Code.
-- **Runs:** Array starts `agy acp --dangerously-skip-permissions`, the same no-prompt posture as Claude Code and Codex, keeps one ACP session per agent, and reopens it with `session/resume` (falling back to `session/load`).
+- **Runs:** Array starts `agy acp --dangerously-skip-permissions`, the same no-prompt posture as Claude Code and Codex, keeps one ACP session per agent, and reopens it with `session/resume` (falling back to `session/load`). If agy no longer has the session, Array starts a fresh one and says so in the transcript.
 - **Rules:** Array passes its canvas guidance, and your reply and personal rules when they are on, through agy's own session setting for added system instructions.
 - **Updates:** agy updates itself with `agy update`; Array shows that command rather than running it.
 

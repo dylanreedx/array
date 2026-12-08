@@ -861,26 +861,31 @@ public final class AgentModelCatalog: @unchecked Sendable {
     public func probeGeminiBackend(command: PiAgentRunner.ResolvedCommand, timeout: TimeInterval) {
         var hung = false
         var failureText: String?
-        guard let output = boundedProbeOutput(
+        let output = boundedProbeOutput(
             command: command,
             arguments: GeminiCLIBackend.modelProbeArguments,
             timeout: timeout, hung: &hung, failure: { failureText = $0 })
-        else {
-            apply(geminiBackendAvailable: false)
-            if hung {
-                apply(readiness: .unavailable(Self.notRespondingReason), for: .gemini)
-            } else if !GeminiCLIBackend.isSignedOutAnswer(failureText ?? "") {
-                apply(readiness: .unavailable(GeminiCLIBackend.modelsFailureReason(failureText)), for: .gemini)
-            }
+        let answer = GeminiCLIBackend.ModelsAnswer(output: output, failure: failureText, hung: hung)
+        if case .ready(let snapshot) = answer {
+            apply(geminiCatalog: snapshot)
             return
         }
-        guard let snapshot = GeminiCLIBackend.parseModelsListing(output) else {
-            apply(geminiBackendAvailable: false)
-            apply(readiness: .unavailable("this account has no Gemini models"), for: .gemini)
-            return
+        apply(geminiBackendAvailable: false)
+        switch answer {
+        case .ready, .signedOut: break
+        case .noGeminiModels: apply(readiness: .unavailable("this account has no Gemini models"), for: .gemini)
+        case .failed(let reason): apply(readiness: .unavailable(reason), for: .gemini)
         }
-        apply(geminiCatalog: snapshot)
-        apply(geminiBackendAvailable: true)
+    }
+
+    /// The same bounded `agy models` run for onboarding, touching no catalogue.
+    public static func geminiModelsAnswer(executable: String, timeout: TimeInterval) -> GeminiCLIBackend.ModelsAnswer {
+        var hung = false
+        var failureText: String?
+        let output = runProbe(
+            command: .init(executable: executable, prefixArgs: []), arguments: GeminiCLIBackend.modelProbeArguments,
+            includeStderr: false, timeout: timeout, hung: &hung, failure: { failureText = $0 })
+        return GeminiCLIBackend.ModelsAnswer(output: output, failure: failureText, hung: hung)
     }
 
     /// One bounded subprocess: output on success, nil on launch failure,

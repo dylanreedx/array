@@ -184,6 +184,9 @@ protocol AgentSteeringRunning: AgentRunning {
     /// Ends the turn and keeps the process/session. Stop's first resort; a kill
     /// (`stop()`) is only the fallback.
     func interrupt() throws
+    /// `interrupt()` for the turn in flight, nil while there is none to end.
+    /// Separate from `acceptsSteerNow`: Gemini can end a turn it cannot steer.
+    func liveTurnInterrupt() -> (() throws -> Void)?
     /// The provider's receipt for each accepted steer, on the runner's queue.
     func observeSteerDispositions(_ handler: @escaping @Sendable (UUID, AgentSteerDisposition) -> Void)
     /// Work the provider runs between turns (claude background jobs and
@@ -198,6 +201,9 @@ protocol AgentSteeringRunning: AgentRunning {
 }
 
 extension AgentSteeringRunning {
+    func liveTurnInterrupt() -> (() throws -> Void)? {
+        acceptsSteerNow ? { try self.interrupt() } : nil
+    }
     var hasRunningSubagents: Bool { false }
     var hasOpenSubagents: Bool { hasRunningSubagents }
 }
@@ -1635,7 +1641,22 @@ final class AgentSupervisor {
     var onSelfReportChanged: ((AgentID) -> Void)?
     /// The runner for the prompt currently in flight, if any.
     private var runners: [AgentID: AgentRunning] = [:] {
-        didSet { quotaObservationIndexDirty = true }
+        didSet {
+            quotaObservationIndexDirty = true
+            for (id, pending) in pendingInterrupts where runners[id] !== pending.runner {
+                pending.runOver.set()
+                pendingInterrupts[id] = nil
+            }
+        }
+    }
+    /// The run each waiting interrupt was meant for. A runner outlives its run
+    /// and takes the next one, so the wait must learn that its run unbound.
+    private var pendingInterrupts: [AgentID: (runner: AgentRunning, runOver: RunOverFlag)] = [:]
+    private final class RunOverFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var over = false
+        var isSet: Bool { lock.withLock { over } }
+        func set() { lock.withLock { over = true } }
     }
     private var sharedAgentControlGates: [AgentID: [String: SharedAgentControlGate]] = [:]
     private struct SharedInputPermit {
@@ -17509,13 +17530,22 @@ final class AgentSupervisor {
         interruptingAgents.insert(id)
         notifyTurnCapabilitiesChanged(id)
         let grace = interruptGrace
+        let runOver = RunOverFlag()
+        pendingInterrupts[id] = (runner, runOver)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // A Stop pressed while the session is still starting (the prompt
             // not yet in the provider's hands) waits for the turn to go live:
             // an interrupt sent before it would interrupt nothing.
             let deadline = Date().addingTimeInterval(grace)
-            while !runner.acceptsSteerNow, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-            let acknowledged = (try? runner.interrupt()) != nil
+            var interruptLiveTurn = runner.liveTurnInterrupt()
+            while interruptLiveTurn == nil, !runOver.isSet, Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.02)
+                interruptLiveTurn = runner.liveTurnInterrupt()
+            }
+            // Read after the turn was taken: the run unbinds before the next one
+            // binds, so a turn taken while this is unset is the stopped run's.
+            guard !runOver.isSet else { return }
+            let acknowledged = (try? (interruptLiveTurn ?? runner.interrupt)()) != nil
             DispatchQueue.main.async {
                 guard let self, self.runnerGenerationTokens[id] == generation, self.runners[id] === runner else { return }
                 guard acknowledged else {
