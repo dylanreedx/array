@@ -1640,7 +1640,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         if minutes < 60 { return "\(minutes)m ago" }
         let hours = minutes / 60
         if hours < 24 { return "\(hours)h ago" }
-        return "\(hours / 24)d ago"
+        return "\(AgentElapsedFormatter.elapsedLabel(age)) ago"
     }
 
     @discardableResult
@@ -1966,7 +1966,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         if minutes < 60 { return "\(minutes)m ago" }
         let hours = minutes / 60
         if hours < 24 { return "\(hours)h ago" }
-        return "\(hours / 24)d ago"
+        return "\(AgentElapsedFormatter.elapsedLabel(age)) ago"
     }
 
     /// Measure only when the table asks for the height of a lead with a live question.

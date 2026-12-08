@@ -12973,6 +12973,10 @@ final class AgentInboxSlimCellView: NSTableCellView, AgentInboxRowCell {
             cardTop: Double(card.frame.minY + bleed),
             cardHeight: Double(card.frame.height),
             rowHeight: Double(bounds.height + bleed * 2))
+        // The same starting shade as a lead card, so a selected (or hovered) parked
+        // row and a selected card paint one fill.
+        card.underlayAlpha = InboxGroupBackgroundView.interactionUnderlay(
+            dark: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         applyFitTier()
     }
 

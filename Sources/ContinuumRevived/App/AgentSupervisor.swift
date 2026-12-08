@@ -22816,7 +22816,7 @@ private func checkAgentNameContract<Failure: Error>(
     guard let roleRecord = supervisor.records[roleChild],
           let helperNaming = roleRecord.helperNaming,
           helperNaming.brief == nil,
-          roleRecord.displayName == "New agent agent 1",
+          roleRecord.displayName == "New agent 1",
           roleRecord.displayNameSource == .parent,
           roleRecord.parentRelativeOrdinal == 1,
           roleRecord.role == "code-scout",
@@ -22837,9 +22837,9 @@ private func checkAgentNameContract<Failure: Error>(
     let siblingFour = supervisor.spawn(
         role: "code-scout", prompt: nil, cwd: cwd, model: config.model,
         thinking: config.thinking, parentAgentID: sentinelParent)
-    guard supervisor.records[siblingTwo]?.displayName == "New agent agent 2",
-          supervisor.records[siblingThree]?.displayName == "New agent agent 3",
-          supervisor.records[siblingFour]?.displayName == "New agent agent 4",
+    guard supervisor.records[siblingTwo]?.displayName == "New agent 2",
+          supervisor.records[siblingThree]?.displayName == "New agent 3",
+          supervisor.records[siblingFour]?.displayName == "New agent 4",
           try store.load(id: sentinelParent)?.nextChildOrdinal == 5 else {
         throw fail("parent-relative child ordinals were not unique and durable: \(String(describing: supervisor.records[siblingTwo]?.displayName)), \(String(describing: supervisor.records[siblingThree]?.displayName)), \(String(describing: supervisor.records[siblingFour]?.displayName))")
     }
@@ -22855,7 +22855,7 @@ private func checkAgentNameContract<Failure: Error>(
     let siblingFive = restoredNamingSupervisor.spawn(
         role: "code-scout", prompt: nil, cwd: cwd, model: config.model,
         thinking: config.thinking, parentAgentID: sentinelParent)
-    guard restoredNamingSupervisor.records[siblingFive]?.displayName == "New agent agent 5",
+    guard restoredNamingSupervisor.records[siblingFive]?.displayName == "New agent 5",
           restoredNamingSupervisor.records[siblingFive]?.parentRelativeOrdinal == 5,
           restoredNamingSupervisor.records[siblingFive]?.displayNameSource == .parent,
           try store.load(id: sentinelParent)?.nextChildOrdinal == 6 else {
@@ -23075,7 +23075,7 @@ private func checkAgentNameContract<Failure: Error>(
     let namingPayload = String(decoding: try JSONCodec.makeEncoder().encode(namingInventory), as: UTF8.self)
     guard !namingPayload.contains("Prompt child"),
           !namingPayload.contains("QUEUE-SOURCE-42"),
-          !namingPayload.contains("New agent agent 1"),
+          !namingPayload.contains("New agent 1"),
           !namingPayload.contains(taskBrief) else {
         throw fail("prompt/source/parent-derived child text crossed the companion boundary")
     }

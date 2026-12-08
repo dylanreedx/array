@@ -123,7 +123,8 @@ public enum AgentName {
     /// the shared cap is applied.
     public static func fromParent(_ parentName: String?, ordinal: Int) -> String? {
         let base = fromExplicitName(parentName ?? "") ?? defaultName
-        let suffix = " agent \(max(1, ordinal))"
+        // The sentinel already ends in "agent": "New agent 1", not "New agent agent 1".
+        let suffix = base == defaultName ? " \(max(1, ordinal))" : " agent \(max(1, ordinal))"
         let available = max(1, maximumLength - Array(suffix).count)
         let prefix = String(Array(base).prefix(available))
         return normalizedLabel(prefix + suffix)
