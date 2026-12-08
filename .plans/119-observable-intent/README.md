@@ -325,6 +325,10 @@ Witness: `--lead-ask-intent-check`. Where it differs from sections 4–6:
   Quitting stops the lead and its helpers in any order, so a stopped lead's end time could make
   cut-off work look dealt with after a relaunch. Witness: the relaunch step of
   `--lead-ask-anchor-check`, which stops the lead last.
+- **A close never hides live work.** An ask the lead closes stays on the strip while any of
+  its jobs is working or needs Dylan, and goes quiet when the last one settles. Its close
+  shows in the popover meanwhile. Witness: `--lead-ask-intent-check`, which closes an ask
+  while its benchmarks run.
 - **A saved file this build can't read is moved aside**, not written over. Witness for both:
   `--lead-ask-results-check`.
 

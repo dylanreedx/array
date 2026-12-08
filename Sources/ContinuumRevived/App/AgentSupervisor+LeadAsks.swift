@@ -559,9 +559,12 @@ extension AgentSupervisor {
             line.intent = ask.intent
             line.correction = ask.correction?.words
             if let closed = ask.closed {
-                // Closed by the lead: it leaves the strip, whatever still runs.
-                line.phase = .quiet
-                line.line = nil
+                // Closed by the lead: it leaves the strip once none of its work
+                // is running or waiting on Dylan. A close never hides either.
+                if !jobs.contains(where: { $0.phase == .working || $0.phase == .needsYou }) {
+                    line.phase = .quiet
+                    line.line = nil
+                }
                 line.closedWord = switch closed.how {
                 case .done: "Done"
                 case .notMet: "Not met"

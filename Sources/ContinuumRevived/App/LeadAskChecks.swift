@@ -523,16 +523,25 @@ extension LeadAskChecks {
         try expect((closed["openAsks"] as? [[String: Any]])?.count == 1, "the closed ask is still open: \(closed)")
         asks = try file()
         try expect(asks.first { $0["id"] as? String == sidebarAsk }?["correction"] == nil, "restating kept the correction")
-        try await AgentPresenceChecks.eventually("lead-ask: the closed ask is still on the line: \(line.qaLineText)") {
-            !line.qaLineText.contains("Zoom lags") && line.qaLineText.contains("Only the lead's own helpers")
+        // Its benchmarks still run, so the close keeps it on the strip until they settle.
+        func zoomLine() -> LeadAskLine? { supervisor.leadAskLines(for: lead).first { $0.id == zoomAsk } }
+        try expect(zoomLine()?.phase == .working && zoomLine()?.closedWord == "Not met",
+                   "closing the ask hid its running work: \(String(describing: zoomLine()))")
+        try await AgentPresenceChecks.eventually("lead-ask: the closed ask's running work is not on the line: \(line.qaLineText)") {
+            line.qaLineText.contains("Zoom lags") || line.qaLineText.contains("Benchmark")
+        }
+        for name in ["bench", "pan"] { try release(b, name) }
+        try await AgentPresenceChecks.eventually("lead-ask: the closed ask is still on the line after its work settled: \(line.qaLineText)", timeout: 15) {
+            zoomLine()?.phase == .quiet && !line.qaLineText.contains("Zoom lags") && !line.qaLineText.contains("Benchmark")
+                && line.qaLineText.contains("Only the lead's own helpers")
         }
         line.open()
         try expect(line.list?.glance.steps.contains { $0.title == "Zoom lags on big canvases" && $0.closed == "Not met" } == true,
                    "the closed ask does not say how it ended: \(rows())")
         try still("closed", tile: tile, line: line, window: window)
         line.close()
-        for name in ["bench", "tidy", "pan"] { try release(b, name) }
-        print("Lead ask intent passed: stated, split, merged, refused without doing/doneWhen or a reason, corrected from the popover without a new ask, restated, closed")
+        try release(b, "tidy")
+        print("Lead ask intent passed: stated, split, merged, refused without doing/doneWhen or a reason, corrected from the popover without a new ask, restated, closed only once its work settled")
     }
 
     static func still(_ name: String, tile: ManagedAgentTileNSView, line: AgentLeadPlanView, window: NSWindow) throws {
