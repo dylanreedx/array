@@ -827,9 +827,20 @@ extension SidebarLedgerChecks {
                         if row.depth == 0 { return (shown, folded) }
                         try expect(inbox.cellForQA(atItem: index) is AgentInbox96CellView, "helper is not a normal rendered row")
                         shown += 1
-                    case .fanoutRemainder:
-                        guard let line = inbox.cellForQA(atItem: index) as? AgentInboxRemainderView,
-                              let number = Int(line.titleForQA.prefix(while: { $0.isNumber })) else {
+                    case .fanoutRemainder(let remainder):
+                        guard let line = inbox.cellForQA(atItem: index) as? AgentInboxRemainderView else {
+                            throw Failure(description: "\(layout.title): no rendered fold line")
+                        }
+                        // Since 02754641b a fold holding exactly the finished
+                        // helpers reads "Show done": the lead's "N done" already
+                        // counts them, so the line carries no number of its own.
+                        let number: Int
+                        if remainder.holdsAllDone {
+                            try expect(line.titleForQA == "Show done", "an all-done fold must read Show done: '\(line.titleForQA)'")
+                            number = remainder.hiddenDescendantCount
+                        } else if let drawn = Int(line.titleForQA.prefix(while: { $0.isNumber })) {
+                            number = drawn
+                        } else {
                             throw Failure(description: "\(layout.title): no rendered fold number")
                         }
                         try expect(!line.titleForQA.contains("failed"), "fold repeats or misclassifies failed helpers: \(line.titleForQA)")
