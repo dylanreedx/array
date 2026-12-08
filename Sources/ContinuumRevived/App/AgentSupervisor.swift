@@ -1268,6 +1268,12 @@ final class AgentSupervisor {
     var leadAskFiles: [AgentID: LeadAskFile] = [:]
     /// Leads whose running turn Array started, so `LeadAskFile.turnAsk` is its ask.
     var leadsOnAskTurn: Set<AgentID> = []
+    /// `.plans/119` S2: an ask Dylan pressed Correct on, and the draft's prefix.
+    var leadAskCorrections: [AgentID: (UUID, String)] = [:]
+    /// The asks each lead is busy with now; in memory, for the strip only.
+    var leadWorksOn: [AgentID: Set<UUID>] = [:]
+    /// Leads whose saved asks could not be read or moved aside: never written.
+    var leadAsksUnwritable: Set<AgentID> = []
     func warnLeadAsks(_ message: String) { warn(message) }
     var qaRunLedgerRecording = true
     /// OFF until live provider timing and the combined gate are reviewed.
@@ -12004,14 +12010,22 @@ final class AgentSupervisor {
             || heldHelperCompletions[id] != nil || idleWaitingFact(for: id, now: now) != nil || helperHasBackgroundWork(id)
     }
 
-    private func helperHasBackgroundWork(_ id: AgentID) -> Bool {
+    /// `.plans/119`: a command or subagent of the lead's own still runs, or its
+    /// session began a turn Array has not adopted yet. Not its Array helpers.
+    func leadHasOwnBackgroundWork(_ id: AgentID, now: Date) -> Bool {
+        idleWaitingFact(for: id, now: now) != nil || sessionHasBackgroundWork(id)
+    }
+
+    private func helperHasBackgroundWork(_ id: AgentID) -> Bool { sessionHasBackgroundWork(id) || hasPendingArrayHelpers(id) }
+
+    private func sessionHasBackgroundWork(_ id: AgentID) -> Bool {
         if let runner = (runners[id] ?? idleSessionRunners[id]) as? AgentSteeringRunning,
            runner.hasBackgroundWork || runner.hasRunningSubagents { return true }
         // A turn the session began on its own (a finished job's notification)
         // and Array has not yet adopted: the task is not over.
         if let runner = (runners[id] ?? idleSessionRunners[id]) as? AgentUnsolicitedTurnReporting,
            runner.hasUnsolicitedTurn { return true }
-        return hasPendingArrayHelpers(id)
+        return false
     }
 
     /// A lead that is itself a helper waits on its OWN Array helpers just as on
@@ -13649,9 +13663,12 @@ final class AgentSupervisor {
     func accept(_ intent: AgentComposerIntent, for agentID: AgentID) async -> IntentAcceptance {
         // `.plans/119`: Dylan's own send to a Managed lead opens an ask before
         // admission, so the turn it starts can find it.
-        let leadAsk = openLeadAsk(intent, for: agentID)
+        // A correction belongs to the ask it corrects.
+        let corrected = leadAskCorrected(by: intent, for: agentID)
+        let leadAsk = corrected ?? openLeadAsk(intent, for: agentID)
         let result = await accept(intent.neutralizingTypedEnvelopes, for: agentID, sharedAdmission: nil, leadAsk: leadAsk)
-        if let leadAsk, result != .accepted { withdrawLeadAsks([leadAsk], for: agentID) }
+        if let corrected { if result == .accepted { recordLeadAskCorrection(intent, ask: corrected, for: agentID) } }
+        else if let leadAsk, result != .accepted { withdrawLeadAsks([leadAsk], for: agentID) }
         // `.plans/116` part 14: a human submission to any top-level agent opens
         // or joins its task, with its mode, so solo and fanned-out work separate.
         if qaRunLedgerRecording, result == .accepted, let record = records[agentID], record.parentAgentID == nil {

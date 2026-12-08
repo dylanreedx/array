@@ -296,3 +296,38 @@ Code: `AgentSupervisor+LeadAsks.swift`. Where it differs from sections 2–6, an
   the old one. A retry without a title keeps the old title.
 - **A comment on a board card that Array delivers to a lead** also opens an ask, titled
   "Card: …". It is something Dylan wrote to that lead.
+
+### S2
+
+Code: `AgentSupervisor+LeadAsks.swift` (the statement), `WorkspaceAPIService+Reports.swift`
+(`array_status ask`), the hook brief, `LeadPlanPopover.swift` (intent lines and Correct).
+Witness: `--lead-ask-intent-check`. Where it differs from sections 4–6:
+
+- **Split is implicit.** `ask` without `askId` states the message this turn answers. A
+  second one in the same turn splits it: a new ask with the same words, anchored to the
+  first. Delegations after a statement go to the ask stated last, so "state, delegate,
+  state, delegate" files each job where it belongs without the lead naming ids. An
+  explicit `askId` on `array_delegate` is still S5.
+- **`now` stays required** on `array_status`, so the lead's own live line is always fresh.
+- **`plan` is retired, not removed.** It is still accepted and stored, the reply says it is
+  retired, and the brief no longer asks for it. It shows only for a lead that has no ask
+  at all (old leads), behind the word "Plan". Removing it outright would break leads mid-run
+  and four existing witnesses for no gain to Dylan.
+- **Correct** puts `About "<ask>": ` in the composer. The next message that starts with it
+  is recorded on that ask as its correction (shown as "You corrected: …") and its turn
+  answers that ask; it opens no new ask. The lead stating the ask again clears it.
+- **The brief** (228 of 230 words) swaps "Plan first…" for the ask sentence.
+- **An ask stays open while the lead works on its results.** From a helper's report until the
+  lead ends a turn, the strip says "results are in" or "lead is on the results". It also
+  stays while a background command of the lead's own runs. Which ask a turn Dylan did not
+  start is about is only used for this line, never to place a delegation.
+- **A saved file this build can't read is moved aside**, not written over. Witness for both:
+  `--lead-ask-results-check`.
+
+### Left over from the S1 review
+
+- **Slash and skill commands open no ask**, so what they delegate is Unfiled.
+- **Two ways to hide live work:** retrying a helper that still runs takes its old job off the
+  list, and a reported helper whose own helper still runs reads Done.
+- **A message that never reaches the model can leave an ask:** a held one refused at release or
+  lost in a relaunch. It shows as settled for up to 24 hours.

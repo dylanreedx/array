@@ -390,3 +390,232 @@ extension LeadAskChecks {
         print("Lead ask ended passed: ended, stopped and failed jobs leave the line after the lead's turn and stay listed as Ended; waiting and paused helpers stay on it")
     }
 }
+
+extension LeadAskChecks {
+    /// `--lead-ask-intent-check` (S2). The lead states what it understood
+    /// through the production MCP binary: split, merge, close, refusals. Dylan
+    /// corrects one through the popover's Correct and the composer.
+    static func runIntent() async throws {
+        let b = try bench("lead-ask-intent")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        tile.removeFromSuperview()
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+        let window = SidebarParityCapture.KeyWindow(contentRect: tile.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = tile
+        window.orderFrontOffscreenForChecks()
+        defer { line.close(); window.orderOut(nil) }
+
+        func status(_ args: [String: Any]) async throws -> [String: Any] {
+            let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: lead), "array_status", args)
+            try expect(!reply.isError, "array_status refused: \(reply.reply)")
+            return reply.reply["result"] as? [String: Any] ?? [:]
+        }
+        func refused(_ args: [String: Any], _ why: String) async throws {
+            let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: lead), "array_status", args)
+            try expect(reply.isError, "\(why) was recorded: \(reply.reply)")
+        }
+        func file() throws -> [[String: Any]] {
+            let url = AgentStore(smokeTest: false).layout.applicationSupportDirectory
+                .appendingPathComponent("lead-asks/\(lead.rawValue.uuidString).json")
+            let o = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
+            return o["asks"] as? [[String: Any]] ?? []
+        }
+        func rows() -> [String] { line.list?.glance.steps.map(\.title) ?? [] }
+
+        // 1. One message, two things: the lead states the first and splits off the second.
+        try await send(b, .sendPrompt(AgentPrompt("Fix the zoom lag and also tidy the sidebar HOLD-one")))
+        try await running(b, lead, "the first turn")
+        try await refused(["now": "Reading", "ask": ["understood": "Zoom lag"]], "an intent without doing and doneWhen")
+        try await refused(["now": "Reading", "ask": ["askId": UUID().uuidString, "close": "done"]], "an ask that is not the lead's")
+        let zoomReply = try await status(["now": "Reading", "ask": ["understood": "Zoom lags on big canvases",
+            "doing": ["Benchmark zoom on Release", "Fix the hot path"], "doneWhen": "Zoom holds 60 fps on the big fixture"]])
+        let zoomAsk = zoomReply["askId"] as? String
+        try expect(zoomAsk != nil && (zoomReply["openAsks"] as? [[String: Any]])?.count == 1, "the reply did not name the ask: \(zoomReply)")
+        let bench = try await delegate(b, "Benchmark zoom", task: "HOLD-bench measure zoom")
+        let sidebarReply = try await status(["now": "Splitting", "ask": ["understood": "Sidebar rows are untidy",
+            "doing": ["Tidy the sidebar rows"], "doneWhen": "Finished helpers leave the sidebar"]])
+        let sidebarAsk = sidebarReply["askId"] as? String
+        try expect(sidebarAsk != nil && sidebarAsk != zoomAsk && (sidebarReply["openAsks"] as? [[String: Any]])?.count == 2,
+                   "a second statement did not split the message: \(sidebarReply)")
+        let tidy = try await delegate(b, "Tidy sidebar", task: "HOLD-tidy tidy rows")
+        var asks = try file()
+        try expect(asks.count == 2 && helpers(asks[0]["assignments"] as? [[String: Any]] ?? []) == [bench.rawValue.uuidString]
+                   && helpers(asks[1]["assignments"] as? [[String: Any]] ?? []) == [tidy.rawValue.uuidString],
+                   "each delegation did not land on the ask stated before it: \(asks)")
+        try await AgentPresenceChecks.eventually("lead-ask: the line does not name what the lead understood: \(line.qaLineText)") {
+            line.qaLineText.contains("Zoom lags on big canvases") || line.qaLineText.contains("Sidebar rows are untidy")
+        }
+
+        // 2. A later message that belongs to an open ask merges into it.
+        try release(b, "one")
+        try await AgentPresenceChecks.eventually("lead-ask: the first turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        try await send(b, .sendPrompt(AgentPrompt("Pan lags too HOLD-two")))
+        try await running(b, lead, "the second turn")
+        let merged = try await status(["now": "Same work", "ask": ["mergeInto": zoomAsk!]])
+        try expect(merged["askId"] as? String == zoomAsk && (merged["openAsks"] as? [[String: Any]])?.count == 2,
+                   "the merge did not leave two open asks: \(merged)")
+        let pan = try await delegate(b, "Benchmark pan", task: "HOLD-pan measure pan")
+        asks = try file()
+        let zoom = asks.first { $0["id"] as? String == zoomAsk }
+        try expect(helpers(zoom?["assignments"] as? [[String: Any]] ?? []) == [bench, pan].map(\.rawValue.uuidString)
+                   && (zoom?["anchors"] as? [String])?.count == 1, "the merged message's work is not on the ask it joined: \(asks)")
+
+        // 3. Correct: the popover's control starts a message about the ask;
+        // sent, it corrects that ask and opens none.
+        line.open()
+        try expect(line.isOpen, "the asks did not open")
+        guard let list = line.list, let panel = line.popover.panel,
+              let chip = sidebarAsk.flatMap({ list.correctChips[$0] }) else {
+            throw Failure(description: "lead-ask: no Correct on the stated ask: \(rows())")
+        }
+        try expect(rows().contains("Doing: Tidy the sidebar rows") && rows().contains("Done when: Finished helpers leave the sidebar"),
+                   "the popover does not show what the lead understood: \(rows())")
+        try still("intent", tile: tile, line: line, window: window)
+        try expect(!panel.contentView!.bounds.isEmpty && chip.frame.width > 0 && list.bounds.contains(chip.frame), "Correct is not laid out: \(chip.frame)")
+        chip.performClick(nil)
+        try expect(!line.isOpen, "Correct left the popover open")
+        let draft = tile.qaComposerDraftText
+        try expect(draft.hasPrefix("About \u{201C}Sidebar rows are untidy"), "Correct did not start a message about the ask: \(draft)")
+        try release(b, "two")
+        try await AgentPresenceChecks.eventually("lead-ask: the second turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        try await send(b, .sendPrompt(AgentPrompt(draft.trimmingCharacters(in: .whitespaces) + " only the lead's own helpers")))
+        asks = try file()
+        try expect(asks.count == 3, "the correction opened an ask: \(asks.map { $0["words"] ?? "" })")
+        let corrected = asks.first { $0["id"] as? String == sidebarAsk }
+        try expect((corrected?["correction"] as? [String: Any])?["words"] as? String == "only the lead's own helpers",
+                   "the correction is not on its ask: \(String(describing: corrected))")
+        try await AgentPresenceChecks.eventually("lead-ask: the corrected turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        line.open()
+        try expect(rows().contains("You corrected: only the lead's own helpers"), "the popover does not show the correction: \(rows())")
+        try still("corrected", tile: tile, line: line, window: window)
+        line.close()
+
+        // 4. The lead restates it (the correction is answered) and closes the zoom ask.
+        _ = try await status(["now": "Restated", "ask": ["askId": sidebarAsk!, "understood": "Only the lead's own helpers leave",
+            "doing": ["Archive finished helpers of this lead"], "doneWhen": "This lead's finished helpers are gone"]])
+        try await refused(["now": "x", "ask": ["askId": zoomAsk!, "close": "notMet"]], "notMet without a reason")
+        let closed = try await status(["now": "Closing", "ask": ["askId": zoomAsk!, "close": "notMet", "reason": "zoom -52%, target -50% late frames"]])
+        try expect((closed["openAsks"] as? [[String: Any]])?.count == 1, "the closed ask is still open: \(closed)")
+        asks = try file()
+        try expect(asks.first { $0["id"] as? String == sidebarAsk }?["correction"] == nil, "restating kept the correction")
+        try await AgentPresenceChecks.eventually("lead-ask: the closed ask is still on the line: \(line.qaLineText)") {
+            !line.qaLineText.contains("Zoom lags") && line.qaLineText.contains("Only the lead's own helpers")
+        }
+        line.open()
+        try expect(line.list?.glance.steps.contains { $0.title == "Zoom lags on big canvases" && $0.closed == "Not met" } == true,
+                   "the closed ask does not say how it ended: \(rows())")
+        try still("closed", tile: tile, line: line, window: window)
+        line.close()
+        for name in ["bench", "tidy", "pan"] { try release(b, name) }
+        print("Lead ask intent passed: stated, split, merged, refused without doing/doneWhen or a reason, corrected from the popover without a new ask, restated, closed")
+    }
+
+    static func still(_ name: String, tile: ManagedAgentTileNSView, line: AgentLeadPlanView, window: NSWindow) throws {
+        guard let dir = ProcessInfo.processInfo.environment["ARRAY_STILLS_DIR"].map({ URL(fileURLWithPath: $0) }) else { return }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let previous = NSApp.appearance
+        defer { NSApp.appearance = previous }
+        for (label, named) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            let theme = NSAppearance(named: named)!
+            NSApp.appearance = theme; window.appearance = theme; tile.appearance = theme
+            tile.wakeChrome(); window.layoutIfNeeded(); tile.layoutSubtreeIfNeeded()
+            var view: NSView = tile
+            if let panel = line.popover.panel, line.isOpen, let content = panel.contentView {
+                panel.appearance = theme; content.layoutSubtreeIfNeeded(); view = content
+            }
+            var result: Result<NSBitmapImageRep, Error>!
+            theme.performAsCurrentDrawingAppearance { result = Result { try UIProbe.bitmap(of: view, id: "lead-ask-\(name)") } }
+            try result.get().representation(using: .png, properties: [:])!.write(to: dir.appendingPathComponent("\(name)-\(label).png"))
+        }
+    }
+}
+
+extension LeadAskChecks {
+    /// `--lead-ask-results-check`. The lead is not finished with an ask while it
+    /// works on what its helpers reported, or waits on a command of its own; and
+    /// a saved file this build cannot read is kept, not written over.
+    static func runResults() async throws {
+        let b = try bench("lead-ask-results")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        tile.removeFromSuperview()
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+        let window = SidebarParityCapture.KeyWindow(contentRect: tile.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = tile
+        window.orderFrontOffscreenForChecks()
+        defer { window.orderOut(nil) }
+        let tracker = AgentProcessTracker(internalPathPrefixes: [])
+        let previous = supervisor.processTracker
+        supervisor.processTracker = tracker
+        tracker.onJobsEnded = nil
+        defer { supervisor.processTracker = previous }
+        func says(_ words: String, _ when: String) async throws {
+            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText.contains(words) }
+            // Past the line's repaint cadence, so a later repaint counts.
+            try await Task.sleep(for: .milliseconds(600))
+            try expect(line.qaLineText.contains(words), "\(when): the line reads \"\(line.qaLineText)\", not \"\(words)\"")
+        }
+
+        // A file from some other build.
+        let dir = AgentStore(smokeTest: false).layout.applicationSupportDirectory.appendingPathComponent("lead-asks")
+        let url = dir.appendingPathComponent("\(lead.rawValue.uuidString).json")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let foreign = Data(#"{"asks":"a shape this build does not know"}"#.utf8)
+        try foreign.write(to: url)
+        supervisor.leadAskFiles[lead] = nil
+
+        try await send(b, .sendPrompt(AgentPrompt("Ship the zoom fix\nHOLD-one")))
+        try await running(b, lead, "the first turn")
+        let kept = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil).filter { $0 != url }
+        try expect(try kept.contains { try Data(contentsOf: $0) == foreign }, "the unreadable file was written over: \(kept.map(\.lastPathComponent))")
+        try expect(try saved(b).asks.count == 1, "nothing was saved after the unreadable file")
+
+        let helper = try await delegate(b, "Zoom fix", task: "HOLD-fix fix zoom")
+        try await running(b, helper, "the helper")
+        try release(b, "one")
+        try await AgentPresenceChecks.eventually("lead-ask: the lead's turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: helper), "array_report", ["summary": "Fixed"])
+        try expect(!reply.isError, "the report was refused: \(reply.reply)")
+        try release(b, "fix")
+        try await ManagedModeChecks.settled(b, helper)
+        try await says("Ship the zoom fix: results are in", "the helper reported and the lead has not read it")
+
+        // The turn that reads the result is not one Dylan started.
+        try expect(supervisor.sendAgentMessage("HOLD-read the fix is in", from: helper, to: lead), "the helper's message was refused")
+        try await running(b, lead, "the results turn")
+        try await says("Ship the zoom fix: lead is on the results", "the lead is working on the result")
+
+        // Its turn ends with its own command still running.
+        tracker.knownAgents = { [lead] }
+        tracker.publish([lead.rawValue.uuidString: [AgentBackgroundJob(id: "job-4343", owner: lead.rawValue.uuidString, rootPid: 4343,
+            pids: [4343], startTimes: [:], label: "swift build", commandLine: "swift build", ports: [], startedAt: Date(), detached: true)]])
+        try release(b, "read")
+        try await AgentPresenceChecks.eventually("lead-ask: the results turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        try await says("Ship the zoom fix: lead is waiting on a background command", "the lead's own command runs")
+        tracker.publish([:])
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == "Last: Ship the zoom fix" }
+        try expect(line.qaLineText == "Last: Ship the zoom fix", "nothing is left to do: the line reads \"\(line.qaLineText)\"")
+
+        // The same through Array's own wake: the result starts the lead's turn.
+        supervisor.helperCompletionEnabled = { _ in true }
+        try await send(b, .sendPrompt(AgentPrompt("Tidy the palette\nHOLD-two")))
+        try await running(b, lead, "the palette turn")
+        let tidy = try await delegate(b, "Palette job", task: "HOLD-tidy tidy")
+        try await running(b, tidy, "the palette helper")
+        try release(b, "two")
+        try await AgentPresenceChecks.eventually("lead-ask: the palette turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        let woke = try await WorkspaceAgentReportChecks.call(b.configuration(for: tidy), "array_report", ["summary": "Tidied HOLD-wake"])
+        try expect(!woke.isError, "the report was refused: \(woke.reply)")
+        try release(b, "tidy")
+        try await ManagedModeChecks.settled(b, tidy)
+        try await AgentPresenceChecks.eventually("lead-ask: the result did not wake the lead", timeout: 40) { supervisor.derivedStreamStatus(for: lead) == .working }
+        try await says("Tidy the palette: lead is on the results", "the woken lead is working on the result")
+        try release(b, "wake")
+        print("Lead ask results passed: an ask stays open while the lead has its results or a command of its own runs; an unreadable file is kept")
+    }
+}

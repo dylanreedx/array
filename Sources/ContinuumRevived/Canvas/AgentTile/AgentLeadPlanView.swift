@@ -96,6 +96,8 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
     var onRevealOwner: ((AgentID) -> Void)?
     /// Clicking an answer chip.
     var onChoose: ((String) -> Void)?
+    /// Correct on an ask: its id and title.
+    var onCorrect: ((String, String) -> Void)?
     /// The view the popover anchors to. The status row, not this line: the
     /// line's width follows its sentence, and a panel closes when its anchor's
     /// frame changes.
@@ -534,6 +536,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         let list = PlanListView(glance, zoom: zoom)
         list.onReveal = { [weak self] id in self?.close(); self?.onRevealOwner?(id) }
         list.onChoose = { [weak self] answer in self?.close(); self?.onChoose?(answer) }
+        list.onCorrect = { [weak self] ask, title in self?.close(); self?.onCorrect?(ask, title) }
         tip.dismiss(animated: false)
         shownScale = canvasScale
         let surface = PlanPopoverSurfaceView(list)

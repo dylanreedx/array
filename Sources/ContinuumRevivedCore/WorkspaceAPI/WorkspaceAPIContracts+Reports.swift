@@ -147,7 +147,7 @@ public struct AgentReport: Codable, Equatable, Sendable {
 
     public static func wordCount(_ text: String) -> Int { text.split(whereSeparator: \.isWhitespace).count }
     static func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    static func oneLine(_ text: String) -> String { text.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+    public static func oneLine(_ text: String) -> String { text.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
 }
 
 /// A declared step. Helper owners are resolved to stable IDs by the host.
