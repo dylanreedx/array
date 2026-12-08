@@ -503,6 +503,11 @@ public final class AgentModelCatalog: @unchecked Sendable {
         }
     }
 
+    /// A CLI still running at the probe's deadline: nothing was learned about
+    /// its login, so it is never reported as signed out. Outside the macOS
+    /// block because Gemini's shared `ModelsAnswer` reads it.
+    static let notRespondingReason = "not responding"
+
     // Probing spawns provider CLIs, which needs `Process` — macOS-only, like
     // the runners it borrows resolution from. iOS never opts into live refresh
     // (`enableLiveRefresh()` is called only from the macOS app's startup), so
@@ -765,10 +770,6 @@ public final class AgentModelCatalog: @unchecked Sendable {
         }
         return cacheRoot.appendingPathComponent("models_cache.json")
     }
-
-    /// A CLI still running at the probe's deadline: nothing was learned about
-    /// its login, so it is never reported as signed out.
-    static let notRespondingReason = "not responding"
 
     /// The probe deadline's clock: seconds the Mac has been awake, so a sleep
     /// in the middle of a probe is not the CLI being slow. A check replaces it.
