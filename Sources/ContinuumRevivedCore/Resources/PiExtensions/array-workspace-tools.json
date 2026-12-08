@@ -2126,7 +2126,8 @@
       "description": "Say what you are doing, in short lines Array shows as declared by you.",
       "promptSnippet": "Declare what you are doing now, next, and what you need",
       "promptGuidelines": [
-        "Post it when your focus changes, not on every step. needsYou is only for something the user must do or decide."
+        "Post it when your focus changes, not on every step. needsYou is only for something the user must do or decide.",
+        "Lead: send ask {understood, doing, doneWhen} once per user request. Without askId it is the message you are handling; a second one splits it. The reply lists openAsks to mergeInto or close."
       ],
       "parameters": {
         "type": "object",
@@ -2157,7 +2158,7 @@
           },
           "plan": {
             "type": "array",
-            "description": "Lead plan; omission keeps it. Helper state is observed.",
+            "description": "Retired: the user sees your asks instead.",
             "minItems": 1,
             "maxItems": 6,
             "items": {
@@ -2187,6 +2188,50 @@
                 "title",
                 "owner"
               ]
+            }
+          },
+          "ask": {
+            "type": "object",
+            "description": "Lead only: what you understood a user request to be.",
+            "properties": {
+              "askId": {
+                "type": "string",
+                "description": "From openAsks; omit for the message you are handling."
+              },
+              "understood": {
+                "type": "string",
+                "maxLength": 140
+              },
+              "doing": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "items": {
+                  "type": "string",
+                  "maxLength": 140
+                }
+              },
+              "doneWhen": {
+                "type": "string",
+                "maxLength": 140
+              },
+              "mergeInto": {
+                "type": "string",
+                "description": "An open askId this request belongs to."
+              },
+              "close": {
+                "type": "string",
+                "enum": [
+                  "done",
+                  "notMet",
+                  "dropped"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "maxLength": 140,
+                "description": "Why notMet."
+              }
             }
           }
         },

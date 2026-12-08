@@ -1970,6 +1970,12 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
     /// Same rule as a reply chip: it lands in the editor, and the user sends it.
     func acceptDecisionAnswer(_ answer: String) { acceptReplyOption(answer) }
 
+    /// Correct on an ask: starts the message, keeping what is already typed.
+    func beginCorrection(_ prefix: String) {
+        textView.insertCompletion(prefix, replacementRange: NSRange(location: 0, length: 0))
+        textView.window?.makeFirstResponder(textView)
+    }
+
     private func acceptReplyOption(_ option: String) {
         let fullRange = NSRange(location: 0, length: (textView.string as NSString).length)
         textView.insertCompletion(option, replacementRange: fullRange)

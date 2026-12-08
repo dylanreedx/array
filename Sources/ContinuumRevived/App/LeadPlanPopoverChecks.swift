@@ -133,7 +133,7 @@ extension ManagedLeadPlanChecks {
         let marked = (g.decision == nil ? 0 : 1) + g.steps.filter { PlanGlance.isAttention($0.phase) }.count
             + g.strays.filter { PlanGlance.isAttention($0.phase) }.count
         try expect(g.steps.map(\.phase) == [.working, .failed, .todo, .todo, .todo], "step states: \(g.steps.map(\.phase))")
-        try expect(marked == 2 && line.sentence.contains("2 need you"), "the line's count \(line.sentence) is not the 2 marks the popover shows")
+        try expect(marked == 2 && g.needsYou == 2 && line.sentence.hasPrefix("Needs you: "), "the line \(line.sentence) does not lead with what the popover marks")
         try expect(g.also.map(\.phase) == [.idle, .idle], "the Also rows are not the two idle helpers: \(g.also.map { "\($0.name) \($0.phase)" })")
 
         // 3. A click opens it, with the shared entrance.
@@ -229,10 +229,10 @@ extension ManagedLeadPlanChecks {
         try expect(tile.qaComposerDraftText == "Hold for 0.7.62", "the chip did not answer into the composer: \(tile.qaComposerDraftText)")
         try expect(!line.isOpen, "answering left the plan open")
 
-        // 9. When the decision goes, the count follows.
+        // 9. When the decision goes, the line names the failed helper instead.
         try expect(supervisor.declareStatus(AgentDeclaredStatus(now: "Restarting the redesign", plan: supervisor.records[lead]?.declaredStatus?.plan,
                                                                 declaredAt: Date(), planDeclaredAt: Date()), for: lead), "status refused")
-        try await AgentPresenceChecks.eventually("the count did not drop with the decision") { line.sentence.contains("1 needs you") }
+        try await AgentPresenceChecks.eventually("the line did not move on from the decision: \(line.sentence)") { line.glance?.needsYou == 1 && line.sentence.contains("failed") }
 
         // 9b. The whole section is one control: a click anywhere on the line,
         // an orb, the gap after the pile or the hover fill's pad, opens the
@@ -305,7 +305,12 @@ extension ManagedLeadPlanChecks {
             }
             _ = tile.setPageZoom(.default)
         }
-        try await AgentPresenceChecks.eventually("the pile did not hold four orbs") { line.qaPile.count == 4 }
+        // Idle helpers hold no orb: the two idle ones go back to work first.
+        for id in helpers.strays {
+            supervisor.qaDeliver(.sessionStateChanged(.running), to: id, now: Date())
+            supervisor.qaDeliver(.turnStarted(threadId: AgentSupervisor.threadId(for: id), turnId: "t8"), to: id, now: Date())
+        }
+        try await AgentPresenceChecks.eventually("the pile did not hold four orbs: \(line.qaPile.count)") { line.qaPile.count == 4 }
         try cutPass("pile4")
         let hoverStills = ProcessInfo.processInfo.environment["CONTINUUM_LEAD_PLAN_HOVER_DIR"].map { URL(fileURLWithPath: $0) }
         var hovers: [String] = []
@@ -314,12 +319,14 @@ extension ManagedLeadPlanChecks {
         }
         print("Lead plan hover: " + hovers.joined(separator: "; "))
         // Helpers finish until two are left: the cut follows the new pile.
+        // Later than the fixture's failure, which is dated two minutes ahead.
+        let later = Date().addingTimeInterval(180)
         for h in line.glance?.helpers ?? [] where line.qaPile.count > 2 && h.phase != .done {
-            supervisor.qaDeliver(.turnStarted(threadId: AgentSupervisor.threadId(for: h.id), turnId: "t9"), to: h.id, now: Date())
+            supervisor.qaDeliver(.turnStarted(threadId: AgentSupervisor.threadId(for: h.id), turnId: "t9"), to: h.id, now: later)
             supervisor.qaDeliver(.turnCompleted(threadId: AgentSupervisor.threadId(for: h.id), turnId: "t9", outcome: .completed,
-                                                errorMessage: nil), to: h.id, now: Date())
-            supervisor.qaDeliver(.sessionStateChanged(.ready), to: h.id, now: Date())
-            _ = supervisor.fileReport(AgentReport(summary: "Done"), for: h.id, at: Date())
+                                                errorMessage: nil), to: h.id, now: later)
+            supervisor.qaDeliver(.sessionStateChanged(.ready), to: h.id, now: later)
+            _ = supervisor.fileReport(AgentReport(summary: "Done"), for: h.id, at: later)
             try? await Task.sleep(for: .milliseconds(100))
         }
         try await AgentPresenceChecks.eventually("the pile did not shrink to two orbs: \(line.qaPile.count)") { line.qaPile.count == 2 }

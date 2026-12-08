@@ -863,6 +863,14 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         leadPlanView.leadID = agentID
         leadPlanView.onRevealOwner = { [weak self] helperID in self?.onRevealAgent?(helperID, agentID) }
         leadPlanView.onChoose = { [weak self] answer in self?.v2Composer?.acceptDecisionAnswer(answer) }
+        // Correct starts a message about that ask. Sent, it corrects the ask
+        // rather than opening another (`.plans/119` S2).
+        leadPlanView.onCorrect = { [weak self, weak supervisor] ask, title in
+            guard let id = UUID(uuidString: ask) else { return }
+            let prefix = AgentSupervisor.correctionPrefix(for: title)
+            supervisor?.armLeadAskCorrection(id, prefix: prefix, for: agentID)
+            self?.v2Composer?.beginCorrection(prefix + " ")
+        }
         refreshLeadPlan()
         followsSupervisorPresence = true
         backgroundJobsObserver = NotificationCenter.default.addObserver(

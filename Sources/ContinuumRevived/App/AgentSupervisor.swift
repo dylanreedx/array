@@ -1265,6 +1265,19 @@ final class AgentSupervisor {
     }
 
     var runLedgerURL: URL { RunLedgerUsageReader.ledgerURL(applicationSupport: store.layout.applicationSupportDirectory) }
+    /// `.plans/119`: where each Managed lead's asks are kept.
+    var leadAskDirectory: URL { store.layout.applicationSupportDirectory.appendingPathComponent("lead-asks", isDirectory: true) }
+    /// `AgentSupervisor+LeadAsks` is the only writer of these two.
+    var leadAskFiles: [AgentID: LeadAskFile] = [:]
+    /// Leads whose running turn Array started, so `LeadAskFile.turnAsk` is its ask.
+    var leadsOnAskTurn: Set<AgentID> = []
+    /// `.plans/119` S2: an ask Dylan pressed Correct on, and the draft's prefix.
+    var leadAskCorrections: [AgentID: (UUID, String)] = [:]
+    /// The asks each lead is busy with now; in memory, for the strip only.
+    var leadWorksOn: [AgentID: Set<UUID>] = [:]
+    /// Leads whose saved asks could not be read or moved aside: never written.
+    var leadAsksUnwritable: Set<AgentID> = []
+    func warnLeadAsks(_ message: String) { warn(message) }
     var qaRunLedgerRecording = true
     /// OFF until live provider timing and the combined gate are reviewed.
     var qaCommandTimingEnabled = false
@@ -2605,6 +2618,9 @@ final class AgentSupervisor {
         // Retain accepted queue metadata across interrupt/Stop without a second
         // fallible disk read. The durable journal remains the restart authority.
         var queuedSource: AgentComposerQueuedMessage? = nil
+        /// `.plans/119`: the ask this message opened. A queued message's ask has
+        /// its queue item's id instead.
+        var leadAskID: UUID? = nil
     }
 
     private struct TurnFacts {
@@ -5151,7 +5167,12 @@ final class AgentSupervisor {
                                  taskParent: companionParentRun(for: parentAgentID),
                                  sharedInputPermit: namingText.map { .init(agentID: id, namingText: $0) },
                                  namesFromPrompt: false)
-            } else { send(prompt, to: id) }
+            } else {
+                // The prompt a person launched the agent with: its first ask.
+                let ask = openLeadAsk(.send(prompt), for: id)
+                let sent = sendPrepared(PreparedAgentPrompt(prompt: AgentPrompt(prompt), expectedAgentID: id, leadAskID: ask), to: id)
+                if !sent, let ask { withdrawLeadAsks([ask], for: id) }
+            }
         } else {
             applyDerivedNameIfNeeded(to: id, firstPrompt: nil)
         }
@@ -5508,6 +5529,7 @@ final class AgentSupervisor {
                 }
             } catch { warn("Queued message start could not be journaled; no runner started."); return false }
         }
+        noteLeadTurnStart(id, ask: prepared.leadAskID ?? queuedItemID ?? prepared.queuedSource?.id, text: prompt.text)
         if !continuingHelperRetry.contains(id) {
             helperProviderRetryCounts[id] = nil
             updateCompanionTasks { ledger in
@@ -6362,7 +6384,8 @@ final class AgentSupervisor {
 
     /// Stop on a held prompt withdraws it. True when there was one.
     private func cancelHeldPrompt(for id: AgentID) -> Bool {
-        guard heldForReadiness.removeValue(forKey: id) != nil else { return false }
+        guard let withdrawn = heldForReadiness.removeValue(forKey: id) else { return false }
+        if let ask = withdrawn.leadAskID { withdrawLeadAsks([ask], for: id) }
         if let held = companionHeldStarts.removeValue(forKey: id) {
             updateCompanionTasks { try $0.cancelQueued(held.runID) }
         }
@@ -11349,6 +11372,7 @@ final class AgentSupervisor {
 
     private func usagePausesChanged(_ id: AgentID) {
         notifyTurnCapabilitiesChanged(id)
+        noteLeadPlanActivity(id)
         onUsagePausesChanged?()
     }
 
@@ -11992,14 +12016,30 @@ final class AgentSupervisor {
     static let helperNoReportStatus = "ended its turn without filing a report"
     static let helperBackgroundRunningStatus = "ended its turn with background work still running"
 
-    private func helperHasBackgroundWork(_ id: AgentID) -> Bool {
+    /// `.plans/119`: something will start this helper's next turn, or it is in
+    /// one: a turn, a pause for usage, a queued or held message, a process or
+    /// helper of its own.
+    func helperMayContinue(_ id: AgentID, now: Date) -> Bool {
+        isRunning(id) || usagePauses[id] != nil || queuedWorkItemsCache[id]?.isEmpty == false || heldForReadiness[id] != nil
+            || heldHelperCompletions[id] != nil || idleWaitingFact(for: id, now: now) != nil || helperHasBackgroundWork(id)
+    }
+
+    /// `.plans/119`: a command or subagent of the lead's own still runs, or its
+    /// session began a turn Array has not adopted yet. Not its Array helpers.
+    func leadHasOwnBackgroundWork(_ id: AgentID, now: Date) -> Bool {
+        idleWaitingFact(for: id, now: now) != nil || sessionHasBackgroundWork(id)
+    }
+
+    private func helperHasBackgroundWork(_ id: AgentID) -> Bool { sessionHasBackgroundWork(id) || hasPendingArrayHelpers(id) }
+
+    private func sessionHasBackgroundWork(_ id: AgentID) -> Bool {
         if let runner = (runners[id] ?? idleSessionRunners[id]) as? AgentSteeringRunning,
            runner.hasBackgroundWork || runner.hasRunningSubagents { return true }
         // A turn the session began on its own (a finished job's notification)
         // and Array has not yet adopted: the task is not over.
         if let runner = (runners[id] ?? idleSessionRunners[id]) as? AgentUnsolicitedTurnReporting,
            runner.hasUnsolicitedTurn { return true }
-        return hasPendingArrayHelpers(id)
+        return false
     }
 
     /// A lead that is itself a helper waits on its OWN Array helpers just as on
@@ -13635,7 +13675,14 @@ final class AgentSupervisor {
     /// same main-actor turn, so an accepted send/stop cannot be refused by a second
     /// capability check hidden in the view.
     func accept(_ intent: AgentComposerIntent, for agentID: AgentID) async -> IntentAcceptance {
-        let result = await accept(intent.neutralizingTypedEnvelopes, for: agentID, sharedAdmission: nil)
+        // `.plans/119`: Dylan's own send to a Managed lead opens an ask before
+        // admission, so the turn it starts can find it.
+        // A correction belongs to the ask it corrects.
+        let corrected = leadAskCorrected(by: intent, for: agentID)
+        let leadAsk = corrected ?? openLeadAsk(intent, for: agentID)
+        let result = await accept(intent.neutralizingTypedEnvelopes, for: agentID, sharedAdmission: nil, leadAsk: leadAsk)
+        if let corrected { if result == .accepted { recordLeadAskCorrection(intent, ask: corrected, for: agentID) } }
+        else if let leadAsk, result != .accepted { withdrawLeadAsks([leadAsk], for: agentID) }
         // `.plans/116` part 14: a human submission to any top-level agent opens
         // or joins its task, with its mode, so solo and fanned-out work separate.
         if qaRunLedgerRecording, result == .accepted, let record = records[agentID], record.parentAgentID == nil {
@@ -13690,7 +13737,7 @@ final class AgentSupervisor {
             return .init(agentID: agentID, requester: admission?.command.requester.person, namingText: admission?.command.text)
         } catch { return nil }
     }
-    private func accept(_ intent: AgentComposerIntent, for agentID: AgentID, sharedAdmission: SharedAgentControlAdmission?) async -> IntentAcceptance {
+    private func accept(_ intent: AgentComposerIntent, for agentID: AgentID, sharedAdmission: SharedAgentControlAdmission?, leadAsk: UUID? = nil) async -> IntentAcceptance {
         // The composer entry point neutralizes typed envelopes. Shared prompts
         // and helper completions arrive here with host-authored attribution;
         // retain it while applying the same admission and queue behavior.
@@ -13717,7 +13764,7 @@ final class AgentSupervisor {
             let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !prompt.isEmpty else { return .refused(.emptyDraft) }
             guard snapshot.capabilities.canSend else { return .refused(.turnNotReady) }
-            let prepared = PreparedAgentPrompt(prompt: AgentPrompt(prompt), expectedAgentID: agentID)
+            let prepared = PreparedAgentPrompt(prompt: AgentPrompt(prompt), expectedAgentID: agentID, leadAskID: leadAsk)
             // S3: the refusal carries its reason, and a CLI that is merely still
             // starting holds the prompt instead of refusing it.
             guard await permitsSharedAgentInput(agentID, admission: sharedAdmission) else { return .refused(.sharedAgentControlRequired) }
@@ -13754,7 +13801,8 @@ final class AgentSupervisor {
                         fileReferences: prompt.fileReferences,
                         agentReferences: prompt.agentReferences, boardReferences: prompt.boardReferences
                     ),
-                    expectedAgentID: agentID
+                    expectedAgentID: agentID,
+                    leadAskID: leadAsk
                 )
                 guard await permitsSharedAgentInput(agentID, admission: sharedAdmission) else { return .refused(.sharedAgentControlRequired) }
                 if sharedAdmission != nil && isStillStarting(agentID) { return .refused(.harnessNotReady) }
@@ -13922,7 +13970,7 @@ final class AgentSupervisor {
             guard snapshot.capabilities.canQueue, let store = submissionRecoveryStore else {
                 return .refused(.unsupported)
             }
-            let companionItemID = UUID()
+            let companionItemID = leadAsk ?? UUID()
             var companionReservation: CompanionTaskRunHandle?
             var companionAccepted = false
             updateCompanionTasks { companionReservation = try $0.reserveQueued(agentID: agentID.rawValue, itemID: companionItemID) }
@@ -13983,7 +14031,7 @@ final class AgentSupervisor {
             guard snapshot.capabilities.canSteer, let store = submissionRecoveryStore else {
                 return .refused(.unsupported)
             }
-            let companionItemID = UUID()
+            let companionItemID = leadAsk ?? UUID()
             var companionReservation: CompanionTaskRunHandle?
             var companionAccepted = false
             updateCompanionTasks { companionReservation = try $0.reserveQueued(agentID: agentID.rawValue, itemID: companionItemID) }
@@ -14037,7 +14085,7 @@ final class AgentSupervisor {
             }
             let forced = PreparedAgentPrompt(
                 prompt: AgentPrompt(text: prompt.text, imageAttachments: prepared, fileReferences: prompt.fileReferences, agentReferences: prompt.agentReferences, boardReferences: prompt.boardReferences),
-                expectedAgentID: agentID)
+                expectedAgentID: agentID, leadAskID: leadAsk)
             guard await permitsSharedAgentInput(agentID, admission: sharedAdmission) else { return .refused(.sharedAgentControlRequired) }
             return forceSend(forced, to: agentID, sharedInputPermit: .init(agentID: agentID)) ? .accepted : .refused(.turnNotReady)
         case .command:
@@ -16629,6 +16677,7 @@ final class AgentSupervisor {
             releaseQueuedAttachments(of: [message], for: id)
         }
         updateCompanionTasks { try $0.cancelQueued(messageID) }
+        withdrawLeadAsks([messageID], for: id)
         pendingQueueRemovals[id, default: []].insert(messageID)
         queuedWorkItemsCache[id]?.removeAll { $0.id == messageID }
         notifyTurnCapabilitiesChanged(id)
@@ -16661,6 +16710,7 @@ final class AgentSupervisor {
             return nil
         }, for: id)
         updateCompanionTasks { ledger in for itemID in followUps { try ledger.cancelQueued(itemID) } }
+        withdrawLeadAsks(followUps, for: id)
         pendingQueueRemovals[id, default: []].formUnion(followUps)
         queuedWorkItemsCache[id]?.removeAll { followUps.contains($0.id) }
         notifyTurnCapabilitiesChanged(id)
@@ -17614,6 +17664,7 @@ final class AgentSupervisor {
         // prompt. Only a current-turn steer needs that transcript event.
         if !(helperFallbackIDs[id]?.contains(entry.id) ?? false) {
             updateCompanionTasks { try $0.applyQueuedToParent(entry.id) }
+            noteLeadSteer(id, ask: entry.id)
             recordTranscriptUserPrompt(entry.prompt, for: id)
             publishSteer(entry.prompt, for: id)
         }
@@ -18217,7 +18268,8 @@ final class AgentSupervisor {
                 }
             }
         }
-        if case .turnCompleted = incomingEvent {
+        if case let .turnCompleted(_, _, outcome, _) = incomingEvent {
+            noteLeadTurnEnd(id, completed: outcome == .completed)
             startingTurns.remove(id); flushHelperFiles(for: id); openTurnThreads[id] = nil
         }
         var event = incomingEvent

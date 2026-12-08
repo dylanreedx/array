@@ -1,0 +1,598 @@
+import ContinuumRevivedAgentUI
+import ContinuumRevivedCore
+import Foundation
+
+// `.plans/119`, observable intent. An ASK is something Dylan asked a Managed
+// lead for. Every message he sends a lead opens one; what the lead delegates
+// attaches to the ask whose message started that turn (or to its `retryOf`'s
+// ask). Work Array cannot place is UNFILED, never guessed. Only choices and
+// links are stored: what an ask is doing is derived from its helpers on read.
+
+/// One delegation made for an ask.
+struct LeadAssignment: Codable, Equatable {
+    var id: UUID
+    var helperId: UUID
+    /// The lead's delegate title. The namer's rename never reaches it.
+    var title: String
+    /// The `array_delegate` request that made it.
+    var requestId: String
+    var startedAt: Date
+    var retryOf: UUID?
+    /// A `retryOf` replacement took its place; it is not shown again.
+    var superseded: Bool?
+}
+
+struct LeadAsk: Codable, Equatable {
+    /// Also the id of the message's queue item when it was queued, so the turn
+    /// that item starts, or its cancellation, finds the ask after a relaunch.
+    var id: UUID
+    var openedAt: Date
+    /// Dylan's first 200 characters. Local only: never sent anywhere.
+    var words: String
+    var assignments: [LeadAssignment] = []
+    /// What the lead said it understood and will do (`array_status ask`).
+    var intent: LeadAskIntent?
+    /// Dylan's correction of that intent, until the lead states it again.
+    var correction: LeadAskCorrection?
+    var closed: LeadAskClose?
+    /// Later messages that belong to this ask: a merged ask's or a correction's.
+    var anchors: [UUID]?
+}
+
+struct LeadAskIntent: Codable, Equatable {
+    var understood: String
+    var doing: [String]
+    var doneWhen: String
+    var statedAt: Date
+}
+
+struct LeadAskCorrection: Codable, Equatable {
+    var words: String
+    var at: Date
+}
+
+struct LeadAskClose: Codable, Equatable {
+    enum How: String, Codable { case done, notMet, dropped, merged }
+    var how: How
+    var reason: String?
+    var into: UUID?
+    var at: Date
+    var by: String
+}
+
+/// `<application support>/lead-asks/<leadId>.json`.
+struct LeadAskFile: Codable, Equatable {
+    /// When the lead last completed a turn. A stopped or failed one is no chance to act.
+    var leadCompletedAt: Date?
+    var asks: [LeadAsk] = []
+    var unfiled: [LeadAssignment] = []
+    /// The ask of the lead's latest turn, nil when Dylan did not start it. A
+    /// usage or stall continuation resumes it.
+    var turnAsk: UUID?
+}
+
+/// The strip's and the popover's view of one ask, derived on read.
+struct LeadAskLine: Equatable {
+    enum Phase: Int, Equatable { case needsYou, working, waiting, quiet }
+    struct Job: Equatable {
+        var helper: AgentID
+        var title: String
+        var model: String
+        var phase: PlanGlance.Phase
+        /// The helper's own latest `array_status`, since this job began; for a
+        /// job that is not running, why.
+        var now: String?
+        /// When a job that is over ended.
+        var endedAt: Date?
+    }
+    var id: String
+    var title: String
+    var phase: Phase
+    /// What is happening: "Benchmark zoom: pair 3 of 5".
+    var line: String?
+    var jobs: [Job]
+    var unfiled = false
+    var intent: LeadAskIntent? = nil
+    /// Dylan's correction, until the lead states the ask again.
+    var correction: String? = nil
+    /// "Done", "Not met" or "Dropped" once closed.
+    var closedWord: String? = nil
+    var closedReason: String? = nil
+}
+
+extension AgentSupervisor {
+    /// Nothing closes an ask yet, so the oldest fall off the file.
+    static let leadAskFileLimit = 100
+    /// A settled ask stays in the popover this long. A job with no report that
+    /// nothing will continue stays on the strip no longer than this.
+    static let leadAskRecentWindow: TimeInterval = 24 * 3600
+    static let leadAskPopoverLimit = 8
+
+    private func leadAskURL(_ lead: AgentID) -> URL {
+        leadAskDirectory.appendingPathComponent("\(lead.rawValue.uuidString).json")
+    }
+
+    func leadAskFile(for lead: AgentID) -> LeadAskFile {
+        if let cached = leadAskFiles[lead] { return cached }
+        let url = leadAskURL(lead)
+        var loaded = LeadAskFile()
+        if FileManager.default.fileExists(atPath: url.path) {
+            do { loaded = try AtomicWriter(prettyPrint: false).read(at: url) }
+            catch {
+                // Never written over: it may be a newer build's. Kept beside the new one.
+                let aside = url.deletingPathExtension().appendingPathExtension("unreadable-\(UUID().uuidString.prefix(8)).json")
+                do {
+                    try FileManager.default.moveItem(at: url, to: aside)
+                    warnLeadAsks("Lead asks could not be read for \(lead.rawValue.uuidString); kept as \(aside.lastPathComponent), starting empty.")
+                } catch {
+                    leadAsksUnwritable.insert(lead)
+                    warnLeadAsks("Lead asks could not be read or moved for \(lead.rawValue.uuidString); new ones last until Array quits.")
+                }
+            }
+        }
+        leadAskFiles[lead] = loaded
+        return loaded
+    }
+
+    /// The one writer.
+    private func updateLeadAsks(_ lead: AgentID, _ body: (inout LeadAskFile) -> Void) {
+        let before = leadAskFile(for: lead)
+        var file = before
+        body(&file)
+        guard file != before else { return }
+        file.asks = file.asks.suffix(Self.leadAskFileLimit)
+        file.unfiled = file.unfiled.suffix(Self.leadAskFileLimit)
+        leadAskFiles[lead] = file
+        defer { noteLeadPlanActivity(lead) }
+        guard !leadAsksUnwritable.contains(lead) else { return }
+        do {
+            try FileManager.default.createDirectory(at: leadAskDirectory, withIntermediateDirectories: true)
+            try AtomicWriter(prettyPrint: false).write(file, to: leadAskURL(lead))
+        } catch { warnLeadAsks("Lead asks could not be saved; they last until Array quits.") }
+    }
+
+    private func isAskLead(_ id: AgentID) -> Bool {
+        records[id].map { $0.parentAgentID == nil } == true && effectiveMode(for: id) == .managed
+    }
+
+    // MARK: Opening
+
+    /// What Dylan typed, or nil for a control or anything another agent or
+    /// Array wrote (a helper's result, an alert, a teammate's prompt).
+    static func askWords(of intent: AgentComposerIntent) -> String? {
+        let prompt: AgentPrompt
+        switch intent {
+        case .send(let text): prompt = AgentPrompt(text)
+        case .sendPrompt(let p), .queue(let p), .steer(let p), .forceSend(let p): prompt = p
+        case .stop, .command, .providerCommand, .compact: return nil
+        }
+        guard AgentMessageEnvelope.classify(prompt.text) == .prompt else { return nil }
+        let text = prompt.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return prompt.isEmpty ? nil : "Attached files" }
+        return String(text.prefix(200))
+    }
+
+    /// One line, cut at a word.
+    static func askExcerpt(_ text: String, limit: Int) -> String {
+        let first = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
+        let line = first.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard line.count > limit else { return line }
+        let head = line.prefix(limit - 1)
+        let cut = head.lastIndex(of: " ").map { head[..<$0] } ?? head
+        return cut.trimmingCharacters(in: .whitespaces.union(.punctuationCharacters)) + "…"
+    }
+
+    /// Opened before the message is admitted, so the turn it starts finds it;
+    /// a refused message takes it back.
+    func openLeadAsk(_ intent: AgentComposerIntent, for lead: AgentID) -> UUID? {
+        guard isAskLead(lead), let words = Self.askWords(of: intent) else { return nil }
+        let id = UUID()
+        updateLeadAsks(lead) { $0.asks.append(LeadAsk(id: id, openedAt: Date(), words: words)) }
+        return id
+    }
+
+    /// The message was refused, cancelled or withdrawn before any work began.
+    func withdrawLeadAsks(_ ids: [UUID], for lead: AgentID) {
+        guard isAskLead(lead) else { return }
+        updateLeadAsks(lead) { file in
+            file.asks.removeAll { ids.contains($0.id) && $0.assignments.isEmpty && $0.intent == nil }
+            for i in file.asks.indices where ids.contains(file.asks[i].id) { file.asks[i].correction = nil }
+            if let turn = file.turnAsk, !file.asks.contains(where: { $0.id == turn }) { file.turnAsk = nil }
+        }
+    }
+
+    // MARK: Turns
+
+    /// A lead's turn starts. `ask` is the id its prompt carries. A continuation
+    /// Array writes for a paused or stalled turn goes on with that turn's ask;
+    /// every other turn (a result, an alert, a schedule) has none.
+    func noteLeadTurnStart(_ lead: AgentID, ask: UUID?, text: String) {
+        guard isAskLead(lead) else { return }
+        let continues = text.hasPrefix(Self.usageContinuationPrompt) || text == Self.stalledContinuationPrompt
+        noteLeadWorksOn(lead, ask: ask)
+        updateLeadAsks(lead) { file in
+            if let ask, file.asks.contains(where: { $0.id == ask }) { file.turnAsk = ask }
+            else if !continues { file.turnAsk = nil }
+        }
+        leadsOnAskTurn.insert(lead)
+    }
+
+    /// The asks the lead is busy with, for the strip only (a delegation is never
+    /// placed by this): the one Dylan's message opened, else the ones whose
+    /// helpers reported since the lead's last turn. A turn with neither (its own
+    /// background command ended) goes on with what it was on.
+    private func noteLeadWorksOn(_ lead: AgentID, ask: UUID?) {
+        let asks = leadAskFile(for: lead).asks
+        // A queued helper result has a queue id too, and no ask.
+        if let ask, asks.contains(where: { $0.id == ask }) { leadWorksOn[lead] = [ask]; return }
+        let handed = asks.filter { leadHasResults(of: $0, lead: lead) }.map(\.id)
+        if !handed.isEmpty { leadWorksOn[lead] = Set(handed) }
+    }
+
+    /// A helper of this ask reported and the lead has not completed a turn since.
+    /// A report older than a day no longer counts: a lead stopped, failed or
+    /// quit after it may never complete another turn.
+    private func leadHasResults(of ask: LeadAsk, lead: AgentID, now: Date = Date()) -> Bool {
+        let ended = records[lead].flatMap(leadCompletedAt) ?? .distantPast
+        return ask.closed == nil && ask.assignments.contains { a in
+            guard a.superseded != true, let at = records[AgentID(rawValue: a.helperId)]?.lastReport?.filedAt else { return false }
+            return at >= a.startedAt && at > ended && now.timeIntervalSince(at) <= Self.leadAskRecentWindow
+        }
+    }
+
+    /// What the lead itself is doing for an ask with no helper running.
+    private func leadLine(for ask: LeadAsk, lead: AgentRecord, current: UUID?, now: Date) -> String? {
+        let running = isRunning(lead.id)
+        if running, current == ask.id {
+            return lead.declaredStatus.flatMap { $0.declaredAt >= ask.openedAt ? $0.now : nil } ?? "lead is on it"
+        }
+        if leadHasResults(of: ask, lead: lead.id, now: now) { return running ? "lead is on the results" : "results are in" }
+        guard leadWorksOn[lead.id]?.contains(ask.id) == true else { return nil }
+        if running { return "lead is on the results" }
+        return leadHasOwnBackgroundWork(lead.id, now: now) ? "lead is waiting on a background command" : nil
+    }
+
+    /// A message steered into the running turn: the turn now answers it.
+    func noteLeadSteer(_ lead: AgentID, ask: UUID) {
+        guard isAskLead(lead), leadAskFile(for: lead).asks.contains(where: { $0.id == ask }) else { return }
+        noteLeadWorksOn(lead, ask: ask)
+        updateLeadAsks(lead) { $0.turnAsk = ask }
+        leadsOnAskTurn.insert(lead)
+    }
+
+    /// The CLI can start its next turn by itself (a background task ended), and
+    /// that turn is not Dylan's.
+    func noteLeadTurnEnd(_ lead: AgentID, completed: Bool) {
+        if completed, isAskLead(lead) {
+            updateLeadAsks(lead) { f in if !f.asks.isEmpty || !f.unfiled.isEmpty { f.leadCompletedAt = Date() } }
+        }
+        leadsOnAskTurn.remove(lead)
+    }
+
+    /// When the lead last completed a turn. Quitting stops the lead and its
+    /// helpers in any order, so a stopped turn's end says nothing about theirs.
+    private func leadCompletedAt(_ lead: AgentRecord) -> Date? {
+        let latest = lead.latestTerminalEvent.flatMap { $0.outcome == .succeeded ? $0.endedAt : nil }
+        return [latest, leadAskFile(for: lead.id).leadCompletedAt].compactMap { $0 }.max()
+    }
+
+    private func currentLeadAsk(_ lead: AgentID) -> UUID? {
+        leadsOnAskTurn.contains(lead) ? leadAskFile(for: lead).turnAsk : nil
+    }
+
+    // MARK: Assignments
+
+    /// Where a delegation made now belongs: its `retryOf`'s ask, else the ask
+    /// of the turn it runs in, else nil.
+    func leadAskForDelegation(lead: AgentID, retryOf: AgentID?) -> UUID? {
+        guard isAskLead(lead) else { return nil }
+        if let retryOf {
+            let file = leadAskFile(for: lead)
+            if let ask = file.asks.last(where: { $0.assignments.contains { $0.helperId == retryOf.rawValue } }) { return ask.id }
+            // A retry of unfiled work is the same unfiled work.
+            if file.unfiled.contains(where: { $0.helperId == retryOf.rawValue }) { return nil }
+        }
+        return currentLeadAsk(lead)
+    }
+
+    func recordLeadAssignment(lead: AgentID, helper: AgentID, title: String?, task: String, requestId: String, retryOf: AgentID?, askId: UUID?) {
+        guard isAskLead(lead) else { return }
+        // An untitled retry is the same job under the same name.
+        let file = leadAskFile(for: lead)
+        let retried = retryOf.flatMap { old in (file.asks.flatMap(\.assignments) + file.unfiled).last { $0.helperId == old.rawValue }?.title }
+        let title = title ?? retried ?? Self.askExcerpt(task, limit: 60)
+        let made = LeadAssignment(id: UUID(), helperId: helper.rawValue, title: title, requestId: requestId,
+                                  startedAt: Date(), retryOf: retryOf?.rawValue)
+        updateLeadAsks(lead) { file in
+            func supersede(_ list: inout [LeadAssignment]) {
+                for i in list.indices where list[i].helperId == retryOf?.rawValue { list[i].superseded = true }
+            }
+            for i in file.asks.indices { supersede(&file.asks[i].assignments) }
+            supersede(&file.unfiled)
+            // New work on an ask that was closed reopens it; on a merged one it
+            // belongs to the ask it joined.
+            let joined = file.asks.first { $0.id == askId }?.closed?.into ?? askId
+            if let i = file.asks.firstIndex(where: { $0.id == joined }) {
+                file.asks[i].assignments.append(made)
+                file.asks[i].closed = nil
+            }
+            else { file.unfiled.append(made) }
+        }
+    }
+
+    // MARK: Intent (S2)
+
+    /// `array_status ask`, validated before anything is recorded.
+    struct LeadAskStatement: Equatable {
+        var askId: UUID?
+        var understood: String?
+        var doing: [String] = []
+        var doneWhen: String?
+        var mergeInto: UUID?
+        var close: LeadAskClose.How?
+        var reason: String?
+    }
+
+    static let askLineMax = 140
+
+    static func leadAskStatement(_ raw: Any?) -> Result<LeadAskStatement?, WorkspaceAPIError> {
+        func refuse(_ m: String) -> Result<LeadAskStatement?, WorkspaceAPIError> {
+            .failure(WorkspaceAPIError(code: .invalidRequest, message: "ask: " + m + " Nothing was recorded."))
+        }
+        guard let raw else { return .success(nil) }
+        guard let o = raw as? [String: Any] else { return refuse("ask is an object {askId?, understood, doing, doneWhen, mergeInto?, close?, reason?}.") }
+        func line(_ key: String) -> Result<String?, WorkspaceAPIError> {
+            guard let v = o[key] else { return .success(nil) }
+            guard let t = v as? String else { return .failure(WorkspaceAPIError(code: .invalidRequest, message: "ask: \(key) is text. Nothing was recorded.")) }
+            let folded = AgentReport.oneLine(t)
+            guard folded.count <= askLineMax else {
+                return .failure(WorkspaceAPIError(code: .invalidRequest, message: "ask: \(key) must be one line of at most \(askLineMax) characters. Nothing was recorded."))
+            }
+            return .success(folded.isEmpty ? nil : folded)
+        }
+        func id(_ key: String) -> Result<UUID?, WorkspaceAPIError> {
+            guard let v = o[key] else { return .success(nil) }
+            guard let t = v as? String, let u = UUID(uuidString: t) else {
+                return .failure(WorkspaceAPIError(code: .invalidRequest, message: "ask: \(key) must be an askId from an earlier array_status reply. Nothing was recorded."))
+            }
+            return .success(u)
+        }
+        var st = LeadAskStatement()
+        do {
+            st.askId = try id("askId").get()
+            st.mergeInto = try id("mergeInto").get()
+            st.understood = try line("understood").get()
+            st.doneWhen = try line("doneWhen").get()
+            st.reason = try line("reason").get()
+        } catch let e as WorkspaceAPIError { return .failure(e) } catch { return refuse("unreadable.") }
+        if let v = o["close"] {
+            guard let t = v as? String, let how = LeadAskClose.How(rawValue: t), how != .merged else {
+                return refuse("close is done, notMet or dropped.")
+            }
+            st.close = how
+        }
+        if let v = o["doing"] {
+            guard let list = v as? [String] else { return refuse("doing is a list of 1–4 short lines.") }
+            st.doing = list.map(AgentReport.oneLine).filter { !$0.isEmpty }
+            guard (1...4).contains(st.doing.count), st.doing.allSatisfy({ $0.count <= askLineMax }) else {
+                return refuse("doing is a list of 1–4 lines of at most \(askLineMax) characters.")
+            }
+        }
+        let states = st.understood != nil || !st.doing.isEmpty || st.doneWhen != nil
+        if st.mergeInto != nil, st.close != nil { return refuse("merge or close, not both.") }
+        if st.close == .notMet, st.reason == nil { return refuse("notMet needs a reason.") }
+        if st.mergeInto == nil, st.close == nil, !(st.understood != nil && !st.doing.isEmpty && st.doneWhen != nil) {
+            return refuse(states ? "state understood, doing and doneWhen together." : "say what you understood (understood, doing, doneWhen), or mergeInto an open ask, or close it.")
+        }
+        return .success(st)
+    }
+
+    /// Applies a statement. Without `askId` it is about the message this turn
+    /// answers; stated already this turn, it SPLITS: a new ask from the same
+    /// message, unless Dylan corrected that ask, when it restates it. Later delegations in the turn go to the ask stated last.
+    func stateLeadAsk(_ st: LeadAskStatement, for lead: AgentID, now: Date = Date()) -> Result<UUID, WorkspaceAPIError> {
+        func refuse(_ m: String) -> Result<UUID, WorkspaceAPIError> {
+            .failure(WorkspaceAPIError(code: .invalidRequest, message: "ask: " + m + " Nothing was recorded."))
+        }
+        guard isAskLead(lead) else { return refuse("only a Managed lead keeps asks.") }
+        let file = leadAskFile(for: lead)
+        func open(_ id: UUID) -> LeadAsk? { file.asks.first { $0.id == id && $0.closed == nil } }
+        var target: UUID
+        var split = false
+        if let askId = st.askId {
+            guard file.asks.contains(where: { $0.id == askId && $0.closed?.how != .merged }) else { return refuse("no ask \(askId.uuidString) of yours.") }
+            target = askId
+        } else {
+            guard let turn = currentLeadAsk(lead), let ask = open(turn) else {
+                return refuse("no message from the user is being handled; pass askId (one of: \(file.asks.filter { $0.closed == nil }.map(\.id.uuidString).joined(separator: ", "))).")
+            }
+            target = ask.id
+            // After Dylan's correction the statement answers it; it splits nothing.
+            split = ask.intent != nil && ask.correction == nil && st.mergeInto == nil && st.close == nil
+        }
+        if let into = st.mergeInto {
+            guard into != target, open(into) != nil else { return refuse("mergeInto must name another open ask of yours.") }
+        }
+        let intent = st.understood.map { LeadAskIntent(understood: $0, doing: st.doing, doneWhen: st.doneWhen ?? "", statedAt: now) }
+        if split, let words = file.asks.first(where: { $0.id == target })?.words {
+            let fresh = LeadAsk(id: UUID(), openedAt: now, words: words, intent: intent, anchors: [target])
+            updateLeadAsks(lead) { f in
+                f.asks.append(fresh)
+                f.turnAsk = fresh.id
+            }
+            leadWorksOn[lead, default: []].insert(fresh.id)
+            return .success(fresh.id)
+        }
+        updateLeadAsks(lead) { f in
+            guard let i = f.asks.firstIndex(where: { $0.id == target }) else { return }
+            if let intent { f.asks[i].intent = intent; f.asks[i].correction = nil; f.asks[i].closed = nil }
+            if let into = st.mergeInto, let j = f.asks.firstIndex(where: { $0.id == into }) {
+                f.asks[j].assignments += f.asks[i].assignments
+                f.asks[j].anchors = (f.asks[j].anchors ?? []) + [target] + (f.asks[i].anchors ?? [])
+                f.asks[i].assignments = []
+                f.asks[i].closed = LeadAskClose(how: .merged, into: into, at: now, by: "lead")
+                if f.turnAsk == target { f.turnAsk = into }
+            } else if let how = st.close {
+                f.asks[i].closed = LeadAskClose(how: how, reason: st.reason, at: now, by: "lead")
+            }
+        }
+        if let into = st.mergeInto { leadWorksOn[lead, default: []].insert(into) }
+        return .success(st.mergeInto ?? target)
+    }
+
+    /// Correct, in the popover: the next message Dylan sends this lead that
+    /// starts with `prefix` corrects that ask instead of opening one.
+    func armLeadAskCorrection(_ ask: UUID, prefix: String, for lead: AgentID) {
+        guard isAskLead(lead) else { return }
+        leadAskCorrections[lead] = (ask, prefix)
+    }
+
+    static func correctionPrefix(for title: String) -> String { "About \u{201C}\(askExcerpt(title, limit: 40))\u{201D}:" }
+
+    /// The ask a send corrects, or nil when it corrects none.
+    func leadAskCorrected(by intent: AgentComposerIntent, for lead: AgentID) -> UUID? {
+        guard let (ask, prefix) = leadAskCorrections[lead], let words = Self.askWords(of: intent) else { return nil }
+        guard words.hasPrefix(prefix), leadAskFile(for: lead).asks.contains(where: { $0.id == ask && $0.closed == nil }),
+              !queuedMessages(for: lead).contains(where: { $0.id == ask }) else { return nil }
+        return ask
+    }
+
+    /// The message was accepted: it is the ask's correction now.
+    func recordLeadAskCorrection(_ intent: AgentComposerIntent, ask: UUID, for lead: AgentID) {
+        guard let prefix = leadAskCorrections.removeValue(forKey: lead)?.1, let words = Self.askWords(of: intent) else { return }
+        let said = words.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        updateLeadAsks(lead) { f in
+            guard let i = f.asks.firstIndex(where: { $0.id == ask }) else { return }
+            f.asks[i].correction = LeadAskCorrection(words: said.isEmpty ? words : said, at: Date())
+        }
+    }
+
+    /// The reply's list: every open ask, so the lead can name one.
+    func openLeadAskSummary(for lead: AgentID) -> [[String: Any]] {
+        leadAskFile(for: lead).asks.filter { $0.closed == nil }.map { a in
+            var o: [String: Any] = ["askId": a.id.uuidString, "words": Self.askExcerpt(a.words, limit: 80)]
+            if let i = a.intent { o["understood"] = i.understood }
+            if let c = a.correction { o["correction"] = c.words }
+            return o
+        }
+    }
+
+    // MARK: Deriving
+
+    private func leadAskJob(_ a: LeadAssignment, lead: AgentRecord, now: Date) -> LeadAskLine.Job? {
+        guard let helper = records[AgentID(rawValue: a.helperId)], a.superseded != true, helper.archivedAt == nil else { return nil }
+        return leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, now: now)
+    }
+
+    private func leadAskJob(_ helper: AgentRecord, title: String, since: Date, lead: AgentRecord, now: Date) -> LeadAskLine.Job {
+        let state = liveLeadPlanState(of: helper)
+        let reported = helper.lastReport.flatMap { $0.filedAt >= since ? $0.filedAt : nil }
+        let phase: PlanGlance.Phase
+        var why: String?, endedAt: Date?
+        switch leadPlanBucket(of: helper, state: state, lead: lead, now: now) {
+        case .needsYou: phase = state == .failed ? .failed : .needsYou
+        case .working:
+            phase = .working
+            // Array resumes it by itself, so it counts as working, as in the sidebar.
+            if usagePauses[helper.id] != nil { why = "paused for usage" }
+        case .waiting, .finished:
+            // A report ends the job. A later turn that ends without one (an
+            // acknowledgement) does not reopen it.
+            if let reported { phase = .done; endedAt = reported }
+            else if let ended = endedWithoutReport(helper, since: since, lead: lead, now: now) {
+                phase = .ended; endedAt = ended
+                why = switch helper.latestTerminalEvent?.outcome {
+                case .failed, .runtimeError: "failed, no report"
+                case .interrupted, .cancelled: "stopped, no report"
+                default: "no report"
+                }
+            } else {
+                phase = .idle
+                why = usagePauses[helper.id] != nil ? "paused for usage"
+                    : idleWaitingFact(for: helper.id, now: now) != nil ? "waiting on a background command" : "no report yet"
+            }
+        }
+        let status = helper.declaredStatus.flatMap { $0.declaredAt >= since ? $0 : nil }
+        let model = helper.harness.flatMap { AgentModelCatalog.shared.displayName(for: helper.model, harness: $0) } ?? helper.model
+        return .init(helper: helper.id, title: title, model: model, phase: phase,
+                     now: phase == .needsYou ? status?.needsYou : why ?? (phase == .working ? status?.now : nil), endedAt: endedAt)
+    }
+
+    /// When a job with no report ended, once nothing will continue it and the
+    /// lead has completed a turn since (its chance to retry), or a day has passed.
+    /// Nil while it is still open. The job is over, not done.
+    private func endedWithoutReport(_ helper: AgentRecord, since: Date, lead: AgentRecord, now: Date) -> Date? {
+        // A turn cut off by a quit has a start and no end.
+        let ended = [helper.runCompletedAt, helper.failedAt, helper.latestTurnAt].compactMap { $0 }.max().flatMap { $0 >= since ? $0 : nil }
+        let leadSince = ended.flatMap { e in leadCompletedAt(lead).map { $0 > e } } ?? false
+        guard leadSince || now.timeIntervalSince(ended ?? since) > Self.leadAskRecentWindow,
+              !helperMayContinue(helper.id, now: now) else { return nil }
+        return ended ?? since
+    }
+
+    private static func leadAskLine(id: String, title: String, jobs: [LeadAskLine.Job], leadLine: String?, unfiled: Bool = false) -> LeadAskLine {
+        func text(_ j: LeadAskLine.Job) -> String {
+            switch j.phase {
+            case .failed: "\(j.title) failed"
+            case .idle: "\(j.title), \(j.now ?? "no report yet")"
+            default: j.now.map { "\(j.title): \($0)" } ?? j.title
+            }
+        }
+        let ranked = PlanGlance.pressing(jobs, phase: \.phase)
+        func line(_ phase: LeadAskLine.Phase, _ text: String?) -> LeadAskLine {
+            .init(id: id, title: title, phase: phase, line: text, jobs: ranked, unfiled: unfiled)
+        }
+        if let j = ranked.first, PlanGlance.isAttention(j.phase) { return line(.needsYou, text(j)) }
+        if let j = jobs.last(where: { $0.phase == .working }) { return line(.working, text(j)) }
+        if let leadLine { return line(.working, leadLine) }
+        if let j = jobs.last(where: { $0.phase == .idle }) { return line(.waiting, text(j)) }
+        return line(.quiet, nil)
+    }
+
+    /// This lead's asks, most pressing first, then newest. Never a count.
+    func leadAskLines(for id: AgentID, now: Date = Date()) -> [LeadAskLine] {
+        guard let lead = records[id], isAskLead(id) else { return [] }
+        let file = leadAskFile(for: id)
+        let current = isRunning(id) ? currentLeadAsk(id) : nil
+        var lines = file.asks.reversed().compactMap { ask -> LeadAskLine? in
+            if ask.closed?.how == .merged { return nil }
+            let jobs = ask.assignments.compactMap { leadAskJob($0, lead: lead, now: now) }
+            var line = Self.leadAskLine(id: ask.id.uuidString, title: Self.askExcerpt(ask.intent?.understood ?? ask.words, limit: 60),
+                                        jobs: jobs, leadLine: leadLine(for: ask, lead: lead, current: current, now: now))
+            line.intent = ask.intent
+            line.correction = ask.correction?.words
+            if let closed = ask.closed {
+                // Closed by the lead: it leaves the strip once none of its work
+                // is running or waiting on Dylan. A close never hides either.
+                if !jobs.contains(where: { $0.phase == .working || $0.phase == .needsYou }) {
+                    line.phase = .quiet
+                    line.line = nil
+                }
+                line.closedWord = switch closed.how {
+                case .done: "Done"
+                case .notMet: "Not met"
+                case .dropped: "Dropped"
+                case .merged: nil
+                }
+                line.closedReason = closed.reason
+            }
+            let since = ask.closed?.at ?? jobs.compactMap(\.endedAt).max().map { max($0, ask.openedAt) } ?? ask.openedAt
+            return line.phase == .quiet && now.timeIntervalSince(since) > Self.leadAskRecentWindow ? nil : line
+        }
+        // Live helpers on no ask: unfiled work, and helpers from before asks.
+        let filed = Set(file.asks.flatMap(\.assignments).map(\.helperId))
+        let loose = records.values
+            .filter { $0.parentAgentID == id && $0.archivedAt == nil && !filed.contains($0.id.rawValue) }
+            .sorted { ($0.createdAt, $0.id.rawValue.uuidString) < ($1.createdAt, $1.id.rawValue.uuidString) }
+            .map { helper -> LeadAskLine.Job in
+                let a = file.unfiled.last { $0.helperId == helper.id.rawValue }
+                return leadAskJob(helper, title: a?.title ?? helper.humanDisplayName, since: a?.startedAt ?? helper.createdAt, lead: lead, now: now)
+            }
+            .filter { $0.phase == .working || PlanGlance.isAttention($0.phase) }
+        if !loose.isEmpty { lines.append(Self.leadAskLine(id: "unfiled", title: "Unfiled", jobs: loose, leadLine: nil, unfiled: true)) }
+        lines = lines.enumerated().sorted { ($0.element.phase.rawValue, $0.offset) < ($1.element.phase.rawValue, $1.offset) }.map(\.element)
+        // Settled asks fill what room the open ones leave.
+        let open = lines.filter { $0.phase != .quiet }
+        return open + lines.filter { $0.phase == .quiet }.prefix(max(0, Self.leadAskPopoverLimit - open.count))
+    }
+}

@@ -32,6 +32,12 @@ extension WorkspaceAPIService {
             grants: grants[agentId] ?? [], currentGeneration: revocationGeneration(for: agentId)) else {
             return .error(WorkspaceAPIError(code: .permissionDenied, message: "This agent may not post a status."))
         }
+        // `.plans/119` S2: what the lead understood a request to be.
+        let statement: AgentSupervisor.LeadAskStatement?
+        switch AgentSupervisor.leadAskStatement(payload["ask"]) {
+        case .failure(let error): return .error(error)
+        case .success(let value): statement = value
+        }
         switch AgentDeclaredStatus.validated(payload: payload, at: Date()) {
         case .failure(let error):
             return .error(error)
@@ -42,9 +48,23 @@ extension WorkspaceAPIService {
                 case .success(let resolved): status.plan = resolved
                 }
             }
+            var askId: UUID?
+            if let statement {
+                switch supervisor.stateLeadAsk(statement, for: agentId) {
+                case .failure(let error): return .error(error)
+                case .success(let id): askId = id
+                }
+            }
             guard supervisor.declareStatus(status, for: agentId),
-                  let recorded = supervisor.records[agentId]?.declaredStatus, let object = Self.jsonObject(recorded) else {
+                  let recorded = supervisor.records[agentId]?.declaredStatus, var object = Self.jsonObject(recorded) else {
                 return .error(WorkspaceAPIError(code: .unsupported, message: "The status could not be recorded."))
+            }
+            if let askId { object["askId"] = AnyHashableJSON(any: askId.uuidString) }
+            if statement != nil || status.plan != nil, supervisor.effectiveMode(for: agentId) == .managed, supervisor.records[agentId]?.parentAgentID == nil {
+                object["openAsks"] = AnyHashableJSON(any: supervisor.openLeadAskSummary(for: agentId))
+            }
+            if status.plan != nil, statement == nil {
+                object["note"] = AnyHashableJSON(any: "plan is being retired: the user sees your asks instead. State what you understood each request to be with ask {understood, doing, doneWhen}.")
             }
             return .result(object)
         }
