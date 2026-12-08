@@ -93,6 +93,10 @@ public enum AgentRuntimeObservation: Equatable, Sendable {
     /// the retry is over (pi `auto_retry_end`). Turn presence, not location:
     /// the projector ignores it.
     case providerRetry(AgentTurnPresence.Retry?)
+    /// The title the harness gave its own session (agy's ACP
+    /// `session_info_update`). A naming source, not a location fact: the
+    /// projector ignores it.
+    case providerTitle(String)
 }
 
 /// The single host-local privacy boundary for strings that can become file
@@ -502,6 +506,11 @@ public struct AgentLocationProjector: Sendable {
             // Argument/output detail for `AgentToolDetailStore`, not a Home /
             // Where / What fact. The host consumes it; the projector ignores it
             // (same shape as `.threadId`).
+            break
+
+        case .providerTitle:
+            // The harness's session title feeds agent naming, not Home / Where /
+            // What.
             break
 
         case .advertisedCommands:

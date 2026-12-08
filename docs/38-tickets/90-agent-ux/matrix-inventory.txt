@@ -230,6 +230,7 @@ check --focus-mode-check
 check --focus-scope-dispatch-check
 check --found-character-themes-check
 check --fresh-install-check
+check --gemini-agent-backend-check
 check --gesture-defer-tools-check
 check --gesture-replay-parity-check
 check --gesture-telemetry-check
@@ -1345,6 +1346,7 @@ leg run_leg .build/debug/ContinuumRevivedCoreChecks --companion-agent-destinatio
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --companion-task-ledger-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --context-meter-contract-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --dictation-vocabulary-check
+leg run_leg .build/debug/ContinuumRevivedCoreChecks --gemini-agent-backend-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --jelly-trajectory-probe
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --live-check-guard-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --managed-duckherd-check
@@ -1445,7 +1447,7 @@ count ContinuumRevivedAgentContentChecks 25
 count ContinuumRevivedAgentUIChecks 24
 count ContinuumRevivedCollaborationChecks 25
 count ContinuumRevivedCollaborationServiceChecks 29
-count ContinuumRevivedCoreChecks 229
+count ContinuumRevivedCoreChecks 230
 count ContinuumRevivedFileTreeChecks 0
 count ContinuumRevivedPaletteChecks 0
 count ContinuumRevivedPerfChecks 0

@@ -455,6 +455,7 @@ final class FloatingToolbarHostView: NSView {
         var choices: [(String, Selection)] = [
             ("Claude Code", .agentHarness(.claudeCode)),
             ("Codex", .agentHarness(.codex)),
+            ("Gemini", .agentHarness(.gemini)),
             ("Pi", .agentHarness(.pi)),
         ]
         if let fanOut = CommandRegistry.definitions().first(where: { $0.paletteAction == .fanOutQueueSelection }) {

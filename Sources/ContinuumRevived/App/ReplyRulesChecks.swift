@@ -289,6 +289,62 @@ enum ReplyRulesChecks {
                        && ReplyRulesToggleRow.status(instructions: undecodable) == nil, "a good launch did not clear the reason")
         }
 
+        // 5d. Gemini: agy has no flag for host text, so the guidance and the
+        //     blocks ride `_meta.antigravity.systemPrompt.append` on the session
+        //     the runner opens. Through productionRunner and the real
+        //     GeminiAgentRunner against a fake agy that records every frame:
+        //     a new session and a resumed one carry the same one text, Claude's
+        //     guidance first, then Array's block before the personal one; a
+        //     lean helper carries the blocks alone; both switches off and no
+        //     workspace tools sends no `_meta` at all.
+        await scenario("gemini session meta") {
+            let frames = root.appendingPathComponent("agy-frames.jsonl")
+            try writeFakeAgy(in: bin, frames: frames)
+            func opened(_ instructions: HostLaunchInstructions, _ workspaceMCP: WorkspaceMCPConfiguration?,
+                        sessionId: String? = nil) async throws -> [String: [String: Any]] {
+                try? FileManager.default.removeItem(at: frames)
+                var record = AgentRecord(id: AgentID(rawValue: UUID()), displayName: "gemini", harness: .gemini,
+                                         model: "google/gemini-4-hydrogen-low", thinking: "", cwd: root.path,
+                                         lastObservedWhere: root.path, createdAt: Date(), lastActivityAt: Date())
+                record.providerSessionId = sessionId
+                let runner = AgentSupervisor.productionRunner(
+                    for: AgentRunnerLaunch(record: record, spawnDepth: 0, workspaceMCP: workspaceMCP), hostInstructions: instructions)
+                try await Task.detached {
+                    defer { runner.stop() }
+                    try runner.run(prompt: AgentPrompt("PLAIN gemini")) { _ in }
+                }.value
+                let lines = try String(contentsOf: frames, encoding: .utf8).split(separator: "\n")
+                var byMethod: [String: [String: Any]] = [:]
+                for line in lines {
+                    guard let frame = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                          let method = frame["method"] as? String else { continue }
+                    byMethod[method] = frame["params"] as? [String: Any] ?? [:]
+                }
+                return byMethod
+            }
+            func appended(_ params: [String: Any]?) -> String? {
+                ((((params?["_meta"] as? [String: Any])?["antigravity"] as? [String: Any])?["systemPrompt"]
+                    as? [String: Any])?["append"]) as? String
+            }
+            let expected = WorkspaceMCPConfiguration.agentGuidance + "\n\n" + ReplyStandard.block
+                + "\n\nPersonal working rules:\n" + personalText
+
+            let fresh = try await opened(both, workspace)
+            try expect(appended(fresh["session/new"]) == expected,
+                       "Gemini session/new: expected the guidance then both blocks in _meta, got \(String(describing: fresh["session/new"]))")
+            try expect(fresh["session/new"]?["mcpServers"] as? [Any] != nil, "Gemini session/new lost its mcpServers")
+            let resumed = try await opened(both, workspace, sessionId: "known-session")
+            try expect(fresh["session/new"] != nil && resumed["session/new"] == nil, "Gemini did not resume the known session")
+            try expect(appended(resumed["session/resume"]) == expected,
+                       "Gemini session/resume: expected the same text, got \(String(describing: resumed["session/resume"]))")
+            let helper = try await opened(both, workspace.leaningForHelper())
+            try expect(appended(helper["session/new"]) == ReplyStandard.block + "\n\nPersonal working rules:\n" + personalText,
+                       "Gemini lean helper: expected the blocks alone, got \(String(describing: helper["session/new"]))")
+            let bare = try await opened(off, nil)
+            try expect(bare["session/new"] != nil && bare["session/new"]?["_meta"] == nil,
+                       "Gemini with nothing to add sent _meta: \(String(describing: bare["session/new"]))")
+        }
+
         // 6. Both switches off: every launch argv equals the base (no host
         //    sources at all) element by element, solo and lead.
         for shape in Shape.allCases {
@@ -303,10 +359,43 @@ enum ReplyRulesChecks {
         }
 
         if !failures.isEmpty { throw Failure(description: failures.joined(separator: "\n")) }
-        print("Reply rules checks passed (\(ReplyStandard.wordCount) words): default off beside personal rules; once per launch on Claude with and without workspace tools, Codex and Pi, for solo (first, idle reuse, resumed, compaction), lead, helper and retryOf; joined in one option, Array's block before the personal one and after the user's own Codex text; read at each launch, including Claude's resume self-heal; both off equals the base argv; role-bearing Pi first, restored, RPC compact, post-compact restore and retry preserve host policies, task, cwd, role and tools with exact OFF parity")
+        print("Reply rules checks passed (\(ReplyStandard.wordCount) words): default off beside personal rules; once per launch on Claude with and without workspace tools, Codex and Pi, and in Gemini's new and resumed session _meta, for solo (first, idle reuse, resumed, compaction), lead, helper and retryOf; joined in one option, Array's block before the personal one and after the user's own Codex text; read at each launch, including Claude's resume self-heal; both off equals the base argv; role-bearing Pi first, restored, RPC compact, post-compact restore and retry preserve host policies, task, cwd, role and tools with exact OFF parity")
     }
 
     // MARK: - Helpers
+
+    /// A fake `agy acp` that appends every JSON-RPC frame it receives to
+    /// `frames`, opens or resumes `known-session`, and answers one prompt.
+    static func writeFakeAgy(in bin: URL, frames: URL) throws {
+        let script = """
+        #!/usr/bin/env python3
+        import json, sys
+        if sys.argv[1:2] != ["acp"]:
+            sys.exit(2)
+        def send(obj):
+            print(json.dumps(obj), flush=True)
+        for raw in sys.stdin:
+            if not raw.strip():
+                continue
+            with open(\(String(reflecting: frames.path)), "a") as f:
+                f.write(raw.strip() + "\\n")
+            msg = json.loads(raw)
+            mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+            if method == "session/new":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-new-session"}})
+            elif method == "session/resume" and params.get("sessionId") != "known-session":
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Failed to read session"}})
+            elif method == "session/load":
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "Session not found"}})
+            elif method == "session/prompt":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            elif mid is not None:
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        """
+        let fake = bin.appendingPathComponent("agy")
+        try script.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+    }
 
     /// The block is intact, in the one option its harness reads, exactly once.
     static func verify(_ argv: [String], _ shape: Shape, _ what: String, personal: Bool = false, helper: Bool = false) throws {

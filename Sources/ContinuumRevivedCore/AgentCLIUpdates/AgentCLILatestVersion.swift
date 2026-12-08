@@ -32,7 +32,7 @@ public enum AgentCLIUpdateOptOut {
         switch harness {
         case .claudeCode: return set("DISABLE_AUTOUPDATER") || set("DISABLE_UPDATES")
         case .pi: return set("PI_OFFLINE") || set("PI_SKIP_VERSION_CHECK")
-        case .codex: return false
+        case .codex, .gemini: return false
         }
     }
 }
@@ -102,6 +102,8 @@ public struct AgentCLILiveLatestVersionFetcher: AgentCLILatestVersionFetching {
         case .piRelease:
             guard let url = URL(string: "https://pi.dev/api/latest-version") else { return .notFound }
             return await fetchVersionJSON(url)
+        case .selfUpdating:
+            return .notFound
         case let .homebrew(brew, kind, name):
             return await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {

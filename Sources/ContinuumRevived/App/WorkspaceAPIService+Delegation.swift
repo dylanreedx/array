@@ -118,7 +118,7 @@ extension WorkspaceAPIService {
         let childHarness: AgentHarness
         if let selector = request.harness ?? request.provider {
             guard let selected = resolveHarness(selector) else {
-                return completion(fail(.invalidRequest, "Unknown child harness '\(selector)'. Choose Claude Code, Codex or Pi."))
+                return completion(fail(.invalidRequest, "Unknown child harness '\(selector)'. Choose Claude Code, Codex, Gemini or Pi."))
             }
             childHarness = selected
         } else {

@@ -150,6 +150,7 @@ public enum AgentHarnessExecutableProbe {
         switch harness {
         case .claudeCode: name = "claude"
         case .codex: name = "codex"
+        case .gemini: name = GeminiCLIBackend.executableName
         case .pi: name = "pi"
         }
         let path = environment["PATH"] ?? ""

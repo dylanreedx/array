@@ -190,8 +190,57 @@ func runRoleRegistryChecks() throws {
            "RoleRegistry: an unknown or absent role must pass no --tools")
 
     try runRoleRegistryHarnessConvergenceChecks()
+    try runRoleModelCatalogueWitness()
 
     print("RoleRegistry checks passed: \(listed.count) roles listed from this repository (all \(ticketRoles.count) the ticket names, code-scout's frontmatter verbatim), a nameless .md excluded, an unknown id nil-and-throwing, no role inheriting verbatim, and the harness/managed-agent paths agreeing on \(harnessFlags.count) flags")
+}
+
+/// gemini-agy.md S3: a role's `model:` is checked against pi's catalogue for
+/// Pi, Claude and Codex, as before the Gemini harness. Only a Gemini role is
+/// checked against Gemini's own catalogue, and it may not declare `reasoning:`
+/// (agy's effort is in the id). Each case prints its verdict.
+func runRoleModelCatalogueWitness() throws {
+    let piModel = AgentModelConfig.modelOptions(for: .pi)[1]
+    let claudeOnly = "anthropic/claude-role-witness"
+    let geminiModel = "google/gemini-4-hydrogen-low"
+    AgentModelCatalog.shared.resetForQA(snapshot: .init(harness: .claudeCode, readiness: .ready, models: [claudeOnly]))
+    AgentModelCatalog.shared.resetForQA(snapshot: .init(harness: .codex, readiness: .ready, models: ["openai/codex-role-witness"]))
+    AgentModelCatalog.shared.resetForQA(snapshot: .init(harness: .gemini, readiness: .ready, models: [geminiModel]))
+    let temp = FileManager.default.temporaryDirectory
+        .appendingPathComponent("continuum-role-models-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: temp) }
+    func write(_ harness: AgentHarness, _ name: String, model: String, reasoning: String? = nil) throws {
+        let directory = temp.appendingPathComponent(RoleRegistry.directoryName(for: harness), isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try "---\nname: \(name)\nmodel: \(model)\n\(reasoning.map { "reasoning: \($0)\n" } ?? "")---\nBody.\n"
+            .write(to: directory.appendingPathComponent("\(name).md"), atomically: true, encoding: .utf8)
+    }
+    try write(.claudeCode, "claude-pi-model", model: piModel)
+    try write(.claudeCode, "claude-own-model", model: claudeOnly)
+    try write(.codex, "codex-pi-model", model: piModel)
+    try write(.gemini, "gemini-own-model", model: geminiModel)
+    try write(.gemini, "gemini-reasoning", model: geminiModel, reasoning: "high")
+    let inherited = AgentModelConfig.Resolution(model: piModel, thinking: "high")
+    var red: [String] = []
+    func check(_ harness: AgentHarness, _ role: String, resolves: Bool) {
+        let result = Result { try RoleRegistry(projectRoot: temp, harness: harness).resolve(roleId: role, inheriting: inherited) }
+        let ok: Bool
+        switch result {
+        case .success: ok = resolves
+        case .failure(let error): ok = !resolves && error is RoleRegistry.Failure
+        }
+        print("WITNESS S3 \(role) \(resolves ? "resolves" : "is refused"): \(ok ? "PASS" : "FAIL — got \(result)")")
+        if !ok { red.append(role) }
+    }
+    check(.claudeCode, "claude-pi-model", resolves: true)
+    check(.claudeCode, "claude-own-model", resolves: false)
+    check(.codex, "codex-pi-model", resolves: true)
+    check(.gemini, "gemini-own-model", resolves: true)
+    check(.gemini, "gemini-reasoning", resolves: false)
+    if !red.isEmpty {
+        fputs("FAIL: RoleRegistry: role model catalogue witness red: \(red.joined(separator: ", "))\n", stderr)
+        Foundation.exit(1)
+    }
 }
 
 /// The `--flag value` pairs a launch argument list carries, for the flags asked about.

@@ -562,6 +562,8 @@ extension ManagedTranscriptRehydrator {
             guard let codexURL, let codexThreadId = inputs.codexThreadId else { return nil }
             return CodexSessionTranscriptReader.read(
                 sessionFileURL: codexURL, threadId: codexThreadId, limits: inputs.limits)
+        case .gemini:
+            return nil
         case .pi:
             guard let piURL else { return nil }
             return PiSessionTranscriptReader.read(

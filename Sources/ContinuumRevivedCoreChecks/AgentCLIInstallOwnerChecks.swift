@@ -198,7 +198,7 @@ func runAgentCLIInstallOwnerChecks() {
     // The bundled "tested with" versions are the newest recorded fixture per CLI.
     let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/context-meter")
     var newest: [AgentHarness: AgentCLIVersion] = [:]
-    let cliNames: [String: AgentHarness] = ["claude": .claudeCode, "codex": .codex, "pi": .pi]
+    let cliNames: [String: AgentHarness] = ["claude": .claudeCode, "codex": .codex, "agy": .gemini, "pi": .pi]
     for name in (try? fileManager.contentsOfDirectory(atPath: fixtures.path)) ?? [] where name.hasSuffix(".meta.json") {
         guard let data = fileManager.contents(atPath: fixtures.appendingPathComponent(name).path),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -206,7 +206,7 @@ func runAgentCLIInstallOwnerChecks() {
               let version = (object["version"] as? String).flatMap(AgentCLIVersion.init) else { continue }
         if newest[harness].map({ version > $0 }) ?? true { newest[harness] = version }
     }
-    expect(newest.count == 3, "cli-tested: every CLI must have a recorded fixture; found \(newest)")
+    expect(newest.count == 4, "cli-tested: every CLI must have a recorded fixture; found \(newest)")
     let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .appendingPathComponent("../ContinuumRevivedCore/Resources/\(AgentCLITestedVersions.resourceName)").standardized
     let declared = fileManager.contents(atPath: source.path).map(AgentCLITestedVersions.decode) ?? [:]

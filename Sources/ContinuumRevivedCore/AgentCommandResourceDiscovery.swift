@@ -143,6 +143,7 @@ public enum AgentCommandResourceDiscovery {
         switch harness {
         case .claudeCode: prefix = "claude"
         case .codex: prefix = "codex"
+        case .gemini: prefix = "gemini"
         case .pi: prefix = "pi"
         case nil: prefix = "array"
         }

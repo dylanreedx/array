@@ -1,0 +1,11 @@
+{
+  "cli": "agy",
+  "version": "1.5.26",
+  "model": "gemini-4-hydrogen-low",
+  "models": [
+    "gemini-4-hydrogen-low"
+  ],
+  "captured_at_utc": "2026-12-08T10:24:00+00:00",
+  "turn": "agy acp output frames: plain answer, read_file tool, resume, cancel, MCP tool call with a permission request",
+  "scrubbed": true
+}

@@ -295,6 +295,10 @@ public enum AgentCommandCatalog {
             return claudeBaseline
         case .codex:
             return codexBaseline
+        case .gemini:
+            // agy advertises its own commands over ACP
+            // (`available_commands_update`); Array keeps no list of them.
+            return []
         case .pi:
             return piBaseline
         }
@@ -784,6 +788,7 @@ public struct AgentCommandCompletionProvider: AgentCompletionProvider {
         switch harness {
         case .claudeCode: return "claude"
         case .codex: return "codex"
+        case .gemini: return "gemini"
         case .pi: return "pi"
         }
     }

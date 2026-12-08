@@ -74,6 +74,12 @@ public struct LaunchProfileRegistry: Sendable {
             agentKind: .codex
         ),
         LaunchProfileSpec(
+            id: "agy",
+            displayName: "Antigravity Terminal",
+            kind: .tool(executableName: "agy", args: []),
+            title: "Antigravity"
+        ),
+        LaunchProfileSpec(
             id: "nvim",
             displayName: "Neovim",
             kind: .tool(executableName: "nvim", args: ["."]),

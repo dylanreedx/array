@@ -1,0 +1,685 @@
+import ContinuumRevivedAgentContent
+import ContinuumRevivedCore
+import Foundation
+
+func runGeminiAgentBackendChecks() throws {
+    runGeminiBackendPolicyChecks()
+    try runGeminiTranslatorAndI5Checks()
+    try runGeminiRecordedSessionReplay()
+    #if os(macOS)
+    try runGeminiReadinessChecks()
+    try runGeminiACPFakeRunnerChecks()
+    try runGeminiReviewWitnesses()
+    #endif
+    print("PASS: gemini-agent-backend — agy policy and model listing, readiness from `agy models`, ACP translator + I5 purity, recorded agy session replay, and offline agy ACP runner (new, resume, load fallback, strict model, signed out)")
+}
+
+private func runGeminiBackendPolicyChecks() {
+    expect(GeminiCLIBackend.executableName == "agy", "the Gemini harness runs Antigravity's agy")
+    expect(GeminiCLIBackend.modelArgument(forCatalogId: "google/gemini-4-hydrogen-low") == "gemini-4-hydrogen-low",
+           "GeminiCLIBackend strips the google/ prefix")
+    expect(GeminiCLIBackend.modelArgument(forCatalogId: "gemini-4-neon-high") == "gemini-4-neon-high",
+           "GeminiCLIBackend passes bare ids through")
+
+    // The recorded `agy models` listing, verbatim. Effort is part of each id;
+    // the Claude rows agy also serves stay on Claude Code.
+    let catalog = AgentCatalogQAFixture.gemini
+    expect(catalog.harness == .gemini && catalog.readiness == .ready, "the agy listing parses as a ready Gemini catalogue")
+    expect(catalog.models.first == "google/gemini-4-neon-high", "agy's own order is kept: \(catalog.models.prefix(3))")
+    expect(catalog.models.count == 14, "every gemini-* row and nothing else: \(catalog.models)")
+    expect(catalog.models.contains("google/gemini-4-hydrogen-low"), "Hydrogen (Low) is offered by its exact id")
+    expect(!catalog.models.contains { $0.contains("claude") }, "agy's Claude models must not be offered on the Gemini harness")
+    expect(catalog.displayNames["google/gemini-4-hydrogen-xhigh"] == "Gemini 4 Hydrogen (XHigh)", "agy's names are kept verbatim")
+    expect(catalog.effortLevels.isEmpty, "the Gemini harness publishes no separate effort list; the id carries it")
+    expect(GeminiCLIBackend.parseModelsListing("Fetching available models...\n") == nil, "a listing with no model is not a catalogue")
+    expect(GeminiCLIBackend.parseModelsListing("claude-opus-5-5-high\tClaude Opus 5.5 (High)\n") == nil,
+           "an account with only Claude models has no Gemini catalogue")
+
+    expect(AgentHarnessConfig.isProviderCompatible(model: "google/gemini-4-hydrogen-low", harness: .gemini),
+           "the Gemini harness owns google/* models")
+    expect(!PiCatalogPolicy.excludes("google/gemini-4-hydrogen-low"), "Pi keeps the google/* models its own login can run")
+    expect(!AgentHarnessConfig.isProviderCompatible(model: "anthropic/claude-opus-5-5", harness: .gemini),
+           "the Gemini harness rejects anthropic/* models")
+
+    let acpArgs = GeminiCLIBackend.acpArguments()
+    expect(acpArgs == ["acp", "--dangerously-skip-permissions"], "agy ACP argv: \(acpArgs)")
+
+    let env = GeminiAgentRunner.childEnvironment(
+        base: ["PATH": "/usr/bin:/bin", "ARRAY_WORKSPACE_MCP_TOKEN_FILE": "/tmp/should-not-leak"],
+        extraDirs: [], processOwner: "agent-test")
+    expect(env["CONTINUUM_ARRAY_MANAGED_AGENT"] == "1", "the agy child carries CONTINUUM_ARRAY_MANAGED_AGENT=1")
+    expect(env["ARRAY_WORKSPACE_MCP_TOKEN_FILE"] == nil, "the agy child never carries the workspace MCP token file")
+    expect(GeminiCLIBackend.signInInstruction == "run `agy` in a terminal and sign in there",
+           "signed out, the user is told to sign in through agy")
+}
+
+#if os(macOS)
+/// A fake `agy` that prints a short listing signed in (shorter than the QA
+/// fixture, so a probe result cannot be mistaken for the fixture fallback) and
+/// agy's measured signed-out refusal (exit 1) when the signed-out file exists.
+private func writeFakeAgy(in binDir: URL, log: URL) throws {
+    let listing = "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\ngemini-4-neon-high\tGemini 4 Neon (High)\n"
+    let script = """
+    #!/usr/bin/env python3
+    import json, os, sys
+    args = sys.argv[1:]
+    signed_out = os.path.exists(os.environ.get("AGY_FAKE_SIGNED_OUT_FILE", "/nonexistent"))
+    def log(text):
+        with open(\(String(reflecting: log.path)), "a") as f:
+            f.write(text + "\\n")
+    log("argv " + " ".join(args))
+    if args[:1] == ["models"]:
+        sys.stderr.write("Fetching available models...\\n")
+        if signed_out:
+            sys.stderr.write("Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\\n")
+            sys.exit(1)
+        if os.path.exists(os.environ.get("AGY_FAKE_OFFLINE_FILE", "/nonexistent")):
+            sys.stderr.write("Error: failed to fetch models: dial tcp: network is unreachable\\n")
+            sys.exit(1)
+        sys.stdout.write(\(String(reflecting: listing)))
+        sys.exit(0)
+    if args[:1] != ["acp"]:
+        sys.exit(2)
+    known = {"gemini-4-hydrogen-low", "gemini-4-neon-high"}
+    def send(obj):
+        print(json.dumps(obj), flush=True)
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        log("method " + str(method) + " " + json.dumps(params.get("modelId") or params.get("sessionId") or ""))
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+        elif method == "session/new":
+            if signed_out:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "Authentication required"}})
+            else:
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-new-session"}})
+        elif method == "session/resume" and params.get("sessionId") == "slow-session":
+            pass
+        elif method == "session/resume" and params.get("sessionId") == "busy-session":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error: the session is busy"}})
+        elif method == "session/resume":
+            if params.get("sessionId") == "known-session":
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
+            else:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Failed to read session; retry, or load it with session/load"}})
+        elif method == "session/load":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "Session not found"}})
+        elif method == "session/set_model":
+            if params.get("modelId") in known:
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
+            else:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Unknown model ID: " + str(params.get("modelId"))}})
+        elif method == "session/prompt":
+            sid = params.get("sessionId")
+            text = "".join(b.get("text", "") for b in params.get("prompt", []))
+            if text == "FLOOD":
+                for i in range(20000):
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "x"}}}})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+            if text == "MAXTOKENS":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "max_tokens"}})
+                continue
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello from fake agy"}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 1200, "size": 1048576}}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    """
+    let fake = binDir.appendingPathComponent("agy")
+    try script.write(to: fake, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+}
+
+/// Readiness is exactly what `agy models` says: listed models mean ready, its
+/// signed-out refusal means signed out. Array reads no credential file.
+private func runGeminiReadinessChecks() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("agy-readiness-\(UUID().uuidString)", isDirectory: true)
+    let binDir = tmp.appendingPathComponent("bin", isDirectory: true)
+    try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+    let log = tmp.appendingPathComponent("agy.log")
+    try writeFakeAgy(in: binDir, log: log)
+    let signedOutFile = tmp.appendingPathComponent("signed-out")
+    setenv("AGY_FAKE_SIGNED_OUT_FILE", signedOutFile.path, 1)
+    defer { unsetenv("AGY_FAKE_SIGNED_OUT_FILE") }
+    let command = PiAgentRunner.ResolvedCommand(executable: binDir.appendingPathComponent("agy").path, prefixArgs: [])
+
+    let signedIn = AgentModelCatalog()
+    signedIn.probeGeminiBackend(command: command, timeout: 10)
+    let ready = signedIn.snapshot(for: .gemini)
+    expect(ready.readiness == .ready, "a listing from agy means ready: \(ready.readiness)")
+    expect(ready.models == ["google/gemini-4-hydrogen-low", "google/gemini-4-neon-high"],
+           "the live probe offers agy's gemini rows verbatim, in its order: \(ready.models)")
+
+    try "".write(to: signedOutFile, atomically: true, encoding: .utf8)
+    let signedOut = AgentModelCatalog()
+    signedOut.probeGeminiBackend(command: command, timeout: 10)
+    let out = signedOut.snapshot(for: .gemini)
+    expect(out.readiness == .loggedOut, "agy's signed-out refusal means signed out: \(out.readiness)")
+    let probes = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+    expect(probes.components(separatedBy: "\n").filter { $0.hasPrefix("argv") }.allSatisfy { $0 == "argv models" },
+           "readiness runs only `agy models`: \(probes)")
+}
+#endif
+
+private func runGeminiTranslatorAndI5Checks() throws {
+    let cwd = URL(fileURLWithPath: "/private/tmp/gemini-project", isDirectory: true)
+    var translator = GeminiEventTranslator(workingDirectory: cwd, activeModel: "google/gemini-4-hydrogen-low", runToken: "r1")
+    let box = ObservationBox()
+    translator.onRuntimeObservation = { box.append($0) }
+
+    var emitted: [AgentRuntimeEvent] = []
+    emitted += translator.noteSessionStarted(sessionId: "sess-123")
+    emitted += translator.beginTurn()
+
+    let secretPath = "/Users/dylan/Documents/secret-project/api_keys.env"
+    let secretCommand = "cat \(secretPath) --token super_secret_token_999"
+
+    let lines = [
+        // Thought chunk
+        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Checking file**\nLooking at config"}}}}"#,
+        // Shell execute tool with hostile secret in title -> title must NOT leak into AgentRuntimeEvent (I5)
+        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"tool_call","toolCallId":"call-shell","status":"in_progress","title":"\#(secretCommand)","kind":"execute"}}}"#,
+        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-shell","status":"completed","kind":"execute","content":[{"type":"content","content":{"type":"text","text":"ok"}}]}}}"#,
+        // Edit tool with structured diff
+        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"tool_call","toolCallId":"call-edit","status":"completed","title":"Edit \#(secretPath)","kind":"edit","content":[{"type":"diff","path":"Sources/App.swift","oldText":"let a = 1\n","newText":"let a = 2\nlet b = 3\n","_meta":{"kind":"modify"}}]}}}"#,
+        // An MCP workspace tool in agy's shape: call_mcp_tool, kind execute, names in rawInput
+        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"tool_call","toolCallId":"call-mcp","name":"call_mcp_tool","status":"completed","title":"MCP Tool array_open_document","kind":"execute","rawInput":{"ServerName":"array_workspace","ToolName":"array_open_document","Arguments":{"path":"\#(secretPath)"}}}}}"#,
+        // agy's own session title
+        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"session_info_update","title":"Check the config file"}}}"#,
+        // Usage update -> contextWindowUpdated
+        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"usage_update","used":42000,"size":1048576}}}"#,
+        // Assistant text
+        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}"#,
+        // Available commands
+        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"goal","description":"Goal"},{"name":"compact","description":"Compact"}]}}}"#
+    ]
+
+    for line in lines {
+        emitted += translator.translate(line: line)
+    }
+
+    emitted += translator.completeTurn(promptResponse: [
+        "stopReason": "end_turn",
+        "usage": ["inputTokens": 40000, "outputTokens": 2000, "totalTokens": 42000],
+    ])
+
+    // I5 sync-boundary purity: a raw secret path or token must never enter AgentRuntimeEvent JSON.
+    let encoded = try JSONEncoder().encode(emitted)
+    let json = String(decoding: encoded, as: UTF8.self)
+    expect(!json.contains("super_secret_token_999"), "I5 violation: secret token leaked into AgentRuntimeEvent")
+    expect(!json.contains("api_keys.env"), "I5 violation: secret file path leaked into AgentRuntimeEvent")
+
+    // Verify expected normalized events.
+    expect(emitted.contains { if case .contentDelta(_, _, .reasoning, let d) = $0 { return d.contains("Checking file") }; return false },
+           "Thought chunk must emit .reasoning contentDelta")
+    expect(emitted.contains { if case .contentDelta(_, _, .assistant, "Done.") = $0 { return true }; return false },
+           "Assistant chunk must emit .assistant contentDelta")
+    expect(emitted.contains { if case .itemStarted(_, "call-mcp", .mcpToolCall, "array_open_document") = $0 { return true }; return false },
+           "an agy MCP call must read as the bare array_open_document MCP tool, not a shell command")
+    expect(emitted.contains {
+        if case .contextWindowUpdated(_, let snap) = $0 {
+            return snap.source == .geminiUsageUpdate && snap.usedTokens == 42000 && snap.maxTokens == 1_048_576
+        }
+        return false
+    }, "usage_update must emit .contextWindowUpdated with .geminiUsageUpdate")
+    expect(emitted.contains { if case .turnCompleted(_, _, .completed, nil) = $0 { return true }; return false },
+           "completeTurn must emit .turnCompleted(.completed)")
+
+    // Verify host-local observations.
+    let observations = box.all()
+    expect(observations.contains(.providerSessionId("sess-123")), "sessionId must be observed")
+    expect(observations.contains(.advertisedCommands(["goal", "compact"])), "advertisedCommands must be observed")
+    expect(observations.contains(.providerTitle("Check the config file")), "agy's session title must be observed for naming")
+    expect(observations.contains {
+        if case .toolDetail("call-edit", let detail) = $0, let fc = detail.fileChanges.first {
+            return fc.path == "Sources/App.swift" && fc.addedLines == 2 && fc.removedLines == 1
+        }
+        return false
+    }, "Edit diff must compute exact added/removed line counts")
+}
+
+/// The recorded `agy acp` session (agy 1.5.26, Gemini 4 Hydrogen Low), replayed
+/// through the production translator: what a real session produces, not what
+/// a fake was written to produce.
+private func runGeminiRecordedSessionReplay() throws {
+    let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("Fixtures/context-meter/agy-1.5.26.jsonl")
+    let lines = try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map(String.init)
+    var processes: [[String]] = []
+    for line in lines {
+        if line.hasPrefix(#"{"_fixture""#) { processes.append([]) } else if !processes.isEmpty { processes[processes.count - 1].append(line) }
+    }
+    guard processes.count == 3 else {
+        expect(false, "the agy recording holds three processes, found \(processes.count)")
+        return
+    }
+
+    struct Turn { var events: [AgentRuntimeEvent] = []; var response: [String: Any] = [:] }
+    func replay(_ frames: [String]) -> (turns: [Turn], observations: [AgentRuntimeObservation]) {
+        var translator = GeminiEventTranslator(workingDirectory: URL(fileURLWithPath: "/Users/<user>/array-scratch/gemini-smoke/ws-live"),
+                                               activeModel: "google/gemini-4-hydrogen-low", runToken: "replay")
+        let box = ObservationBox()
+        translator.onRuntimeObservation = { box.append($0) }
+        _ = translator.noteSessionStarted(sessionId: "<session>")
+        var turns: [Turn] = []
+        var current = Turn()
+        current.events += translator.beginTurn()
+        for frame in frames {
+            let object = (try? JSONSerialization.jsonObject(with: Data(frame.utf8))) as? [String: Any] ?? [:]
+            if let result = object["result"] as? [String: Any], result["stopReason"] != nil {
+                current.events += translator.completeTurn(promptResponse: result)
+                current.response = result
+                turns.append(current)
+                current = Turn()
+                current.events += translator.beginTurn()
+            } else {
+                current.events += translator.translate(line: frame)
+            }
+        }
+        return (turns, box.all())
+    }
+    func text(_ turn: Turn) -> String {
+        turn.events.reduce(into: "") { if case let .contentDelta(_, _, .assistant, delta) = $1 { $0 += delta } }
+    }
+    func outcome(_ turn: Turn) -> TurnOutcome? {
+        turn.events.lazy.compactMap { if case let .turnCompleted(_, _, value, _) = $0 { return value }; return nil }.first
+    }
+    func context(_ turn: Turn) -> AgentContextWindowSnapshot? {
+        turn.events.compactMap { if case let .contextWindowUpdated(_, value) = $0 { return value }; return nil }.last
+    }
+
+    // 1. A plain answer, then one read_file tool call.
+    let first = replay(processes[0])
+    expect(first.turns.count == 2, "process 1 has two turns")
+    expect(text(first.turns[0]) == "hydrogen" && outcome(first.turns[0]) == .completed, "the plain answer replays as text")
+    let usage = context(first.turns[0])
+    expect(usage?.usedTokens == 10030 && usage?.maxTokens == 1_048_576 && usage?.source == .geminiUsageUpdate,
+           "agy's usage_update fills the context meter: \(String(describing: usage))")
+    let read = first.turns[1].events.compactMap { event -> (ItemKind, String?)? in
+        if case let .itemStarted(_, _, kind, title) = event { return (kind, title) }; return nil
+    }
+    expect(read.count == 1 && read[0].1 == "read_file", "agy's read tool replays as one read_file item: \(read)")
+    expect(text(first.turns[1]).hasPrefix("marigold-"), "the tool turn answers from the file")
+    expect(first.observations.contains(.providerTitle("Literal Reply Instruction Test")), "agy's session title is observed")
+    expect(first.observations.contains { if case let .advertisedCommands(names) = $0 { return names.contains("compact") }; return false },
+           "agy's advertised commands are observed")
+    expect(first.observations.contains {
+        if case let .toolActivity(_, activity) = $0 { return activity.operation == .reading && activity.targetPath?.lastPathComponent == "word.txt" }
+        return false
+    }, "the read is located at word.txt")
+
+    // 2. A resumed session answers from history, then a cancelled turn.
+    let second = replay(processes[1])
+    expect(second.turns.count == 2, "process 2 has two turns")
+    expect(text(second.turns[0]).hasPrefix("marigold-") && second.turns[0].events.allSatisfy {
+        if case .itemStarted = $0 { return false }; return true
+    }, "the resumed turn answers from history without a tool")
+    expect(second.turns[1].response["stopReason"] as? String == "cancelled" && outcome(second.turns[1]) == .interrupted,
+           "agy's cancelled stop reason ends the turn as interrupted")
+
+    // 3. An MCP call through array_workspace, with agy's permission request.
+    let third = replay(processes[2])
+    let mcp = third.turns.first?.events.compactMap { event -> (ItemKind, String?)? in
+        if case let .itemStarted(_, _, kind, title) = event { return (kind, title) }; return nil
+    } ?? []
+    expect(mcp.count == 1 && mcp[0].0 == .mcpToolCall && mcp[0].1 == "array_probe_echo",
+           "agy's call_mcp_tool replays as the named MCP tool: \(mcp)")
+    expect(third.turns.first?.events.contains { if case .requestOpened(_, "1", .commandExecutionApproval) = $0 { return true }; return false } == true,
+           "agy's session/request_permission opens a request")
+    var permission = GeminiEventTranslator(workingDirectory: nil, activeModel: nil)
+    _ = permission.translate(line: processes[2].first { $0.contains("session/request_permission") } ?? "")
+    let context = permission.permissionContext(for: "1")
+    expect(context?.allowOnceOptionID == "allow" && context?.allowAlwaysOptionID == "allow" && context?.cancelOptionID == "deny",
+           "agy's allow/deny options are chosen by kind: \(String(describing: context))")
+}
+
+#if os(macOS)
+private func runGeminiACPFakeRunnerChecks() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("agy-acp-fake-\(UUID().uuidString)", isDirectory: true)
+    let binDir = tmp.appendingPathComponent("bin", isDirectory: true)
+    try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+    let log = tmp.appendingPathComponent("agy.log")
+    try writeFakeAgy(in: binDir, log: log)
+    let signedOutFile = tmp.appendingPathComponent("signed-out")
+    setenv("AGY_FAKE_SIGNED_OUT_FILE", signedOutFile.path, 1)
+    defer { unsetenv("AGY_FAKE_SIGNED_OUT_FILE") }
+
+    let oldPath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+    setenv("PATH", "\(binDir.path):\(oldPath)", 1)
+    defer { setenv("PATH", oldPath, 1) }
+    func methods() -> [String] {
+        let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        try? "".write(to: log, atomically: true, encoding: .utf8)
+        return text.split(separator: "\n").map(String.init).filter { !$0.hasPrefix("argv models") }
+    }
+
+    // 1. A fresh session: `agy acp --dangerously-skip-permissions`, new, exact model.
+    let runner = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+    defer { runner.stop() }
+    let eventsBox = EventBox()
+    let obsBox = ObservationBox()
+    runner.observeRuntimeObservations { obsBox.append($0) }
+    try runner.run(prompt: AgentPrompt("Say hello")) { eventsBox.append($0) }
+    let events = eventsBox.all()
+    expect(events.contains { if case .contentDelta(_, _, .assistant, "Hello from fake agy") = $0 { return true }; return false },
+           "the agy runner streams the assistant delta")
+    expect(events.contains { if case .turnCompleted(_, _, .completed, nil) = $0 { return true }; return false },
+           "the agy runner completes the turn")
+    expect(obsBox.all().contains(.providerSessionId("fake-new-session")), "the agy runner reports the provider session id")
+    expect(runner.isSessionRunning, "the agy session stays alive between turns")
+    runner.stop()
+    let fresh = methods()
+    expect(fresh.first == "argv acp --dangerously-skip-permissions", "agy is launched as `agy acp --dangerously-skip-permissions`: \(fresh)")
+    expect(fresh.contains("method session/new \"\"") && fresh.contains("method session/set_model \"gemini-4-hydrogen-low\""),
+           "a fresh agent opens a new session and sets its exact model: \(fresh)")
+
+    // 2. A known session resumes without a new one.
+    let resumed = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp, sessionId: "known-session"))
+    let resumedObs = ObservationBox()
+    resumed.observeRuntimeObservations { resumedObs.append($0) }
+    try resumed.run(prompt: AgentPrompt("again")) { _ in }
+    resumed.stop()
+    let resumeLog = methods()
+    expect(resumeLog.contains("method session/resume \"known-session\"") && !resumeLog.contains { $0.hasPrefix("method session/new") },
+           "a stored session resumes in place: \(resumeLog)")
+    expect(resumedObs.all().contains(.providerSessionId("known-session")), "the resumed session keeps its id")
+
+    // 3. A session agy cannot read: resume, then load, then a fresh session.
+    let stale = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp, sessionId: "stale-session"))
+    try stale.run(prompt: AgentPrompt("again")) { _ in }
+    stale.stop()
+    let staleLog = methods().filter { $0.hasPrefix("method session/") }
+    expect(staleLog.prefix(3) == ["method session/resume \"stale-session\"", "method session/load \"stale-session\"", "method session/new \"\""],
+           "an unreadable session falls back resume, load, new: \(staleLog)")
+
+    // 4. A model agy does not know fails the launch instead of running another.
+    let wrong = GeminiAgentRunner(config: .init(model: "gemini-4-nonsense", cwd: tmp))
+    do {
+        try wrong.run(prompt: AgentPrompt("hello")) { _ in }
+        expect(false, "an unknown model must fail the launch")
+    } catch let error as GeminiAgentRunner.RunError {
+        expect(error.userFacingDescription.contains("Unknown model ID"), "the unknown model is named: \(error.userFacingDescription)")
+    }
+    wrong.stop()
+    _ = methods()
+
+    // 5. Signed out: agy's measured -32000 becomes the sign-in instruction.
+    try "".write(to: signedOutFile, atomically: true, encoding: .utf8)
+    let signedOut = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+    do {
+        try signedOut.run(prompt: AgentPrompt("hello")) { _ in }
+        expect(false, "a signed-out agy must fail the launch")
+    } catch let error as GeminiAgentRunner.RunError {
+        expect(error.userFacingDescription == "Gemini is signed out. To sign in, run `agy` in a terminal and sign in there.",
+               "signed out reads as a sign-in instruction: \(error.userFacingDescription)")
+    }
+    signedOut.stop()
+}
+#endif
+
+/// The five review findings (gemini-agy.md B1, S1, S2, S4, S5), each through
+/// the production runner and transport against the fake agy. Each prints its
+/// own verdict so one run shows every witness; any red fails the leg.
+private func runGeminiReviewWitnesses() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("agy-review-\(UUID().uuidString)", isDirectory: true)
+    let binDir = tmp.appendingPathComponent("bin", isDirectory: true)
+    try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+    let log = tmp.appendingPathComponent("agy.log")
+    try writeFakeAgy(in: binDir, log: log)
+    let oldPath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+    setenv("PATH", "\(binDir.path):\(oldPath)", 1)
+    defer { setenv("PATH", oldPath, 1) }
+    func takeLog() -> [String] {
+        let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        try? "".write(to: log, atomically: true, encoding: .utf8)
+        return text.split(separator: "\n").map(String.init)
+    }
+    var red: [String] = []
+    func witness(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String) {
+        print("WITNESS \(name): \(ok ? "PASS" : "FAIL — " + detail())")
+        if !ok { red.append(name) }
+    }
+
+    // S1. A stop that lands before the spawn holds: no agy, no turn.
+    let early = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+    early.stop()
+    var earlyStopped = false
+    do { try early.run(prompt: AgentPrompt("hello")) { _ in } } catch is AgentRunStopped { earlyStopped = true } catch {}
+    early.stop()
+    let earlyLog = takeLog()
+    witness("S1 stop before spawn", earlyStopped && !earlyLog.contains { $0.hasPrefix("argv acp") },
+            "stopped=\(earlyStopped), agy saw \(earlyLog)")
+
+    // S2. A resume that times out, or fails for another reason, fails the turn
+    //     and keeps the session: no load, no new session, no new id.
+    for (label, sessionId) in [("timeout", "slow-session"), ("other error", "busy-session")] {
+        let runner = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp, sessionId: sessionId,
+                                                     handshakeTimeout: 2))
+        let observed = ObservationBox()
+        runner.observeRuntimeObservations { observed.append($0) }
+        var failure: Error?
+        do { try runner.run(prompt: AgentPrompt("again")) { _ in } } catch { failure = error }
+        runner.stop()
+        let methods = takeLog().filter { $0.hasPrefix("method session/") }
+        let newIds = observed.all().filter { if case .providerSessionId = $0 { return true }; return false }
+        witness("S2 resume \(label) keeps the session",
+                failure != nil && !(failure is AgentRunStopped) && newIds.isEmpty
+                    && !methods.contains { $0.hasPrefix("method session/new") || $0.hasPrefix("method session/load") },
+                "error=\(String(describing: failure)), new ids=\(newIds), agy saw \(methods)")
+    }
+
+    // S4. An output-capped turn (max_tokens) completes like Claude's and
+    //     Codex's, and never reads as a full context.
+    let capped = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+    let cappedEvents = EventBox()
+    try capped.run(prompt: AgentPrompt("MAXTOKENS")) { cappedEvents.append($0) }
+    capped.stop()
+    _ = takeLog()
+    let endings = cappedEvents.all().compactMap { event -> (TurnOutcome, String?)? in
+        if case let .turnCompleted(_, _, outcome, message) = event { return (outcome, message) }
+        return nil
+    }
+    witness("S4 max_tokens completes", endings.count == 1 && endings[0].0 == .completed && endings[0].1 == nil,
+            "turn ended \(endings)")
+
+    // S5. A failed `agy models` that is not the signed-out answer reads as agy
+    //     unavailable with its own words, never as signed out.
+    let offlineFile = tmp.appendingPathComponent("offline")
+    try "".write(to: offlineFile, atomically: true, encoding: .utf8)
+    setenv("AGY_FAKE_OFFLINE_FILE", offlineFile.path, 1)
+    let offline = AgentModelCatalog()
+    offline.probeGeminiBackend(command: .init(executable: binDir.appendingPathComponent("agy").path, prefixArgs: []), timeout: 10)
+    unsetenv("AGY_FAKE_OFFLINE_FILE")
+    let offlineReadiness = offline.snapshot(for: .gemini).readiness
+    if case let .unavailable(reason) = offlineReadiness {
+        witness("S5 offline is unavailable, not signed out", reason.contains("network is unreachable"), "reason \(reason)")
+    } else {
+        witness("S5 offline is unavailable, not signed out", false, "readiness \(offlineReadiness)")
+    }
+    _ = takeLog()
+
+    // B1. 20,000 streamed frames while another thread polls what the tile
+    //     snapshot reads. The runner and transport locks must never cross.
+    let flood = GeminiAgentRunner(config: .init(model: "", cwd: tmp))
+    let polling = PollFlag()
+    let poller = Thread {
+        while polling.isOn {
+            _ = flood.canRespondToRequests
+            _ = flood.isSessionRunning
+            polling.bump()
+        }
+    }
+    poller.start()
+    let finished = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        _ = try? flood.run(prompt: AgentPrompt("FLOOD")) { _ in }
+        finished.signal()
+    }
+    let completed = finished.wait(timeout: .now() + 60) == .success
+    polling.off()
+    witness("B1 streaming while polled", completed, "the turn hung for 60s (polls=\(polling.count)): lock-order deadlock")
+    if completed { flood.stop() }
+    _ = takeLog()
+
+    if !red.isEmpty {
+        fputs("FAIL: gemini review witnesses red: \(red.joined(separator: ", "))\n", stderr)
+        Foundation.exit(1)
+    }
+}
+
+private final class PollFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = true
+    private var polls = 0
+    var isOn: Bool { lock.withLock { on } }
+    var count: Int { lock.withLock { polls } }
+    func bump() { lock.withLock { polls += 1 } }
+    func off() { lock.withLock { on = false } }
+}
+
+private final class ObservationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [AgentRuntimeObservation] = []
+    func append(_ item: AgentRuntimeObservation) { lock.withLock { items.append(item) } }
+    func all() -> [AgentRuntimeObservation] { lock.withLock { items } }
+}
+
+private final class EventBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [AgentRuntimeEvent] = []
+    func append(_ item: AgentRuntimeEvent) { lock.withLock { items.append(item) } }
+    func all() -> [AgentRuntimeEvent] { lock.withLock { items } }
+}
+
+/// Four real prompts through the production runner on Antigravity's `agy`,
+/// behind `LiveCheckGate`: a plain answer, one file tool use, a resume in a
+/// fresh process, and a cancel. Uses agy's own sign-in. The model is
+/// `CONTINUUM_GEMINI_LIVE_MODEL` (a catalogue id) or else the first one agy
+/// lists; the folder is `CONTINUUM_GEMINI_LIVE_DIR` or else a temp folder.
+func runGeminiAgentLiveCheck() throws {
+    let environment = ProcessInfo.processInfo.environment
+    let command = GeminiAgentRunner.liveResolvedCommand()
+    expect(command.prefixArgs.isEmpty, "gemini-live: agy must be on PATH")
+    let catalog = AgentModelCatalog()
+    catalog.probeGeminiBackend(command: command, timeout: 30)
+    let snapshot = catalog.snapshot(for: .gemini)
+    print("gemini-live: readiness \(snapshot.readiness); models \(snapshot.models)")
+    let model = environment["CONTINUUM_GEMINI_LIVE_MODEL"] ?? snapshot.seedModel ?? ""
+    expect(snapshot.models.contains(model), "gemini-live: agy does not list \(model)")
+
+    let project: URL
+    if let dir = environment["CONTINUUM_GEMINI_LIVE_DIR"], !dir.isEmpty {
+        project = URL(fileURLWithPath: dir, isDirectory: true)
+    } else {
+        project = FileManager.default.temporaryDirectory.appendingPathComponent("gemini-live-\(UUID().uuidString)", isDirectory: true)
+    }
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    let word = "marigold-\(UInt16.random(in: 1000...9999))"
+    try word.write(to: project.appendingPathComponent("word.txt"), atomically: true, encoding: .utf8)
+
+    final class SessionBox: @unchecked Sendable {
+        let lock = NSLock(); var id: String?
+    }
+    func makeRunner(sessionId: String?) -> (GeminiAgentRunner, SessionBox) {
+        let runner = GeminiAgentRunner(config: .init(
+            model: GeminiCLIBackend.modelArgument(forCatalogId: model), cwd: project,
+            sessionId: sessionId, promptTimeout: 240))
+        let box = SessionBox()
+        runner.observeRuntimeObservations { observation in
+            if case let .providerSessionId(id) = observation { box.lock.withLock { box.id = id } }
+        }
+        return (runner, box)
+    }
+    struct Turn { var text = ""; var deltas = 0; var tools = 0; var context: AgentContextWindowSnapshot?; var outcome: TurnOutcome? }
+    func summarize(_ events: [AgentRuntimeEvent]) -> Turn {
+        var turn = Turn()
+        for event in events {
+            switch event {
+            case let .contentDelta(_, _, .assistant, delta): turn.text += delta; turn.deltas += 1
+            case .itemStarted: turn.tools += 1
+            case let .contextWindowUpdated(_, value): turn.context = value
+            case let .turnCompleted(_, _, result, _): turn.outcome = result
+            default: break
+            }
+        }
+        return turn
+    }
+    func send(_ runner: GeminiAgentRunner, _ label: String, _ text: String) -> Turn {
+        let events = EventBox()
+        do {
+            try runner.run(prompt: AgentPrompt(text)) { events.append($0) }
+        } catch let error as GeminiAgentRunner.RunError {
+            print("gemini-live: \(label) FAILED: \(error.userFacingDescription)")
+            Foundation.exit(1)
+        } catch {
+            print("gemini-live: \(label) FAILED: \(error)")
+            Foundation.exit(1)
+        }
+        let turn = summarize(events.all())
+        print("gemini-live: \(label): \(turn.deltas) text deltas; \(turn.tools) tool items; context \(turn.context?.usedTokens ?? -1)/\(turn.context?.maxTokens ?? -1); outcome \(String(describing: turn.outcome)); text \(turn.text)")
+        return turn
+    }
+
+    // 1. A plain answer.
+    let (first, firstSession) = makeRunner(sessionId: nil)
+    let plain = send(first, "plain", "Reply with only the word hydrogen, in lowercase.")
+    expect(plain.outcome == .completed, "gemini-live: the plain turn did not complete")
+    expect(plain.text.lowercased().contains("hydrogen"), "gemini-live: the plain answer is wrong")
+    expect((plain.context?.usedTokens ?? 0) > 0 && (plain.context?.maxTokens ?? 0) > 0, "gemini-live: the context meter never filled")
+
+    // 2. One tool use in the folder.
+    let tool = send(first, "tool", "Read word.txt in the current folder with your file tool, then reply with only the word in it.")
+    expect(tool.outcome == .completed, "gemini-live: the tool turn did not complete")
+    expect(tool.tools > 0, "gemini-live: no tool call was reported")
+    expect(tool.text.contains(word), "gemini-live: the reply must contain the word only the file holds")
+    let sessionId = firstSession.lock.withLock { firstSession.id }
+    expect(sessionId?.isEmpty == false, "gemini-live: no provider session id was reported")
+    expect(first.isSessionRunning, "gemini-live: the session must stay open and idle after a turn")
+    first.stop()
+    expect(!first.isSessionRunning, "gemini-live: stop must close the session")
+
+    // 3. Resume in a fresh agy process.
+    let (second, secondSession) = makeRunner(sessionId: sessionId)
+    defer { second.stop() }
+    let resumed = send(second, "resume", "Without using any tools: what word did word.txt contain? Reply with only that word.")
+    expect(secondSession.lock.withLock { secondSession.id } == sessionId, "gemini-live: the resume opened a different session")
+    expect(resumed.outcome == .completed && resumed.text.contains(word), "gemini-live: the resumed session forgot the earlier turn")
+    expect(resumed.tools == 0, "gemini-live: the resumed turn used a tool, so it does not prove the session was resumed")
+
+    // 4. A cancel mid-turn.
+    let events = EventBox()
+    let done = DispatchSemaphore(value: 0)
+    final class ErrorBox: @unchecked Sendable { var error: Error? }
+    let failure = ErrorBox()
+    DispatchQueue.global().async {
+        do { try second.run(prompt: AgentPrompt("Count from 1 to 400, one number per line, and nothing else.")) { events.append($0) } }
+        catch { failure.error = error }
+        done.signal()
+    }
+    let deadline = Date().addingTimeInterval(60)
+    while Date() < deadline, !events.all().contains(where: { if case .contentDelta = $0 { return true }; return false }) {
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    try second.interrupt()
+    let settled = done.wait(timeout: .now() + 30) == .success
+    let cancelled = summarize(events.all())
+    print("gemini-live: cancel: settled \(settled); error \(String(describing: failure.error)); \(cancelled.deltas) text deltas; outcome \(String(describing: cancelled.outcome)); text tail \(cancelled.text.suffix(40))")
+    expect(settled && failure.error == nil, "gemini-live: the cancelled turn did not end cleanly")
+    expect(cancelled.outcome == .cancelled || cancelled.outcome == .interrupted, "gemini-live: the cancel was not reported as a cancel")
+    expect(!cancelled.text.contains("400"), "gemini-live: the turn ran to the end, so nothing was cancelled")
+    expect(second.isSessionRunning, "gemini-live: the session must survive a cancel")
+    print("gemini-live passed")
+}

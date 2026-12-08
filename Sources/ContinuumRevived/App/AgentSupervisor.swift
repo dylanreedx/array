@@ -276,6 +276,19 @@ extension CodexAgentRunner: AgentCompactionRunning {}
 extension CodexAgentRunner: AgentSteeringRunning {
     var hasBackgroundWork: Bool { false }
 }
+extension GeminiAgentRunner: AgentRunning {}
+extension GeminiAgentRunner: AgentRequestResponding {}
+extension GeminiAgentRunner: AgentSteeringRunning {}
+extension GeminiAgentRunner {
+    var keepsSessionAliveBetweenTurns: Bool { true }
+    var canAcceptAnotherTurn: Bool { isSessionRunning }
+    var commandCapabilities: AgentSessionCommandCapabilities {
+        AgentSessionCommandCapabilities(
+            interpretsLeadingSlash: false,
+            canDelegateCommands: true,
+            advertisedNames: advertisedCommandNames)
+    }
+}
 
 private final class RefusingAgentRunner: AgentRunning,  Sendable {
     struct Refusal: Error, CustomStringConvertible { let description: String }
@@ -320,6 +333,10 @@ struct AgentNameTitler: Equatable, Sendable {
         switch harness {
         case .claudeCode: model = ClaudeCLIBackend.modelArgument(forCatalogId: record.model)
         case .codex: model = CodexCLIBackend.modelArgument(forCatalogId: record.model)
+        // `agy -p` saves a conversation and loads the user's MCP servers, which
+        // the titler rules forbid; agy titles its own sessions instead
+        // (`providerTitle`, adopted after each turn).
+        case .gemini: return nil
         case .pi: model = record.model
         }
         return AgentNameTitler(harness: harness, command: resolved, model: model)
@@ -334,6 +351,7 @@ struct AgentNameTitler: Equatable, Sendable {
         switch harness {
         case .claudeCode: command = ClaudeAgentRunner.liveResolvedCommand()
         case .codex: command = CodexAgentRunner.liveResolvedCommand()
+        case .gemini: command = GeminiAgentRunner.liveResolvedCommand()
         case .pi: command = PiAgentRunner.liveResolvedCommand()
         }
         return command.prefixArgs.isEmpty ? command : nil
@@ -433,6 +451,9 @@ enum AgentNameOneShot {
                     "--output-schema", schemaFile.path, "-o", lastMessageFile.path,
                     "-m", titler.model]
                 + (CodexCLIBackend.effortArgument(forThinking: "low", model: titler.model).map { ["-c", "model_reasoning_effort=\($0)"] } ?? [])
+        case .gemini:
+            // Never reached: `AgentNameTitler.resolve` offers no Gemini titler.
+            return []
         case .pi:
             return ["--no-session", "--print", "--mode", "text",
                     "--model", titler.model,
@@ -628,7 +649,7 @@ enum AgentNameOneShot {
             }
         case .codex:
             if let directory = titler.configDirectory, !directory.isEmpty { environment["CODEX_HOME"] = directory }
-        case .pi:
+        case .gemini, .pi:
             break
         }
         environment.merge(environmentOverrides) { _, override in override }
@@ -1853,6 +1874,8 @@ final class AgentSupervisor {
     /// Agents whose harness title has already been polled for the current turn
     /// count, so a burst of completions cannot start a file read per event.
     private var harnessTitleTasks: Set<AgentID> = []
+    /// The latest session title a harness reported for each agent (agy).
+    private var providerTitles: [AgentID: String] = [:]
     /// How many times the AUTOMATIC generated-name path has been tried per agent.
     /// Bounded, because naming is best-effort and retrying a provider that is
     /// simply not installed on every subsequent turn is how a convenience
@@ -2982,8 +3005,10 @@ final class AgentSupervisor {
         case .codex:
             return codexRunner(for: record, workspaceMCP: launch.workspaceMCP,
                                codexHome: launch.accountConfigDirectory, hostInstructions: hostInstructions)
+        case .gemini:
+            return geminiRunner(for: record, workspaceMCP: launch.workspaceMCP, hostInstructions: hostInstructions)
         case .pi: return piRunner(for: launch, hostInstructions: hostInstructions)
-        case nil: return RefusingAgentRunner(reason: "This agent has unresolved harness ownership. Choose Claude Code, Codex, or Pi in the agent composer. Help → Environment Setup…")
+        case nil: return RefusingAgentRunner(reason: "This agent has unresolved harness ownership. Choose Claude Code, Codex, Gemini, or Pi in the agent composer. Help → Environment Setup…")
         }
     }
 
@@ -3031,6 +3056,26 @@ final class AgentSupervisor {
         // Resolved per process launch, off the main thread (see codexRunnerConfig).
         config.hostInstructions = { hostInstructions.claudeText() }
         return ClaudeAgentRunner(config: config)
+    }
+
+    nonisolated static func geminiRunner(
+        for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil,
+        hostInstructions: HostLaunchInstructions = .shared
+    ) -> AgentRunning {
+        var config = geminiRunnerConfig(for: record, workspaceMCP: workspaceMCP)
+        // Resolved per process launch, off the main thread (see codexRunnerConfig).
+        config.hostInstructions = { hostInstructions.geminiText() }
+        return GeminiAgentRunner(config: config)
+    }
+
+    nonisolated static func geminiRunnerConfig(for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil) -> GeminiAgentRunner.Config {
+        GeminiAgentRunner.Config(
+            model: GeminiCLIBackend.modelArgument(forCatalogId: record.model),
+            cwd: URL(fileURLWithPath: record.lastObservedWhere, isDirectory: true),
+            sessionId: record.providerSessionId,
+            workspaceMCP: workspaceMCP,
+            processOwner: AgentProcessAttribution.ownerTag(for: record.id)
+        )
     }
 
     /// What a claude-backed runner is built with. The catalogue's provider
@@ -3359,6 +3404,12 @@ final class AgentSupervisor {
         // TR-04 — the harness's own command list. In-memory only and per
         // launch: it is a fact about THIS session, and a stale list persisted
         // across a CLI upgrade would refuse commands the new binary has.
+        // agy's own session title, held until the turn ends and the naming
+        // ladder decides whether to adopt it. In memory: agy re-sends it.
+        if case let .providerTitle(title) = observation {
+            providerTitles[id] = title
+            return
+        }
         if case let .advertisedCommands(names) = observation {
             advertisedCommandNames[id] = Set(names)
             invalidateCommandCatalogue(for: id)
@@ -3555,8 +3606,8 @@ final class AgentSupervisor {
             guard command.prefixArgs.isEmpty else { return nil }
             return AgentAccountUsageProbe.readCodex(
                 command: command, codexHome: account.configDirectory, timeout: 8)
-        case .pi:
-            // Pi reports no identity and no limits; there is nothing to ask.
+        case .gemini, .pi:
+            // Neither reports an identity or limits; there is nothing to ask.
             return nil
         }
     }
@@ -6235,7 +6286,7 @@ final class AgentSupervisor {
 
     static func sendRefusal(record: AgentRecord, catalog: AgentModelCatalog = .shared) -> String? {
         guard let harness = record.harness else {
-            return "This agent's harness ownership is unresolved. Choose Claude Code, Codex, or Pi and a model it owns."
+            return "This agent's harness ownership is unresolved. Choose Claude Code, Codex, Gemini, or Pi and a model it owns."
         }
         let snapshot = catalog.snapshot(for: harness)
         if let refusal = readinessRefusal(for: harness, catalog: catalog, retry: "send again") { return refusal }
@@ -6266,6 +6317,7 @@ final class AgentSupervisor {
         switch harness {
         case .claudeCode: return "run `claude` in a terminal and use /login"
         case .codex: return "run `codex login` in a terminal"
+        case .gemini: return GeminiCLIBackend.signInInstruction
         case .pi: return "run `pi` in a terminal and use /login <provider>"
         }
     }
@@ -9123,6 +9175,9 @@ final class AgentSupervisor {
         }) == true {
             return unavailable("Context compaction is already queued")
         }
+        if record.harness == .gemini {
+            return unavailable("Array can't compact a Gemini agent's context; agy manages it")
+        }
         if record.harness == .codex {
             guard CodexCLIBackend.transportOverride() == .appServer else {
                 return unavailable("Codex compaction requires app-server transport")
@@ -10910,6 +10965,8 @@ final class AgentSupervisor {
         switch record.harness {
         case .claudeCode:
             refreshClaudeHarnessTitle(for: id, record: record)
+        case .gemini:
+            finishHarnessTitle(providerTitles[id], for: id)
         case .codex, .pi:
             requestAutomaticGeneratedName(for: id, record: record)
         case nil:
@@ -11700,6 +11757,7 @@ final class AgentSupervisor {
         switch pause.harness {
         case .claudeCode: hasSession = record.latestTurnAt != nil || record.providerSessionId != nil
         case .codex: hasSession = record.codexThreadId?.isEmpty == false
+        case .gemini: hasSession = record.providerSessionId?.isEmpty == false
         case .pi: hasSession = false
         }
         guard hasSession, !isSharedAgent(id) else {
@@ -13273,6 +13331,7 @@ final class AgentSupervisor {
         }
         if harnessChanged {
             advertisedCommandNames[id] = nil
+            providerTitles[id] = nil
             preparedCommandRunners.removeValue(forKey: id)?.runner.stop()
         }
         setRecord(record, for: id)
@@ -15188,6 +15247,8 @@ final class AgentSupervisor {
             switch record.harness {
             case .claudeCode: capabilities = .claudeOneShot
             case .pi where Self.piSessionTransportEnabled(): capabilities = PiRpcAgentRunner.unboundCommandCapabilities
+            // ACP runs an advertised command sent as `/name` prompt text.
+            case .gemini: capabilities = AgentSessionCommandCapabilities(interpretsLeadingSlash: false, canDelegateCommands: true)
             case .pi, .codex, nil: capabilities = .oneShotProse
             }
         } else {
@@ -24067,6 +24128,7 @@ struct FakeTitlerCLI {
         switch harness {
         case .claudeCode: name = "claude"
         case .codex: name = "codex"
+        case .gemini: name = "gemini"
         case .pi: name = "pi"
         }
         executable = binDirectory.appendingPathComponent(name, isDirectory: false)
@@ -24081,6 +24143,10 @@ struct FakeTitlerCLI {
             emit = #"printf '%s\n' '{"type":"thread.started"}'; printf '{"name":"%s"}' "\#(title)" > "$out""#
         case (.codex, .fail):
             emit = #"printf 'not json at all' > "$out""#
+        case (.gemini, .succeed(let title)):
+            emit = #"printf '{"name":"%s"}\n' "\#(title)""#
+        case (.gemini, .fail):
+            emit = #"printf 'not a json name at all\n'"#
         case (.pi, .succeed(let title)):
             emit = #"printf '{"name":"%s"}\n' "\#(title)""#
         case (.pi, .fail):
@@ -24142,6 +24208,8 @@ private func titlerCommands(in directory: URL) -> @Sendable (AgentHarness) -> Pi
             command = ClaudeAgentRunner.resolvedCommand(pathDirs: [path], extraDirs: [], fileExists: fileExists)
         case .codex:
             command = CodexAgentRunner.resolvedCommand(pathDirs: [path], extraDirs: [], fileExists: fileExists)
+        case .gemini:
+            command = GeminiAgentRunner.resolvedCommand(pathDirs: [path], extraDirs: [], fileExists: fileExists)
         case .pi:
             command = PiAgentRunner.resolvedCommand(pathDirs: [path], extraDirs: [], fileExists: fileExists)
         }

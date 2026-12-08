@@ -43,6 +43,10 @@ public final class AgentModelCatalog: @unchecked Sendable {
     private var codexBackendDisplayNames: [String: String] = [:]
     private var codexBackendContextWindows: [String: Int] = [:]
     private var codexBackendDefault: String?
+    private var geminiBackendModels: [String] = []
+    private var geminiBackendDisplayNames: [String: String] = [:]
+    private var geminiBackendContextWindows: [String: Int] = [:]
+    private var geminiBackendDefault: String?
     /// Live refreshing is opt-in and only the real app opts in (startup).
     /// QA never enables it, so presenting pickers in checks can never spawn
     /// a probe or race fixture options.
@@ -69,7 +73,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
     private var probeLaunchCount = 0
 
     private var readinessByHarness: [AgentHarness: HarnessReadiness] = [
-        .claudeCode: .ready, .codex: .ready, .pi: .ready,
+        .claudeCode: .ready, .codex: .ready, .gemini: .ready, .pi: .ready,
     ]
     private var refreshedAtByHarness: [AgentHarness: Date] = [:]
 
@@ -109,6 +113,12 @@ public final class AgentModelCatalog: @unchecked Sendable {
                     return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: fixture.models, displayNames: fixture.displayNames, refreshedAt: refreshedAt, defaultModel: fixture.defaultModel)
                 }
                 return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: codexBackendModels, displayNames: codexBackendDisplayNames, contextWindows: codexBackendContextWindows, refreshedAt: refreshedAt, defaultModel: codexBackendDefault)
+            case .gemini:
+                if geminiBackendModels.isEmpty, qa {
+                    let fixture = AgentCatalogQAFixture.gemini
+                    return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: fixture.models, displayNames: fixture.displayNames, contextWindows: fixture.contextWindows, refreshedAt: refreshedAt, defaultModel: fixture.defaultModel)
+                }
+                return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: geminiBackendModels, displayNames: geminiBackendDisplayNames, contextWindows: geminiBackendContextWindows, refreshedAt: refreshedAt, defaultModel: geminiBackendDefault)
             case .pi:
                 return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: liveOptions ?? (qa ? AgentCatalogQAFixture.pi : []), displayNames: liveDisplayNames, contextWindows: liveContextWindows, refreshedAt: refreshedAt)
             }
@@ -129,6 +139,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
             var union = base
             union += claudeBackendModels.filter { !union.contains($0) }
             union += codexBackendModels.filter { !union.contains($0) }
+            union += geminiBackendModels.filter { !union.contains($0) }
             return union
         }
     }
@@ -141,15 +152,16 @@ public final class AgentModelCatalog: @unchecked Sendable {
     /// callers fall back to the id, which is also the QA state (no store is
     /// read outside `startRefresh`), so pinned titles never depend on it.
     public func displayName(for id: String) -> String? {
-        lock.withLock { liveDisplayNames[id] ?? claudeBackendDisplayNames[id] ?? codexBackendDisplayNames[id] }
+        lock.withLock { liveDisplayNames[id] ?? claudeBackendDisplayNames[id] ?? codexBackendDisplayNames[id] ?? geminiBackendDisplayNames[id] }
     }
 
     public func displayNamesSnapshot() -> [String: String] {
         lock.withLock {
             // pi's names win over the native CLIs' (they are model-specific); the
-            // two native sets never share an id (anthropic/* vs openai-codex/*).
+            // native sets never share an id (anthropic/* vs openai-codex/* vs google/*).
             claudeBackendDisplayNames
                 .merging(codexBackendDisplayNames) { claude, _ in claude }
+                .merging(geminiBackendDisplayNames) { existing, _ in existing }
                 .merging(liveDisplayNames) { _, pi in pi }
         }
     }
@@ -371,6 +383,31 @@ public final class AgentModelCatalog: @unchecked Sendable {
         }
     }
 
+    public func apply(geminiBackendAvailable available: Bool) {
+        lock.withLock {
+            if !available {
+                geminiBackendModels = []
+                geminiBackendDisplayNames = [:]
+                geminiBackendContextWindows = [:]
+                geminiBackendDefault = nil
+            }
+            readinessByHarness[.gemini] = available ? .ready : .loggedOut
+            refreshedAtByHarness[.gemini] = Date()
+        }
+    }
+
+    public func apply(geminiCatalog snapshot: AgentHarnessCatalogSnapshot) {
+        guard snapshot.harness == .gemini, !snapshot.models.isEmpty else { return }
+        lock.withLock {
+            geminiBackendModels = snapshot.models
+            geminiBackendDisplayNames = snapshot.displayNames
+            geminiBackendContextWindows = snapshot.contextWindows
+            geminiBackendDefault = snapshot.defaultModel
+            readinessByHarness[.gemini] = .ready
+            refreshedAtByHarness[.gemini] = Date()
+        }
+    }
+
     public func resetForQA(options: [String]? = nil, displayNames: [String: String] = [:]) {
         lock.withLock {
             advertisedEfforts = [:]
@@ -383,10 +420,14 @@ public final class AgentModelCatalog: @unchecked Sendable {
             codexBackendDisplayNames = [:]
             codexBackendContextWindows = [:]
             codexBackendDefault = nil
+            geminiBackendModels = []
+            geminiBackendDisplayNames = [:]
+            geminiBackendContextWindows = [:]
+            geminiBackendDefault = nil
             liveRefreshEnabled = false
             lastRefreshStartedAt = nil
             refreshInFlight = false
-            readinessByHarness = [.claudeCode: .checking, .codex: .checking, .pi: options == nil ? .checking : .ready]
+            readinessByHarness = [.claudeCode: .checking, .codex: .checking, .gemini: .checking, .pi: options == nil ? .checking : .ready]
             refreshedAtByHarness = [:]
         }
     }
@@ -402,6 +443,8 @@ public final class AgentModelCatalog: @unchecked Sendable {
             case .codex:
                 advertisedEfforts[.codex] = snapshot.effortLevels
                 codexBackendModels = snapshot.models; codexBackendDisplayNames = snapshot.displayNames; codexBackendContextWindows = snapshot.contextWindows; codexBackendDefault = snapshot.defaultModel
+            case .gemini:
+                geminiBackendModels = snapshot.models; geminiBackendDisplayNames = snapshot.displayNames; geminiBackendContextWindows = snapshot.contextWindows; geminiBackendDefault = snapshot.defaultModel
             case .pi:
                 advertisedEfforts[.pi] = snapshot.effortLevels
                 liveOptions = snapshot.models; liveDisplayNames = snapshot.displayNames; liveContextWindows = snapshot.contextWindows
@@ -423,6 +466,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
             liveRefreshEnabled = true
             readinessByHarness[.claudeCode] = .checking
             readinessByHarness[.codex] = .checking
+            readinessByHarness[.gemini] = .checking
             readinessByHarness[.pi] = .checking
         }
         requestRefresh(minimumInterval: 0)
@@ -481,6 +525,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
             { $0.probePi(timeout: $1) },
             { $0.probeClaudeBackend(timeout: $1) },
             { $0.probeCodexBackend(timeout: $1) },
+            { $0.probeGeminiBackend(timeout: $1) },
         ]
         for probe in probes {
             DispatchQueue.global(qos: .utility).async(group: group) { [weak self] in
@@ -741,7 +786,8 @@ public final class AgentModelCatalog: @unchecked Sendable {
         arguments: [String],
         includeStderr: Bool,
         timeout: TimeInterval,
-        hung: inout Bool
+        hung: inout Bool,
+        failure: ((String) -> Void)? = nil
     ) -> String? {
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = PiAgentRunner.augmentedPath(
@@ -789,9 +835,52 @@ public final class AgentModelCatalog: @unchecked Sendable {
         // Something is still running or still holding the output: end it all.
         if status == nil || open.contains(true) { child.terminateGroup(graceSeconds: ProcessGroupChild.Grace.harness) }
         // Zero is a normal exit with code 0.
-        guard status == 0 else { return nil }
+        guard status == 0 else {
+            if status != nil { failure?((String(data: output[1], encoding: .utf8) ?? "") + (String(data: output[0], encoding: .utf8) ?? "")) }
+            return nil
+        }
         guard let text = String(data: output[0], encoding: .utf8) else { return nil }
         return includeStderr ? text + (String(data: output[1], encoding: .utf8) ?? "") : text
+    }
+
+    /// The Gemini harness's catalogue contribution, from Antigravity's `agy`.
+    /// `agy models` is both the list and the readiness signal: signed in it
+    /// exits 0 with the account's models; signed out it exits 1 asking the user
+    /// to sign in. Only that answer reads as signed out; any other failure is
+    /// agy unavailable, with its own words. Array never reads agy's credentials.
+    private func probeGeminiBackend(timeout: TimeInterval) {
+        let command = GeminiAgentRunner.liveResolvedCommand()
+        guard command.prefixArgs.isEmpty || probeExecutor != nil else {
+            apply(geminiBackendAvailable: false)
+            apply(readiness: .missing, for: .gemini)
+            return
+        }
+        probeGeminiBackend(command: command, timeout: timeout)
+    }
+
+    public func probeGeminiBackend(command: PiAgentRunner.ResolvedCommand, timeout: TimeInterval) {
+        var hung = false
+        var failureText: String?
+        guard let output = boundedProbeOutput(
+            command: command,
+            arguments: GeminiCLIBackend.modelProbeArguments,
+            timeout: timeout, hung: &hung, failure: { failureText = $0 })
+        else {
+            apply(geminiBackendAvailable: false)
+            if hung {
+                apply(readiness: .unavailable(Self.notRespondingReason), for: .gemini)
+            } else if !GeminiCLIBackend.isSignedOutAnswer(failureText ?? "") {
+                apply(readiness: .unavailable(GeminiCLIBackend.modelsFailureReason(failureText)), for: .gemini)
+            }
+            return
+        }
+        guard let snapshot = GeminiCLIBackend.parseModelsListing(output) else {
+            apply(geminiBackendAvailable: false)
+            apply(readiness: .unavailable("this account has no Gemini models"), for: .gemini)
+            return
+        }
+        apply(geminiCatalog: snapshot)
+        apply(geminiBackendAvailable: true)
     }
 
     /// One bounded subprocess: output on success, nil on launch failure,
@@ -806,14 +895,16 @@ public final class AgentModelCatalog: @unchecked Sendable {
         arguments: [String],
         includeStderr: Bool = false,
         timeout: TimeInterval,
-        hung: inout Bool
+        hung: inout Bool,
+        failure: ((String) -> Void)? = nil
     ) -> String? {
         let injected = lock.withLock { () -> ProbeExecutor? in
             probeLaunchCount += 1
             return probeExecutor
         }
         if let injected { return injected(command, arguments, timeout) }
-        return Self.runProbe(command: command, arguments: arguments, includeStderr: includeStderr, timeout: timeout, hung: &hung)
+        return Self.runProbe(command: command, arguments: arguments, includeStderr: includeStderr, timeout: timeout, hung: &hung,
+                             failure: failure)
     }
     #else
     private func startProbe(timeout: TimeInterval = 5.0) { finishRefresh() }

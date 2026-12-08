@@ -175,7 +175,6 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         let tier = FitTier.allCases.first { requiredWidth(for: $0) <= bounds.width } ?? .iconOnlyHarness
         if tier != fitTier {
             fitTier = tier
-            effortButton.isHidden = tier >= .hiddenEffort
             isInstallingFitDecision = true
             rebuildChoices()
             isInstallingFitDecision = false
@@ -226,7 +225,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         let providerAndModel = ChoiceButton.insideFittingWidth(forTitle: harnessTitle, zoom: pageZoom)
             + ComposerInside.markWidth(zoom: pageZoom, hasTitle: !harnessTitle.isEmpty)
             + gap + ChoiceButton.insideFittingWidth(forTitle: modelTitle, zoom: pageZoom)
-        return tier >= .hiddenEffort
+        return tier >= .hiddenEffort || !Self.hasEffortPicker(selectedHarness)
             ? providerAndModel
             : providerAndModel + gap + ChoiceButton.insideFittingWidth(forTitle: effortTitle, zoom: pageZoom)
     }
@@ -290,10 +289,24 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         applyTokens()
     }
 
+    /// agy names the effort in the model id (`gemini-4-hydrogen-low`), so the
+    /// model picker IS the effort picker; a second control could only show a
+    /// stored `thinking` the agent never runs with.
+    static func hasEffortPicker(_ harness: AgentHarness) -> Bool { harness != .gemini }
+
+    private static func providerIconKey(for harness: AgentHarness) -> String {
+        switch harness {
+        case .claudeCode: return "anthropic/"
+        case .codex: return "openai/"
+        case .gemini: return "google/"
+        case .pi: return "pi"
+        }
+    }
+
     private func rebuildChoices() {
-        harnessButton.selectedIcon = .provider(selectedHarness == .claudeCode ? "anthropic/" : selectedHarness == .codex ? "openai/" : "pi")
+        harnessButton.selectedIcon = .provider(Self.providerIconKey(for: selectedHarness))
         harnessButton.items = AgentHarness.allCases.map { harness in
-            ChoiceItem(id: harness.rawValue, title: harness.rawValue, icon: .provider(harness == .claudeCode ? "anthropic/" : harness == .codex ? "openai/" : "pi"))
+            ChoiceItem(id: harness.rawValue, title: harness.rawValue, icon: .provider(Self.providerIconKey(for: harness)))
         }
         harnessButton.selectedID = selectedHarness.rawValue
         let overrides = triggerOverrides(for: fitTier)
@@ -306,6 +319,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
             ChoiceItem(id: model, title: snapshot.displayNames[model] ?? model, icon: .provider(model))
         }
         modelButton.selectedTitleOverride = overrides.model
+        effortButton.isHidden = fitTier >= .hiddenEffort || !Self.hasEffortPicker(selectedHarness)
         let efforts = AgentModelConfig.thinkingOptions(for: settings.model, harness: selectedHarness)
         // Each level wears rising bars, filled to its place in the CLI's own order.
         effortButton.items = efforts.enumerated().map { index, effort in
@@ -405,6 +419,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         switch harness {
         case .claudeCode: return "Claude"
         case .codex: return "Codex"
+        case .gemini: return "Gemini"
         case .pi: return "Pi"
         }
     }
@@ -445,6 +460,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
     }
     var qaFitTier: FitTier { fitTier }
     func qaRequiredWidth(for tier: FitTier) -> CGFloat { requiredWidth(for: tier) }
+    var qaModelItems: [ChoiceItem] { modelButton.items }
     var qaModelTitles: [String] { modelButton.items.map(\.title) }
     var qaEffortTitles: [String] { effortButton.items.map(\.title) }
     /// The row's own measured-fit verdict for what is currently installed: when

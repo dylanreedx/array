@@ -444,7 +444,10 @@ struct SettingsFieldRow: View {
         case let .choice(key, _, _, _, _) where key == AgentBackendConfig.key:
             SettingsChoiceButtonRow(model: model, row: row, identifier: "settings.agentCLI")
         case let .choice(key, _, _, _, _) where key == AgentModelConfig.thinkingKey:
-            SettingsChoiceButtonRow(model: model, row: row, identifier: "settings.agentEffort")
+            // agy's model ids carry the effort, so the Model row already chose it.
+            if AgentComposerFooterView.hasEffortPicker(model.currentHarness) {
+                SettingsChoiceButtonRow(model: model, row: row, identifier: "settings.agentEffort")
+            }
         case let .choice(key, _, _, _, _) where key == AppTheme.defaultsKey:
             NeutralThemePickerRow(model: model, row: row)
         case let .choice(key, _, _, _, _) where key == SidebarHeaderBackground.defaultsKey:
@@ -851,6 +854,7 @@ private struct SettingsHarnessRows: View {
         switch harness {
         case .claudeCode: return "Signs in with your Claude account."
         case .codex: return "Signs in with your ChatGPT account."
+        case .gemini: return "Signs in with your Google account through Antigravity's agy."
         case .pi: return "Signs in per provider with pi's /login."
         }
     }

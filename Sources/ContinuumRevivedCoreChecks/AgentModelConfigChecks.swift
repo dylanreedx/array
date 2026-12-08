@@ -78,6 +78,7 @@ func runAgentModelConfigChecks() {
         .pi: catalogue,
         .claudeCode: anthropicCatalogue,
         .codex: catalogue,
+        .gemini: Set(AgentCatalogQAFixture.gemini.models),
     ]
 
     // 1. The default is an exact id of the harness that seeds a new agent — not a
@@ -329,14 +330,14 @@ func runAgentModelCatalogChecks() {
         var observedPeak: Int { lock.withLock { peak } }
     }
     let counter = ProbeOverlapCounter()
-    let allThreeArrived = DispatchSemaphore(value: 0)
+    let allFourArrived = DispatchSemaphore(value: 0)
     let overlapping = AgentModelCatalog(probeExecutor: { _, _, _ in
-        if counter.arrive() == 3 {
-            // Release everyone once the third probe proves the overlap.
-            for _ in 0..<3 { allThreeArrived.signal() }
+        if counter.arrive() == 4 {
+            // Release everyone once the fourth probe proves the overlap.
+            for _ in 0..<4 { allFourArrived.signal() }
         }
         // Bounded so a serial regression fails the count instead of hanging a leg.
-        _ = allThreeArrived.wait(timeout: .now() + 5)
+        _ = allFourArrived.wait(timeout: .now() + 5)
         return nil
     })
     let finished = DispatchGroup()
@@ -348,8 +349,8 @@ func runAgentModelCatalogChecks() {
     _ = finished.wait(timeout: .now() + 20)
     Thread.sleep(forTimeInterval: 0.5)
     let observed = counter.observedPeak
-    expect(observed == 3,
-           "AgentModelCatalog: peak \(observed) of 3 readiness probes in flight together — they are running serially, so worst-case readiness costs 3x the per-probe cap and widens the window where a prompt is refused as \"still starting up\"")
+    expect(observed == 4,
+           "AgentModelCatalog: peak \(observed) of 4 readiness probes in flight together — they are running serially, so worst-case readiness costs 4x the per-probe cap and widens the window where a prompt is refused as \"still starting up\"")
     #endif
 
     print("AgentModelCatalog checks passed: table parse (header/ANSI/order), non-empty-replace semantics, live options drive resolution with first-usable fallback, models-store display names, QA-inert throttled refresh, and all three readiness probes run concurrently")

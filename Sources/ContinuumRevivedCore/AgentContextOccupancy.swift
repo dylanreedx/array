@@ -55,7 +55,7 @@ public enum AgentContextOccupancy {
             guard !parts.isEmpty else { return nil }
             let total = parts.reduce(0, +)
             return total > 0 ? total : nil
-        case .codexRolloutTokenCount:
+        case .codexRolloutTokenCount, .geminiUsageUpdate:
             guard let used = snapshot.usedTokens, used >= 0 else { return nil }
             return used
         case .codexTurnUsage, .claudeResultUsage:

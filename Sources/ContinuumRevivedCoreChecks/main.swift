@@ -777,6 +777,16 @@ func runMainActorCheck(_ body: @escaping @MainActor () async throws -> Void) thr
     try result.get()
 }
 
+if CommandLine.arguments.contains("--gemini-agent-live-check") {
+    try runGeminiAgentLiveCheck()
+    Foundation.exit(0)
+}
+
+if CommandLine.arguments.contains("--gemini-agent-backend-check") {
+    try runGeminiAgentBackendChecks()
+    Foundation.exit(0)
+}
+
 if CommandLine.arguments.contains("--local-pairing-endpoint-check") {
     try runAsyncCheck {
         try await runLocalPairingEndpointChecks()
@@ -6992,7 +7002,7 @@ do {
 do {
     let registry = LaunchProfileRegistry()
     let ids = registry.all().map(\.id)
-    expect(ids == ["shell", "claude", "codex", "nvim", "custom"], "Registry returns 5 built-ins in stable order, got \(ids)")
+    expect(ids == ["shell", "claude", "codex", "agy", "nvim", "custom"], "Registry returns 6 built-ins in stable order, got \(ids)")
     expect(registry.spec(for: "shell")?.title == "Shell", "shell spec has title Shell")
     expect(registry.spec(for: "shell")?.agentKind == nil, "shell spec is not an agent")
     expect(registry.spec(for: "claude")?.displayName == "Claude CLI Terminal", "claude spec is labeled as an explicit CLI terminal")

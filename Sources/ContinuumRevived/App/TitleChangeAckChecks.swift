@@ -109,6 +109,7 @@ enum TitleChangeAckChecks {
                     switch harness {
                     case .claudeCode: return ClaudeAgentRunner.userMessageText(prompt)
                     case .codex: return CodexCLIBackend.promptArgument(prompt)
+                    case .gemini: return prompt.providerText
                     case .pi: return prompt.text
                     }
                 }

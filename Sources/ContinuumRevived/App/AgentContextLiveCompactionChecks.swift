@@ -255,6 +255,8 @@ func runAgentContextLiveCompactionChecks() async throws {
             config.extraArgs += ["--tools", "", "--strict-mcp-config", "--setting-sources", "",
                                  "--settings", #"{"disableAllHooks":true}"#]
             return ClaudeAgentRunner(config: config)
+        case .gemini:
+            return AgentSupervisor.productionRunner(for: launch)
         case .codex:
             var config = AgentSupervisor.codexRunnerConfig(for: launch.record, workspaceMCP: nil)
             // Installed app-server accepts global feature/config overrides.
@@ -595,6 +597,8 @@ func runAgentContextLiveCompactionChecks() async throws {
             return harnessFilter.contains("claude") || harnessFilter.contains("claudecode")
         case .codex:
             return harnessFilter.contains("codex")
+        case .gemini:
+            return harnessFilter.contains("gemini")
         case .pi:
             return harnessFilter.contains("pi")
         }

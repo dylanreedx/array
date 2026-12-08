@@ -104,7 +104,8 @@ struct ReplyStandardSource: HostLaunchInstructionSource {
 ///    the user's personal rules (the more specific layer comes last).
 /// Codex gets one `-c developer_instructions=…` (a repeated key replaces the
 /// earlier one); Pi gets one `--append-system-prompt`. Claude gets only the
-/// blocks that reach it, joined into its one `--append-system-prompt`.
+/// blocks that reach it, joined into its one `--append-system-prompt`. Gemini
+/// gets every block in its session's `_meta.antigravity.systemPrompt.append`.
 struct HostLaunchInstructions: Sendable {
     static let shared = production(reply: .shared, personal: .shared)
     /// The production order, shared with the checks that witness it.
@@ -160,6 +161,15 @@ struct HostLaunchInstructions: Sendable {
         var names = Set<String>()
         let blocks = sources.filter(\.reachesClaude).compactMap { $0.resolveBlock() }.filter { names.insert($0.name).inserted }
         let text = Self.joined(blocks)
+        return text.isEmpty ? nil : text
+    }
+
+    /// Gemini's host text for this launch, or nil: every block, as Codex and
+    /// Pi get them (agy reads none of the user's Claude instructions). The
+    /// runner joins it with the workspace guidance in agy's one
+    /// `systemPrompt.append`.
+    func geminiText() -> String? {
+        let text = Self.joined(blocks())
         return text.isEmpty ? nil : text
     }
 

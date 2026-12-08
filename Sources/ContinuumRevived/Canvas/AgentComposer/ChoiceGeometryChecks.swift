@@ -81,6 +81,7 @@ enum ChoiceGeometryChecks {
         try checkShortRowShortensOneTriggerAndNoMenu()
         try checkSubPointRoundingKeepsTheTitle()
         try ChoiceFeelChecks.run()
+        try checkGeminiModelRowsCarryTheirMark()
         let touched = standardGuard.finish()
         guard touched.isEmpty else {
             throw CheckError.message("the leg wrote the owner's agent keys in the standard defaults domain: \(touched)")
@@ -393,5 +394,27 @@ enum ChoiceGeometryChecks {
         try expect(button.qaTitleFrameWidth < button.qaTitleDrawingWidth - 8,
                    "a trigger 12pt short must still shorten its label (got \(button.qaTitleFrameWidth)pt for "
                    + "\(button.qaTitleDrawingWidth)pt)")
+    }
+
+    // MARK: - 8. Gemini model rows draw Gemini's mark
+
+    private static func checkGeminiModelRowsCarryTheirMark() throws {
+        let footer = AgentComposerFooterView(frame: NSRect(x: 0, y: 0, width: 560, height: 32))
+        _ = footer.qaPickHarness(.gemini)
+        let rows = footer.qaModelItems.filter { $0.id.hasPrefix("google/") }
+        try expect(!rows.isEmpty, "the Gemini model picker has no rows")
+        guard let mark = BrandMark96.load("gemini")?.tiffRepresentation else {
+            throw CheckError.message("the Gemini mark did not load")
+        }
+        for row in rows {
+            try expect(row.icon?.image()?.tiffRepresentation == mark,
+                       "model row \(row.id) does not draw the Gemini mark")
+        }
+        // agy's ids carry the effort, so the model row names it and no second
+        // control can show a stored effort the agent never runs with.
+        try expect(rows.allSatisfy { $0.title.hasSuffix(")") }, "Gemini model rows must name their effort: \(rows.map(\.title))")
+        try expect(footer.effortButton.isHidden, "the effort picker must be hidden on the Gemini harness")
+        _ = footer.qaPickHarness(.codex)
+        try expect(!footer.effortButton.isHidden, "the effort picker must come back on Codex")
     }
 }

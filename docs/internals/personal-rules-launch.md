@@ -62,6 +62,17 @@ reach Claude (`HostLaunchInstructionSource.reachesClaude`). With both switches
 off every argv equals the base launch element by element. The switch applies
 from an agent's next launch; a running agent keeps what it started with.
 
+Gemini (agy) has no launch flag for this. agy 1.5.26 advertises
+`_meta.antigravity.systemPrompt.append` in `initialize` and reads it from a
+session's `_meta`, so `GeminiAgentRunner` sends one string there on
+`session/new`, `session/resume` and `session/load`: the workspace guidance
+(left out for a lean helper, as on Claude), then every block, as Codex and Pi
+get them (agy reads none of the user's Claude instructions). The host text is
+`HostLaunchInstructions.geminiText()`, read at each agy launch. With nothing to
+add, no `_meta` is sent. Measured live on Gemini 4 Hydrogen: a new session with
+the field answered from the guidance (`array_delegate`, end the turn after
+delegating), and resume and load accepted it without error.
+
 Terminal-face agents (a Claude agent flipped to an interactive terminal) get
 the blocks that reach Claude on their own `--append-system-prompt`, read at
 each flip (`--agent-face-flip-check`). They do not get the workspace guidance
@@ -80,7 +91,7 @@ What does not receive the block today:
 
 `--reply-rules-launch-check` drives the same production path and fake CLIs as
 the personal-rules witness: Claude with and without workspace tools, Codex and
-Pi; solo (first, idle reuse, resumed, compaction), lead, helper and `retryOf`;
+Pi, and Gemini's recorded `session/new` and `session/resume` frames; solo (first, idle reuse, resumed, compaction), lead, helper and `retryOf`;
 both blocks on; the switch read per launch; both off against the base argv.
 
 ## The user's own Codex setting

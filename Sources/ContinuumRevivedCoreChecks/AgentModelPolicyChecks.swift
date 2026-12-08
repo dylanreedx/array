@@ -120,6 +120,8 @@ func runAgentModelPolicyChecks() {
            "pi-policy: Pi must not own an anthropic id")
     expect(AgentHarnessConfig.isProviderCompatible(model: "anthropic/claude-opus-5", harness: .claudeCode),
            "pi-policy: anthropic ids still belong to the claude harness")
+    expect(AgentHarnessConfig.isProviderCompatible(model: "google/gemini-2.5-pro", harness: .gemini),
+           "pi-policy: google ids belong to the gemini harness")
     expect(AgentHarnessConfig.isProviderCompatible(model: "google/gemini-3", harness: .pi),
            "pi-policy: Pi must keep every other provider")
 

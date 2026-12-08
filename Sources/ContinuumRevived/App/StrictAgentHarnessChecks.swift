@@ -24,10 +24,12 @@ func runStrictAgentHarnessChecks() throws {
     }
     let claude = AgentSupervisor.productionRunner(for: launch(record(.claudeCode, model: "anthropic/claude-opus-5")))
     let codex = AgentSupervisor.productionRunner(for: launch(record(.codex, model: "openai-codex/gpt-5.6-sol")))
+    let gemini = AgentSupervisor.productionRunner(for: launch(record(.gemini, model: "google/gemini-4-hydrogen-low")))
     let piRecord = record(.pi, model: "openai-codex/gpt-5.6-sol")
     let pi = AgentSupervisor.productionRunner(for: launch(piRecord))
     try expect(claude is ClaudeAgentRunner, "Claude Code did not construct ClaudeAgentRunner")
     try expect(codex is CodexAgentRunner, "Codex did not construct CodexAgentRunner")
+    try expect(gemini is GeminiAgentRunner, "Gemini did not construct GeminiAgentRunner")
     try expect(pi is PiRpcAgentRunner, "Pi + OpenAI model did not construct PiRpcAgentRunner")
     let piConfig = AgentSupervisor.runnerConfig(for: piRecord, spawnDepth: 0)
     let piArgs = PiRpcAgentRunner.processArguments(
@@ -198,6 +200,7 @@ func runStrictAgentHarnessChecks() throws {
         case ["--list-models"]: return "provider model context max-out thinking images\nopenai-codex gpt-test 1 1 yes no"
         case ["auth", "status", "--json"]: return #"{"loggedIn":true}"#
         case ["login", "status"]: return "Logged in using ChatGPT"
+        case ["models"]: return AgentCatalogQAFixture.agyModelsListing
         default: return nil
         }
     })
@@ -205,12 +208,44 @@ func runStrictAgentHarnessChecks() throws {
     try expect(!countable.requestRefresh(), "an in-flight catalogue refresh was not coalesced")
     for _ in 0..<100 where countable.refreshInFlightForQA { Thread.sleep(forTimeInterval: 0.01) }
     let completedProbeCount = countable.probeLaunchCountForQA
-    // Three, not four: dropping the `claude --help` scrape dropped a subprocess
-    // off every catalogue refresh.
-    try expect(completedProbeCount == 3, "one refresh did not run exactly the Pi list, Claude auth and Codex auth probes: \(completedProbeCount)")
+    try expect(completedProbeCount == 4, "one refresh did not run exactly the Pi list, Claude auth, Codex auth, and Gemini list probes: \(completedProbeCount)")
     try expect(!countable.requestRefresh(now: Date()), "the 15-second refresh throttle was bypassed")
     _ = countable.snapshot(for: .claudeCode)
     _ = countable.snapshot(for: .codex)
+    _ = countable.snapshot(for: .gemini)
     _ = countable.snapshot(for: .pi)
     try expect(countable.probeLaunchCountForQA == completedProbeCount, "snapshot rendering spawned a probe")
+
+    // agy titles its own session (`session_info_update`). A Gemini agent adopts
+    // that title after its turn, as a Claude agent adopts claude's ai-title.
+    let namingRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("strict-harness-gemini-title-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: namingRoot, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: namingRoot) }
+    func waitUntil(_ timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        return condition()
+    }
+    let titledRunner = ScriptedAgentRunner(
+        script: [
+            .turnStarted(threadId: "gemini-title", turnId: "gemini-title#1"),
+            .contentDelta(threadId: "gemini-title", turnId: "gemini-title#1", streamKind: .assistant, delta: "Done."),
+            .turnCompleted(threadId: "gemini-title", turnId: "gemini-title#1", outcome: .completed, errorMessage: nil),
+        ],
+        runtimeObservations: [.providerTitle("Check the config file")])
+    let namingStore = AgentStore(applicationSupportDirectory: namingRoot)
+    let namingSupervisor = AgentSupervisor(store: namingStore, makeRunner: { _ in titledRunner })
+    let geminiAgent = namingSupervisor.spawn(
+        role: nil, prompt: nil, cwd: namingRoot, harness: .gemini,
+        model: AgentCatalogQAFixture.gemini.models.first ?? "", thinking: "high")
+    try expect(namingSupervisor.send("Look at the config file", to: geminiAgent), "the Gemini agent refused a prompt")
+    try expect(waitUntil { namingSupervisor.records[geminiAgent]?.displayNameSource == .harness },
+               "a Gemini agent did not adopt agy's session title: name=\(String(describing: namingSupervisor.records[geminiAgent]?.displayName)) source=\(String(describing: namingSupervisor.records[geminiAgent]?.displayNameSource))")
+    try expect(namingSupervisor.records[geminiAgent]?.displayName == "Check the config file"
+               && (try? namingStore.load(id: geminiAgent))??.displayName == "Check the config file",
+               "agy's title did not reach the record and the store")
 }

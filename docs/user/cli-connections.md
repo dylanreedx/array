@@ -35,6 +35,18 @@ The current runner pins managed Codex to `workspace-write` and `approval_policy=
 
 [OpenAI’s app-server documentation](https://learn.chatgpt.com/docs/app-server) describes the integration protocol and CLI-owned authentication. Protocol support follows the installed Codex version.
 
+## Gemini
+
+Gemini agents run on Antigravity's agy, Google's Antigravity CLI. Gemini CLI stopped serving personal Google accounts in June 2026, and Gemini 4 is only offered through Antigravity.
+
+- **Install:** `curl -fsSL https://antigravity.google/cli/install.sh | bash` puts `agy` in `~/.local/bin`.
+- **Sign in:** run `agy` in a terminal and sign in there. Array never asks for an API key and never reads agy's credentials.
+- **Ready:** Array runs `agy models` at startup. A list means ready; agy's "Please sign in" means signed out.
+- **Models:** Array offers the `gemini-*` ids `agy models` lists, verbatim. The effort is part of the id (`gemini-4-hydrogen-low`), so Gemini agents have no separate effort picker. agy's Claude models stay on Claude Code.
+- **Runs:** Array starts `agy acp --dangerously-skip-permissions`, the same no-prompt posture as Claude Code and Codex, keeps one ACP session per agent, and reopens it with `session/resume` (falling back to `session/load`).
+- **Rules:** Array passes its canvas guidance, and your reply and personal rules when they are on, through agy's own session setting for added system instructions.
+- **Updates:** agy updates itself with `agy update`; Array shows that command rather than running it.
+
 ## Pi
 
 Pi is its own harness even when its chosen model comes from Anthropic or OpenAI. Its runner, model discovery, login, session data, role tools, and extension bridge remain Pi-owned.
