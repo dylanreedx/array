@@ -244,10 +244,15 @@ extension AgentSupervisor {
         if !handed.isEmpty { leadWorksOn[lead] = Set(handed) }
     }
 
+    /// When the lead last completed a turn. Quitting stops the lead and its
+    /// helpers in any order, so a stopped turn's end says nothing about theirs.
+    private func leadCompletedAt(_ lead: AgentRecord) -> Date? {
+        let latest = lead.latestTerminalEvent.flatMap { $0.outcome == .succeeded ? $0.endedAt : nil }
+        return [latest, leadAskFile(for: lead.id).leadCompletedAt].compactMap { $0 }.max()
+    }
+
     /// A helper of this ask reported and the lead has not completed a turn since.
-    /// A report older than a day no longer counts: a lead stopped, failed or
-    /// quit after it may never complete another turn.
-    private func leadHasResults(of ask: LeadAsk, lead: AgentID, now: Date = Date()) -> Bool {
+    private func leadHasResults(of ask: LeadAsk, lead: AgentID) -> Bool {
         let ended = records[lead].flatMap(leadCompletedAt) ?? .distantPast
         return ask.closed == nil && ask.assignments.contains { a in
             guard a.superseded != true, let at = records[AgentID(rawValue: a.helperId)]?.lastReport?.filedAt else { return false }
@@ -288,6 +293,9 @@ extension AgentSupervisor {
                 }
                 for i in f.asks.indices where answered.contains(f.asks[i].id) { f.asks[i].answeredAt = Date() }
             }
+        }
+        if completed {
+            updateLeadAsks(lead) { f in if !f.asks.isEmpty || !f.unfiled.isEmpty { f.leadCompletedAt = Date() } }
         }
         leadsOnAskTurn.remove(lead)
         // The record learns of the ended turn later in this same delivery.
@@ -652,13 +660,14 @@ extension AgentSupervisor {
     }
 
     /// Section 3's rule: every job is over, nothing of theirs or the lead's is
-    /// alive, and the lead has since ended a turn without adding work or asking
+    /// alive, and the lead has since completed a turn without adding work or asking
     /// Dylan. With no jobs, the lead's turn on the ask itself must have ended;
     /// a message still queued has had none. Done only when every job reported:
     /// one that never did makes it Ended, which claims nothing.
     private func leadAskRuleClose(_ ask: LeadAsk, lead: AgentRecord, now: Date) -> LeadAskClose.How? {
         guard ask.closed == nil, !isRunning(lead.id), !leadHasOwnBackgroundWork(lead.id, now: now),
-              lead.declaredStatus?.needsYou == nil, let ended = lead.runCompletedAt else { return nil }
+              lead.declaredStatus?.needsYou == nil else { return nil }
+        let ended = leadCompletedAt(lead) ?? .distantPast
         let jobs = ask.assignments.filter { $0.superseded != true }
         if jobs.isEmpty { return ask.answeredAt == nil ? nil : .done }
         var how = LeadAskClose.How.done
@@ -702,6 +711,7 @@ extension AgentSupervisor {
     /// send work back to them. History keeps the transcript, session and
     /// checkout (`close`, never the destructive `archive`).
     private func archiveFinishedHelpers(of lead: AgentRecord, file: LeadAskFile, now: Date) {
+        let leadCompleted = leadCompletedAt(lead) ?? .distantPast
         var endedAt: [UUID: Date] = [:]
         var open: Set<UUID> = []
         for ask in file.asks {
@@ -714,8 +724,8 @@ extension AgentSupervisor {
             // No ask to close: the job is over, and the lead has ended a turn since.
             guard a.superseded != true, let helper = records[AgentID(rawValue: a.helperId)] else { continue }
             let job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, now: now)
-            if [.done, .ended].contains(job.phase), let over = job.endedAt, job.phase == .ended || (lead.runCompletedAt ?? .distantPast) > over {
-                endedAt[a.helperId] = max(endedAt[a.helperId] ?? .distantPast, over, lead.runCompletedAt ?? .distantPast)
+            if [.done, .ended].contains(job.phase), let over = job.endedAt, job.phase == .ended || leadCompleted > over {
+                endedAt[a.helperId] = max(endedAt[a.helperId] ?? .distantPast, over, leadCompleted)
             } else { open.insert(a.helperId) }
         }
         let seen = leadAsksSeenAt(lead.id)

@@ -346,6 +346,9 @@ watchdog and when a lead's turn ends. Witnesses: `--lead-ask-state-check`,
   still alive, the lead has no open question for Dylan, and the lead has ended a turn since
   the last report. With no jobs, the lead's own turn on that message must have completed. A
   queued message or a failed turn never counts.
+- **Only a turn the lead completed counts**, here and for jobs without a report (S1). Quitting
+  stops the lead and its helpers in any order, so a stopped lead's end time could make cut-off
+  work look dealt with. Witness: the relaunch step of `--lead-ask-anchor-check`.
 - **Done means every job reported.** If one never did, the ask closes as **Ended**, and that job
   reads "no report". Otherwise such a helper would keep its ask open, and itself in the
   sidebar, for good.

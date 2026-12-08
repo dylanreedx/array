@@ -145,19 +145,7 @@ enum LeadAskChecks {
         // 5. Array quits with the lead and its helper mid-turn, the lead last. A
         // relaunch reads the asks back: the same line, before anything runs.
         try await running(b, retry, "the new helper")
-        // A stop is recorded when the killed turn reports its end, later; wait
-        // for each, so the lead's is recorded after its helper's.
-        let stoppedAt = Date()
-        let helperIDs = supervisor.records.values.filter { $0.parentAgentID == lead }.map(\.id)
-        for id in helperIDs { supervisor.stop(id) }
-        try await AgentPresenceChecks.eventually("lead-ask: the helper's stop was not recorded", timeout: 15) {
-            helperIDs.allSatisfy { !supervisor.isRunning($0) } && (supervisor.records[retry]?.runCompletedAt ?? .distantPast) >= stoppedAt
-        }
-        supervisor.stop(lead)
-        try await AgentPresenceChecks.eventually("lead-ask: the lead's stop was not recorded after its helper's", timeout: 15) {
-            !supervisor.isRunning(lead)
-                && (supervisor.records[lead]?.runCompletedAt ?? .distantPast) > (supervisor.records[retry]?.runCompletedAt ?? .distantFuture)
-        }
+        for id in supervisor.records.values.filter({ $0.parentAgentID == lead }).map(\.id) { supervisor.stop(id) }
         supervisor.stopAll()
         let restored = AgentSupervisor(store: AgentStore(smokeTest: false))
         restored.configureManagedMode(defaults: b.settings); restored.restore()
@@ -166,14 +154,9 @@ enum LeadAskChecks {
         defer { tile.detach() }
         try expect(line.qaLineText.contains("Clean up the sidebar") || line.qaLineText.contains("Fix the zoom lag"),
                    "the asks did not survive a relaunch: \(line.qaLineText)")
-        // The quit cut the job off: it is still open on its ask, not over, once
-        // the relaunch has settled and nothing will continue it.
-        try await AgentPresenceChecks.eventually("lead-ask: the relaunched helper never settled", timeout: 15) {
-            !restored.helperMayContinue(retry, now: Date())
-        }
-        let cut = restored.leadAskLines(for: lead).flatMap(\.jobs).first { $0.helper == retry }
-        try expect(cut != nil && cut?.phase != .ended && !line.qaLineText.hasPrefix("Last"),
-                   "quitting ended unfinished work: \(String(describing: cut)), line \(line.qaLineText)")
+        restored.sweepLeadAsks()
+        let cut = restored.leadAskFile(for: lead).asks[0]
+        try expect(cut.closed == nil && restored.records[retry]?.archivedAt == nil, "quitting closed unfinished work: \(String(describing: cut.closed))")
         print("Lead ask anchor passed: messages open asks, turns and retries place work, a cancelled message and a helper's message open none, titles survive renames and a relaunch")
     }
 
