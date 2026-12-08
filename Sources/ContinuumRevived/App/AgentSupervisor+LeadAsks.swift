@@ -787,8 +787,8 @@ extension AgentSupervisor {
         let file = leadAskFile(for: id)
         let current = isRunning(id) ? currentLeadAsk(id) : nil
         var lines = file.asks.reversed().compactMap { ask -> LeadAskLine? in
-            // Old asks are dropped before their helpers are read.
-            if let closed = ask.closed, closed.how == .merged || now.timeIntervalSince(closed.at) > Self.leadAskRecentWindow { return nil }
+            // A closed ask leaves a day after its close (below), unless its work still runs.
+            if ask.closed?.how == .merged { return nil }
             let newest = ask.assignments.map(\.startedAt).max()
             let jobs = ask.assignments.compactMap { leadAskJob($0, lead: lead, newest: newest, now: now) }
             var line = Self.leadAskLine(id: ask.id.uuidString, title: Self.askExcerpt(ask.intent?.understood ?? ask.words, limit: 60),

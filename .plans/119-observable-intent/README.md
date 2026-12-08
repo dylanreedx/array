@@ -324,10 +324,6 @@ Witness: `--lead-ask-intent-check`. Where it differs from sections 4–6:
   stays while a background command of the lead's own runs. A report older than a day no longer
   counts, so a lead that is stopped, fails or is quit after a report cannot hold the line. Which ask a turn Dylan did not
   start is about is only used for this line, never to place a delegation.
-- **Only a turn the lead completed counts** for "results are in" and for jobs without a report.
-  Quitting stops the lead and its helpers in any order, so a stopped lead's end time could make
-  cut-off work look dealt with after a relaunch. Witness: the relaunch step of
-  `--lead-ask-anchor-check`, which stops the lead last.
 - **A close never hides live work.** An ask the lead closes stays on the strip while any of
   its jobs is working or needs Dylan, and goes quiet when the last one settles. Its close
   shows in the popover meanwhile. Witness: `--lead-ask-intent-check`, which closes an ask

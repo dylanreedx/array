@@ -538,7 +538,7 @@ extension LeadAskChecks {
         try still("closed", tile: tile, line: line, window: window)
         line.close()
         try release(b, "tidy")
-        print("Lead ask intent passed: stated, split, merged, refused without doing/doneWhen or a reason, corrected from the popover without a new ask, restated without askId, closed only once its work settled")
+        print("Lead ask intent passed: stated, split, merged, refused without doing/doneWhen or a reason, corrected from the popover without a new ask, restated, closed only once its work settled")
     }
 
     static func still(_ name: String, tile: ManagedAgentTileNSView, line: AgentLeadPlanView, window: NSWindow) throws {
