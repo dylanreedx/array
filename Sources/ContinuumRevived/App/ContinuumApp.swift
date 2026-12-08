@@ -3098,7 +3098,8 @@ enum ContinuumApp {
         if CommandLine.arguments.contains("--lead-ask-anchor-check") || CommandLine.arguments.contains("--lead-ask-strip-check")
             || CommandLine.arguments.contains("--lead-ask-ended-check") || CommandLine.arguments.contains("--lead-ask-intent-check")
             || CommandLine.arguments.contains("--lead-ask-results-check") || CommandLine.arguments.contains("--lead-ask-needs-you-check")
-            || CommandLine.arguments.contains("--lead-ask-state-check") || CommandLine.arguments.contains("--lead-ask-archive-check") {
+            || CommandLine.arguments.contains("--lead-ask-state-check") || CommandLine.arguments.contains("--lead-ask-archive-check")
+            || CommandLine.arguments.contains("--lead-ask-replay-check") {
             let state = CommandLine.arguments.contains("--lead-ask-state-check"), archive = CommandLine.arguments.contains("--lead-ask-archive-check")
             let results = CommandLine.arguments.contains("--lead-ask-results-check")
             let ended = CommandLine.arguments.contains("--lead-ask-ended-check")
@@ -3107,7 +3108,8 @@ enum ContinuumApp {
             _ = NSApplication.shared
             Task { @MainActor in
                 do {
-                    if CommandLine.arguments.contains("--lead-ask-needs-you-check") { try await LeadAskChecks.runNeedsYou() }
+                    if CommandLine.arguments.contains("--lead-ask-replay-check") { try await LeadAskChecks.runReplay() }
+                    else if CommandLine.arguments.contains("--lead-ask-needs-you-check") { try await LeadAskChecks.runNeedsYou() }
                     else if strip { try await LeadAskChecks.runStrip() } else if ended { try await LeadAskChecks.runEnded() }
                     else if intent { try await LeadAskChecks.runIntent() }
                     else if results { try await LeadAskChecks.runResults() } else if state { try await LeadAskChecks.runState() }

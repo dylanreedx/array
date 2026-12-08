@@ -15,6 +15,7 @@ func runWorkspaceAPIAgentsContractChecks() {
     checkAgentFindRequestDecoding()
     checkRankerOrderAndReasons()
     checkRankerAmbiguityAndFilters()
+    checkAgentIDPrefixes()
     checkInspectRoundTripAndExcerptBound()
     checkAgentInspectGrantEvaluator()
     print("WorkspaceAPIAgentsContractChecks passed")
@@ -259,4 +260,39 @@ private func checkAgentInspectGrantEvaluator() {
            "an approval for one agent does not cover a third")
     expect(E.inspectableAgents(agentId: me, grants: [preset, session], currentGeneration: 1) == [me, other],
            "approved targets join self in the discoverable set")
+}
+
+/// `.plans/119` S5: the 8-hex id a tile shows finds and messages its agent; a
+/// prefix that starts several ids names them, and one that starts none says so.
+private func checkAgentIDPrefixes() {
+    let a = AgentID(rawValue: UUID(uuidString: "3F2A91C4-0000-4000-8000-000000000001")!)
+    let b = AgentID(rawValue: UUID(uuidString: "3F2A91C4-0000-4000-8000-000000000002")!)
+    let c = AgentID(rawValue: UUID(uuidString: "7B10D2E9-0000-4000-8000-000000000003")!)
+    expect(AgentIDPrefix.normalized("7B10D2E9") == "7b10d2e9", "an 8-hex tile id is a prefix")
+    expect(AgentIDPrefix.normalized(c.rawValue.uuidString) == nil, "a full id is not a prefix")
+    expect(AgentIDPrefix.normalized("7b1") == nil && AgentIDPrefix.normalized("parser") == nil, "too short or not hex is not a prefix")
+    expect((try? AgentIDPrefix.resolve("7b10d2e9", among: [a, b, c]).get()) == c, "a unique prefix resolves")
+    switch AgentIDPrefix.resolve("3f2a91c4", among: [a, b, c]) {
+    case .success: expect(false, "a prefix of two ids resolved to one")
+    case let .failure(e): expect(e.code == .invalidRequest && e.message.contains(a.rawValue.uuidString) && e.message.contains(b.rawValue.uuidString)
+                                 && !e.message.contains(c.rawValue.uuidString), "an ambiguous prefix names exactly the ids it starts: \(e.message)")
+    }
+    if case .success = AgentIDPrefix.resolve("deadbeef", among: [a, b, c]) { expect(false, "a prefix of no id resolved") }
+
+    let candidates = [a, c].map { AgentFindCandidateFacts(identity: identity($0, name: "Helper \($0.rawValue.uuidString.prefix(2))"), evidenceAvailable: false, isCaller: false) }
+    let context = AgentFindRanker.Context(callerCheckout: ckOwn, callerZoneId: nil, now: agentsNow)
+    let found = AgentFindRanker.rank(query: "7B10D2E9", context: context, candidates: candidates, limit: 5)
+    expect(found.candidates.map(\.agent.agentId) == [c] && found.candidates[0].matchReasons.first == "agentId starts with 7b10d2e9",
+           "find ranks the tile's short id first, and says why: \(found.candidates.map(\.matchReasons))")
+
+    // `assign` is part of the request, so it is part of what a key binds.
+    let plain = AgentMessageRequest(agentId: c, text: "Review the fix", idempotencyKey: "k")
+    var assigned = plain
+    assigned.assign = .init(title: "Review the compaction fix", askId: UUID().uuidString)
+    let data = try! agentsEncoder.encode(assigned)
+    expect((try? JSONDecoder().decode(AgentMessageRequest.self, from: data)) == assigned, "assign round-trips")
+    expect(try! agentsEncoder.encode(plain) != data, "assign changes the encoded request, so the same key cannot carry both")
+    var blank = plain
+    blank.assign = .init(title: "  ")
+    expect(blank.validationFailure()?.contains("assign.title") == true, "an untitled assign is refused")
 }

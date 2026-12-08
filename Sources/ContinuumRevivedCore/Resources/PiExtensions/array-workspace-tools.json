@@ -132,7 +132,7 @@
           "query": {
             "type": "string",
             "maxLength": 200,
-            "description": "Free text: an agentId, a name, task words or a file path."
+            "description": "Free text: an agentId or the short id a tile shows, a name, task words or a file path."
           },
           "checkoutHandle": {
             "type": "string",
@@ -637,6 +637,10 @@
             "type": "string",
             "description": "The card's board, to narrow the lookup. Only with cardId."
           },
+          "askId": {
+            "type": "string",
+            "description": "Managed leads: the open ask (from array_status) this work is for. Omit it in a turn the user started; pass it otherwise, or the work is unfiled."
+          },
           "contract": {
             "type": "object",
             "description": "owns, shared, mustNotTouch, checks, decisions: string lists; costLimit, report: strings. Paths checkout-relative. Overlap with live siblings is advice in the result."
@@ -870,7 +874,7 @@
         "properties": {
           "agentId": {
             "type": "string",
-            "description": "The agentId to message: a childAgentId array_delegate returned, or an id from array_find_agent or array_workspace_context."
+            "description": "The agentId to message: a childAgentId array_delegate returned, or an id from array_find_agent or array_workspace_context. The short id a tile shows (its first 8 characters) works when it names one agent you can reach."
           },
           "agentIds": {
             "type": "array",
@@ -892,6 +896,15 @@
           "wake": {
             "type": "boolean",
             "description": "Start a turn on an agent that is not your own helper. Omit it (a note) unless that agent must act now. A message to your own helper always starts a turn."
+          },
+          "assign": {
+            "type": "object",
+            "description": "Managed leads: this message hands your helper NEW work, a job of its own on an ask. Omit it for follow-ups, review fixes and thanks. Refused while the helper's current job has not reported.",
+            "properties": {
+              "title": { "type": "string", "maxLength": 120, "description": "The new job's name." },
+              "askId": { "type": "string", "description": "The open ask it is for; omit in a turn the user started." }
+            },
+            "required": ["title"]
           },
           "presentation": {
             "type": "object",

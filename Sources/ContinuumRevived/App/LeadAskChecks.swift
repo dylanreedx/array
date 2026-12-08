@@ -733,6 +733,171 @@ extension LeadAskChecks {
         print("Lead ask state passed: open while a job runs and until the lead has had its say, done by the rule after, an acknowledgement does not reopen it, Done shows once and goes, an inline answer is done")
     }
 
+    /// `--lead-ask-replay-check` (S5). The night of 2026-12-06/07 (`replay.md`),
+    /// cut to the hours where filing went wrong: one message with two asks, the
+    /// "going to bed" staffing turn, a turn Dylan did not start, and a reviewer
+    /// working for two asks. Sends go through the composer's entry point, every
+    /// tool call through the production MCP binary.
+    static func runReplay() async throws {
+        let b = try bench("lead-ask-replay")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+        var held: [String] = []
+        defer { for name in held { try? release(b, name) } }
+
+        func call(_ tool: String, _ args: [String: Any], as caller: AgentID? = nil) async throws -> WorkspaceAgentReportChecks.ToolReply {
+            try await WorkspaceAgentReportChecks.call(b.configuration(for: caller ?? lead), tool, args)
+        }
+        func state(_ understood: String) async throws -> String {
+            let reply = try await call("array_status", ["now": understood, "ask": ["understood": understood, "doing": [understood], "doneWhen": "Dylan has it"]])
+            guard !reply.isError, let id = (reply.reply["result"] as? [String: Any])?["askId"] as? String else {
+                throw Failure(description: "lead-ask: the ask \(understood) was not stated: \(reply.reply)")
+            }
+            return id
+        }
+        func work(_ title: String, hold: String, askId: String? = nil) async throws -> (AgentID, [String: Any]) {
+            held.append(hold)
+            var args: [String: Any] = ["task": "HOLD-\(hold) \(title)", "title": title, "harness": "Claude Code", "model": ManagedModeChecks.model,
+                                       "idempotencyKey": UUID().uuidString]
+            args["askId"] = askId
+            let reply = try await call("array_delegate", args)
+            guard !reply.isError, let result = reply.reply["result"] as? [String: Any],
+                  let raw = result["childAgentId"] as? String, let id = UUID(uuidString: raw) else {
+                throw Failure(description: "lead-ask: array_delegate \(title) failed: \(reply.reply)")
+            }
+            return (AgentID(rawValue: id), result)
+        }
+        /// Each ask's live jobs by title, keyed by its id; "unfiled" for the rest.
+        func filed() throws -> [String: [String]] {
+            let url = AgentStore(smokeTest: false).layout.applicationSupportDirectory
+                .appendingPathComponent("lead-asks/\(lead.rawValue.uuidString).json")
+            let o = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
+            func titles(_ jobs: [[String: Any]]) -> [String] { jobs.filter { $0["superseded"] as? Bool != true }.compactMap { $0["title"] as? String } }
+            var out = ["unfiled": titles(o["unfiled"] as? [[String: Any]] ?? [])]
+            for ask in o["asks"] as? [[String: Any]] ?? [] { out[ask["id"] as? String ?? "?"] = titles(ask["assignments"] as? [[String: Any]] ?? []) }
+            return out
+        }
+        func turn(_ words: String, hold: String) async throws {
+            held.append(hold)
+            try await send(b, .sendPrompt(AgentPrompt("\(words) HOLD-\(hold)")))
+            try await running(b, lead, words)
+        }
+        func leadEnds(_ hold: String) async throws {
+            try release(b, hold)
+            try await AgentPresenceChecks.eventually("lead-ask: the lead's turn \(hold) did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        }
+        func job(_ askId: String, _ title: String) -> LeadAskLine.Job? {
+            supervisor.leadAskLines(for: lead).first { $0.id == askId }?.jobs.first { $0.title == title }
+        }
+
+        // 23:46. Every delegation in Dylan's own turn files on his ask.
+        try await turn("Zoom and pan 50% better by morning", hold: "night")
+        let zoom = try await state("Zoom and pan 50% faster")
+        let (bench, _) = try await work("Benchmark zoom", hold: "bench")
+        try await leadEnds("night")
+
+        // 00:05. One message, two asks: state, delegate, state, delegate.
+        try await turn("The sidebar arrows are unclear, and compaction gets stuck", hold: "two")
+        let sidebar = try await state("Sidebar switching is obvious")
+        let (arrows, _) = try await work("Sidebar arrows", hold: "arrows")
+        let compaction = try await state("Compaction never gets stuck")
+        _ = try await work("Diagnose compaction", hold: "diag")
+        try await leadEnds("two")
+
+        // 00:26. "Going to bed": work for earlier asks names them. Work that
+        // does not stays on the bedtime ask, where Dylan would see it.
+        try await turn("Going to bed. Max 8 Claude agents", hold: "bed")
+        let helpersBefore = supervisor.children(of: lead).count
+        let wrong = try await call("array_delegate", ["task": "HOLD-never x", "title": "Wrong ask", "harness": "Claude Code",
+                                                      "model": ManagedModeChecks.model, "idempotencyKey": UUID().uuidString, "askId": UUID().uuidString])
+        try expect(wrong.isError && "\(wrong.reply)".contains(zoom) && supervisor.children(of: lead).count == helpersBefore,
+                   "a delegation to an ask that is not the lead's was not refused, with the open asks, before any helper: \(wrong.reply)")
+        _ = try await work("Compaction fix", hold: "fix", askId: compaction)
+        _ = try await work("Background CPU", hold: "cpu")
+        try await leadEnds("bed")
+        var now = try filed()
+        try expect(now[zoom] == ["Benchmark zoom"] && now[sidebar] == ["Sidebar arrows"]
+                   && now[compaction] == ["Diagnose compaction", "Compaction fix"],
+                   "the night's work is not on the asks it was for: \(now)")
+        try expect(now.filter { ![zoom, sidebar, compaction, "unfiled"].contains($0.key) }.values.contains(["Background CPU"]),
+                   "work given no ask in the bedtime turn left that turn's ask: \(now)")
+
+        // 03:00. A turn Dylan did not start: askId files the work; without one
+        // it is unfiled, and the reply says which asks it could have gone to.
+        held.append("wake")
+        try expect(supervisor.sendAgentMessage("Benchmark numbers are in HOLD-wake", from: bench, to: lead), "the helper's message was refused")
+        try await running(b, lead, "the helper-started turn")
+        _ = try await work("Brainstorm zoom", hold: "brain", askId: zoom)
+        let (_, stray) = try await work("Stray work", hold: "stray")
+        try expect((stray["contractNotes"] as? [String])?.contains { $0.hasPrefix("Filed as unfiled") && $0.contains(zoom) } == true,
+                   "unfiled work did not say which asks were open: \(stray)")
+        try await leadEnds("wake")
+        now = try filed()
+        try expect(now[zoom] == ["Benchmark zoom", "Brainstorm zoom"] && now["unfiled"] == ["Stray work"],
+                   "a turn Dylan did not start misfiled its work: \(now)")
+
+        // 04:20. A reviewer works for two asks. The tile's short id reaches it.
+        let (reviewer, _) = try await work("Review sidebar", hold: "reviewone", askId: sidebar)
+        try await running(b, reviewer, "the reviewer")
+        let short = String(reviewer.rawValue.uuidString.prefix(8))
+        let busy = try await call("array_message_agent", ["agentId": short, "text": "Review CPU too", "idempotencyKey": UUID().uuidString,
+                                                          "assign": ["title": "Review CPU", "askId": compaction]])
+        try expect(busy.isError && "\(busy.reply)".contains("has not reported"), "new work went to a helper whose job had not reported: \(busy.reply)")
+        let report = try await call("array_report", ["summary": "Sidebar arrows reviewed: clean"], as: reviewer)
+        try expect(!report.isError, "the review report was refused: \(report.reply)")
+        try release(b, "reviewone")
+        try await ManagedModeChecks.settled(b, reviewer)
+        let nobody = try await call("array_message_agent", ["agentId": "ffffffff", "text": "x", "idempotencyKey": UUID().uuidString])
+        try expect(nobody.isError && "\(nobody.reply)".contains("No agent you can message"), "a short id that names nobody was not refused plainly: \(nobody.reply)")
+        let found = try await call("array_find_agent", ["query": short])
+        let first = ((found.reply["result"] as? [String: Any])?["candidates"] as? [[String: Any]])?.first?["agent"] as? [String: Any]
+        try expect(!found.isError && (first?["agentId"] as? String)?.uppercased() == reviewer.rawValue.uuidString,
+                   "array_find_agent did not find the tile's short id: \(found.reply)")
+        held.append("reviewtwo")
+        let handOver: [String: Any] = ["agentId": short, "text": "HOLD-reviewtwo review the compaction fix",
+                                       "idempotencyKey": UUID().uuidString, "assign": ["title": "Review compaction fix", "askId": compaction]]
+        let handed = try await call("array_message_agent", handOver)
+        try expect(!handed.isError && (handed.reply["result"] as? [String: Any])?["delivery"] as? String == "delivered",
+                   "the tile's short id with assign did not deliver: \(handed.reply)")
+        try await running(b, reviewer, "the second review")
+        // A transport retry of the hand-over replays it: no second job, no "busy" refusal.
+        let again = try await call("array_message_agent", handOver)
+        try expect(!again.isError && (again.reply["result"] as? [String: Any])?["delivery"] as? String == "delivered",
+                   "a retry of the hand-over did not replay: \(again.reply)")
+        now = try filed()
+        try expect(now[sidebar] == ["Sidebar arrows", "Review sidebar"] && now[compaction] == ["Diagnose compaction", "Compaction fix", "Review compaction fix"],
+                   "the reviewer's new job is not on its own ask: \(now)")
+        try expect(job(sidebar, "Review sidebar")?.phase == .done && job(compaction, "Review compaction fix")?.phase == .working,
+                   "the reviewer's first job follows its second turn: \(String(describing: job(sidebar, "Review sidebar"))) \(String(describing: job(compaction, "Review compaction fix")))")
+
+        // The sidebar ask finishes while its reviewer works for another.
+        let arrowsReport = try await call("array_report", ["summary": "Arrows say where they go"], as: arrows)
+        try expect(!arrowsReport.isError, "the arrows report was refused: \(arrowsReport.reply)")
+        try release(b, "arrows")
+        try await ManagedModeChecks.settled(b, arrows)
+        try await send(b, .sendPrompt(AgentPrompt("What is running?")))
+        try await AgentPresenceChecks.eventually("lead-ask: the answer turn did not end", timeout: 15) { !supervisor.isRunning(lead) && supervisor.queuedMessages(for: lead).isEmpty }
+        supervisor.sweepLeadAsks()
+        let closed = try rawAsks(b).first { $0["id"] as? String == sidebar }?["closed"] as? [String: Any]
+        try expect(closed?["how"] as? String == "done", "the sidebar ask stayed open while its reviewer worked for another: \(String(describing: closed))")
+        try expect(rawAsks(b).first { $0["id"] as? String == compaction }?["closed"] == nil, "the compaction ask closed while its review runs")
+
+        // 11:53. What Dylan saw as "0 of 6 · 3 running · 29 idle" names his asks.
+        // The bedtime ask leads: its misfiled job is the one still running.
+        try await AgentPresenceChecks.eventually("lead-ask: the strip does not name an ask: \(line.qaLineText)") {
+            ["Zoom and pan 50% faster", "Compaction never gets stuck", "Going to bed"].contains(where: line.qaLineText.contains)
+        }
+        let listed = supervisor.leadAskLines(for: lead).filter { $0.phase != .quiet }.map(\.title)
+        try expect(listed.contains("Zoom and pan 50% faster") && listed.contains("Compaction never gets stuck") && listed.contains { $0.hasPrefix("Going to bed") }
+                   && !listed.contains("Sidebar switching is obvious"), "the open asks are not the ones still working: \(listed)")
+        let text = line.qaLineText
+        try expect(!text.contains("idle") && !text.contains(" of "), "the strip counts again: \(text)")
+        print("Lead ask replay passed: two asks in one message file apart, askId files the bedtime and helper-started turns' work and a wrong one creates nothing, unfiled work names the open asks, a reviewer's tile id hands it a second ask's job, its first job stays done, the first ask closes while it works on the second, the strip names asks")
+    }
+
     static func rawAsks(_ b: Bench) throws -> [[String: Any]] {
         let url = AgentStore(smokeTest: false).layout.applicationSupportDirectory
             .appendingPathComponent("lead-asks/\(b.f.agentId.rawValue.uuidString).json")

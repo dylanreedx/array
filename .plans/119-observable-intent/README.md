@@ -395,6 +395,37 @@ rows in `LeadPlanPopover.swift`. Witness: `--lead-ask-needs-you-check`.
   status, so they know of one question at a time. Helpers from before asks keep the old failure
   rule.
 
+### S5
+
+Code: `askId` and `assign` in the delegation contracts and `WorkspaceAPIService+Delegation.swift`,
+`AgentIDPrefix` (core), the job hand-over in `AgentSupervisor+LeadAsks.swift`. Witnesses:
+`--lead-ask-replay-check`, and the id-prefix arm of the CoreChecks agents contract.
+
+- **`array_delegate askId`** files the work on that open ask. A wrong, closed or foreign id is
+  refused before any helper exists, and the refusal lists the open asks. A merged ask files into
+  the one it joined.
+- **The default chain gains "the lead's only open ask"**, now that S3 closes asks. Work that
+  still lands nowhere is unfiled, and the delegate reply says so and lists the open asks.
+- **`array_message_agent assign: {title, askId?}`** gives the lead's own helper a new job. Only
+  for a helper the lead created, so archiving never reaches an agent Dylan started.
+- **New work ends the helper's earlier job, on every ask.** The job keeps the report it had,
+  or reads "moved to other work, no report". Its ask no longer follows the helper, so a reviewer
+  working for five asks leaves each one done as it moves on.
+- **Refused while the helper's current job has not reported** (it is running or has messages
+  queued). There is one `lastReport` per helper, so a report arriving after the hand-over would
+  be filed under the new job. The refusal says to send a follow-up, or to wait for the report.
+- **A follow-up without `assign` still shows the job working while it runs.** Review fixes are
+  real work, and Array can't tell them from a "thanks".
+- **Short ids.** `agentId` and `agentIds` accept any start of an id of 4 or more hex digits,
+  including the 8 a tile shows. It resolves only among agents the caller may message, so
+  neither a match nor a refusal names one out of reach. Several matches are refused with their
+  full ids. `array_find_agent` ranks an id prefix just below an exact id.
+- **The replay witness is cut down.** It drives the hours where filing went wrong (two asks in
+  one message, the bedtime staffing turn, a turn Dylan did not start, a reviewer across two asks,
+  the 11:53 strip) through production, not all 138 turn ends of the night. Scheduled prompts,
+  stops, the usage pause and "Paused" are not replayed; S1 to S4's own witnesses cover what was
+  built of them.
+
 ### Left over from the S1 review
 
 - **Slash and skill commands open no ask**, so what they delegate is Unfiled.
