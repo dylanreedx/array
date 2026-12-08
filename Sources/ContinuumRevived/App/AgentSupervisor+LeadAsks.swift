@@ -62,6 +62,8 @@ struct LeadAskClose: Codable, Equatable {
 
 /// `<application support>/lead-asks/<leadId>.json`.
 struct LeadAskFile: Codable, Equatable {
+    /// When the lead last completed a turn. A stopped or failed one is no chance to act.
+    var leadCompletedAt: Date?
     var asks: [LeadAsk] = []
     var unfiled: [LeadAssignment] = []
     /// The ask of the lead's latest turn, nil when Dylan did not start it. A
@@ -227,9 +229,9 @@ extension AgentSupervisor {
         if !handed.isEmpty { leadWorksOn[lead] = Set(handed) }
     }
 
-    /// A helper of this ask reported and the lead has not ended a turn since.
+    /// A helper of this ask reported and the lead has not completed a turn since.
     private func leadHasResults(of ask: LeadAsk, lead: AgentID) -> Bool {
-        let ended = records[lead]?.runCompletedAt ?? .distantPast
+        let ended = records[lead].flatMap(leadCompletedAt) ?? .distantPast
         return ask.closed == nil && ask.assignments.contains { a in
             guard a.superseded != true, let at = records[AgentID(rawValue: a.helperId)]?.lastReport?.filedAt else { return false }
             return at >= a.startedAt && at > ended
@@ -258,7 +260,19 @@ extension AgentSupervisor {
 
     /// The CLI can start its next turn by itself (a background task ended), and
     /// that turn is not Dylan's.
-    func noteLeadTurnEnd(_ lead: AgentID) { leadsOnAskTurn.remove(lead) }
+    func noteLeadTurnEnd(_ lead: AgentID, completed: Bool) {
+        if completed, isAskLead(lead) {
+            updateLeadAsks(lead) { f in if !f.asks.isEmpty || !f.unfiled.isEmpty { f.leadCompletedAt = Date() } }
+        }
+        leadsOnAskTurn.remove(lead)
+    }
+
+    /// When the lead last completed a turn. Quitting stops the lead and its
+    /// helpers in any order, so a stopped turn's end says nothing about theirs.
+    private func leadCompletedAt(_ lead: AgentRecord) -> Date? {
+        let latest = lead.latestTerminalEvent.flatMap { $0.outcome == .succeeded ? $0.endedAt : nil }
+        return [latest, leadAskFile(for: lead.id).leadCompletedAt].compactMap { $0 }.max()
+    }
 
     private func currentLeadAsk(_ lead: AgentID) -> UUID? {
         leadsOnAskTurn.contains(lead) ? leadAskFile(for: lead).turnAsk : nil
@@ -502,12 +516,12 @@ extension AgentSupervisor {
     }
 
     /// When a job with no report ended, once nothing will continue it and the
-    /// lead has ended a turn since (its chance to retry), or a day has passed.
+    /// lead has completed a turn since (its chance to retry), or a day has passed.
     /// Nil while it is still open. The job is over, not done.
     private func endedWithoutReport(_ helper: AgentRecord, since: Date, lead: AgentRecord, now: Date) -> Date? {
         // A turn cut off by a quit has a start and no end.
         let ended = [helper.runCompletedAt, helper.failedAt, helper.latestTurnAt].compactMap { $0 }.max().flatMap { $0 >= since ? $0 : nil }
-        let leadSince = ended.flatMap { e in lead.runCompletedAt.map { $0 > e } } ?? false
+        let leadSince = ended.flatMap { e in leadCompletedAt(lead).map { $0 > e } } ?? false
         guard leadSince || now.timeIntervalSince(ended ?? since) > Self.leadAskRecentWindow,
               !helperMayContinue(helper.id, now: now) else { return nil }
         return ended ?? since

@@ -18021,8 +18021,8 @@ final class AgentSupervisor {
                 }
             }
         }
-        if case .turnCompleted = incomingEvent {
-            noteLeadTurnEnd(id)
+        if case let .turnCompleted(_, _, outcome, _) = incomingEvent {
+            noteLeadTurnEnd(id, completed: outcome == .completed)
             startingTurns.remove(id); flushHelperFiles(for: id); openTurnThreads[id] = nil
         }
         var event = incomingEvent
