@@ -145,8 +145,8 @@ final class OnboardingPanel {
             Probe(
                 id: "agent-harness",
                 title: "Agent harness (at least one required)",
-                detail: "Claude Code, Codex, and Pi are independent managed-agent harnesses. Install and sign in to each harness you select; Array never falls back to another CLI.",
-                missingGuidance: "Install at least one of Claude Code, Codex, or pi (options below) to run managed agents.",
+                detail: "Claude Code, Codex, Gemini, and Pi are independent managed-agent harnesses. Install and sign in to each harness you select; Array never falls back to another CLI.",
+                missingGuidance: "Install at least one of Claude Code, Codex, Gemini, or pi (options below) to run managed agents.",
                 connectProfileId: nil,
                 locate: anyAgentBackendPresent
             ),

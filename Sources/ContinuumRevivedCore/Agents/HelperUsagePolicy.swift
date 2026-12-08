@@ -13,12 +13,12 @@ public enum HelperDefaultTier {
     /// The brief line every lead sees.
     public static let briefLine = "Pick model and effort for the part, not for yourself."
 
-    /// Name fragment of the cheap class, by harness. Pi has none: its helpers inherit.
+    /// Name fragment of the cheap class, by harness. Gemini and Pi have none: their helpers inherit.
     static func costClass(_ harness: AgentHarness) -> String? {
         switch harness {
         case .claudeCode: return "sonnet"
         case .codex: return "mini"
-        case .pi: return nil
+        case .gemini, .pi: return nil
         }
     }
 

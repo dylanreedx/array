@@ -80,11 +80,12 @@ public enum HelperLiveness: String, Codable, Equatable, Sendable {
     ///   for either end.
     /// - Pi: no recorded evidence. No recorded Pi stream holds a
     ///   `thinking_delta`, so a quiet model turn is not read as a stall.
+    /// - Gemini: no recorded evidence yet, so it is treated like Pi.
     /// `--helper-liveness-check` replays those fixtures against this table.
     public static func reasoningStreams(for harness: AgentHarness) -> Bool {
         switch harness {
         case .claudeCode: return true
-        case .codex, .pi: return false
+        case .codex, .gemini, .pi: return false
         }
     }
 }

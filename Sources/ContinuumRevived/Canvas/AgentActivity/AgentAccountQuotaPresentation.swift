@@ -289,6 +289,7 @@ enum AgentAccountQuotaPresenter {
         switch harness {
         case .claudeCode: return "Claude"
         case .codex: return "Codex"
+        case .gemini: return "Gemini"
         case .pi: return "Pi"
         }
     }

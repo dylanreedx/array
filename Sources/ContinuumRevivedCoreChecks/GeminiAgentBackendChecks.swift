@@ -30,8 +30,7 @@ private func runGeminiBackendPolicyChecks() {
 
     expect(AgentHarnessConfig.isProviderCompatible(model: "google/gemini-3.5-flash", harness: .gemini),
            "Gemini harness owns google/* models")
-    expect(!AgentHarnessConfig.isProviderCompatible(model: "google/gemini-3.5-flash", harness: .pi),
-           "Pi excludes google/* models via PiCatalogPolicy")
+    expect(!PiCatalogPolicy.excludes("google/gemini-3.5-flash"), "Pi keeps the google/* models its own login can run")
     expect(!AgentHarnessConfig.isProviderCompatible(model: "anthropic/claude-opus-5", harness: .gemini),
            "Gemini harness rejects anthropic/* models")
 
@@ -251,4 +250,56 @@ private final class EventBox: @unchecked Sendable {
     private var items: [AgentRuntimeEvent] = []
     func append(_ item: AgentRuntimeEvent) { lock.withLock { items.append(item) } }
     func all() -> [AgentRuntimeEvent] { lock.withLock { items } }
+}
+
+/// One real prompt through the production runner, behind `LiveCheckGate`.
+/// Uses the CLI's own sign-in and the first model the CLI lists.
+func runGeminiAgentLiveCheck() throws {
+    let command = GeminiAgentRunner.liveResolvedCommand()
+    expect(command.prefixArgs.isEmpty, "gemini-live: the gemini CLI must be on PATH")
+    expect(GeminiCLIBackend.isLoggedIn(), "gemini-live: the CLI's sign-in was not detected")
+    let catalog = AgentModelCatalog()
+    catalog.probeGeminiBackend(command: command, timeout: 30)
+    let snapshot = catalog.snapshot(for: .gemini)
+    print("gemini-live: readiness \(snapshot.readiness); models \(snapshot.models)")
+    let seed = snapshot.seedModel ?? ""
+    expect(!seed.isEmpty, "gemini-live: the CLI listed no model")
+
+    let project = FileManager.default.temporaryDirectory.appendingPathComponent("gemini-live-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: project) }
+    let word = "marigold-\(UInt16.random(in: 1000...9999))"
+    try word.write(to: project.appendingPathComponent("word.txt"), atomically: true, encoding: .utf8)
+
+    let runner = GeminiAgentRunner(config: .init(
+        model: GeminiCLIBackend.modelArgument(forCatalogId: seed), cwd: project, promptTimeout: 180))
+    let events = EventBox()
+    defer { runner.stop() }
+    do {
+        try runner.run(prompt: AgentPrompt("Read word.txt with your file tool, then reply with only the word in it.")) {
+            events.append($0)
+        }
+    } catch let error as GeminiAgentRunner.RunError {
+        print("gemini-live: FAILED with model \(seed): \(error.userFacingDescription)")
+        Foundation.exit(1)
+    }
+    var text = "", deltas = 0, tools = 0, context: AgentContextWindowSnapshot?, outcome: TurnOutcome?
+    for event in events.all() {
+        switch event {
+        case let .contentDelta(_, _, .assistant, delta): text += delta; deltas += 1
+        case .itemStarted: tools += 1
+        case let .contextWindowUpdated(_, value): context = value
+        case let .turnCompleted(_, _, result, _): outcome = result
+        default: break
+        }
+    }
+    print("gemini-live: model \(seed); \(deltas) text deltas; \(tools) tool items; context \(context?.usedTokens ?? -1)/\(context?.maxTokens ?? -1); outcome \(String(describing: outcome)); text \(text)")
+    expect(outcome == .completed, "gemini-live: the turn did not complete")
+    expect(text.contains(word), "gemini-live: the reply must contain the word only the file holds")
+    expect(tools > 0, "gemini-live: no tool call was reported")
+    expect((context?.usedTokens ?? 0) > 0 && (context?.maxTokens ?? 0) > 0, "gemini-live: the context meter never filled")
+    expect(runner.isSessionRunning, "gemini-live: the session must stay open and idle after a turn")
+    runner.stop()
+    expect(!runner.isSessionRunning, "gemini-live: stop must close the session")
+    print("gemini-live passed")
 }

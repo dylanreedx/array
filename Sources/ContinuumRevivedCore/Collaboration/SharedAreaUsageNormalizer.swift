@@ -10,6 +10,8 @@ import Foundation
 ///   makes a re-reported result count once, and its subagent-inclusive share
 ///   replaces the main-conversation `usage`. Per-request assistant frames are
 ///   context occupancy and never reach this type.
+/// - Gemini reports one figure when a turn's prompt returns, so the turn is
+///   its identity.
 /// - Pi reports per message, identified by response id and timestamp.
 public struct SharedAreaUsageNormalizer: Sendable {
     public enum Outcome: Sendable {
@@ -60,6 +62,10 @@ public struct SharedAreaUsageNormalizer: Sendable {
             let identity = value.accountingObservationID
                 ?? currentTurn ?? latestTurnAt.map { String($0.timeIntervalSince1970) } ?? "unattributed"
             counter = SharedAreaUsageLedger.privateCounter([source, "claude", identity])
+            initialToday = freshTurn
+        case .some(.gemini):
+            guard let turn = currentTurn else { return .unattributable }
+            counter = SharedAreaUsageLedger.privateCounter([source, "gemini", turn])
             initialToday = freshTurn
         case .some(.pi):
             guard let message = value.accountingObservationID else { return .unattributable }

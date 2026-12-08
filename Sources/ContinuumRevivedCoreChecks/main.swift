@@ -777,6 +777,11 @@ func runMainActorCheck(_ body: @escaping @MainActor () async throws -> Void) thr
     try result.get()
 }
 
+if CommandLine.arguments.contains("--gemini-agent-live-check") {
+    try runGeminiAgentLiveCheck()
+    Foundation.exit(0)
+}
+
 if CommandLine.arguments.contains("--gemini-agent-backend-check") {
     try runGeminiAgentBackendChecks()
     Foundation.exit(0)

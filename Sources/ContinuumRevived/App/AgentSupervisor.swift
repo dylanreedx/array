@@ -646,7 +646,7 @@ enum AgentNameOneShot {
             }
         case .codex:
             if let directory = titler.configDirectory, !directory.isEmpty { environment["CODEX_HOME"] = directory }
-        case .pi:
+        case .gemini, .pi:
             break
         }
         environment.merge(environmentOverrides) { _, override in override }
@@ -3574,8 +3574,8 @@ final class AgentSupervisor {
             guard command.prefixArgs.isEmpty else { return nil }
             return AgentAccountUsageProbe.readCodex(
                 command: command, codexHome: account.configDirectory, timeout: 8)
-        case .pi:
-            // Pi reports no identity and no limits; there is nothing to ask.
+        case .gemini, .pi:
+            // Neither reports an identity or limits; there is nothing to ask.
             return nil
         }
     }
@@ -6248,7 +6248,7 @@ final class AgentSupervisor {
 
     static func sendRefusal(record: AgentRecord, catalog: AgentModelCatalog = .shared) -> String? {
         guard let harness = record.harness else {
-            return "This agent's harness ownership is unresolved. Choose Claude Code, Codex, or Pi and a model it owns."
+            return "This agent's harness ownership is unresolved. Choose Claude Code, Codex, Gemini, or Pi and a model it owns."
         }
         let snapshot = catalog.snapshot(for: harness)
         if let refusal = readinessRefusal(for: harness, catalog: catalog, retry: "send again") { return refusal }
@@ -11715,6 +11715,7 @@ final class AgentSupervisor {
         switch pause.harness {
         case .claudeCode: hasSession = record.latestTurnAt != nil || record.providerSessionId != nil
         case .codex: hasSession = record.codexThreadId?.isEmpty == false
+        case .gemini: hasSession = record.providerSessionId?.isEmpty == false
         case .pi: hasSession = false
         }
         guard hasSession, !isSharedAgent(id) else {

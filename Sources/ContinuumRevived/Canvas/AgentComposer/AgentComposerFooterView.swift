@@ -455,6 +455,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
     }
     var qaFitTier: FitTier { fitTier }
     func qaRequiredWidth(for tier: FitTier) -> CGFloat { requiredWidth(for: tier) }
+    var qaModelItems: [ChoiceItem] { modelButton.items }
     var qaModelTitles: [String] { modelButton.items.map(\.title) }
     var qaEffortTitles: [String] { effortButton.items.map(\.title) }
     /// The row's own measured-fit verdict for what is currently installed: when

@@ -50,6 +50,7 @@ public struct AgentAccount: Equatable, Hashable, Sendable, Codable, Identifiable
         switch harness {
         case .claudeCode: return "claude"
         case .codex: return "codex"
+        case .gemini: return "gemini"
         case .pi: return "pi"
         }
     }

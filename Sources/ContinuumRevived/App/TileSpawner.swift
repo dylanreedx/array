@@ -216,7 +216,7 @@ final class TileSpawner {
 
     private func resolveTerminalProfile(_ spec: LaunchProfileSpec, in cwd: String) -> LaunchProfileResolution {
         if case let .tool(name, arguments) = spec.kind,
-           ["claude", "codex", "pi"].contains(name),
+           ["claude", "codex", "gemini", "pi"].contains(name),
            !Self.allowsLiveAgentTerminals {
             // Ghostty starts commands through /usr/bin/login. Resolve the explicit
             // fixture here so neither PATH fallback nor login can choose a real CLI.

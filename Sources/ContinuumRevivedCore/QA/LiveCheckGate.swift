@@ -1,6 +1,6 @@
 import Foundation
 
-/// Every check flag that runs a real `claude`, `codex` or `pi` and so can spend
+/// Every check flag that runs a real `claude`, `codex`, `gemini` or `pi` and so can spend
 /// subscription usage. A binary refuses such a flag unless that leg's own opt-in
 /// variable is set: a gate that lived only in `run-matrix.sh` did nothing for a
 /// direct call, and one cost millions of tokens that way.
@@ -30,6 +30,7 @@ public enum LiveCheckGate {
     public static let coreChecksLegs: [Leg] = [
         Leg(flag: "--context-meter-live-check", variable: "CONTINUUM_CHECK_CONTEXT_METER_LIVE"),
         Leg(flag: "--managed-duckherd-live-check", variable: "CONTINUUM_CHECK_MANAGED_DUCKHERD_LIVE"),
+        Leg(flag: "--gemini-agent-live-check", variable: "CONTINUUM_CHECK_GEMINI_AGENT_LIVE"),
     ]
 
     /// With this set a binary that passed the gate exits at once, so the witness
@@ -85,7 +86,7 @@ public enum LiveCheckGate {
 
     #if os(macOS)
     /// The witness both binaries share. Each leg is started without its opt-in and
-    /// with stand-in `claude`, `codex` and `pi` first on PATH that record being
+    /// with stand-in `claude`, `codex`, `gemini` and `pi` first on PATH that record being
     /// run; it must exit 2 quickly, name its variable and start none of them. With
     /// the opt-in it must pass the gate. Every child is a dry run, so no live leg
     /// can run even if the gate is broken.
@@ -95,7 +96,7 @@ public enum LiveCheckGate {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
         let started = root.appendingPathComponent("started")
-        for name in ["claude", "codex", "pi"] {
+        for name in ["claude", "codex", "gemini", "pi"] {
             let url = root.appendingPathComponent(name)
             try "#!/bin/sh\necho \(name) >> '\(started.path)'\n".write(to: url, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
