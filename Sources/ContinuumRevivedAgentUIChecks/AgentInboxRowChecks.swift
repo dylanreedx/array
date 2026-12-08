@@ -49,7 +49,20 @@ import Foundation
 //      priority puts the four coloured states above `(woke)`, and `unread`
 //      contributes no word at all.
 
+/// A child of an agent still on the shared sentinel must not read "New agent
+/// agent 1": the word "agent" appears once, and the ordinal still tells siblings apart.
+func runParentOrdinalNameCheck() {
+    let sentinelChild = AgentName.fromParent(AgentName.defaultName, ordinal: 1)
+    expect(sentinelChild == "New agent 1",
+           "a child of the sentinel parent doubled the word — got \(sentinelChild ?? "nil")")
+    expect(AgentName.fromParent(nil, ordinal: 2) == "New agent 2",
+           "a child with no parent name must read \"New agent 2\"")
+    expect(AgentName.fromParent("Release notes", ordinal: 3) == "Release notes agent 3",
+           "a child of a named parent keeps the \"<parent> agent N\" form")
+}
+
 func runAgentInboxRowChecks() {
+    runParentOrdinalNameCheck()
     runInboxStateTotalityCheck()
     runInboxRowIdentityCheck()
     runRowVariantCheck()
