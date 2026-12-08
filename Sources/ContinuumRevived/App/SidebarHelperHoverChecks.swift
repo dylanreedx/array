@@ -110,6 +110,13 @@ enum SidebarHelperHoverChecks {
         inbox.scrollToTopForQA()
         inbox.layoutForQA()
         SidebarParityCapture.pump()
+        // AppKit installs a view's tracking areas when it lays the window out
+        // on a display. For this window at -60000 it no longer asks (observed
+        // 2026-12-08), so the list had no area and the first crossing failed
+        // before reaching it. Ask once, as AppKit would on screen; the events
+        // below still travel through NSApp.sendEvent.
+        if inbox.trackingAreaForQA == nil { inbox.updateTrackingAreas() }
+        guard inbox.trackingAreaForQA != nil else { throw Failure(description: "the list installed no tracking area") }
         return Fixture(inbox: inbox, window: window, defaults: defaults, suite: suite)
     }
 
