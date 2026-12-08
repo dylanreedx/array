@@ -207,7 +207,9 @@ public final class ProcessGroupChild: @unchecked Sendable {
             throw SpawnError.spawnFailed(errnoCode: result, executable: executable)
         }
 
+        #if os(macOS)
         if recordsAgentLaunch { AgentLaunchLedger.record(pid: pid, executable: executable, arguments: arguments) }
+        #endif
 
         // The parent closes the child's ends, for the same reason in reverse.
         try? stdoutPipe.fileHandleForWriting.close()
