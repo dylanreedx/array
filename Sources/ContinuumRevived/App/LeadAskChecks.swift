@@ -503,21 +503,27 @@ extension LeadAskChecks {
         try expect(draft.hasPrefix("About \u{201C}Sidebar rows are untidy"), "Correct did not start a message about the ask: \(draft)")
         try release(b, "two")
         try await AgentPresenceChecks.eventually("lead-ask: the second turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
-        try await send(b, .sendPrompt(AgentPrompt(draft.trimmingCharacters(in: .whitespaces) + " only the lead's own helpers")))
+        try await send(b, .sendPrompt(AgentPrompt(draft.trimmingCharacters(in: .whitespaces) + " only the lead's own helpers HOLD-fix")))
         asks = try file()
         try expect(asks.count == 3, "the correction opened an ask: \(asks.map { $0["words"] ?? "" })")
         let corrected = asks.first { $0["id"] as? String == sidebarAsk }
-        try expect((corrected?["correction"] as? [String: Any])?["words"] as? String == "only the lead's own helpers",
+        try expect((corrected?["correction"] as? [String: Any])?["words"] as? String == "only the lead's own helpers HOLD-fix",
                    "the correction is not on its ask: \(String(describing: corrected))")
-        try await AgentPresenceChecks.eventually("lead-ask: the corrected turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        try await running(b, lead, "the corrected turn")
         line.open()
-        try expect(rows().contains("You corrected: only the lead's own helpers"), "the popover does not show the correction: \(rows())")
+        try expect(rows().contains("You corrected: only the lead's own helpers HOLD-fix"), "the popover does not show the correction: \(rows())")
         try still("corrected", tile: tile, line: line, window: window)
         line.close()
 
-        // 4. The lead restates it (the correction is answered) and closes the zoom ask.
-        _ = try await status(["now": "Restated", "ask": ["askId": sidebarAsk!, "understood": "Only the lead's own helpers leave",
+        // 4. In the corrected turn the lead restates it without askId: the
+        // correction is answered and nothing splits. Then it closes the zoom ask.
+        let restated = try await status(["now": "Restated", "ask": ["understood": "Only the lead's own helpers leave",
             "doing": ["Archive finished helpers of this lead"], "doneWhen": "This lead's finished helpers are gone"]])
+        asks = try file()
+        try expect(restated["askId"] as? String == sidebarAsk && asks.count == 3,
+                   "restating after a correction split off an ask: \(restated), \(asks.map { $0["words"] ?? "" })")
+        try release(b, "fix")
+        try await AgentPresenceChecks.eventually("lead-ask: the corrected turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
         try await refused(["now": "x", "ask": ["askId": zoomAsk!, "close": "notMet"]], "notMet without a reason")
         let closed = try await status(["now": "Closing", "ask": ["askId": zoomAsk!, "close": "notMet", "reason": "zoom -52%, target -50% late frames"]])
         try expect((closed["openAsks"] as? [[String: Any]])?.count == 1, "the closed ask is still open: \(closed)")
@@ -541,7 +547,7 @@ extension LeadAskChecks {
         try still("closed", tile: tile, line: line, window: window)
         line.close()
         try release(b, "tidy")
-        print("Lead ask intent passed: stated, split, merged, refused without doing/doneWhen or a reason, corrected from the popover without a new ask, restated, closed only once its work settled")
+        print("Lead ask intent passed: stated, split, merged, refused without doing/doneWhen or a reason, corrected from the popover without a new ask, restated without askId, closed only once its work settled")
     }
 
     static func still(_ name: String, tile: ManagedAgentTileNSView, line: AgentLeadPlanView, window: NSWindow) throws {

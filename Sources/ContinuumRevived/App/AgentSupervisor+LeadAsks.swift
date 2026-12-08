@@ -387,7 +387,7 @@ extension AgentSupervisor {
 
     /// Applies a statement. Without `askId` it is about the message this turn
     /// answers; stated already this turn, it SPLITS: a new ask from the same
-    /// message. Later delegations in the turn go to the ask stated last.
+    /// message, unless Dylan corrected that ask, when it restates it. Later delegations in the turn go to the ask stated last.
     func stateLeadAsk(_ st: LeadAskStatement, for lead: AgentID, now: Date = Date()) -> Result<UUID, WorkspaceAPIError> {
         func refuse(_ m: String) -> Result<UUID, WorkspaceAPIError> {
             .failure(WorkspaceAPIError(code: .invalidRequest, message: "ask: " + m + " Nothing was recorded."))
@@ -405,7 +405,8 @@ extension AgentSupervisor {
                 return refuse("no message from the user is being handled; pass askId (one of: \(file.asks.filter { $0.closed == nil }.map(\.id.uuidString).joined(separator: ", "))).")
             }
             target = ask.id
-            split = ask.intent != nil && st.mergeInto == nil && st.close == nil
+            // After Dylan's correction the statement answers it; it splits nothing.
+            split = ask.intent != nil && ask.correction == nil && st.mergeInto == nil && st.close == nil
         }
         if let into = st.mergeInto {
             guard into != target, open(into) != nil else { return refuse("mergeInto must name another open ask of yours.") }

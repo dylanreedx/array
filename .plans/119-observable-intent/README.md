@@ -315,7 +315,9 @@ Witness: `--lead-ask-intent-check`. Where it differs from sections 4–6:
   and four existing witnesses for no gain to Dylan.
 - **Correct** puts `About "<ask>": ` in the composer. The next message that starts with it
   is recorded on that ask as its correction (shown as "You corrected: …") and its turn
-  answers that ask; it opens no new ask. The lead stating the ask again clears it.
+  answers that ask; it opens no new ask. The lead stating the ask again clears it. While a
+  correction is pending, a statement without `askId` restates that ask rather than splitting
+  off a copy. Witness: `--lead-ask-intent-check`, which restates without `askId`.
 - **The brief** (228 of 230 words) swaps "Plan first…" for the ask sentence.
 - **An ask stays open while the lead works on its results.** From a helper's report until the
   lead ends a turn, the strip says "results are in" or "lead is on the results". It also
