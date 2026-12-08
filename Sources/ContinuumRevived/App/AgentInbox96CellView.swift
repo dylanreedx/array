@@ -2045,7 +2045,7 @@ final class AgentInbox96CellView: NSTableCellView, AgentInboxRowCell {
         tailLabel.attributedStringValue = ownershipTail(row) ?? NSAttributedString()
         tailLabel.isHidden = tailLabel.stringValue.isEmpty
         branchLabel.stringValue = sub ? "" : (row.branch ?? "")
-        branchLabel.isHidden = sub || !tailLabel.isHidden
+        branchLabel.isHidden = sub || !tailLabel.isHidden || branchLabel.stringValue.isEmpty
         decorations.detailSymbol = Decorations.branchSymbol
         decorations.detailColour = nil
         decorations.drawsBranchGlyph = !branchLabel.isHidden && !branchLabel.stringValue.isEmpty
