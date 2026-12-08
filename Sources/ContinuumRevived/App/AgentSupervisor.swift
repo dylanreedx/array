@@ -2990,8 +2990,7 @@ final class AgentSupervisor {
             return codexRunner(for: record, workspaceMCP: launch.workspaceMCP,
                                codexHome: launch.accountConfigDirectory, hostInstructions: hostInstructions)
         case .gemini:
-            // Gemini has no append-system-prompt option; host rules are not carried (v1).
-            return geminiRunner(for: record, workspaceMCP: launch.workspaceMCP)
+            return geminiRunner(for: record, workspaceMCP: launch.workspaceMCP, hostInstructions: hostInstructions)
         case .pi: return piRunner(for: launch, hostInstructions: hostInstructions)
         case nil: return RefusingAgentRunner(reason: "This agent has unresolved harness ownership. Choose Claude Code, Codex, Gemini, or Pi in the agent composer. Help → Environment Setup…")
         }
@@ -3043,8 +3042,14 @@ final class AgentSupervisor {
         return ClaudeAgentRunner(config: config)
     }
 
-    nonisolated static func geminiRunner(for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil) -> AgentRunning {
-        GeminiAgentRunner(config: geminiRunnerConfig(for: record, workspaceMCP: workspaceMCP))
+    nonisolated static func geminiRunner(
+        for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil,
+        hostInstructions: HostLaunchInstructions = .shared
+    ) -> AgentRunning {
+        var config = geminiRunnerConfig(for: record, workspaceMCP: workspaceMCP)
+        // Resolved per process launch, off the main thread (see codexRunnerConfig).
+        config.hostInstructions = { hostInstructions.geminiText() }
+        return GeminiAgentRunner(config: config)
     }
 
     nonisolated static func geminiRunnerConfig(for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil) -> GeminiAgentRunner.Config {

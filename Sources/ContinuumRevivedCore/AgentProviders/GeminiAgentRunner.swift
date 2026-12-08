@@ -136,6 +136,10 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
         public var processOwner: String?
         public var handshakeTimeout: TimeInterval
         public var promptTimeout: TimeInterval
+        /// Array's host text (reply and personal rules), read at each process
+        /// launch like Claude's and Codex's. Joined after the workspace guidance
+        /// in agy's one `systemPrompt.append`.
+        public var hostInstructions: @Sendable () -> String? = { nil }
 
         public init(
             model: String,
@@ -156,6 +160,18 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             self.handshakeTimeout = handshakeTimeout
             self.promptTimeout = promptTimeout
         }
+    }
+
+    /// agy's own seam for host text, advertised in `initialize` as
+    /// `_meta.antigravity.systemPrompt.append` and read from a session's
+    /// `_meta` (agy 1.5.26 logs "'append' key must be a string" otherwise).
+    /// Carries what Claude's `--append-system-prompt` carries: the workspace
+    /// guidance (a lean helper's rides its MCP instructions instead), then
+    /// the host text. Nil when there is neither.
+    public static func systemPromptMeta(workspaceMCP: WorkspaceMCPConfiguration?, hostInstructions: String?) -> [String: Any]? {
+        let guidance = workspaceMCP.map { $0.leanHelper ? [] : [WorkspaceMCPConfiguration.agentGuidance(lightHelpers: false)] } ?? []
+        let appended = (guidance + (hostInstructions.map { [$0] } ?? [])).joined(separator: "\n\n")
+        return appended.isEmpty ? nil : ["antigravity": ["systemPrompt": ["append": appended]]]
     }
 
     public enum RunError: Error, CustomStringConvertible, AgentRunFailureDescribing {
@@ -540,13 +556,16 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             )
 
             let mcpServers = config.workspaceMCP?.geminiACPMCPServers ?? []
+            let systemMeta = Self.systemPromptMeta(
+                workspaceMCP: config.workspaceMCP, hostInstructions: config.hostInstructions())
             var establishedSessionId: String?
 
             if let priorSessionId = config.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
                !priorSessionId.isEmpty {
-                let params: [String: Any] = [
+                var params: [String: Any] = [
                     "sessionId": priorSessionId, "cwd": config.cwd.path, "mcpServers": mcpServers,
                 ]
+                if let systemMeta { params["_meta"] = systemMeta }
                 // `session/resume` reopens without replaying history. agy answers
                 // a session it cannot read with "load it with session/load", so
                 // load (history replay suppressed) is the fallback, then a fresh
@@ -571,10 +590,8 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             if establishedSessionId == nil {
                 let created = try newTransport.sendRequest(
                     method: "session/new",
-                    params: [
-                        "cwd": config.cwd.path,
-                        "mcpServers": mcpServers
-                    ],
+                    params: ["cwd": config.cwd.path, "mcpServers": mcpServers]
+                        .merging(systemMeta.map { ["_meta": $0] } ?? [:]) { $1 },
                     timeout: config.handshakeTimeout
                 )
                 guard let newId = (created["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
