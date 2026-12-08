@@ -1338,6 +1338,14 @@ final class AgentTranscriptReviewSurface: NSView {
     private(set) var renderError: Error?
     private var positionedInitialViewport = false
 
+    /// The review shows a request the way a live tile whose runner can answer
+    /// draws it: with its choices. Actions stay disabled, so a press goes nowhere.
+    private static func renderContext(_ theme: TokenTheme) -> AgentRenderContext {
+        var context = AgentRenderContext(actions: .disabled, tokens: .transcript, appearance: theme)
+        context.canRespondToRequests = true
+        return context
+    }
+
     init(state: AgentTranscriptReviewState, size: NSSize, theme: TokenTheme) {
         self.state = state
         // `.plans/45` S3/S4 — the replayed state renders with the SAME
@@ -1345,9 +1353,7 @@ final class AgentTranscriptReviewSurface: NSView {
         // sanitizer produced from the capture's observations, seeded as the
         // store snapshot (the trusted path production's async refresh fills),
         // bound per entry the way the tile binds.
-        transcript = AgentTranscriptListView(renderContext: AgentRenderContext(
-            actions: .disabled, tokens: .transcript, appearance: theme
-        ))
+        transcript = AgentTranscriptListView(renderContext: Self.renderContext(theme))
         if state == .realClaudeTurn {
             for binding in LabFixtures.realClaudeTurn.entryBindings {
                 _ = transcript.bindToolDetailIdentity(binding.identity, to: binding.entryID)
@@ -1406,9 +1412,7 @@ final class AgentTranscriptReviewSurface: NSView {
         let theme = effectiveTokenTheme
         applyTheme(theme)
         do {
-            try transcript.updateRenderContext(AgentRenderContext(
-                actions: .disabled, tokens: .transcript, appearance: theme
-            ))
+            try transcript.updateRenderContext(Self.renderContext(theme))
         } catch {
             renderError = error
         }
@@ -2041,7 +2045,8 @@ enum LabCatalog {
             sessionNamingCard, commandPaletteLauncher, settingsLauncher, projectPickerLauncher,
             sidebarLiveCard, activityDockCard, sidebarSelectedCard, managedAgentCard,
             managedAgentLocationStatusCard, managedAgentNarrowLocationTileCard,
-            transcriptReviewCard, composerReviewCard, composerFullVariantCard, busyComposerReviewCard,
+            transcriptReviewCard, composerReviewCard, composerFullVariantCard,
+        ] + busyComposerReviewCards + [
             composerCompactVariantCard, composerProviderControlsCard, throbberCandidateGalleryCard,
             orbitVariationsGalleryCard, tiltedVariationsGalleryCard,
 
@@ -3154,49 +3159,62 @@ enum LabCatalog {
         )
     }
 
-    /// 2026-10-13 owner review — the composer while the agent works, on all
-    /// three harnesses: empty (reads like idle: Stop only, no chord line),
+    /// 2026-10-13 owner review — the composer while the agent works, on each of
+    /// the three harnesses: empty (reads like idle: Stop only, no chord line),
     /// typed (Steer with its chevron menu beside a compact Stop), one steer
     /// pending and two follow-ups queued (the pending rail docked at the foot
     /// of the transcript). Real tiles through the production seams; hover a
     /// pending row to see its actions. A review surface, not a baselined card.
-    private static var busyComposerReviewCard: LabEntry {
-        let tileSize = NSSize(width: 360, height: 300)
-        let columns = ["Busy, empty", "Busy, typed", "One steering pending", "Two queued pending"]
-        let harnesses: [(AgentHarness, String)] = [
-            (.claudeCode, "anthropic/claude-sonnet-4-5"),
-            (.codex, "openai-codex/gpt-5.4-mini"),
-            (.pi, "openai-codex/gpt-5.4-mini"),
+    ///
+    /// One entry per harness, its four states in a 2x2 grid: all twelve tiles
+    /// at full size would overflow the Lab host, and shrinking them collapses
+    /// the composer footer the review is about.
+    private static var busyComposerReviewCards: [LabEntry] {
+        let harnesses: [(AgentHarness, String, String, String)] = [
+            (.claudeCode, "anthropic/claude-sonnet-4-5", "Claude Code", "claude"),
+            (.codex, "openai-codex/gpt-5.4-mini", "Codex", "codex"),
+            (.pi, "openai-codex/gpt-5.4-mini", "Pi", "pi"),
         ]
-        let gap = CGFloat(Space.l)
-        let captionHeight: CGFloat = 20
-        let size = NSSize(
-            width: CGFloat(columns.count) * (tileSize.width + gap) + gap,
-            height: CGFloat(harnesses.count) * (tileSize.height + captionHeight + gap) + gap)
-        return LabEntry(
-            id: "managed-agent.busy-composer",
-            category: "Managed Agent",
-            title: "Composer While Busy — Steer and Queue",
-            summary: "Busy-empty, busy-typed (Steer + menu), one pending steer and two queued messages docked under the transcript — Claude, Codex and Pi.",
-            content: .reviewSurface(preferredSize: size) {
-                let root = FlippedContainerView(frame: NSRect(origin: .zero, size: size))
-                for (row, (harness, model)) in harnesses.enumerated() {
-                    for (column, title) in columns.enumerated() {
-                        let x = gap + CGFloat(column) * (tileSize.width + gap)
-                        let y = gap + CGFloat(row) * (tileSize.height + captionHeight + gap)
-                        let caption = NSTextField(labelWithString: "\(harness.rawValue) \u{00B7} \(title)")
-                        caption.font = .token(.caption)
-                        caption.textColor = .secondaryLabelColor
-                        caption.frame = NSRect(x: x, y: y, width: tileSize.width, height: captionHeight)
-                        root.addSubview(caption)
-                        let tile = makeBusyComposerTile(harness: harness, model: model, state: column, size: tileSize)
-                        tile.frame.origin = NSPoint(x: x, y: y + captionHeight)
-                        root.addSubview(tile)
-                    }
+        return harnesses.map { harness, model, name, slug in
+            LabEntry(
+                id: "managed-agent.busy-composer.\(slug)",
+                category: "Managed Agent",
+                title: "Composer While Busy — \(name)",
+                summary: "Busy-empty, busy-typed (Steer + menu), one pending steer and two queued messages docked under the transcript, on \(name).",
+                content: .reviewSurface(preferredSize: busyComposerGridSize) {
+                    makeBusyComposerGrid(harness: harness, model: model)
                 }
-                return root
-            }
-        )
+            )
+        }
+    }
+
+    private static let busyComposerTileSize = NSSize(width: 360, height: 300)
+    private static let busyComposerStates = ["Busy, empty", "Busy, typed", "One steering pending", "Two queued pending"]
+    private static let busyComposerCaptionHeight: CGFloat = 20
+    private static var busyComposerGridSize: NSSize {
+        let gap = CGFloat(Space.l)
+        let tile = busyComposerTileSize
+        return NSSize(width: 2 * (tile.width + gap) + gap,
+                      height: 2 * (tile.height + busyComposerCaptionHeight + gap) + gap)
+    }
+
+    static func makeBusyComposerGrid(harness: AgentHarness, model: String) -> NSView {
+        let gap = CGFloat(Space.l)
+        let tileSize = busyComposerTileSize
+        let root = FlippedContainerView(frame: NSRect(origin: .zero, size: busyComposerGridSize))
+        for (state, title) in busyComposerStates.enumerated() {
+            let x = gap + CGFloat(state % 2) * (tileSize.width + gap)
+            let y = gap + CGFloat(state / 2) * (tileSize.height + busyComposerCaptionHeight + gap)
+            let caption = NSTextField(labelWithString: title)
+            caption.font = .token(.caption)
+            caption.textColor = .secondaryLabelColor
+            caption.frame = NSRect(x: x, y: y, width: tileSize.width, height: busyComposerCaptionHeight)
+            root.addSubview(caption)
+            let tile = makeBusyComposerTile(harness: harness, model: model, state: state, size: tileSize)
+            tile.frame.origin = NSPoint(x: x, y: y + busyComposerCaptionHeight)
+            root.addSubview(tile)
+        }
+        return root
     }
 
     /// One real managed tile mid-turn, in review state `state` (the column).

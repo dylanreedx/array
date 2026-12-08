@@ -14,6 +14,7 @@ enum ComposerGrowthProbe {
         let window: NSWindow
         let composer: AgentComposerView
         let transcript: AgentTranscriptCanvasView
+        let tileView: ManagedAgentTileNSView
 
         init(appearance: NSAppearance? = nil) throws {
             let tile = Tile(
@@ -41,6 +42,7 @@ enum ComposerGrowthProbe {
             }
             self.composer = composer
             self.transcript = transcript
+            tileView = view
             transcript.flushPendingVisualUpdate()
             window.makeFirstResponder(composer.textView)
             composer.qaTypeForChecks("First line of the prompt")
@@ -117,7 +119,50 @@ enum ComposerGrowthProbe {
         ComposerPopoverMotion.reduceMotionOverride = true
         let calm = try await run("Reduce Motion") { composer.qaTypeForChecks("\nTwo") }.map(\.height)
         try expect(Set(calm).count == 1 && abs(calm[0] - rest.height - line) <= 1, "Reduce Motion eased: \(calm)")
+        ComposerPopoverMotion.reduceMotionOverride = false
+        try await checkSend()
         print("Composer growth passed: \(Set(heights).count) heights per line, seam held, no measuring in the ease, instant under Reduce Motion")
+    }
+
+    /// Send from four lines: the box eases back to one while the prompt lands in
+    /// the transcript, whose last line stays on the composer's edge every frame.
+    private static func checkSend() async throws {
+        func expect(_ condition: Bool, _ message: @autoclosure () -> String) throws {
+            if !condition { throw Failure(description: "composer send: \(message())") }
+        }
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let composer = fixture.composer, transcript = fixture.transcript
+        let sent = "Ship the composer ease"
+        // What the app does with an accepted prompt: echo it, then clear the draft.
+        fixture.tileView.onSubmitPrompt = { prompt in
+            fixture.tileView.qaBeginOptimisticSubmissionForChecks(prompt)
+            composer.acceptCurrentSendIntent()
+        }
+        composer.qaTypeForChecks("\nSecond\nThird\n" + sent)
+        try await Task.sleep(for: .milliseconds(300))
+        fixture.window.layoutIfNeeded()
+        let rest = fixture.sample
+        let contentBefore = transcript.qaMaximumScrollOffset
+        try expect(transcript.qaMaximumScrollOffset - transcript.qaScrollOffset <= 1, "fixture: the transcript is not at its end")
+
+        composer.composerRequestedSend(composer.textView)
+        try expect(composer.textView.string.isEmpty, "Send did not clear the draft")
+        var easing = 0
+        var worst: (pin: CGFloat, seam: CGFloat) = (0, 0)
+        let end = ContinuousClock.now + .milliseconds(400)
+        while ContinuousClock.now < end {
+            fixture.window.layoutIfNeeded()
+            if composer.qaResizeLag != 0 { easing += 1 }
+            worst.pin = max(worst.pin, transcript.qaMaximumScrollOffset - transcript.qaScrollOffset)
+            worst.seam = max(worst.seam, abs(fixture.sample.gap - rest.gap))
+            try await Task.sleep(for: .milliseconds(4))
+        }
+        try expect(easing > 2, "the collapse did not ease (\(easing) samples)")
+        try expect(worst.pin <= 1, "the transcript came \(worst.pin)pt off its end during the collapse")
+        try expect(worst.seam <= 1, "the transcript came \(worst.seam)pt out of register with the composer")
+        try expect(transcript.qaMaximumScrollOffset > contentBefore, "the sent prompt never landed in the transcript")
+        try expect(fixture.sample.height < rest.height, "the composer did not collapse")
     }
 
     /// One strip per added line, 1 → 4: before, each height the ease shows, settled.
