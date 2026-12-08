@@ -35,7 +35,8 @@ func runAgentSteeringChecks(waitInputOnly: Bool = false, helperCompletionOnly: B
 
         @MainActor
         init(_ kind: AgentSteeringQAFakes.Harness, idleTimeout: TimeInterval? = AgentSupervisor.defaultIdleRunnerTimeout,
-             hiddenTimeout: TimeInterval = AgentSupervisor.defaultIdleHiddenRunnerTimeout) throws {
+             hiddenTimeout: TimeInterval = AgentSupervisor.defaultIdleHiddenRunnerTimeout,
+             makeRunner: @escaping (AgentRunnerLaunch) -> AgentRunning = { AgentSupervisor.productionRunner(for: $0) }) throws {
             root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("continuum-steering-\(kind.rawValue)-\(UUID().uuidString)", isDirectory: true)
             bin = root.appendingPathComponent("bin", isDirectory: true)
@@ -48,7 +49,7 @@ func runAgentSteeringChecks(waitInputOnly: Bool = false, helperCompletionOnly: B
             self.idleDefaults = idleDefaults
             supervisor = AgentSupervisor(
                 store: AgentStore(applicationSupportDirectory: root),
-                makeRunner: AgentSupervisor.productionRunner,
+                makeRunner: makeRunner,
                 submissionRecoveryStore: AgentComposerDraftStore(applicationSupportDirectory: root, debounceInterval: 0),
                 idleRunnerTimeout: idleTimeout, idleHiddenRunnerTimeout: hiddenTimeout,
                 idleSessionDefaults: idleDefaults)
@@ -422,7 +423,114 @@ func runAgentSteeringChecks(waitInputOnly: Bool = false, helperCompletionOnly: B
             try expect(!h.supervisor.qaHasIdleSession(h.id), "idle queue: empty session survived critical pressure")
         }
 
-        print("Claude idle checks passed: adaptive limits, protected work, helper process exit and same-session resume")
+        // A reaped agent woken by a message whose CLI exits before the turn
+        // waiter exists. The exit handler finds no waiter, so the send used to
+        // wait forever in Starting. The seam holds `drive` in exactly that
+        // window until the exit has been processed; nothing is timed.
+        do {
+            final class Window: @unchecked Sendable {
+                let lock = NSLock()
+                var armed = false
+                var fired = false
+                func arm() { lock.lock(); armed = true; lock.unlock() }
+                func take() -> Bool {
+                    lock.lock(); defer { lock.unlock() }
+                    guard armed else { return false }
+                    armed = false; fired = true
+                    return true
+                }
+            }
+            let window = Window()
+            let h = try Harness(.claude, idleTimeout: nil, makeRunner: { launch in
+                let runner = AgentSupervisor.productionRunner(for: launch)
+                if let native = runner as? ClaudeAgentRunner {
+                    native.beforeTurnInstallForChecks = { [weak native] in
+                        guard window.take(), let native else { return }
+                        let deadline = Date().addingTimeInterval(10)
+                        while native.isSessionRunning, Date() < deadline { usleep(5_000) }
+                    }
+                }
+                return runner
+            })
+            defer { h.tearDown() }
+            onPath(h)
+            h.supervisor.qaClaudeIdleSystem = (8 * gib, .normal)
+            try expect(h.supervisor.send("seed turn", to: h.id), "wake hang: seed refused")
+            try await eventually("wake hang: seed turn done") {
+                !h.supervisor.isRunning(h.id) && h.supervisor.qaHasIdleSession(h.id)
+            }
+            h.supervisor.qaClaudeIdleSystem = (8 * gib, .critical)
+            h.supervisor.qaSweepClaudeIdleSessions()
+            try expect(!h.supervisor.qaHasIdleSession(h.id), "wake hang: the idle session was not reaped")
+            h.supervisor.qaClaudeIdleSystem = (8 * gib, .normal)
+            // The CLI cannot see the conversation, so the resume exits at once.
+            try Data().write(to: h.bin.appendingPathComponent("reject-resume"))
+            let previous = h.supervisor.records[h.id]?.latestTerminalEvent?.turnID
+            window.arm()
+            try expect(h.supervisor.send("wake after reap", to: h.id), "wake hang: wake refused")
+            try await eventually("wake hang: the woken agent never finished its turn; its send waits forever in Starting", timeout: 10) {
+                window.fired && !h.supervisor.isRunning(h.id)
+                    && h.supervisor.records[h.id]?.latestTerminalEvent?.turnID != previous
+            }
+            try expect(h.supervisor.records[h.id]?.latestTerminalEvent?.outcome == .succeeded,
+                       "wake hang: the retry did not recover the conversation after the early exit")
+            let launches = AgentSteeringQAFakes.argvLog(in: h.bin).map(\.argv)
+            try expect(launches.count == 3 && launches[1].contains("--resume") && launches[2].contains("--session-id"),
+                       "wake hang: expected the resume then one same-id retry, got \(launches.map { $0.contains("--resume") ? "resume" : "new" })")
+        }
+
+        // A background subagent that has left claude's task roster but has not
+        // yet reported its notification must keep the session alive: reaping
+        // then kills it just before its result arrives. The child's later
+        // frames wait on a file the check touches, so the gap is held open.
+        do {
+            final class Box: @unchecked Sendable { var runner: ClaudeAgentRunner? }
+            let box = Box()
+            let h = try Harness(.claude, idleTimeout: nil, makeRunner: { launch in
+                let runner = AgentSupervisor.productionRunner(for: launch)
+                box.runner = runner as? ClaudeAgentRunner
+                return runner
+            })
+            defer { h.tearDown() }
+            onPath(h)
+            let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("ContinuumRevivedCoreChecks/Fixtures/claude-async-subagent.jsonl")
+            try FileManager.default.copyItem(at: fixture, to: h.bin.appendingPathComponent("replay.jsonl"))
+            h.supervisor.qaClaudeIdleSystem = (8 * gib, .normal)
+            let child = AgentID(rawValue: AgentRecord.observedChildID(
+                parentAgentID: h.id.rawValue, toolUseID: "toolu_0164hvbb7oKHD8HqnBRJVh8E"))
+            try expect(h.supervisor.send("child roster gap", to: h.id), "roster gap: send refused")
+            try await eventually("roster gap: the launching turn never ended or the roster never emptied") {
+                !h.supervisor.isRunning(h.id) && h.supervisor.qaHasIdleSession(h.id)
+                    && h.supervisor.records[child] != nil
+                    // The ended turn's steer hand-off vetoes a reap for a
+                    // moment; sweeping inside it would prove nothing.
+                    && !h.supervisor.qaSteerHandoffInFlight(h.id)
+                    && box.runner.map { $0.isSessionRunning && !$0.hasRunningSubagents } == true
+            }
+            try expect(h.supervisor.records[child]?.latestTerminalEvent == nil,
+                       "roster gap: the child settled before its notification")
+            guard let pid = AgentSteeringQAFakes.latestPid(in: h.bin) else {
+                throw Failure(description: "roster gap: the fake process did not launch")
+            }
+            h.supervisor.qaClaudeIdleSystem = (8 * gib, .critical)
+            h.supervisor.qaSweepClaudeIdleSessions()
+            try expect(h.supervisor.qaHasIdleSession(h.id) && kill(pid, 0) == 0,
+                       "roster gap: the session was reaped while its subagent's notification was still to come")
+            h.supervisor.qaClaudeIdleSystem = (8 * gib, .normal)
+            try Data().write(to: h.bin.appendingPathComponent("release-notification"))
+            try await eventually("roster gap: the child's notification never settled it") {
+                h.supervisor.records[child]?.latestTerminalEvent?.outcome == .succeeded
+            }
+            h.supervisor.qaClaudeIdleSystem = (8 * gib, .critical)
+            try await eventually("roster gap: with the notification in, the idle session is reapable again") {
+                h.supervisor.qaSweepClaudeIdleSessions()
+                return !h.supervisor.qaHasIdleSession(h.id)
+            }
+        }
+
+        print("Claude idle checks passed: adaptive limits, protected work, helper process exit, same-session resume, early-exit wake and subagent notification gap")
         return
     }
 

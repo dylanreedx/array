@@ -193,10 +193,13 @@ protocol AgentSteeringRunning: AgentRunning {
     /// keep mirrored children open past the parent's result; a shell job never
     /// does (though it does keep the idle session alive).
     var hasRunningSubagents: Bool { get }
+    /// Children that have not reported their end, in or out of the roster.
+    var hasOpenSubagents: Bool { get }
 }
 
 extension AgentSteeringRunning {
     var hasRunningSubagents: Bool { false }
+    var hasOpenSubagents: Bool { hasRunningSubagents }
 }
 
 /// T5 — a session that can start a turn Array did not send (claude promoting a
@@ -17770,6 +17773,7 @@ final class AgentSupervisor {
     }
 
     func qaSweepClaudeIdleSessions() { sweepClaudeIdleSessions() }
+    func qaSteerHandoffInFlight(_ id: AgentID) -> Bool { steerHandoffsInFlight.contains(id) }
 
     private func sweepClaudeIdleSessions() {
         guard !claudeIdleSessions.isEmpty else { return }
@@ -18094,9 +18098,10 @@ final class AgentSupervisor {
             helperWaitSteerTools[id] = nil
             // A persistent Claude session can keep its mirrored children running
             // after the parent's result. Their own result or the session's actual
-            // exit closes them; a result with no running child closes orphans. A
-            // shell job is not a child and holds none of them open.
-            if (runner as? AgentSteeringRunning)?.hasRunningSubagents != true {
+            // exit closes them; a result with no unreported child closes orphans.
+            // A shell job is not a child and holds none of them open. Leaving
+            // claude's roster is not a report: the notification can follow.
+            if (runner as? AgentSteeringRunning)?.hasOpenSubagents != true {
                 interruptWorkingClaudeMirroredChildren(of: id)
             }
         default:

@@ -595,6 +595,13 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
     /// The CURRENT process has started at least one turn. A process that dies
     /// before that is the only one the session-mode retry may replace.
     private var processSawInit = false
+    /// How the latest process ended when nobody was waiting on a turn. A
+    /// `drive` that installs its waiter after that exit completes from this
+    /// instead of waiting for a process that is already gone.
+    private var exitedWithoutTurn: TurnEnd?
+    /// Checks only: runs in `drive` after the process is started and before
+    /// the turn waiter is installed, the window an early exit can land in.
+    public var beforeTurnInstallForChecks: (@Sendable () -> Void)?
     private var turn: TurnWaiter?
     private var idleExitHandler: (@Sendable (Int32, String?, Bool) -> Void)?
     /// Serializes process start between a pre-warm and the first turn, so the
@@ -655,6 +662,12 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
     /// session open for the idle reaper.
     public var hasRunningSubagents: Bool {
         queue.sync { child != nil && translator.subagents.hasRunningChildren }
+    }
+
+    /// Children whose end claude has not reported yet, including ones already
+    /// gone from its roster.
+    public var hasOpenSubagents: Bool {
+        queue.sync { child != nil && translator.subagents.hasOpenChildren }
     }
 
     public func observeSubagentProgress(_ handler: @escaping @Sendable (String) -> Void) {
@@ -811,8 +824,20 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         for (index, mode) in modes.enumerated() {
             let wasWarm = queue.sync { child != nil }
             try ensureStarted(mode: mode)
+            beforeTurnInstallForChecks?()
             let waiter: TurnWaiter = try queue.sync {
                 guard !stopRequested else { throw AgentRunStopped(detail: nil) }
+                // The process can leave between `ensureStarted` and here (an
+                // early CLI exit). Its exit handler found no waiter, so
+                // nothing will ever finish one installed now: end it with the
+                // recorded exit, which also lets the resume retry see it.
+                if child == nil {
+                    let gone = TurnWaiter(onEvent: onEvent, remaining: 1)
+                    gone.end = exitedWithoutTurn
+                        ?? .exited(code: -1, sawInit: processSawInit, stderr: String(decoding: stderrBuffer, as: UTF8.self))
+                    gone.semaphore.signal()
+                    return gone
+                }
                 guard turn == nil else { throw RunError.launchFailed("a claude turn is already in flight") }
                 // S3: a failure reports only its own turn's stderr. The buffer
                 // used to reset per PROCESS, so turn N's error carried every
@@ -941,7 +966,7 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         let (accepted, running) = queue.sync { () -> (Bool, ProcessGroupChild?) in
             guard turn == nil, unsolicited == nil, pendingSteers.isEmpty,
                   backgroundTaskCount == 0, !nativeSchedules.hasWork(),
-                  !translator.subagents.hasRunningChildren,
+                  !translator.subagents.hasOpenChildren,
                   !translator.hasOpenToolCalls else { return (false, nil) }
             stopRequested = true
             return (true, child)
@@ -1060,6 +1085,7 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
             guard !stopRequested else { return false }
             child = spawned
             processSawInit = false
+            exitedWithoutTurn = nil
             buffer.removeAll()
             stderrBuffer.removeAll()
             if mode == .fork { forkConsumed = true }
@@ -1140,7 +1166,9 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
             pendingControls[id] = (control.semaphore, false)
             control.semaphore.signal()
         }
-        finishTurn(.exited(code: code, sawInit: processSawInit, stderr: stderr))
+        let end = TurnEnd.exited(code: code, sawInit: processSawInit, stderr: stderr)
+        if turn == nil { exitedWithoutTurn = end }
+        finishTurn(end)
     }
 
     private func finishTurn(_ end: TurnEnd) {

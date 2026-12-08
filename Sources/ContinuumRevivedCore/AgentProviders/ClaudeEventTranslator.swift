@@ -1247,8 +1247,14 @@ public struct ClaudeSubagentRoster: Sendable {
 
     public init() {}
 
-    /// Children still open that claude has not said have stopped running. Only
-    /// these keep a session alive; a shell job never does.
+    /// Children whose end has not been reported. Claude can drop a task from
+    /// its roster before its `task_notification`, so ending the session (or
+    /// settling its children) on `hasRunningChildren` cuts that result off.
+    /// Whatever ends a session or a child on its own asks this.
+    public var hasOpenChildren: Bool { !openTurnIDs.isEmpty }
+
+    /// Children still open that claude has not said have stopped running; a
+    /// shell job is never one.
     public var hasRunningChildren: Bool {
         let gone = Set(leftRosterTaskIDs.compactMap { toolUseIDsByTaskID[$0] })
         return openTurnIDs.keys.contains { !gone.contains($0) }

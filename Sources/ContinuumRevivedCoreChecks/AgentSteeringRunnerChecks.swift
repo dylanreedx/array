@@ -77,7 +77,7 @@ private func runClaudeBackgroundSubagentChecks() {
     }
 
     // 2. The translator alone: a roster that empties BEFORE the notification
-    //    releases the session, and the notification still decides the outcome.
+    //    stops counting the child as running, and the notification still decides the outcome.
     //    A shell job in the roster never holds a child open.
     do {
         let lines = ((try? String(contentsOf: fixture, encoding: .utf8)) ?? "")

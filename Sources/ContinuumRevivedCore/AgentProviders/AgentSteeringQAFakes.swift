@@ -48,6 +48,10 @@ import Foundation
 //               check can sample the spawn window production really crosses
 //               (codex: thread/started before turn/started; pi: the session
 //               header before agent_start; claude: before system/init)
+//   `child roster gap` (claude, the whole prompt) plays `replay.jsonl` as
+//               a background child that leaves claude's roster before its
+//               notification; the child's later frames wait for
+//               `release-notification` beside the fake
 //   REPLAY      (claude) plays `replay.jsonl` beside the fake verbatim: every
 //               line up to its first `result` as this turn, then, 0.3 s later
 //               and unprompted, the rest — the way claude carries on by itself
@@ -319,6 +323,25 @@ def run_turn(msg):
         for frame in (frames[2:] if "DELETE" in text else frames[:2]):
             out(frame)
         result()
+        return
+    if text == "child roster gap":
+        # Plays replay.jsonl as a background child that leaves claude's roster
+        # BEFORE its notification: the launching turn ends, the roster empties,
+        # and the rest of the capture (the child's frames and its
+        # task_notification) waits for `release-notification` beside the fake.
+        with open(os.path.join(HERE, "replay.jsonl")) as f:
+            lines = [l for l in f if l.strip()]
+        cut = next(i for i, l in enumerate(lines) if json.loads(l).get("type") == "result") + 1
+        for l in lines[:cut]:
+            out(json.loads(l))
+        out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+        def after_release():
+            release = os.path.join(HERE, "release-notification")
+            while not os.path.exists(release):
+                time.sleep(0.02)
+            for l in lines[cut:]:
+                out(json.loads(l))
+        threading.Thread(target=after_release, daemon=True).start()
         return
     light_review = "LIGHTREVIEW" in text and "--agents" in sys.argv
     if light_review or shape(text) == "REPLAY":
