@@ -175,7 +175,6 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         let tier = FitTier.allCases.first { requiredWidth(for: $0) <= bounds.width } ?? .iconOnlyHarness
         if tier != fitTier {
             fitTier = tier
-            effortButton.isHidden = tier >= .hiddenEffort
             isInstallingFitDecision = true
             rebuildChoices()
             isInstallingFitDecision = false
@@ -226,7 +225,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         let providerAndModel = ChoiceButton.insideFittingWidth(forTitle: harnessTitle, zoom: pageZoom)
             + ComposerInside.markWidth(zoom: pageZoom, hasTitle: !harnessTitle.isEmpty)
             + gap + ChoiceButton.insideFittingWidth(forTitle: modelTitle, zoom: pageZoom)
-        return tier >= .hiddenEffort
+        return tier >= .hiddenEffort || !Self.hasEffortPicker(selectedHarness)
             ? providerAndModel
             : providerAndModel + gap + ChoiceButton.insideFittingWidth(forTitle: effortTitle, zoom: pageZoom)
     }
@@ -290,6 +289,11 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         applyTokens()
     }
 
+    /// agy names the effort in the model id (`gemini-4-hydrogen-low`), so the
+    /// model picker IS the effort picker; a second control could only show a
+    /// stored `thinking` the agent never runs with.
+    static func hasEffortPicker(_ harness: AgentHarness) -> Bool { harness != .gemini }
+
     private static func providerIconKey(for harness: AgentHarness) -> String {
         switch harness {
         case .claudeCode: return "anthropic/"
@@ -315,6 +319,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
             ChoiceItem(id: model, title: snapshot.displayNames[model] ?? model, icon: .provider(model))
         }
         modelButton.selectedTitleOverride = overrides.model
+        effortButton.isHidden = fitTier >= .hiddenEffort || !Self.hasEffortPicker(selectedHarness)
         let efforts = AgentModelConfig.thinkingOptions(for: settings.model, harness: selectedHarness)
         // Each level wears rising bars, filled to its place in the CLI's own order.
         effortButton.items = efforts.enumerated().map { index, effort in

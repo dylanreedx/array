@@ -139,7 +139,7 @@ enum CheckBootProbeChecks {
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
             return url.path
         }
-        for name in ["claude", "codex", "gemini", "pi"] { _ = try script(name, "echo \(name) >> '\(log.path)'") }
+        for name in ["claude", "codex", "agy", "pi"] { _ = try script(name, "echo \(name) >> '\(log.path)'") }
         let path = "\(bin.path):/usr/bin:/bin"
         // Only the app's PATH probe counts; a terminal tile opening a shell gets a real one.
         let shell = try script("login-shell", """

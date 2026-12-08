@@ -185,7 +185,8 @@ public struct WorkspaceMCPConfiguration: Equatable, Sendable {
     }
 
     /// ACP `session/new` and `session/load` `mcpServers` stdio server entry for
-    /// Gemini CLI (`--acp`). The token stays in `tokenFilePath` (`0o600`), never
+    /// `agy acp` (measured on agy 1.5.26: it starts the server and calls its
+    /// tools). The token stays in `tokenFilePath` (`0o600`), never
     /// in the Gemini process environment or argv.
     public var geminiACPMCPServers: [[String: Any]] {
         let envPairs: [[String: String]] = environment.keys.sorted().map { key in

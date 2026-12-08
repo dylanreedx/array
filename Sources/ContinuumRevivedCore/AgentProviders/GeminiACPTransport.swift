@@ -2,7 +2,7 @@ import Foundation
 #if os(macOS)
 import Darwin
 
-/// Bidirectional NDJSON JSON-RPC 2.0 transport over stdio for `gemini --acp`.
+/// Bidirectional NDJSON JSON-RPC 2.0 transport over stdio for `agy acp`.
 ///
 /// Modeled after `CodexAppServerTransport` and `PiRpcTransport`, with first-class
 /// support for holding server-initiated JSON-RPC requests (`session/request_permission`)
@@ -13,13 +13,18 @@ public final class GeminiACPTransport: @unchecked Sendable {
         public let code: Int
         public let message: String
         public var description: String {
-            "gemini acp \(method) failed: \(SecretRedactor.redactLocalDiagnostics(message)) (code \(code))"
+            "agy acp \(method) failed: \(SecretRedactor.redactLocalDiagnostics(message)) (code \(code))"
+        }
+        /// agy's signed-out answer to `session/new`: code -32000,
+        /// "Authentication required" (measured on agy 1.5.26).
+        public var isAuthenticationRequired: Bool {
+            code == -32000 && message.localizedCaseInsensitiveContains("authentication required")
         }
     }
 
     public struct TimeoutError: Error, CustomStringConvertible, Sendable {
         public let method: String
-        public var description: String { "gemini acp request timed out: \(method)" }
+        public var description: String { "agy acp request timed out: \(method)" }
     }
 
     public struct TransportClosedError: Error, CustomStringConvertible, Sendable {
@@ -27,9 +32,9 @@ public final class GeminiACPTransport: @unchecked Sendable {
         public init(detail: String? = nil) { self.detail = detail }
         public var description: String {
             if let detail, !detail.isEmpty {
-                return "gemini acp transport closed (\(SecretRedactor.redactLocalDiagnostics(detail)))"
+                return "agy acp transport closed (\(SecretRedactor.redactLocalDiagnostics(detail)))"
             }
-            return "gemini acp transport closed"
+            return "agy acp transport closed"
         }
     }
 

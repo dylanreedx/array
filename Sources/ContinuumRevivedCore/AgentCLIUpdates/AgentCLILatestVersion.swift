@@ -102,6 +102,8 @@ public struct AgentCLILiveLatestVersionFetcher: AgentCLILatestVersionFetching {
         case .piRelease:
             guard let url = URL(string: "https://pi.dev/api/latest-version") else { return .notFound }
             return await fetchVersionJSON(url)
+        case .selfUpdating:
+            return .notFound
         case let .homebrew(brew, kind, name):
             return await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {

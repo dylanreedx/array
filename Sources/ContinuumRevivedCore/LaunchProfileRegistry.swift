@@ -74,10 +74,10 @@ public struct LaunchProfileRegistry: Sendable {
             agentKind: .codex
         ),
         LaunchProfileSpec(
-            id: "gemini",
-            displayName: "Gemini CLI Terminal",
-            kind: .tool(executableName: "gemini", args: []),
-            title: "Gemini CLI"
+            id: "agy",
+            displayName: "Antigravity Terminal",
+            kind: .tool(executableName: "agy", args: []),
+            title: "Antigravity"
         ),
         LaunchProfileSpec(
             id: "nvim",

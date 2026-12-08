@@ -439,7 +439,7 @@ public enum AgentContextWindowTelemetrySource: Equatable, Sendable, Codable {
     /// keeps showing the PRE-compaction percentage for the whole following
     /// interval: a number that is confidently wrong.
     case claudeCompactBoundary
-    /// Gemini CLI ACP `usage_update`: per-request occupancy (`used`) and
+    /// agy ACP `usage_update`: per-request occupancy (`used`) and
     /// provider-stated `tokenLimit` (`size`).
     case geminiUsageUpdate
     case unknown(String)

@@ -791,12 +791,6 @@ public final class AgentModelCatalog: @unchecked Sendable {
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = PiAgentRunner.augmentedPath(
             basePath: environment["PATH"] ?? "", extraDirs: PiAgentRunner.liveExtraDirs())
-        // Gemini relaunches itself under a fresh node and colours its output
-        // unless told not to; neither is wanted from a bounded probe.
-        environment["GEMINI_CLI_NO_RELAUNCH"] = "true"
-        environment["NO_COLOR"] = "1"
-        environment.removeValue(forKey: "GEMINI_CLI_IN_SHELL")
-        environment.removeValue(forKey: "GEMINI_CLI_NESTED_SESSION")
         guard let child = try? ProcessGroupChild.spawn(
             executable: command.executable,
             arguments: command.prefixArgs + arguments,
@@ -845,19 +839,15 @@ public final class AgentModelCatalog: @unchecked Sendable {
         return includeStderr ? text + (String(data: output[1], encoding: .utf8) ?? "") : text
     }
 
-    /// The Gemini CLI backend's catalogue contribution: `gemini` has no `auth`
-    /// subcommand and `--list-models` exits 0 with static models even when
-    /// unauthenticated, so production checks local CLI-owned auth readiness first
-    /// (`GeminiCLIBackend.isLoggedIn`) before running `--list-models -o json`.
+    /// The Gemini harness's catalogue contribution, from Antigravity's `agy`.
+    /// `agy models` is both the list and the readiness signal: signed in it
+    /// exits 0 with the account's models; signed out it exits 1 asking the user
+    /// to sign in. Array never reads agy's credentials.
     private func probeGeminiBackend(timeout: TimeInterval) {
         let command = GeminiAgentRunner.liveResolvedCommand()
         guard command.prefixArgs.isEmpty || probeExecutor != nil else {
             apply(geminiBackendAvailable: false)
             apply(readiness: .missing, for: .gemini)
-            return
-        }
-        if probeExecutor == nil, !GeminiCLIBackend.isLoggedIn() {
-            apply(geminiBackendAvailable: false)
             return
         }
         probeGeminiBackend(command: command, timeout: timeout)
@@ -868,11 +858,15 @@ public final class AgentModelCatalog: @unchecked Sendable {
         guard let output = boundedProbeOutput(
             command: command,
             arguments: GeminiCLIBackend.modelProbeArguments,
-            timeout: timeout, hung: &hung),
-              let snapshot = GeminiCLIBackend.parseListModelsJSON(Data(output.utf8))
+            timeout: timeout, hung: &hung)
         else {
             apply(geminiBackendAvailable: false)
             if hung { apply(readiness: .unavailable(Self.notRespondingReason), for: .gemini) }
+            return
+        }
+        guard let snapshot = GeminiCLIBackend.parseModelsListing(output) else {
+            apply(geminiBackendAvailable: false)
+            apply(readiness: .unavailable("this account has no Gemini models"), for: .gemini)
             return
         }
         apply(geminiCatalog: snapshot)

@@ -1,246 +1,61 @@
 import ContinuumRevivedAgentContent
 import Foundation
 
-/// Pure configuration, catalog parsing, and side-effect-free readiness checks
-/// for Gemini CLI (`@google/gemini-cli`), plus the macOS persistent ACP runner.
+/// Pure configuration, catalogue parsing and launch arguments for the Gemini
+/// harness, plus the macOS persistent ACP runner.
 ///
-/// Compliance posture matches `ClaudeAgentRunner` and `CodexAgentRunner`: Array
-/// never asks for or stores API keys — authentication belongs strictly to the
-/// user's own `gemini` CLI login flow (Google OAuth).
+/// Gemini runs on Google's Antigravity CLI (`agy`), not on Gemini CLI: Google
+/// stopped serving personal accounts in Gemini CLI on 2026-06-18, and Gemini 4
+/// ships only in `agy`. Array never asks for or stores credentials; `agy` owns
+/// its sign-in (OS keyring), and Array only observes whether it is signed in.
 public enum GeminiCLIBackend {
-    public static let defaultApprovalMode = "yolo"
-    public static let modelProbeArguments = ["--list-models", "-o", "json"]
+    /// The executable Array runs. Users see "Gemini"; Settings and readiness
+    /// text name the CLI as Antigravity's `agy`.
+    public static let executableName = "agy"
+    /// `agy models`: one `<id>\t<name>` line per model the signed-in account can
+    /// use, exit 0. Signed out it exits 1 ("Please sign in to view available
+    /// models"), which is the readiness signal (measured on agy 1.5.26).
+    public static let modelProbeArguments = ["models"]
+    /// The catalogue provider segment: `google/<agy id>`.
+    public static let catalogueProvider = "google"
+    /// How to sign in, in the CLI's own flow.
+    public static let signInInstruction = "run `agy` in a terminal and sign in there"
 
-    /// `google/<modelId>` catalogue id -> Gemini CLI `-m` / ACP `modelId` argument.
+    /// `google/<id>` catalogue id -> the exact `agy` model id.
     public static func modelArgument(forCatalogId id: String) -> String {
         guard let slash = id.firstIndex(of: "/") else { return id }
         return String(id[id.index(after: slash)...])
     }
 
-    /// Parses `gemini --list-models -o json` output into a harness catalog snapshot.
-    public static func parseListModelsJSON(_ data: Data) -> AgentHarnessCatalogSnapshot? {
-        guard let entries = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]],
-              !entries.isEmpty else { return nil }
+    /// Parses `agy models` output. `agy` also lists models served by other
+    /// vendors (Claude); those stay on their own harness, so only `gemini-*`
+    /// ids are offered here, verbatim and in the CLI's order. The CLI's first
+    /// Gemini row is the seed for a new agent. Effort is part of each id
+    /// (`gemini-4-hydrogen-low`), so no separate effort list is published.
+    public static func parseModelsListing(_ text: String) -> AgentHarnessCatalogSnapshot? {
         var models: [String] = []
         var displayNames: [String: String] = [:]
-        var contextWindows: [String: Int] = [:]
-        var defaultModel: String?
-
-        for entry in entries {
-            guard let rawId = ((entry["modelId"] as? String) ?? (entry["id"] as? String))?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawId.isEmpty else { continue }
-            let qualified = rawId.contains("/") ? rawId : "google/\(rawId)"
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let columns = rawLine.split(separator: "\t", maxSplits: 1).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            guard let id = columns.first, id.hasPrefix("gemini-"), !id.contains(" ") else { continue }
+            let qualified = "\(catalogueProvider)/\(id)"
             guard !models.contains(qualified) else { continue }
             models.append(qualified)
-
-            if let display = ((entry["displayName"] as? String) ?? (entry["name"] as? String))?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !display.isEmpty {
-                displayNames[qualified] = display
-            }
-            if let limits = entry["contextLimits"] as? [String: Any],
-               let inputTokens = (limits["inputTokens"] as? Int) ?? (limits["inputTokens"] as? NSNumber)?.intValue,
-               inputTokens > 0 {
-                contextWindows[qualified] = inputTokens
-            }
-            if rawId == "auto" {
-                defaultModel = qualified
-            }
+            if columns.count == 2, !columns[1].isEmpty { displayNames[qualified] = columns[1] }
         }
-
         guard !models.isEmpty else { return nil }
-        if defaultModel == nil {
-            defaultModel = models.first
-        }
         return AgentHarnessCatalogSnapshot(
-            harness: .gemini,
-            readiness: .ready,
-            models: models,
-            displayNames: displayNames,
-            contextWindows: contextWindows,
-            defaultModel: defaultModel
-        )
+            harness: .gemini, readiness: .ready, models: models, displayNames: displayNames)
     }
 
-    /// Resolves Gemini CLI's `.gemini` directory (`GEMINI_CLI_HOME/.gemini` when
-    /// `GEMINI_CLI_HOME` is set, otherwise `<homeDirectory>/.gemini`).
-    public static func configDirectory(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-    ) -> URL {
-        if let override = environment["GEMINI_CLI_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !override.isEmpty {
-            let expanded = (override as NSString).expandingTildeInPath
-            let base = URL(fileURLWithPath: expanded, isDirectory: true)
-            if base.lastPathComponent == ".gemini" {
-                return base
-            }
-            return base.appendingPathComponent(".gemini", isDirectory: true)
-        }
-        return homeDirectory.appendingPathComponent(".gemini", isDirectory: true)
-    }
-
-    /// Side-effect-free readiness check for Gemini CLI authentication.
-    ///
-    /// Gemini CLI 0.72.0 has no `auth status` subcommand: `--list-models` catches
-    /// auth errors and exits 0 with static models, while `--acp` immediately pops
-    /// a browser OAuth tab if `oauth-personal` is selected without stored tokens.
-    /// Reading the CLI's own auth markers avoids browser popups and never touches
-    /// or stores credentials.
-    public static func isLoggedIn(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
-        fileManager: FileManager = .default
-    ) -> Bool {
-        func envTrue(_ key: String) -> Bool {
-            environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
-        }
-        func envNonEmpty(_ key: String) -> Bool {
-            guard let v = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
-            return !v.isEmpty
-        }
-
-        if envTrue("GOOGLE_GENAI_USE_GCA")
-            || envTrue("GOOGLE_GENAI_USE_VERTEXAI")
-            || envTrue("CLOUD_SHELL")
-            || envTrue("GEMINI_CLI_USE_COMPUTE_ADC")
-            || envNonEmpty("GEMINI_API_KEY") {
-            return true
-        }
-
-        let geminiDir = configDirectory(environment: environment, homeDirectory: homeDirectory)
-        let settingsURL = geminiDir.appendingPathComponent("settings.json")
-        var selectedType: String?
-        if let rawData = fileManager.contents(atPath: settingsURL.path),
-           let rawText = String(data: rawData, encoding: .utf8),
-           let cleanData = stripJSONComments(rawText).data(using: .utf8),
-           let settings = (try? JSONSerialization.jsonObject(with: cleanData)) as? [String: Any],
-           let security = settings["security"] as? [String: Any],
-           let auth = security["auth"] as? [String: Any],
-           let selected = auth["selectedType"] as? String {
-            selectedType = selected.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        switch selectedType {
-        case "vertex-ai", "cloud-shell", "compute-default-credentials":
-            return true
-        case "gateway":
-            return envNonEmpty("GOOGLE_GEMINI_BASE_URL")
-        case "gemini-api-key":
-            return envNonEmpty("GEMINI_API_KEY")
-        case "oauth-personal", nil, "":
-            // Default OAuth token file (`~/.gemini/oauth_creds.json`).
-            let oauthURL = geminiDir.appendingPathComponent("oauth_creds.json")
-            if let data = fileManager.contents(atPath: oauthURL.path),
-               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                let refresh = (obj["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let access = (obj["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if !refresh.isEmpty || !access.isEmpty {
-                    return true
-                }
-            }
-            // Encrypted / Keychain credential mode (`GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true`
-            // or future default): verify active Google account or encrypted credentials file.
-            let encryptedURL = geminiDir.appendingPathComponent("gemini-credentials.json")
-            if fileManager.fileExists(atPath: encryptedURL.path),
-               let attrs = try? fileManager.attributesOfItem(atPath: encryptedURL.path),
-               let size = attrs[.size] as? NSNumber, size.intValue > 2 {
-                return true
-            }
-            if envTrue("GEMINI_FORCE_ENCRYPTED_FILE_STORAGE") {
-                let accountsURL = geminiDir.appendingPathComponent("google_accounts.json")
-                if let data = fileManager.contents(atPath: accountsURL.path),
-                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                   let active = (obj["active"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !active.isEmpty {
-                    return true
-                }
-            }
-            return false
-        default:
-            return false
-        }
-    }
-
-    /// Quote-aware JSONC (`//` and `/* */`) comment stripper for `~/.gemini/settings.json`.
-    public static func stripJSONComments(_ input: String) -> String {
-        var result = ""
-        result.reserveCapacity(input.count)
-        var i = input.startIndex
-        var inString = false
-        var escaped = false
-
-        while i < input.endIndex {
-            let c = input[i]
-            let nextIndex = input.index(after: i)
-            if inString {
-                result.append(c)
-                if escaped {
-                    escaped = false
-                } else if c == "\\" {
-                    escaped = true
-                } else if c == "\"" {
-                    inString = false
-                }
-                i = nextIndex
-                continue
-            }
-
-            if c == "\"" {
-                inString = true
-                result.append(c)
-                i = nextIndex
-                continue
-            }
-
-            if c == "/", nextIndex < input.endIndex {
-                let next = input[nextIndex]
-                if next == "/" {
-                    i = input.index(after: nextIndex)
-                    while i < input.endIndex, input[i] != "\n" {
-                        i = input.index(after: i)
-                    }
-                    continue
-                } else if next == "*" {
-                    i = input.index(after: nextIndex)
-                    while i < input.endIndex {
-                        let after = input.index(after: i)
-                        if input[i] == "*", after < input.endIndex, input[after] == "/" {
-                            i = input.index(after: after)
-                            break
-                        }
-                        i = after
-                    }
-                    continue
-                }
-            }
-
-            result.append(c)
-            i = nextIndex
-        }
-        return result
-    }
-
-    /// CLI arguments for launching `gemini --acp`.
-    public static func acpArguments(
-        model: String,
-        approvalMode: String = defaultApprovalMode,
-        skipTrust: Bool = true,
-        extraArgs: [String] = []
-    ) -> [String] {
-        var args = ["--acp"]
-        if skipTrust {
-            args.append("--skip-trust")
-        }
-        if !approvalMode.isEmpty {
-            args += ["--approval-mode", approvalMode]
-        }
-        if !model.isEmpty {
-            args += ["-m", model]
-        }
-        args += extraArgs
-        return args
+    /// CLI arguments for launching `agy acp`. Permissions are skipped for parity
+    /// with Claude Code (`bypassPermissions`) and Codex (`approval_policy=never`):
+    /// Array's own grants gate its tools. Any request agy still raises is
+    /// surfaced through `session/request_permission`.
+    public static func acpArguments(extraArgs: [String] = []) -> [String] {
+        ["acp", "--dangerously-skip-permissions"] + extraArgs
     }
 
     /// Serializes an `AgentPrompt` into ACP `ContentBlock[]` items.
@@ -316,7 +131,6 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
         public var model: String
         public var cwd: URL
         public var sessionId: String?
-        public var approvalMode: String
         public var extraArgs: [String]
         public var workspaceMCP: WorkspaceMCPConfiguration?
         public var processOwner: String?
@@ -327,7 +141,6 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             model: String,
             cwd: URL,
             sessionId: String? = nil,
-            approvalMode: String = GeminiCLIBackend.defaultApprovalMode,
             extraArgs: [String] = [],
             workspaceMCP: WorkspaceMCPConfiguration? = nil,
             processOwner: String? = nil,
@@ -337,7 +150,6 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             self.model = model
             self.cwd = cwd
             self.sessionId = sessionId
-            self.approvalMode = approvalMode
             self.extraArgs = extraArgs
             self.workspaceMCP = workspaceMCP
             self.processOwner = processOwner
@@ -366,6 +178,8 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             switch self {
             case .launchFailed(let message):
                 return "Gemini could not start: \(SecretRedactor.redactLocalDiagnostics(message))"
+            case let .protocolFailure(_, message, _) where message.localizedCaseInsensitiveContains("authentication required"):
+                return "Gemini is signed out. To sign in, \(GeminiCLIBackend.signInInstruction)."
             case let .protocolFailure(_, message, stderr):
                 let clean = AgentFailureText.providerMessage(message) ?? SecretRedactor.redactLocalDiagnostics(message)
                 if !clean.isEmpty {
@@ -416,10 +230,11 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
         fileExists: @escaping @Sendable (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
     ) -> PiAgentRunner.ResolvedCommand {
         let detector = ToolDetector(fileExists: fileExists)
-        if let found = detector.locate("gemini", in: pathDirs + extraDirs) {
+        let name = GeminiCLIBackend.executableName
+        if let found = detector.locate(name, in: pathDirs + extraDirs) {
             return PiAgentRunner.ResolvedCommand(executable: found, prefixArgs: [])
         }
-        return PiAgentRunner.ResolvedCommand(executable: "/usr/bin/env", prefixArgs: ["gemini"])
+        return PiAgentRunner.ResolvedCommand(executable: "/usr/bin/env", prefixArgs: [name])
     }
 
     public static func liveResolvedCommand() -> PiAgentRunner.ResolvedCommand {
@@ -441,10 +256,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             extraDirs: extraDirs ?? PiAgentRunner.liveExtraDirs(),
             processOwner: processOwner
         )
-        env["GEMINI_CLI_NO_RELAUNCH"] = "true"
         env["NO_COLOR"] = "1"
-        env.removeValue(forKey: "GEMINI_CLI_IN_SHELL")
-        env.removeValue(forKey: "GEMINI_CLI_NESTED_SESSION")
         for key in ["ARRAY_WORKSPACE_MCP_ENDPOINT", "ARRAY_WORKSPACE_AGENT_ID", "ARRAY_WORKSPACE_MCP_TOKEN_FILE"] {
             env.removeValue(forKey: key)
         }
@@ -588,7 +400,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
     }
 
     public func steer(_ prompt: AgentPrompt, id: UUID) throws {
-        throw AgentSteerNotAccepted("Gemini CLI cancels an active prompt when steered; queue or interrupt instead")
+        throw AgentSteerNotAccepted("Gemini cannot take a message mid-turn; queue it or interrupt instead")
     }
 
     public func interrupt() throws {
@@ -613,10 +425,12 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
         let outcomePayload: [String: Any]
         switch decision {
         case .accept:
-            outcomePayload = ["outcome": "selected", "optionId": context?.allowOnceOptionID ?? "proceed_once"]
+            outcomePayload = ["outcome": "selected", "optionId": context?.allowOnceOptionID ?? "allow"]
         case .acceptForSession:
-            outcomePayload = ["outcome": "selected", "optionId": context?.allowAlwaysOptionID ?? "proceed_always"]
-        case .decline, .cancel:
+            outcomePayload = ["outcome": "selected", "optionId": context?.allowAlwaysOptionID ?? "allow"]
+        case .decline:
+            outcomePayload = ["outcome": "selected", "optionId": context?.cancelOptionID ?? "deny"]
+        case .cancel:
             outcomePayload = ["outcome": "cancelled"]
         }
 
@@ -669,12 +483,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
         }
 
         let resolved = Self.liveResolvedCommand()
-        let acpArgs = resolved.prefixArgs + GeminiCLIBackend.acpArguments(
-            model: config.model,
-            approvalMode: config.approvalMode,
-            skipTrust: true,
-            extraArgs: config.extraArgs
-        )
+        let acpArgs = resolved.prefixArgs + GeminiCLIBackend.acpArguments(extraArgs: config.extraArgs)
         let env = Self.childEnvironment(processOwner: config.processOwner)
         let tail = GeminiStderrTail()
 
@@ -735,24 +544,27 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
 
             if let priorSessionId = config.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
                !priorSessionId.isEmpty {
-                queue.sync { translator.suppressHistoryReplay = true }
-                defer { queue.sync { translator.suppressHistoryReplay = false } }
-                do {
-                    _ = try newTransport.sendRequest(
-                        method: "session/load",
-                        params: [
-                            "sessionId": priorSessionId,
-                            "cwd": config.cwd.path,
-                            "mcpServers": mcpServers
-                        ],
-                        timeout: config.handshakeTimeout
-                    )
-                    establishedSessionId = priorSessionId
-                } catch let stopped as AgentRunStopped {
-                    throw stopped
-                } catch {
-                    // Stale or missing session on disk: self-heal to a fresh `session/new`.
-                    establishedSessionId = nil
+                let params: [String: Any] = [
+                    "sessionId": priorSessionId, "cwd": config.cwd.path, "mcpServers": mcpServers,
+                ]
+                // `session/resume` reopens without replaying history. agy answers
+                // a session it cannot read with "load it with session/load", so
+                // load (history replay suppressed) is the fallback, then a fresh
+                // session (measured on agy 1.5.26).
+                for method in ["session/resume", "session/load"] where establishedSessionId == nil {
+                    let replays = method == "session/load"
+                    if replays { queue.sync { translator.suppressHistoryReplay = true } }
+                    defer { if replays { queue.sync { translator.suppressHistoryReplay = false } } }
+                    do {
+                        _ = try newTransport.sendRequest(method: method, params: params, timeout: config.handshakeTimeout)
+                        establishedSessionId = priorSessionId
+                    } catch let stopped as AgentRunStopped {
+                        throw stopped
+                    } catch let rpc as GeminiACPTransport.RPCError where rpc.isAuthenticationRequired {
+                        throw rpc
+                    } catch {
+                        continue
+                    }
                 }
             }
 
@@ -776,8 +588,11 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
                 establishedSessionId = newId
             }
 
+            // The exact catalogue id, or the launch fails: agy rejects an unknown
+            // id ("Unknown model ID"), and running its default instead would be
+            // the wrong model silently.
             if let establishedSessionId, !config.model.isEmpty {
-                _ = try? newTransport.sendRequest(
+                _ = try newTransport.sendRequest(
                     method: "session/set_model",
                     params: [
                         "sessionId": establishedSessionId,

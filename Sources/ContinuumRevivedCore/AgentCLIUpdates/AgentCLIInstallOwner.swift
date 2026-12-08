@@ -44,12 +44,15 @@ public enum AgentCLILatestSource: Equatable, Hashable, Sendable {
     case piRelease
     /// `brew info --json=v2 [--cask] <name>` from the keg's own brew.
     case homebrew(brew: String, kind: AgentCLIInstallOwner.HomebrewKind, name: String)
+    /// No registry publishes the version; the CLI updates itself (agy).
+    case selfUpdating
 
     public var cacheKey: String {
         switch self {
         case let .npm(package): return "npm:\(package)"
         case .piRelease: return "pi-release"
         case let .homebrew(brew, kind, name): return "brew:\(brew):\(kind.rawValue):\(name)"
+        case .selfUpdating: return "self-updating"
         }
     }
 }
@@ -136,12 +139,13 @@ public struct AgentCLIFileSystem: Sendable {
 }
 
 public enum AgentCLIInstallOwnerResolver {
-    /// The npm package that ships each CLI.
-    public static func npmPackage(for harness: AgentHarness) -> String {
+    /// The npm package that ships each CLI. Nil for Antigravity's agy, which
+    /// is not published to npm.
+    public static func npmPackage(for harness: AgentHarness) -> String? {
         switch harness {
         case .claudeCode: return "@anthropic-ai/claude-code"
         case .codex: return "@openai/codex"
-        case .gemini: return "@google/gemini-cli"
+        case .gemini: return nil
         case .pi: return "@earendil-works/pi-coding-agent"
         }
     }
@@ -153,7 +157,16 @@ public enum AgentCLIInstallOwnerResolver {
         guard let resolvedPath, resolvedPath.hasPrefix("/") else { return nil }
         let realPath = fileSystem.realPath(resolvedPath)
         let normalized = realPath.lowercased()
-        let package = npmPackage(for: harness)
+        // Antigravity's agy installs itself into ~/.local/bin and replaces itself
+        // with `agy update`; no registry publishes its version, so Array names
+        // the command and leaves running it to the user.
+        guard let package = npmPackage(for: harness) else {
+            return AgentCLIUpdatePlan(
+                harness: harness, resolvedPath: resolvedPath, realPath: realPath, owner: .unknown, argv: nil,
+                manualCommand: shellQuoted([resolvedPath, "update"]),
+                guidance: "Antigravity's agy updates itself. To update it, run this in a terminal.",
+                lockKey: "agy", latestSource: .selfUpdating)
+        }
         let defaultSource: AgentCLILatestSource = harness == .pi ? .piRelease : .npm(package: package)
 
         func make(_ owner: AgentCLIInstallOwner, argv: [String]?, writableDirs: [String], lockKey: String,

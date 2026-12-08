@@ -333,7 +333,10 @@ struct AgentNameTitler: Equatable, Sendable {
         switch harness {
         case .claudeCode: model = ClaudeCLIBackend.modelArgument(forCatalogId: record.model)
         case .codex: model = CodexCLIBackend.modelArgument(forCatalogId: record.model)
-        case .gemini: model = GeminiCLIBackend.modelArgument(forCatalogId: record.model)
+        // `agy -p` saves a conversation and loads the user's MCP servers, which
+        // the titler rules forbid; agy titles its own sessions instead
+        // (`providerTitle`, adopted after each turn).
+        case .gemini: return nil
         case .pi: model = record.model
         }
         return AgentNameTitler(harness: harness, command: resolved, model: model)
@@ -449,8 +452,8 @@ enum AgentNameOneShot {
                     "-m", titler.model]
                 + (CodexCLIBackend.effortArgument(forThinking: "low", model: titler.model).map { ["-c", "model_reasoning_effort=\($0)"] } ?? [])
         case .gemini:
-            return ["-p", "", "--output-format", "json", "--approval-mode", "plan",
-                    "--model", titler.model]
+            // Never reached: `AgentNameTitler.resolve` offers no Gemini titler.
+            return []
         case .pi:
             return ["--no-session", "--print", "--mode", "text",
                     "--model", titler.model,
@@ -459,9 +462,9 @@ enum AgentNameOneShot {
         }
     }
 
-    /// codex exec and gemini -p have no system-prompt flag, so their rules ride in the prompt.
+    /// codex exec has no system-prompt flag, so its rules ride in the prompt.
     static func standardInput(for harness: AgentHarness, prompt: String, rules: String = titleRules) -> String {
-        (harness == .codex || harness == .gemini) ? rules + "\n\n" + prompt : prompt
+        harness == .codex ? rules + "\n\n" + prompt : prompt
     }
 
     /// The model's `name` value out of one harness's output, or nil.
@@ -1858,6 +1861,8 @@ final class AgentSupervisor {
     /// Agents whose harness title has already been polled for the current turn
     /// count, so a burst of completions cannot start a file read per event.
     private var harnessTitleTasks: Set<AgentID> = []
+    /// The latest session title a harness reported for each agent (agy).
+    private var providerTitles: [AgentID: String] = [:]
     /// How many times the AUTOMATIC generated-name path has been tried per agent.
     /// Bounded, because naming is best-effort and retrying a provider that is
     /// simply not installed on every subsequent turn is how a convenience
@@ -3378,6 +3383,12 @@ final class AgentSupervisor {
         // TR-04 — the harness's own command list. In-memory only and per
         // launch: it is a fact about THIS session, and a stale list persisted
         // across a CLI upgrade would refuse commands the new binary has.
+        // agy's own session title, held until the turn ends and the naming
+        // ladder decides whether to adopt it. In memory: agy re-sends it.
+        if case let .providerTitle(title) = observation {
+            providerTitles[id] = title
+            return
+        }
         if case let .advertisedCommands(names) = observation {
             advertisedCommandNames[id] = Set(names)
             invalidateCommandCatalogue(for: id)
@@ -6279,7 +6290,7 @@ final class AgentSupervisor {
         switch harness {
         case .claudeCode: return "run `claude` in a terminal and use /login"
         case .codex: return "run `codex login` in a terminal"
-        case .gemini: return "run `gemini` in a terminal and sign in with Google"
+        case .gemini: return GeminiCLIBackend.signInInstruction
         case .pi: return "run `pi` in a terminal and use /login <provider>"
         }
     }
@@ -9137,7 +9148,7 @@ final class AgentSupervisor {
             return unavailable("Context compaction is already queued")
         }
         if record.harness == .gemini {
-            return unavailable("Gemini CLI does not support manual compaction in ACP mode")
+            return unavailable("Array can't compact a Gemini agent's context; agy manages it")
         }
         if record.harness == .codex {
             guard CodexCLIBackend.transportOverride() == .appServer else {
@@ -10926,7 +10937,9 @@ final class AgentSupervisor {
         switch record.harness {
         case .claudeCode:
             refreshClaudeHarnessTitle(for: id, record: record)
-        case .codex, .gemini, .pi:
+        case .gemini:
+            finishHarnessTitle(providerTitles[id], for: id)
+        case .codex, .pi:
             requestAutomaticGeneratedName(for: id, record: record)
         case nil:
             return
@@ -13273,6 +13286,7 @@ final class AgentSupervisor {
         }
         if harnessChanged {
             advertisedCommandNames[id] = nil
+            providerTitles[id] = nil
             preparedCommandRunners.removeValue(forKey: id)?.runner.stop()
         }
         setRecord(record, for: id)
@@ -15180,6 +15194,8 @@ final class AgentSupervisor {
             switch record.harness {
             case .claudeCode: capabilities = .claudeOneShot
             case .pi where Self.piSessionTransportEnabled(): capabilities = PiRpcAgentRunner.unboundCommandCapabilities
+            // ACP runs an advertised command sent as `/name` prompt text.
+            case .gemini: capabilities = AgentSessionCommandCapabilities(interpretsLeadingSlash: false, canDelegateCommands: true)
             case .pi, .codex, nil: capabilities = .oneShotProse
             }
         } else {

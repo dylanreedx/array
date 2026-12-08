@@ -127,8 +127,15 @@ final class OnboardingPanel {
         }
         func geminiAuthStatus() -> (() -> String?) {
             {
-                guard locateOnPath("gemini")() != nil else { return nil }
-                guard GeminiCLIBackend.isLoggedIn(environment: environment()) else { return nil }
+                guard let agy = locateOnPath(GeminiCLIBackend.executableName)() else { return nil }
+                // `agy models` exits 1 when signed out and lists the account's
+                // models when signed in; Array never reads agy's credentials.
+                guard let output = boundedOutput(
+                    executable: agy,
+                    arguments: GeminiCLIBackend.modelProbeArguments,
+                    environment: environment(),
+                    timeout: 5.0
+                ), GeminiCLIBackend.parseModelsListing(output) != nil else { return nil }
                 return "signed in (Google)"
             }
         }
@@ -136,7 +143,7 @@ final class OnboardingPanel {
         // any one satisfies it, and all can coexist and be chosen per
         // agent via the agent composer harness control.
         func anyAgentBackendPresent() -> String? {
-            for name in ["claude", "codex", "gemini", "pi"] where locateOnPath(name)() != nil {
+            for name in ["claude", "codex", GeminiCLIBackend.executableName, "pi"] where locateOnPath(name)() != nil {
                 return "ready"
             }
             return nil
@@ -185,16 +192,16 @@ final class OnboardingPanel {
             Probe(
                 id: "gemini",
                 title: "Gemini",
-                detail: "Managed agents run Google Gemini models through your own Gemini CLI sign-in — no API keys.",
-                missingGuidance: "Install: npm install -g @google/gemini-cli",
-                connectProfileId: "gemini",
-                locate: locateOnPath("gemini")
+                detail: "Managed agents run Google Gemini models through Antigravity's agy and its own sign-in — no API keys.",
+                missingGuidance: "Install Antigravity's agy: curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                connectProfileId: "agy",
+                locate: locateOnPath(GeminiCLIBackend.executableName)
             ),
             Probe(
                 id: "gemini-auth",
                 title: "Google models (Gemini)",
-                detail: "Managed agents run Gemini models through your own Gemini CLI Google sign-in — no API keys.",
-                missingGuidance: "Sign in: run gemini in a terminal and sign in with Google (OAuth — no API keys)",
+                detail: "Managed agents run Gemini models through Antigravity's agy Google sign-in — no API keys.",
+                missingGuidance: "Sign in: run agy in a terminal and sign in there (Google OAuth — no API keys)",
                 connectProfileId: nil,
                 locate: geminiAuthStatus()
             ),

@@ -1,7 +1,7 @@
 import ContinuumRevivedAgentContent
 import Foundation
 
-/// Pure translator for Gemini CLI's ACP (`gemini --acp`) JSON-RPC notification
+/// Pure translator for Antigravity's ACP server (`agy acp`) JSON-RPC notification
 /// and permission-request stream into Array's I5-pure `AgentRuntimeEvent`s and
 /// host-local `AgentRuntimeObservation` side channel.
 ///
@@ -22,7 +22,6 @@ public struct GeminiEventTranslator {
     private var currentTurnId: String
     private var sawSessionStart = false
     private var emittedThoughtInTurn = false
-    private var activeRetry = false
     private var workingDirectory: URL?
     private var activeModel: String?
     private let now: @Sendable () -> Date
@@ -73,10 +72,6 @@ public struct GeminiEventTranslator {
         turnCounter += 1
         currentTurnId = "\(threadId)#\(runToken)-t\(turnCounter)"
         emittedThoughtInTurn = false
-        if activeRetry {
-            activeRetry = false
-            onRuntimeObservation?(.providerRetry(nil))
-        }
         var events: [AgentRuntimeEvent] = []
         if !sawSessionStart {
             sawSessionStart = true
@@ -95,7 +90,7 @@ public struct GeminiEventTranslator {
         return [.requestResolved(threadId: threadId, requestId: requestID, decision: decision.rawValue)]
     }
 
-    /// Translates one NDJSON JSON-RPC frame from `gemini --acp` stdout.
+    /// Translates one NDJSON JSON-RPC frame from `agy acp` stdout.
     public mutating func translate(line: String) -> [AgentRuntimeEvent] {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -132,23 +127,7 @@ public struct GeminiEventTranslator {
 
     /// Closes the current turn from `session/prompt`'s JSON-RPC result object.
     public mutating func completeTurn(promptResponse: [String: Any]) -> [AgentRuntimeEvent] {
-        if activeRetry {
-            activeRetry = false
-            onRuntimeObservation?(.providerRetry(nil))
-        }
-
         var events: [AgentRuntimeEvent] = []
-
-        // Extract the concrete model behind `auto` when Gemini reports per-model usage.
-        if let meta = promptResponse["_meta"] as? [String: Any],
-           let quota = meta["quota"] as? [String: Any],
-           let modelUsage = quota["model_usage"] as? [[String: Any]],
-           let lastModel = modelUsage.last?["model"] as? String,
-           !lastModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let qualified = lastModel.contains("/") ? lastModel : "google/\(lastModel)"
-            activeModel = qualified
-            onRuntimeObservation?(.resolvedModel(qualified))
-        }
 
         // Cumulative turn token accounting (never context occupancy).
         if let usage = promptResponse["usage"] as? [String: Any] {
@@ -190,24 +169,10 @@ public struct GeminiEventTranslator {
         switch kind {
         case "agent_message_chunk":
             guard let text = Self.contentText(from: update["content"]), !text.isEmpty else { return [] }
-            if text.hasPrefix("[MODE_UPDATE] ") {
-                return []
-            }
-            if activeRetry {
-                activeRetry = false
-                onRuntimeObservation?(.providerRetry(nil))
-            }
             return [.contentDelta(threadId: threadId, turnId: currentTurnId, streamKind: .assistant, delta: text)]
 
         case "agent_thought_chunk":
             guard let text = Self.contentText(from: update["content"]), !text.isEmpty else { return [] }
-            let meta = update["_meta"] as? [String: Any]
-            if (meta?["retry"] as? Bool) == true || text.hasPrefix("[Retry ") {
-                let retry = Self.parseRetry(from: text, observedAt: now())
-                activeRetry = true
-                onRuntimeObservation?(.providerRetry(retry))
-                return []
-            }
             let prefix = emittedThoughtInTurn ? "\n\n" : ""
             emittedThoughtInTurn = true
             return [.contentDelta(threadId: threadId, turnId: currentTurnId, streamKind: .reasoning, delta: prefix + text)]
@@ -217,6 +182,12 @@ public struct GeminiEventTranslator {
 
         case "tool_call_update":
             return translateToolCall(update: update, isUpdateFrame: true)
+
+        case "session_info_update":
+            if let title = (update["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                onRuntimeObservation?(.providerTitle(title))
+            }
+            return []
 
         case "available_commands_update":
             guard let list = update["availableCommands"] as? [[String: Any]] else { return [] }
@@ -258,7 +229,7 @@ public struct GeminiEventTranslator {
 
         let classification = Self.classifyTool(
             acpKind: acpKind,
-            rawTitle: rawTitle,
+            update: update,
             contentItems: contentItems,
             existingKind: startedItems[itemId]
         )
@@ -338,20 +309,17 @@ public struct GeminiEventTranslator {
         let acpKind = (toolCall?["kind"] as? String)?.lowercased() ?? "other"
 
         let options = params["options"] as? [[String: Any]] ?? []
-        var allowOnce = "proceed_once"
-        var allowAlways = "proceed_always"
-        var cancel = "cancel"
-        for option in options {
-            guard let optionId = option["optionId"] as? String else { continue }
-            let kind = (option["kind"] as? String) ?? ""
-            if kind == "allow_once" || optionId == "proceed_once" {
-                allowOnce = optionId
-            } else if kind == "allow_always" || optionId == "proceed_always" || optionId == "proceed_always_tool" || optionId == "proceed_always_server" {
-                if allowAlways == "proceed_always" { allowAlways = optionId }
-            } else if kind.hasPrefix("reject") || optionId == "cancel" {
-                cancel = optionId
+        // Chosen by ACP option kind. agy 1.5.26 offers only `allow`
+        // (allow_once) and `deny` (reject_once), so "always" falls back to once.
+        func option(_ kinds: [String]) -> String? {
+            for kind in kinds {
+                if let id = options.first(where: { ($0["kind"] as? String) == kind })?["optionId"] as? String { return id }
             }
+            return nil
         }
+        let allowOnce = option(["allow_once"]) ?? "allow"
+        let allowAlways = option(["allow_always"]) ?? allowOnce
+        let cancel = option(["reject_once", "reject_always"]) ?? "deny"
 
         pendingPermissions[requestID] = PermissionRequestContext(
             requestID: requestID,
@@ -391,29 +359,27 @@ public struct GeminiEventTranslator {
         let primaryLocationURL: URL?
     }
 
-    /// `DiscoveredMCPTool` formats `displayName` as `"<toolName> (<serverName> MCP Server)"`.
-    static func parseMCPDisplayTitle(_ title: String?) -> (toolName: String, serverName: String)? {
-        guard let title, title.hasSuffix(" MCP Server)"),
-              let openParen = title.range(of: " (", options: .backwards) else { return nil }
-        let toolPart = String(title[..<openParen.lowerBound]).trimmingCharacters(in: .whitespaces)
-        let suffixStart = openParen.upperBound
-        let suffixEnd = title.index(title.endIndex, offsetBy: -" MCP Server)".count)
-        guard suffixStart < suffixEnd else { return nil }
-        let serverPart = String(title[suffixStart..<suffixEnd]).trimmingCharacters(in: .whitespaces)
-        guard !toolPart.isEmpty, !serverPart.isEmpty,
-              !toolPart.contains("/"), !toolPart.contains(" ") else { return nil }
-        return (toolName: toolPart, serverName: serverPart)
+    /// agy runs every MCP tool through its own `call_mcp_tool`, naming the
+    /// server and tool in `rawInput` (measured on agy 1.5.26:
+    /// `{"ServerName":"array_workspace","ToolName":"…","Arguments":{…}}`).
+    static func mcpTool(in update: [String: Any]) -> (toolName: String, serverName: String)? {
+        let input = (update["rawInput"] as? [String: Any]) ?? (update["args"] as? [String: Any])
+        guard let input,
+              let tool = (input["ToolName"] as? String)?.trimmingCharacters(in: .whitespaces),
+              let server = (input["ServerName"] as? String)?.trimmingCharacters(in: .whitespaces),
+              !tool.isEmpty, !server.isEmpty, !tool.contains("/"), !tool.contains(" ") else { return nil }
+        return (toolName: tool, serverName: server)
     }
 
     private static func classifyTool(
         acpKind: String,
-        rawTitle: String?,
+        update: [String: Any],
         contentItems: [[String: Any]],
         existingKind: ItemKind?
     ) -> ToolClassification {
         let hasDiff = contentItems.contains { ($0["type"] as? String) == "diff" }
 
-        if let mcp = parseMCPDisplayTitle(rawTitle) {
+        if let mcp = mcpTool(in: update) {
             let op: AgentObservedActivity.Operation?
             if let arrayTool = ArrayWorkspaceTool(toolName: mcp.toolName) {
                 switch arrayTool.kind {
@@ -591,7 +557,8 @@ public struct GeminiEventTranslator {
             fileChanges.append(AgentToolDetailObservation.FileChange(action: action, path: firstPath))
         }
 
-        if acpKind == "execute", let cmdField = AgentShellObservation.commandField(rawTitle, defaults: defaults) {
+        if acpKind == "execute", classification.mcpServerName == nil,
+           let cmdField = AgentShellObservation.commandField(rawTitle, defaults: defaults) {
             fields.insert(cmdField, at: 0)
         }
 
@@ -644,21 +611,4 @@ public struct GeminiEventTranslator {
         return nil
     }
 
-    private static func parseRetry(from text: String, observedAt: Date) -> AgentTurnPresence.Retry {
-        // Matches: `[Retry 2/5] ... Retrying in 4s...`
-        var attempt = 1
-        var maxAttempts: Int?
-        var delay: TimeInterval?
-        if let bracketEnd = text.firstIndex(of: "]"), text.hasPrefix("[Retry ") {
-            let counts = text[text.index(text.startIndex, offsetBy: 7)..<bracketEnd]
-            let parts = counts.split(separator: "/")
-            if let first = parts.first, let a = Int(first) { attempt = max(1, a) }
-            if parts.count >= 2, let m = Int(parts[1]) { maxAttempts = m }
-        }
-        if let range = text.range(of: #"Retrying in (\d+)s"#, options: .regularExpression) {
-            let digits = text[range].filter(\.isNumber)
-            if let seconds = Double(digits) { delay = seconds }
-        }
-        return AgentTurnPresence.Retry(attempt: attempt, maxAttempts: maxAttempts, delay: delay, observedAt: observedAt)
-    }
 }

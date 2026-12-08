@@ -46,19 +46,35 @@ public enum AgentCatalogQAFixture {
         effortLevels: ["openai-codex/gpt-6-astra": ["low", "medium", "high", "xhigh"]],
         defaultModel: "openai-codex/gpt-6-astra")
 
-    /// A real `gemini --list-models -o json` response (gemini-cli 0.72.0),
-    /// parsed by the same `GeminiCLIBackend.parseListModelsJSON` production uses.
-    public static let geminiListModelsResponse = #"""
-[
-  {"modelId":"auto","id":"auto","name":"Auto","displayName":"Auto","description":"Let Gemini CLI decide the best model for the task","contextLimits":{"inputTokens":1048576,"outputTokens":65536}},
-  {"modelId":"gemini-3.1-pro-preview","id":"gemini-3.1-pro-preview","name":"Gemini 3.1 Pro","displayName":"Gemini 3.1 Pro","contextLimits":{"inputTokens":1048576,"outputTokens":65536}},
-  {"modelId":"gemini-3.5-flash","id":"gemini-3.5-flash","name":"Gemini 3.5 Flash","displayName":"Gemini 3.5 Flash","contextLimits":{"inputTokens":1048576,"outputTokens":65536}},
-  {"modelId":"gemini-2.5-pro","id":"gemini-2.5-pro","name":"Gemini 2.5 Pro","displayName":"Gemini 2.5 Pro","contextLimits":{"inputTokens":1048576,"outputTokens":65536}}
-]
-"""#
+    /// A real `agy models` listing (Antigravity CLI 1.5.26, Google AI Pro),
+    /// recorded verbatim — tab-separated `id<TAB>name` — and parsed by the same
+    /// `GeminiCLIBackend.parseModelsListing` production uses. The Claude rows
+    /// are kept on purpose: the parser must drop them.
+    public static let agyModelsListing = """
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+gemini-4-neon-medium\tGemini 4 Neon (Medium)
+gemini-4-neon-low\tGemini 4 Neon (Low)
+gemini-4-carbon-medium\tGemini 4 Carbon (Medium)
+gemini-4-carbon-high\tGemini 4 Carbon (High)
+gemini-4-carbon-low\tGemini 4 Carbon (Low)
+gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)
+gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)
+gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+gemini-pro-orchestrator\tOrchestrator (Carbon)
+gemini-pro-orchestrator-argon\tOrchestrator (Argon)
+claude-opus-5-5-low\tClaude Opus 5.5 (Low)
+claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+claude-opus-5-5-high\tClaude Opus 5.5 (High)
+claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
+claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
+"""
 
     public static let gemini: AgentHarnessCatalogSnapshot = {
-        GeminiCLIBackend.parseListModelsJSON(Data(geminiListModelsResponse.utf8))
+        GeminiCLIBackend.parseModelsListing(agyModelsListing)
             ?? AgentHarnessCatalogSnapshot(harness: .gemini, readiness: .ready, models: [])
     }()
 

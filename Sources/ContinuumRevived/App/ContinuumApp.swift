@@ -18382,7 +18382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         switch harness {
         case .claudeCode: command = ("claude", [])
         case .codex: command = ("codex", ["login"])
-        case .gemini: command = ("gemini", [])
+        case .gemini: command = (GeminiCLIBackend.executableName, [])
         case .pi: command = ("pi", [])
         }
         switch spawner.spawnSignInTerminal(executableName: command.executable, arguments: command.arguments,
@@ -28511,7 +28511,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
 
     private func reportUnknownContextWindows() {
         guard let resolver = contextWindowResolver else { return }
-        for harness in AgentHarness.allCases {
+        // agy states no window per model, only per session: `usage_update` gives
+        // its size right after `session/new`, before any prompt. A Gemini model
+        // is unknown here and known by the time its meter draws.
+        for harness in AgentHarness.allCases where harness != .gemini {
             let catalog = AgentModelCatalog.shared.snapshot(for: harness)
             for model in catalog.models where resolver.resolve(harness: harness, model: model, catalog: catalog.contextWindows[model]).tokens == nil {
                 guard resolver.shouldReportUnknown(harness: harness, model: model) else { continue }

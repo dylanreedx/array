@@ -296,7 +296,9 @@ public enum AgentCommandCatalog {
         case .codex:
             return codexBaseline
         case .gemini:
-            return geminiBaseline
+            // agy advertises its own commands over ACP
+            // (`available_commands_update`); Array keeps no list of them.
+            return []
         case .pi:
             return piBaseline
         }
@@ -686,14 +688,6 @@ public enum AgentCommandCatalog {
         descriptor(.pi, "fork", "Fork the current session", capabilities: [.localWrite], immediate: true),
         descriptor(.pi, "compact", "Compact the current context", arguments: true),
         descriptor(.pi, "copy", "Copy the latest assistant message", capabilities: [.readOnly], immediate: true),
-    ]
-
-    private static let geminiBaseline: [AgentCommandDescriptor] = [
-        descriptor(.gemini, "memory", "Inspect or refresh loaded GEMINI.md memory", capabilities: [.readOnly], arguments: true, immediate: true),
-        descriptor(.gemini, "extensions", "List active Gemini CLI extensions", capabilities: [.readOnly], arguments: true, immediate: true),
-        descriptor(.gemini, "init", "Analyze the project and create a tailored GEMINI.md", capabilities: [.localWrite]),
-        descriptor(.gemini, "restore", "Restore project files to a checkpoint", capabilities: [.localWrite], arguments: true, immediate: true),
-        descriptor(.gemini, "about", "Show Gemini CLI version information", capabilities: [.readOnly], immediate: true),
     ]
 }
 
