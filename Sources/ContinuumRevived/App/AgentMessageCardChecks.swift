@@ -250,12 +250,14 @@ func runAgentMessageCardChecks() async throws {
     }
     let childId = AgentID(rawValue: childUUID)
     // A delegated child's first prompt is an envelope, and its name must never
-    // be the markup. With no title, a helper is no longer named from its brief
-    // at all (bacd2a195): it is "Helper agent N" until a generated name lands.
+    // be the markup. Since 226748420 ("name every helper from its brief") a
+    // helper without a generated title is named by `HelperTitle.fallback` from
+    // the brief's action sentence ("Audit parser"), else "Helper agent N".
     let childName = supervisor.records[childId]?.humanDisplayName ?? ""
+    let briefName = HelperTitle.fallback(brief: task, ordinal: supervisor.records[childId]?.parentRelativeOrdinal)
     try expect(!childName.isEmpty && !childName.contains("<") && !childName.contains("array-agent")
-               && (childName.hasPrefix("Helper agent") || childName.hasPrefix("Audit the parser")),
-               "the child must be named by the fallback or its task's words, never the envelope: \(childName)")
+               && (childName.hasPrefix("Helper agent") || childName == briefName),
+               "the child must be named by the fallback or its task's words, never the envelope: \(childName) (brief name \(String(describing: briefName)))")
     let messagedRow = ArrayWorkspaceTool.messageLine(targetName: childName)
     guard let childView = canvas.tileView(for: childTile) as? ManagedAgentTileNSView else {
         throw Failure(message: "the child's tile is not a managed-agent tile")
