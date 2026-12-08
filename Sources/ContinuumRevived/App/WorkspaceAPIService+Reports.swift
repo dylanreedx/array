@@ -38,6 +38,14 @@ extension WorkspaceAPIService {
         case .failure(let error): return .error(error)
         case .success(let value): statement = value
         }
+        // `.plans/119` S4: the ask a question is about.
+        var about: UUID?
+        if let raw = payload["askId"] {
+            guard let id = (raw as? String).flatMap(UUID.init(uuidString:)), supervisor.isOpenLeadAsk(id, of: agentId) else {
+                return .error(WorkspaceAPIError(code: .invalidRequest, message: "askId must name an open ask of yours, from openAsks. Nothing was recorded."))
+            }
+            about = id
+        }
         switch AgentDeclaredStatus.validated(payload: payload, at: Date()) {
         case .failure(let error):
             return .error(error)
@@ -59,8 +67,9 @@ extension WorkspaceAPIService {
                   let recorded = supervisor.records[agentId]?.declaredStatus, var object = Self.jsonObject(recorded) else {
                 return .error(WorkspaceAPIError(code: .unsupported, message: "The status could not be recorded."))
             }
+            supervisor.noteLeadDecision(recorded, askId: about ?? askId, for: agentId)
             if let askId { object["askId"] = AnyHashableJSON(any: askId.uuidString) }
-            if statement != nil || status.plan != nil, supervisor.effectiveMode(for: agentId) == .managed, supervisor.records[agentId]?.parentAgentID == nil {
+            if statement != nil || status.plan != nil || supervisor.hasLeadDecisions(agentId), supervisor.effectiveMode(for: agentId) == .managed, supervisor.records[agentId]?.parentAgentID == nil {
                 object["openAsks"] = AnyHashableJSON(any: supervisor.openLeadAskSummary(for: agentId))
             }
             if status.plan != nil, statement == nil {

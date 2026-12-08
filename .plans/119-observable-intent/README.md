@@ -371,6 +371,30 @@ watchdog and when a lead's turn ends. Witnesses: `--lead-ask-state-check`,
 - **A failing check inside a report does not block Done**, because reports often list RED runs
   on purpose. Revisit in S4.
 
+### S4
+
+Code: the S4 parts of `AgentSupervisor+LeadAsks.swift`, `array_status askId`, and the question
+rows in `LeadPlanPopover.swift`. Witness: `--lead-ask-needs-you-check`.
+
+- **A question belongs to one ask**: the one named by `askId`, the one the turn answers or works
+  on, or the only open one. Otherwise it stays with the lead, as before. While it is open, the
+  rule does not close its ask.
+- **It goes** when Dylan answers with its chip, or when the lead posts a status on that ask
+  without `needsYou`, restates it, or closes it. A status about another ask leaves it alone.
+- **A typed answer opens its own ask**, because Array can't tell what it answers. The lead merges
+  it, which settles the question. Every status reply lists the questions still open, so the lead
+  sees the ones it forgot.
+- **Rule (c), failures.** A failed job is "with the lead" until the lead completes a turn. If
+  nothing on that ask started after the failure, it then needs Dylan for a day, and the rule does
+  not close the ask. This replaces S3's Ended for such a job.
+- **A failing check in a report is not a failure.** Reports list RED runs on purpose. The report
+  ends the job.
+- **Waits are named**: "Codex out of usage until …", "waiting on swift build".
+- **Not built:** a "paused" state for stopped jobs, and waits a helper declares itself.
+- **Unchanged until S6:** the Dock count, the sidebar and the phone still read the lead's latest
+  status, so they know of one question at a time. Helpers from before asks keep the old failure
+  rule.
+
 ### Left over from the S1 review
 
 - **Slash and skill commands open no ask**, so what they delegate is Unfiled.

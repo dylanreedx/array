@@ -97,6 +97,8 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
     var onRevealOwner: ((AgentID) -> Void)?
     /// Clicking an answer chip.
     var onChoose: ((String) -> Void)?
+    /// An answer chip on an ask: its id and the answer.
+    var onAnswer: ((String, String) -> Void)?
     /// Correct on an ask: its id and title.
     var onCorrect: ((String, String) -> Void)?
     /// The asks were opened: every line in them is seen.
@@ -543,6 +545,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         let list = PlanListView(glance, zoom: zoom)
         list.onReveal = { [weak self] id in self?.close(); self?.onRevealOwner?(id) }
         list.onChoose = { [weak self] answer in self?.close(); self?.onChoose?(answer) }
+        list.onAnswer = { [weak self] ask, answer in self?.close(); self?.onAnswer?(ask, answer) }
         list.onArchiveEarlier = { [weak self] in self?.close(); self?.onArchiveEarlier?() }
         list.onCorrect = { [weak self] ask, title in self?.close(); self?.onCorrect?(ask, title) }
         tip.dismiss(animated: false)

@@ -2156,6 +2156,10 @@
               "maxLength": 40
             }
           },
+          "askId": {
+            "type": "string",
+            "description": "Lead: the open ask needsYou is about. Without needsYou, its question is settled."
+          },
           "plan": {
             "type": "array",
             "description": "Retired: the user sees your asks instead.",

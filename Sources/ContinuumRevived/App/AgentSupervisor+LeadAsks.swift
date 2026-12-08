@@ -34,6 +34,8 @@ struct LeadAsk: Codable, Equatable {
     var intent: LeadAskIntent?
     /// Dylan's correction of that intent, until the lead states it again.
     var correction: LeadAskCorrection?
+    /// A question the lead needs Dylan to answer, until he does or the lead moves on.
+    var decision: LeadAskDecision?
     var closed: LeadAskClose?
     /// The messages this ask came from besides its own: merged into it, or
     /// split to make it.
@@ -51,6 +53,12 @@ struct LeadAskIntent: Codable, Equatable {
 
 struct LeadAskCorrection: Codable, Equatable {
     var words: String
+    var at: Date
+}
+
+struct LeadAskDecision: Codable, Equatable {
+    var question: String
+    var options: [String]
     var at: Date
 }
 
@@ -75,6 +83,9 @@ struct LeadAskFile: Codable, Equatable {
     var turnAsk: UUID?
     /// Helpers Dylan brought back from History: not archived until a new job.
     var kept: [UUID]?
+    /// The lead's latest `needsYou`, when it was filed on an ask: that ask
+    /// shows it, and it is no longer a question about the lead as a whole.
+    var filedQuestion: String?
 }
 
 /// The strip's and the popover's view of one ask, derived on read.
@@ -104,6 +115,7 @@ struct LeadAskLine: Equatable {
     /// "Done", "Not met" or "Dropped" once closed.
     var closedWord: String? = nil
     var closedReason: String? = nil
+    var decision: LeadAskDecision? = nil
     /// Closed a moment ago and not seen since: the strip says so.
     var freshlyClosed = false
 }
@@ -269,7 +281,7 @@ extension AgentSupervisor {
         if leadHasResults(of: ask, lead: lead.id, now: now) { return running ? "lead is on the results" : "results are in" }
         guard leadWorksOn[lead.id]?.contains(ask.id) == true else { return nil }
         if running { return "lead is on the results" }
-        return leadHasOwnBackgroundWork(lead.id, now: now) ? "lead is waiting on a background command" : nil
+        return leadHasOwnBackgroundWork(lead.id, now: now) ? "lead is " + processWait(lead.id) : nil
     }
 
     /// A message steered into the running turn: the turn now answers it.
@@ -500,15 +512,89 @@ extension AgentSupervisor {
             var o: [String: Any] = ["askId": a.id.uuidString, "words": Self.askExcerpt(a.words, limit: 80)]
             if let i = a.intent { o["understood"] = i.understood }
             if let c = a.correction { o["correction"] = c.words }
+            if let d = a.decision { o["needsYou"] = d.question }
             return o
         }
     }
 
+    // MARK: Questions (S4)
+
+    func isOpenLeadAsk(_ ask: UUID, of lead: AgentID) -> Bool {
+        isAskLead(lead) && leadAskFile(for: lead).asks.contains { $0.id == ask && $0.closed == nil }
+    }
+
+    func hasLeadDecisions(_ lead: AgentID) -> Bool { leadAskFile(for: lead).asks.contains { $0.closed == nil && $0.decision != nil } }
+
+    /// `array_status needsYou` is about one ask: the one named, the one this turn
+    /// answers or works on, or the only one open. It stays there whatever the
+    /// lead says about other asks. A status on the ask itself without a question
+    /// settles it. A question no ask fits stays with the lead.
+    func noteLeadDecision(_ status: AgentDeclaredStatus, askId: UUID?, for lead: AgentID) {
+        guard isAskLead(lead) else { return }
+        let named = askId ?? currentLeadAsk(lead)
+        let works = leadWorksOn[lead] ?? []
+        updateLeadAsks(lead) { f in
+            let open = f.asks.filter { $0.closed == nil }.map(\.id)
+            let target = named ?? (works.count == 1 ? works.first : nil) ?? (open.count == 1 ? open[0] : nil)
+            if let question = status.needsYou {
+                f.filedQuestion = nil
+                guard let i = f.asks.firstIndex(where: { $0.id == target && $0.closed == nil }) else { return }
+                f.asks[i].decision = LeadAskDecision(question: question, options: status.options ?? [], at: status.declaredAt)
+                f.filedQuestion = question
+            } else if let i = f.asks.firstIndex(where: { $0.id == named }) { f.asks[i].decision = nil }
+        }
+    }
+
+    /// A question the lead asked about no ask in particular.
+    func leadLevelQuestion(_ lead: AgentRecord) -> String? {
+        lead.declaredStatus?.needsYou.flatMap { $0 == leadAskFile(for: lead.id).filedQuestion ? nil : $0 }
+    }
+
+    /// An answer chip on an ask: the next message that starts with it answers
+    /// that ask instead of opening one.
+    func armLeadAskAnswer(_ ask: UUID, answer: String, for lead: AgentID) {
+        guard isAskLead(lead) else { return }
+        leadAskAnswers[lead] = (ask, answer)
+    }
+
+    func leadAskAnswered(by intent: AgentComposerIntent, for lead: AgentID) -> UUID? {
+        guard let (ask, answer) = leadAskAnswers[lead], let words = Self.askWords(of: intent), words.hasPrefix(answer),
+              leadAskFile(for: lead).asks.contains(where: { $0.id == ask && $0.closed == nil && $0.decision != nil }),
+              !queuedMessages(for: lead).contains(where: { $0.id == ask }) else { return nil }
+        return ask
+    }
+
+    func recordLeadAskAnswer(_ ask: UUID, for lead: AgentID) {
+        leadAskAnswers[lead] = nil
+        updateLeadAsks(lead) { f in
+            guard let i = f.asks.firstIndex(where: { $0.id == ask }) else { return }
+            f.asks[i].decision = nil
+            // The lead has not acted on the answer yet.
+            f.asks[i].answeredAt = nil
+        }
+    }
+
+    // MARK: Waits (S4)
+
+    private func processWait(_ id: AgentID) -> String {
+        let first = processTracker?.jobs(for: id).min { $0.startedAt < $1.startedAt }
+        return "waiting on " + (first.map { Self.askExcerpt($0.label, limit: 24) } ?? "a background command")
+    }
+
+    private func usageWait(_ pause: AgentUsagePause, now: Date) -> String {
+        let who = "\(pause.harness.rawValue) out of usage"
+        guard pause.resumesAutomatically else { return who + ", waiting for you to resume it" }
+        guard let at = pause.resetsAt, at > now else { return who }
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate(Calendar.current.isDate(at, inSameDayAs: now) ? "jmm" : "MMMdjmm")
+        return who + " until " + f.string(from: at)
+    }
+
     // MARK: Deriving
 
-    private func leadAskJob(_ a: LeadAssignment, lead: AgentRecord, now: Date) -> LeadAskLine.Job? {
+    private func leadAskJob(_ a: LeadAssignment, lead: AgentRecord, newest: Date?, now: Date) -> LeadAskLine.Job? {
         guard let helper = records[AgentID(rawValue: a.helperId)], a.superseded != true else { return nil }
-        var job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, now: now)
+        var job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, newest: newest, now: now)
         // In History, and still a click away from its ask.
         if helper.archivedAt != nil {
             let reported = helper.lastReport.map { $0.filedAt >= a.startedAt } == true
@@ -518,32 +604,39 @@ extension AgentSupervisor {
         return job
     }
 
-    private func leadAskJob(_ helper: AgentRecord, title: String, since: Date, lead: AgentRecord, now: Date) -> LeadAskLine.Job {
+    /// `newest`: when the ask last got a job. A failure is the lead's to handle
+    /// first. It is Dylan's once the lead has completed a turn and started
+    /// nothing since, for a day.
+    private func leadAskJob(_ helper: AgentRecord, title: String, since: Date, lead: AgentRecord, newest: Date?, now: Date) -> LeadAskLine.Job {
         let state = liveLeadPlanState(of: helper)
         let reported = helper.lastReport.flatMap { $0.filedAt >= since ? $0.filedAt : nil }
         let phase: PlanGlance.Phase
         var why: String?, endedAt: Date?
-        switch leadPlanBucket(of: helper, state: state, lead: lead, now: now) {
-        case .needsYou: phase = state == .failed ? .failed : .needsYou
-        case .working:
+        let turnFailed = [.failed, .runtimeError].contains(helper.latestTerminalEvent?.outcome)
+        let usage = usagePauses[helper.id].map { usageWait($0, now: now) }
+        switch state {
+        case .needsYou: phase = .needsYou
+        case .running:
             phase = .working
             // Array resumes it by itself, so it counts as working, as in the sidebar.
-            if usagePauses[helper.id] != nil { why = "paused for usage" }
-        case .waiting, .finished:
+            why = usage
+        case .waiting, .failed, .done:
             // A report ends the job. A later turn that ends without one (an
             // acknowledgement) does not reopen it.
             if let reported { phase = .done; endedAt = reported }
             else if let ended = endedWithoutReport(helper, since: since, lead: lead, now: now) {
-                phase = .ended; endedAt = ended
+                let unhandled = turnFailed && now.timeIntervalSince(ended) < Self.leadAskRecentWindow && (newest ?? .distantFuture) <= ended
+                phase = unhandled ? .failed : .ended; endedAt = ended
                 why = switch helper.latestTerminalEvent?.outcome {
+                case _ where unhandled: "failed, nothing replaced it"
                 case .failed, .runtimeError: "failed, no report"
                 case .interrupted, .cancelled: "stopped, no report"
                 default: "no report"
                 }
             } else {
                 phase = .idle
-                why = usagePauses[helper.id] != nil ? "paused for usage"
-                    : idleWaitingFact(for: helper.id, now: now) != nil ? "waiting on a background command" : "no report yet"
+                why = usage ?? (idleWaitingFact(for: helper.id, now: now) != nil ? processWait(helper.id)
+                    : turnFailed ? "failed, with the lead" : "no report yet")
             }
         }
         let status = helper.declaredStatus.flatMap { $0.declaredAt >= since ? $0 : nil }
@@ -567,7 +660,7 @@ extension AgentSupervisor {
     private static func leadAskLine(id: String, title: String, jobs: [LeadAskLine.Job], leadLine: String?, unfiled: Bool = false) -> LeadAskLine {
         func text(_ j: LeadAskLine.Job) -> String {
             switch j.phase {
-            case .failed: "\(j.title) failed"
+            case .failed: "\(j.title) \(j.now ?? "failed")"
             case .idle: "\(j.title), \(j.now ?? "no report yet")"
             default: j.now.map { "\(j.title): \($0)" } ?? j.title
             }
@@ -591,11 +684,17 @@ extension AgentSupervisor {
         var lines = file.asks.reversed().compactMap { ask -> LeadAskLine? in
             // Old asks are dropped before their helpers are read.
             if let closed = ask.closed, closed.how == .merged || now.timeIntervalSince(closed.at) > Self.leadAskRecentWindow { return nil }
-            let jobs = ask.assignments.compactMap { leadAskJob($0, lead: lead, now: now) }
+            let newest = ask.assignments.map(\.startedAt).max()
+            let jobs = ask.assignments.compactMap { leadAskJob($0, lead: lead, newest: newest, now: now) }
             var line = Self.leadAskLine(id: ask.id.uuidString, title: Self.askExcerpt(ask.intent?.understood ?? ask.words, limit: 60),
                                         jobs: jobs, leadLine: leadLine(for: ask, lead: lead, current: current, now: now))
             line.intent = ask.intent
             line.correction = ask.correction?.words
+            if ask.closed == nil, let asked = ask.decision {
+                line.decision = asked
+                line.phase = .needsYou
+                line.line = asked.question
+            }
             if let closed = ask.closed {
                 // Closed by the lead: it leaves the strip once none of its work
                 // is running or waiting on Dylan. A close never hides either.
@@ -623,7 +722,15 @@ extension AgentSupervisor {
             .sorted { ($0.createdAt, $0.id.rawValue.uuidString) < ($1.createdAt, $1.id.rawValue.uuidString) }
             .map { helper -> LeadAskLine.Job in
                 let a = file.unfiled.last { $0.helperId == helper.id.rawValue }
-                return leadAskJob(helper, title: a?.title ?? helper.humanDisplayName, since: a?.startedAt ?? helper.createdAt, lead: lead, now: now)
+                var job = leadAskJob(helper, title: a?.title ?? helper.humanDisplayName, since: a?.startedAt ?? helper.createdAt, lead: lead,
+                                     newest: a == nil ? nil : file.unfiled.map(\.startedAt).max(), now: now)
+                // One from before asks keeps the plan's rule, as the plan popover shows it.
+                let state = liveLeadPlanState(of: helper)
+                if a == nil, state == .failed, leadPlanBucket(of: helper, state: state, lead: lead, now: now) == .needsYou {
+                    job.phase = .failed
+                    job.now = nil
+                }
+                return job
             }
             .filter { $0.phase == .working || PlanGlance.isAttention($0.phase) }
         if !loose.isEmpty { lines.append(Self.leadAskLine(id: "unfiled", title: "Unfiled", jobs: loose, leadLine: nil, unfiled: true)) }
@@ -666,15 +773,17 @@ extension AgentSupervisor {
     /// one that never did makes it Ended, which claims nothing.
     private func leadAskRuleClose(_ ask: LeadAsk, lead: AgentRecord, now: Date) -> LeadAskClose.How? {
         guard ask.closed == nil, !isRunning(lead.id), !leadHasOwnBackgroundWork(lead.id, now: now),
-              lead.declaredStatus?.needsYou == nil else { return nil }
+              ask.decision == nil, leadLevelQuestion(lead) == nil,
+              !queuedMessages(for: lead.id).contains(where: { $0.id == ask.id }) else { return nil }
         let ended = leadCompletedAt(lead) ?? .distantPast
         let jobs = ask.assignments.filter { $0.superseded != true }
         if jobs.isEmpty { return ask.answeredAt == nil ? nil : .done }
         var how = LeadAskClose.How.done
+        let newest = ask.assignments.map(\.startedAt).max()
         for a in jobs {
             // A helper deleted since has nothing left to wait for, or to show.
             guard let helper = records[AgentID(rawValue: a.helperId)] else { how = .ended; continue }
-            let job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, now: now)
+            let job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, newest: newest, now: now)
             switch job.phase {
             case .done:
                 guard let reported = job.endedAt, ended > reported, !helperMayContinue(helper.id, now: now) else { return nil }
@@ -720,10 +829,11 @@ extension AgentSupervisor {
                 else { open.insert(a.helperId) }
             }
         }
+        let newest = file.unfiled.map(\.startedAt).max()
         for a in file.unfiled {
             // No ask to close: the job is over, and the lead has ended a turn since.
             guard a.superseded != true, let helper = records[AgentID(rawValue: a.helperId)] else { continue }
-            let job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, now: now)
+            let job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, newest: newest, now: now)
             if [.done, .ended].contains(job.phase), let over = job.endedAt, job.phase == .ended || leadCompleted > over {
                 endedAt[a.helperId] = max(endedAt[a.helperId] ?? .distantPast, over, leadCompleted)
             } else { open.insert(a.helperId) }

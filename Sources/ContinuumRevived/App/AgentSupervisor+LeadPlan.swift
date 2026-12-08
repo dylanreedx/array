@@ -306,7 +306,7 @@ extension AgentSupervisor {
                 }
             }
         }
-        let decision = declared?.needsYou
+        let decision = leadLevelQuestion(lead)
         let asks = leadAskLines(for: id, now: now)
         guard !steps.isEmpty || decision != nil || !asks.isEmpty else { return nil }
         var title: String?

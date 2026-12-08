@@ -1300,6 +1300,8 @@ final class AgentSupervisor {
     var leadsOnAskTurn: Set<AgentID> = []
     /// `.plans/119` S2: an ask Dylan pressed Correct on, and the draft's prefix.
     var leadAskCorrections: [AgentID: (UUID, String)] = [:]
+    /// An answer chip Dylan pressed: the ask it answers, and the answer.
+    var leadAskAnswers: [AgentID: (UUID, String)] = [:]
     /// When Dylan last opened a lead's asks, or watched its tile say Done.
     var leadAskSeenAt: [AgentID: Date] = [:]
     /// Array moved a lead's helpers into or out of History: the sidebar redraws.
@@ -13768,11 +13770,13 @@ final class AgentSupervisor {
     func accept(_ intent: AgentComposerIntent, for agentID: AgentID) async -> IntentAcceptance {
         // `.plans/119`: Dylan's own send to a Managed lead opens an ask before
         // admission, so the turn it starts can find it.
-        // A correction belongs to the ask it corrects.
+        // A correction or an answer belongs to the ask it is about.
         let corrected = leadAskCorrected(by: intent, for: agentID)
-        let leadAsk = corrected ?? openLeadAsk(intent, for: agentID)
+        let answered = corrected == nil ? leadAskAnswered(by: intent, for: agentID) : nil
+        let leadAsk = corrected ?? answered ?? openLeadAsk(intent, for: agentID)
         let result = await accept(intent.neutralizingTypedEnvelopes, for: agentID, sharedAdmission: nil, leadAsk: leadAsk)
         if let corrected { if result == .accepted { recordLeadAskCorrection(intent, ask: corrected, for: agentID) } }
+        else if let answered { if result == .accepted { recordLeadAskAnswer(answered, for: agentID) } }
         else if let leadAsk, result != .accepted { withdrawLeadAsks([leadAsk], for: agentID) }
         // `.plans/116` part 14: a human submission to any top-level agent opens
         // or joins its task, with its mode, so solo and fanned-out work separate.

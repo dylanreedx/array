@@ -873,6 +873,10 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             supervisor?.armLeadAskCorrection(id, prefix: prefix, for: agentID)
             self?.v2Composer?.beginCorrection(prefix + " ")
         }
+        leadPlanView.onAnswer = { [weak self, weak supervisor] ask, answer in
+            if let id = UUID(uuidString: ask) { supervisor?.armLeadAskAnswer(id, answer: answer, for: agentID) }
+            self?.v2Composer?.acceptDecisionAnswer(answer)
+        }
         refreshLeadPlan()
         followsSupervisorPresence = true
         backgroundJobsObserver = NotificationCenter.default.addObserver(

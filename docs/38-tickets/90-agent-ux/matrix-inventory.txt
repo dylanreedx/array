@@ -280,6 +280,7 @@ check --lead-ask-anchor-check
 check --lead-ask-archive-check
 check --lead-ask-ended-check
 check --lead-ask-intent-check
+check --lead-ask-needs-you-check
 check --lead-ask-results-check
 check --lead-ask-state-check
 check --lead-ask-strip-check
@@ -954,6 +955,7 @@ leg run_app_check .build/debug/Array --lead-ask-anchor-check
 leg run_app_check .build/debug/Array --lead-ask-archive-check
 leg run_app_check .build/debug/Array --lead-ask-ended-check
 leg run_app_check .build/debug/Array --lead-ask-intent-check
+leg run_app_check .build/debug/Array --lead-ask-needs-you-check
 leg run_app_check .build/debug/Array --lead-ask-results-check
 leg run_app_check .build/debug/Array --lead-ask-state-check
 leg run_app_check .build/debug/Array --lead-ask-strip-check
