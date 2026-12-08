@@ -19,6 +19,10 @@ public struct AgentTranscriptProjection: Sendable {
     /// How often an open stream's whole Markdown source is re-parsed. A view of
     /// the transcript needs 30; a reader that only persists or previews it does not.
     public var streamingParsesPerSecond: Double = 30
+    /// Defer open-stream Markdown parsing until explicit flush or stream close.
+    /// Background archival projections enable this so token streaming never
+    /// double-parses Markdown on the main actor.
+    public var defersStreamingMarkupUntilFlush = false
     /// Parse only the open tail of a streamed reply (`parseIncremental`). Off gives
     /// the original whole-reply parse, which the witness compares against.
     public var incrementalOpenStreamParse = true
@@ -187,6 +191,7 @@ public struct AgentTranscriptProjection: Sendable {
         copy.threadId = threadId
         copy.events = events.map { $0.withThreadId(threadId) }
         copy.statusNeedsDerivation = true
+        copy.defersStreamingMarkupUntilFlush = false
         return copy
     }
 
@@ -194,7 +199,7 @@ public struct AgentTranscriptProjection: Sendable {
     /// delta inside the coalescing window and then pauses. Nil means no streamed
     /// Markdown parse is pending.
     public var nextStreamingMarkupParseDeadline: TimeInterval? {
-        guard let openStream else { return nil }
+        guard !defersStreamingMarkupUntilFlush, let openStream else { return nil }
         return openStream.scheduler.nextReadyTime(now: monotonicNow())
     }
 
@@ -985,6 +990,7 @@ public struct AgentTranscriptProjection: Sendable {
     }
 
     private mutating func scheduledMarkupMutationsForOpenStream() -> [AgentDocumentMutation] {
+        guard !defersStreamingMarkupUntilFlush else { return [] }
         let now = monotonicNow()
         guard openStream?.scheduler.shouldParse(now: now) == true else { return [] }
         return parsedMarkupMutationsForOpenStream()

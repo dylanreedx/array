@@ -123,6 +123,11 @@ public struct ManagedAgentTranscriptModel: Equatable, Sendable {
         get { semanticProjection.streamingParsesPerSecond }
         set { semanticProjection.streamingParsesPerSecond = newValue }
     }
+    /// Forwarded deferral flag for archival projections that only parse on flush/close.
+    public var defersStreamingMarkupUntilFlush: Bool {
+        get { semanticProjection.defersStreamingMarkupUntilFlush }
+        set { semanticProjection.defersStreamingMarkupUntilFlush = newValue }
+    }
     public mutating func setStreamingParseRate(_ rate: Double) { semanticProjection.setStreamingParseRate(rate) }
     public var nextStreamingMarkupParseDeadline: TimeInterval? { semanticProjection.nextStreamingMarkupParseDeadline }
 
