@@ -276,7 +276,9 @@ extension AgentSupervisor {
     }
 
     /// A helper of this ask reported and the lead has not completed a turn since.
-    private func leadHasResults(of ask: LeadAsk, lead: AgentID) -> Bool {
+    /// A report older than a day no longer counts: a lead stopped, failed or
+    /// quit after it may never complete another turn.
+    private func leadHasResults(of ask: LeadAsk, lead: AgentID, now: Date = Date()) -> Bool {
         let ended = records[lead].flatMap(leadCompletedAt) ?? .distantPast
         return ask.closed == nil && ask.assignments.contains { a in
             guard a.superseded != true, let at = records[AgentID(rawValue: a.helperId)]?.lastReport?.filedAt else { return false }
