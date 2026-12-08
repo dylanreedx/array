@@ -4805,6 +4805,34 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--claude-light-helper-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runClaudeLightHelperChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
+        if CommandLine.arguments.contains("--claude-idle-session-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runAgentSteeringChecks(claudeIdleOnly: true)
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--agent-prewarm-check") {
             _ = NSApplication.shared
             Task { @MainActor in
@@ -4923,6 +4951,20 @@ enum ContinuumApp {
             Task { @MainActor in
                 do {
                     try await runAgentPresenceChecks()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
+        if CommandLine.arguments.contains("--codex-process-isolation-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await runCodexProcessIsolationChecks()
                     Foundation.exit(0)
                 } catch {
                     fputs("FAIL: \(error)\n", stderr)

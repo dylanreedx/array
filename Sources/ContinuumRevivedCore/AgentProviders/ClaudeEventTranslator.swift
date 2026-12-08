@@ -34,6 +34,8 @@ public struct ClaudeEventTranslator {
     /// tool_use id → kind, so the matching tool_result completes with the
     /// same kind the start event carried.
     private var itemKinds: [String: ItemKind] = [:]
+    private var openMainToolCalls: Set<String> = []
+    var hasOpenToolCalls: Bool { !openMainToolCalls.isEmpty }
     private var semanticSignalsByItemID: [String: Set<AgentSemanticSignalKind>] = [:]
     private var seenItemIds = Set<String>()
     /// Tool-use ids of SHELL calls, so their results are read for an exit code
@@ -427,6 +429,7 @@ public struct ClaudeEventTranslator {
                   let name = block["name"] as? String,
                   seenItemIds.insert(id).inserted
             else { continue }
+            if !isSubagent { openMainToolCalls.insert(id) }
             // The whitelisted projection goes out of band; the event below
             // carries the tool NAME only, never `input` (I5).
             if let onRuntimeObservation, !isSubagent,
@@ -535,6 +538,7 @@ public struct ClaudeEventTranslator {
             guard (block["type"] as? String) == "tool_result",
                   let toolUseId = block["tool_use_id"] as? String
             else { continue }
+            if !isSubagent { openMainToolCalls.remove(toolUseId) }
             let isError = (block["is_error"] as? Bool) ?? false
             let browserResult = browserToolUseIDs.remove(toolUseId) != nil
             // A `Write` whose result says "File created successfully" made a NEW
@@ -1243,8 +1247,14 @@ public struct ClaudeSubagentRoster: Sendable {
 
     public init() {}
 
-    /// Children still open that claude has not said have stopped running. Only
-    /// these keep a session alive; a shell job never does.
+    /// Children whose end has not been reported. Claude can drop a task from
+    /// its roster before its `task_notification`, so ending the session (or
+    /// settling its children) on `hasRunningChildren` cuts that result off.
+    /// Whatever ends a session or a child on its own asks this.
+    public var hasOpenChildren: Bool { !openTurnIDs.isEmpty }
+
+    /// Children still open that claude has not said have stopped running; a
+    /// shell job is never one.
     public var hasRunningChildren: Bool {
         let gone = Set(leftRosterTaskIDs.compactMap { toolUseIDsByTaskID[$0] })
         return openTurnIDs.keys.contains { !gone.contains($0) }

@@ -388,7 +388,7 @@ public enum SettingsSchema {
                                                                    stops: AgentAutoSettleConfig.dayOptions.map(Double.init),
                                                                    unit: "days", singularUnit: "day", sliderLabel: "Archive after")),
                 SettingsRow(.number(key: AgentIdleSessionConfig.minutesKey, label: "Stop idle sessions after", range: AgentIdleSessionConfig.supportedRange, default: AgentIdleSessionConfig.defaultMinutes, unit: "min", step: 1),
-                            help: "Frees memory. Your next message resumes the conversation.",
+                            help: "Frees memory. With the switch off, Claude sessions close automatically based on activity and memory pressure. Your next message resumes the conversation.",
                             keywords: ["idle", "memory", "hibernate", "session", "timeout", "reap"],
                             optionalNumber: SettingsOptionalNumber(off: nil, onValue: .double(AgentIdleSessionConfig.defaultMinutes),
                                                                    range: AgentIdleSessionConfig.supportedRange,

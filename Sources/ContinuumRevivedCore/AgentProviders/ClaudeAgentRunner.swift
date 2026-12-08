@@ -246,6 +246,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         /// the personal memory index is not loaded. Delegated helpers only
         /// (`HelperContextDiet.disablesClaudeAutoMemory`). Not an auth setting.
         public var disableAutoMemory = false
+        /// Registers the optional read-only worker in a Free root session.
+        public var lightHelpers = false
 
         public init(
             model: String,
@@ -280,6 +282,25 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
     /// claude policy in `ClaudeCLIBackend` and be witnessed without a process.
     public typealias SessionMode = ClaudeSessionMode
 
+    private static let lightHelperDefinition = #"""
+    {
+      "array-light-reviewer": {
+        "description": "Short read-only research, code review, and static checks in the current checkout. Returns findings to the lead.",
+        "prompt": "Read only the files needed for the task. Report concise findings with file references. The lead owns communication and follow-up.",
+        "tools": ["Read", "Grep", "Glob"],
+        "model": "inherit",
+        "maxTurns": 8
+      }
+    }
+    """#
+
+    private static let lightHelperGuidance = """
+        The Agent tool's array-light-reviewer is for brief read-only research, review, or static checks \
+        in your current checkout on your account and model. Its result comes back through Agent, and \
+        Array can show its read-only transcript. Use array_delegate for builds, edits, a different model, \
+        CLI, account or worktree, board assignments, or a helper the user needs to message or control directly.
+        """
+
     /// The claude args after the executable — the ONE place the argv is built.
     /// `--verbose` is required by the CLI for stream-json in print mode. No
     /// positional prompt: every prompt is a stdin message, so there is nothing
@@ -302,7 +323,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         hookSurfaceAvailable: Bool = true,
         duckherdPluginKeys: [String] = [],
         hostInstructions: String? = nil,
-        strictWriteRoot: String? = nil
+        strictWriteRoot: String? = nil,
+        lightHelpers: Bool = false
     ) -> [String] {
         let sessionArgs: [String]
         switch sessionMode {
@@ -326,6 +348,10 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
             + ["--permission-mode", "bypassPermissions"]
             + sessionArgs
             + extraArgs
+        let registersLightHelper = lightHelpers && mode == .free && workspaceMCP?.chooser != true
+        if registersLightHelper {
+            args += ["--agents", lightHelperDefinition]
+        }
         // A Managed session is Array's conductor, so Duckherd starts off in it
         // (`ClaudeDuckherd`). The switch rides in the one `--settings` value;
         // a Free session's settings are untouched.
@@ -335,7 +361,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         // same one `--settings` value (`ManagedStrictLead`).
         let sandbox = mode == .managed ? strictWriteRoot.map(ManagedStrictLead.claudeSandbox(checkoutRoot:)) : nil
         // The strict lead is told its limit in the same launch that sets it.
-        let hostInstructions = [hostInstructions, sandbox == nil ? nil : ManagedStrictLead.leadLine]
+        let hostInstructions = [hostInstructions, sandbox == nil ? nil : ManagedStrictLead.leadLine,
+                                registersLightHelper ? lightHelperGuidance : nil]
             .compactMap { $0 }.joined(separator: "\n\n").nilIfEmptyText
         if mode == .managed {
             if workspaceMCP?.chooser == true && hookSurfaceAvailable {
@@ -365,7 +392,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
             // `--append-system-prompt` replaces the first (claude 2.1.321).
             // A lean helper's one text rides the MCP instructions, which Claude
             // shows even while it defers the tools: no second copy here.
-            let guidance = workspaceMCP.leanHelper ? [] : [WorkspaceMCPConfiguration.agentGuidance]
+            let guidance = workspaceMCP.leanHelper ? [] : [WorkspaceMCPConfiguration.agentGuidance(
+                lightHelpers: registersLightHelper)]
             let appended = (guidance + (hostInstructions.map { [$0] } ?? [])).joined(separator: "\n\n")
             args += (appended.isEmpty ? [] : ["--append-system-prompt", appended])
                 + ["--allowedTools", "mcp__array_workspace"]
@@ -567,6 +595,13 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
     /// The CURRENT process has started at least one turn. A process that dies
     /// before that is the only one the session-mode retry may replace.
     private var processSawInit = false
+    /// How the latest process ended when nobody was waiting on a turn. A
+    /// `drive` that installs its waiter after that exit completes from this
+    /// instead of waiting for a process that is already gone.
+    private var exitedWithoutTurn: TurnEnd?
+    /// Checks only: runs in `drive` after the process is started and before
+    /// the turn waiter is installed, the window an early exit can land in.
+    public var beforeTurnInstallForChecks: (@Sendable () -> Void)?
     private var turn: TurnWaiter?
     private var idleExitHandler: (@Sendable (Int32, String?, Bool) -> Void)?
     /// Serializes process start between a pre-warm and the first turn, so the
@@ -627,6 +662,12 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
     /// session open for the idle reaper.
     public var hasRunningSubagents: Bool {
         queue.sync { child != nil && translator.subagents.hasRunningChildren }
+    }
+
+    /// Children whose end claude has not reported yet, including ones already
+    /// gone from its roster.
+    public var hasOpenSubagents: Bool {
+        queue.sync { child != nil && translator.subagents.hasOpenChildren }
     }
 
     public func observeSubagentProgress(_ handler: @escaping @Sendable (String) -> Void) {
@@ -783,7 +824,20 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         for (index, mode) in modes.enumerated() {
             let wasWarm = queue.sync { child != nil }
             try ensureStarted(mode: mode)
+            beforeTurnInstallForChecks?()
             let waiter: TurnWaiter = try queue.sync {
+                guard !stopRequested else { throw AgentRunStopped(detail: nil) }
+                // The process can leave between `ensureStarted` and here (an
+                // early CLI exit). Its exit handler found no waiter, so
+                // nothing will ever finish one installed now: end it with the
+                // recorded exit, which also lets the resume retry see it.
+                if child == nil {
+                    let gone = TurnWaiter(onEvent: onEvent, remaining: 1)
+                    gone.end = exitedWithoutTurn
+                        ?? .exited(code: -1, sawInit: processSawInit, stderr: String(decoding: stderrBuffer, as: UTF8.self))
+                    gone.semaphore.signal()
+                    return gone
+                }
                 guard turn == nil else { throw RunError.launchFailed("a claude turn is already in flight") }
                 // S3: a failure reports only its own turn's stderr. The buffer
                 // used to reset per PROCESS, so turn N's error carried every
@@ -906,6 +960,21 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         queue.sync { finishTurn(.stopped) }
     }
 
+    /// Claim an idle shutdown on the same queue that accepts provider frames.
+    /// A background task, a buffered turn or an unread steer must win that race.
+    public func stopIfIdle() -> Bool {
+        let (accepted, running) = queue.sync { () -> (Bool, ProcessGroupChild?) in
+            guard turn == nil, unsolicited == nil, pendingSteers.isEmpty,
+                  backgroundTaskCount == 0, !nativeSchedules.hasWork(),
+                  !translator.subagents.hasOpenChildren,
+                  !translator.hasOpenToolCalls else { return (false, nil) }
+            stopRequested = true
+            return (true, child)
+        }
+        running?.terminateGroup(graceSeconds: ProcessGroupChild.Grace.interactive)
+        return accepted
+    }
+
     // MARK: - Side channels
 
     /// C7 — this was a no-op, so every claude subagent announcement was dropped
@@ -950,7 +1019,11 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
 
     private func ensureStarted(mode: SessionMode) throws {
         startupLock.lock(); defer { startupLock.unlock() }
-        if queue.sync(execute: { child != nil }) { return }
+        let alreadyStarted = try queue.sync {
+            guard !stopRequested else { throw AgentRunStopped(detail: nil) }
+            return child != nil
+        }
+        if alreadyStarted { return }
         // `--strict-mcp-config --mcp-config <path>` names a file Array writes;
         // (re)write it now and refuse the launch with the real reason if that
         // fails, rather than start claude against a file that is not there.
@@ -978,7 +1051,8 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
             duckherdPluginKeys: config.mode == .managed
                 ? ClaudeDuckherd.installedPluginKeys(configDirectory: ClaudeDuckherd.configDirectory(config.configDirectory)) : [],
             hostInstructions: config.hostInstructions?(),
-            strictWriteRoot: config.strictWriteRoot
+            strictWriteRoot: config.strictWriteRoot,
+            lightHelpers: config.lightHelpers
         )
         let spawned: ProcessGroupChild
         do {
@@ -1007,12 +1081,19 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
         if let stdin = spawned.standardInput {
             _ = fcntl(stdin.fileDescriptor, F_SETNOSIGPIPE, 1)
         }
-        queue.sync {
+        let installed = queue.sync {
+            guard !stopRequested else { return false }
             child = spawned
             processSawInit = false
+            exitedWithoutTurn = nil
             buffer.removeAll()
             stderrBuffer.removeAll()
             if mode == .fork { forkConsumed = true }
+            return true
+        }
+        guard installed else {
+            spawned.terminateGroup(graceSeconds: ProcessGroupChild.Grace.interactive)
+            throw AgentRunStopped(detail: nil)
         }
         spawned.standardOutput.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
@@ -1085,7 +1166,9 @@ public final class ClaudeAgentRunner: @unchecked Sendable, AgentSessionPrewarmin
             pendingControls[id] = (control.semaphore, false)
             control.semaphore.signal()
         }
-        finishTurn(.exited(code: code, sawInit: processSawInit, stderr: stderr))
+        let end = TurnEnd.exited(code: code, sawInit: processSawInit, stderr: stderr)
+        if turn == nil { exitedWithoutTurn = end }
+        finishTurn(end)
     }
 
     private func finishTurn(_ end: TurnEnd) {

@@ -48,6 +48,10 @@ import Foundation
 //               check can sample the spawn window production really crosses
 //               (codex: thread/started before turn/started; pi: the session
 //               header before agent_start; claude: before system/init)
+//   `child roster gap` (claude, the whole prompt) plays `replay.jsonl` as
+//               a background child that leaves claude's roster before its
+//               notification; the child's later frames wait for
+//               `release-notification` beside the fake
 //   REPLAY      (claude) plays `replay.jsonl` beside the fake verbatim: every
 //               line up to its first `result` as this turn, then, 0.3 s later
 //               and unprompted, the rest — the way claude carries on by itself
@@ -320,7 +324,27 @@ def run_turn(msg):
             out(frame)
         result()
         return
-    if shape(text) == "REPLAY":
+    if text == "child roster gap":
+        # Plays replay.jsonl as a background child that leaves claude's roster
+        # BEFORE its notification: the launching turn ends, the roster empties,
+        # and the rest of the capture (the child's frames and its
+        # task_notification) waits for `release-notification` beside the fake.
+        with open(os.path.join(HERE, "replay.jsonl")) as f:
+            lines = [l for l in f if l.strip()]
+        cut = next(i for i, l in enumerate(lines) if json.loads(l).get("type") == "result") + 1
+        for l in lines[:cut]:
+            out(json.loads(l))
+        out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+        def after_release():
+            release = os.path.join(HERE, "release-notification")
+            while not os.path.exists(release):
+                time.sleep(0.02)
+            for l in lines[cut:]:
+                out(json.loads(l))
+        threading.Thread(target=after_release, daemon=True).start()
+        return
+    light_review = "LIGHTREVIEW" in text and "--agents" in sys.argv
+    if light_review or shape(text) == "REPLAY":
         with open(os.path.join(HERE, "replay.jsonl")) as f:
             lines = [l for l in f if l.strip()]
         cut = next(i for i, l in enumerate(lines) if json.loads(l).get("type") == "result") + 1
@@ -336,6 +360,38 @@ def run_turn(msg):
     out({"type": "system", "subtype": "init", "session_id": SID, "cwd": os.getcwd(), "model": "fake-claude", "slash_commands": ["compact"]})
     replay(msg)
     kind = shape(text)
+    if os.path.exists(os.path.join(HERE, "remember-session")):
+        history = os.path.join(HERE, "history-" + SID)
+        if "helper follow-up" in text:
+            if os.path.exists(history):
+                with open(history) as f:
+                    first_turn = f.read()
+                if "helper first turn" in first_turn:
+                    out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                         "delta": {"type": "text_delta", "text": "remembered the first turn"}},
+                         "parent_tool_use_id": None, "session_id": SID})
+                    result()
+                    return
+            result(True, "error_during_execution")
+            return
+        with open(history, "a") as f:
+            f.write(text + "\n")
+    if text == "tool finishing after result":
+        tool_id = "toolu_draining"
+        out({"type": "assistant", "message": {"role": "assistant", "content": [
+             {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": "true"}}]},
+             "parent_tool_use_id": None, "session_id": SID})
+        result()
+
+        def finish_tool():
+            release = os.path.join(HERE, "finish-tool")
+            while not os.path.exists(release):
+                time.sleep(0.02)
+            out({"type": "user", "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": tool_id, "is_error": False, "content": "done"}]},
+                 "parent_tool_use_id": None, "session_id": SID})
+        threading.Thread(target=finish_tool, daemon=True).start()
+        return
     if account_exhausted():
         line = read_beside("limit-line.txt", "You've hit your 5-hour limit \u00b7 resets 1:40am (America/Toronto)")
         reset = int(read_beside("limit-reset.txt", "0") or "0")

@@ -624,7 +624,9 @@ enum AgentPresenceChecks {
             let supervisor = AgentSupervisor(
                 store: AgentStore(applicationSupportDirectory: root),
                 makeRunner: AgentSupervisor.productionRunner,
-                idleRunnerTimeout: mode == "shell-job-keeps-session" ? 0.1 : 60)
+                // The replay's child notification arrives 0.3 seconds after
+                // the lead result. A short timeout forces a reap while it works.
+                idleRunnerTimeout: mode == "shell-job-holds-no-child" ? 60 : 0.1)
             defer { supervisor.stopAll() }
             let parent = supervisor.spawn(role: nil, prompt: nil, cwd: work,
                 harness: .claudeCode, model: "anthropic/claude-haiku-4-5-20251001", thinking: "low")
@@ -834,13 +836,14 @@ enum AgentPresenceChecks {
         }
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
         try expect(AgentIdleSessionConfig.timeout(defaults: defaults) == 600,
-                   "idle-setting: the shipped default is not 600 s")
+                   "idle-setting: the generic fallback is not 600 s")
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("array-presence-idle-setting-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let runner = PooledRunner()
         let supervisor = AgentSupervisor(store: AgentStore(applicationSupportDirectory: root),
                                          makeRunner: { _ in runner }, idleSessionDefaults: defaults)
+        supervisor.qaClaudeIdleSystem = (24 * 1_024 * 1_024 * 1_024, .normal)
         defer { supervisor.stopAll() }
         let id = supervisor.spawn(role: nil, prompt: nil, cwd: root,
                                   harness: .claudeCode, model: "anthropic/claude-opus-5-5", thinking: "low")
@@ -856,7 +859,7 @@ enum AgentPresenceChecks {
         try await eventually("idle-setting: a 0.12 s setting did not stop the idle session", timeout: 4) {
             !runner.canAcceptAnotherTurn
         }
-        return "idle sessions stop after the Settings value, read at each turn end; default 600 s"
+        return "idle sessions honor the explicit Settings value from the next turn end"
     }
 
     /// The supervisor's session-ending paths, which settle children no stream

@@ -193,10 +193,13 @@ protocol AgentSteeringRunning: AgentRunning {
     /// keep mirrored children open past the parent's result; a shell job never
     /// does (though it does keep the idle session alive).
     var hasRunningSubagents: Bool { get }
+    /// Children that have not reported their end, in or out of the roster.
+    var hasOpenSubagents: Bool { get }
 }
 
 extension AgentSteeringRunning {
     var hasRunningSubagents: Bool { false }
+    var hasOpenSubagents: Bool { hasRunningSubagents }
 }
 
 /// T5 — a session that can start a turn Array did not send (claude promoting a
@@ -2366,6 +2369,8 @@ final class AgentSupervisor {
         updateCompanionTasks { reservation = try $0.reserveQueued(agentID: id.rawValue, itemID: occurrence) }
         defer { if let reservation { updateCompanionTasks { try $0.resolveQueuedReservation(reservation, accepted: accepted) } } }
         scheduledQueueAdmissions.insert(occurrence)
+        beginQueueAdmission(for: id)
+        defer { endQueueAdmission(for: id) }
         try await queue.enqueueScheduledMessage(id: occurrence, text: text, for: id, asHelperSteer: helperSteer)
         await qaAfterScheduledQueueWrite?()
         accepted = true
@@ -3050,6 +3055,8 @@ final class AgentSupervisor {
     nonisolated static func claudeRunnerConfig(for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil) -> ClaudeAgentRunner.Config {
         var config = claudeRunnerBaseConfig(for: record, workspaceMCP: workspaceMCP)
         config.disableAutoMemory = HelperContextDiet.disablesClaudeAutoMemory(record)
+        config.lightHelpers = record.parentAgentID == nil && record.mode == .free
+            && ProcessInfo.processInfo.environment["CONTINUUM_CLAUDE_LIGHT_HELPERS"] == "1"
         return config
     }
 
@@ -5711,6 +5718,9 @@ final class AgentSupervisor {
         operation: @escaping @Sendable (@escaping @Sendable (AgentRuntimeEvent) -> Void) throws -> Void
     ) {
         guard let record = records[id] else { return }
+        if record.harness == .claudeCode, idleRunnerTimeout == nil {
+            observeIdleMemoryPressure()
+        }
         prewarmedUnused.removeAll { $0.id == id }
         let runnerGeneration = RunnerGenerationToken()
         if companionAcceptedStarts.remove(id) == nil && !continuingHelperRetry.contains(id) {
@@ -6678,6 +6688,9 @@ final class AgentSupervisor {
     func stopAll() {
         queueSweepTask?.cancel(); queueSweepTask = nil
         relaunchWakePump?.cancel(); relaunchWakePump = nil
+        claudeIdleSweep?.cancel(); claudeIdleSweep = nil
+        claudeIdleSessions.removeAll()
+        idleMemoryPressureSource?.cancel(); idleMemoryPressureSource = nil
         flushPendingTranscriptSaves()
         wakeupScheduler?.stop()
         for id in Array(helperProviderRetryErrors.keys) { stop(id) }
@@ -10283,6 +10296,7 @@ final class AgentSupervisor {
             return
         }
         for (helper, turn) in helperReceiptsAwaiting.removeValue(forKey: queueItem) ?? [] {
+            defer { reapClaudeIdleSessionAfterReceipt(helper) }
             guard records[helper]?.parentAgentID == lead else { continue }
             guard let generation = helperCompletionGeneration[turn] else { continue }
             helperResultReceivedGeneration[helper] = generation
@@ -13874,6 +13888,8 @@ final class AgentSupervisor {
                 return .refused(.unsupported)
             }
             if runners[agentID] != nil {
+                beginQueueAdmission(for: agentID)
+                defer { endQueueAdmission(for: agentID) }
                 let itemID = UUID()
                 var reservation: CompanionTaskRunHandle?
                 updateCompanionTasks { reservation = try $0.reserveQueued(agentID: agentID.rawValue, itemID: itemID) }
@@ -13915,6 +13931,8 @@ final class AgentSupervisor {
                     updateCompanionTasks { try $0.resolveQueuedReservation(reservation, accepted: companionAccepted) }
                 }
             }
+            beginQueueAdmission(for: agentID)
+            defer { endQueueAdmission(for: agentID) }
             await qaAfterQueueAdmission?()
             let draftImageAttachments = prompt.imageAttachments.map { AgentComposerDraftImageAttachment(metadata: $0.metadata) }
             do {
@@ -13974,6 +13992,8 @@ final class AgentSupervisor {
                     updateCompanionTasks { try $0.resolveQueuedReservation(reservation, accepted: companionAccepted) }
                 }
             }
+            beginQueueAdmission(for: agentID)
+            defer { endQueueAdmission(for: agentID) }
             await qaAfterQueueAdmission?()
             let draftImageAttachments = prompt.imageAttachments.map { AgentComposerDraftImageAttachment(metadata: $0.metadata) }
             do {
@@ -16543,12 +16563,14 @@ final class AgentSupervisor {
 
     private func hydrateQueueCache(for id: AgentID, restoredOutbox: [AgentMessageOutbox.Entry]? = nil, restoreOutboxFailed: Bool = false) {
         guard let store = submissionRecoveryStore else { return }
+        beginQueueAdmission(for: id)
         queuedWorkItemsCache[id] = []
         let revision = agentMessageOutbox.writeRevision
         let previous = queueOpTasks[id]
         queueOpTasks[id] = Task { @MainActor [weak self] in
             if let previous { await previous.value }
             guard let self else { return }
+            defer { self.endQueueAdmission(for: id) }
             await self.qaBeforeRestoreQueueHydration?()
             if restoreOutboxFailed { self.warn("Agent message queue recovery could not complete.") }
             do { try await self.recoverAgentMessageQueue(for: id, restoredOutbox: restoredOutbox, snapshotRevision: revision) }
@@ -16722,6 +16744,15 @@ final class AgentSupervisor {
         return result
     }
 
+    private func beginQueueAdmission(for id: AgentID) {
+        queueAdmissionsInFlight[id, default: 0] += 1
+    }
+
+    private func endQueueAdmission(for id: AgentID) {
+        let remaining = queueAdmissionsInFlight[id, default: 1] - 1
+        queueAdmissionsInFlight[id] = remaining == 0 ? nil : remaining
+    }
+
     private func runQueueOp(for id: AgentID, _ operation: @escaping @Sendable () async -> Void) {
         guard let store = submissionRecoveryStore else { return }
         let previous = queueOpTasks[id]
@@ -16879,6 +16910,8 @@ final class AgentSupervisor {
                 }) else { return }
                 next = other
             }
+            self.beginQueueAdmission(for: id)
+            defer { self.endQueueAdmission(for: id) }
             guard !self.scheduledQueueAdmissions.contains(next.id),
                   self.wakeupScheduler?.store.entries.contains(where: { $0.agent == id && $0.pendingDelivery == next.id }) != true,
                   self.canDrainQueue(for: id) else { return }
@@ -17112,10 +17145,8 @@ final class AgentSupervisor {
 
     /// How long an idle provider session may sit before it is reaped (D3).
     nonisolated static let defaultIdleRunnerTimeout: TimeInterval = AgentIdleSessionConfig.defaultMinutes * 60
-    /// Idle sessions nobody can see close sooner: at most this long, and never
-    /// later than the setting. 300 s is the Claude prompt-cache lifetime: past it
-    /// the next turn re-reads the transcript anyway, so closing the process costs
-    /// no extra tokens, only the cold start.
+    /// Hidden sessions on the generic timer close by this cap. Claude uses
+    /// adaptive limits or the person's explicit timeout.
     nonisolated static let defaultIdleHiddenRunnerTimeout: TimeInterval = 300
     /// A fixed timeout for checks; `nil` reads Settings › Agents at every turn end.
     private let idleRunnerTimeout: TimeInterval?
@@ -17143,6 +17174,21 @@ final class AgentSupervisor {
     nonisolated static let prewarmDisabled = ProcessInfo.processInfo.environment["CONTINUUM_QA_PREWARM_OFF"] == "1"
     private let idleSessionDefaults: UserDefaults
     private var idleReapTokens: [AgentID: UUID] = [:]
+    private struct ClaudeIdleSession {
+        let runner: ObjectIdentifier
+        let since: TimeInterval
+    }
+    private var claudeIdleSessions: [AgentID: ClaudeIdleSession] = [:]
+    private var claudeIdleSweep: Task<Void, Never>?
+    private var idleMemoryPressureSource: (any DispatchSourceMemoryPressure)?
+    private var idleMemoryPressure: DispatchSource.MemoryPressureEvent = .normal
+    private let idlePhysicalMemory = ProcessInfo.processInfo.physicalMemory
+    /// Injected with the pressure state by the offline lifecycle check.
+    var claudeIdleNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    var qaClaudeIdleSystem: (memory: UInt64, pressure: DispatchSource.MemoryPressureEvent)?
+    var qaUseLegacyClaudeIdleTiming = false
+    /// An admission or handoff can be suspended before the queue cache reflects it.
+    private var queueAdmissionsInFlight: [AgentID: Int] = [:]
     /// QA: runs inside `accept(.queue)`/`accept(.steer)` after admission and
     /// before the store write, so a check can end the turn in that gap.
     var qaAfterQueueAdmission: (@MainActor () async -> Void)?
@@ -17724,16 +17770,27 @@ final class AgentSupervisor {
         notifyTurnCapabilitiesChanged(id)
     }
 
-    /// D3 — an idle provider session is reaped after the idle-session setting
-    /// (or a check's fixed `idleRunnerTimeout`) while its tile is on screen, and
-    /// after `min(setting, idleHiddenRunnerTimeout)` while it is not, unless it
-    /// reports background work still running.
+    /// An explicit Claude timeout applies to both visible and hidden sessions.
+    /// The automatic policy is re-evaluated with system pressure and session
+    /// count. Other providers keep their existing visible and hidden timers.
     private func scheduleIdleReap(for id: AgentID, runner: AgentRunning, since: Date = Date(), visibleTimeout: TimeInterval? = nil) {
+        let explicitTimeout = AgentIdleSessionConfig.explicitTimeout(defaults: idleSessionDefaults)
+        let isClaude = records[id]?.harness == .claudeCode
+        if isClaude, visibleTimeout == nil, idleRunnerTimeout == nil, explicitTimeout == nil,
+           !qaUseLegacyClaudeIdleTiming {
+            idleReapTokens[id] = nil
+            claudeIdleSessions[id] = ClaudeIdleSession(runner: ObjectIdentifier(runner), since: claudeIdleNow())
+            observeIdleMemoryPressure()
+            armClaudeIdleSweep()
+            return
+        }
+
+        claudeIdleSessions[id] = nil
         let token = UUID()
         idleReapTokens[id] = token
-        let visibleTimeout = visibleTimeout
-            ?? idleRunnerTimeout ?? AgentIdleSessionConfig.timeout(defaults: idleSessionDefaults)
-        let hiddenTimeout = min(visibleTimeout, idleHiddenRunnerTimeout)
+        let visibleTimeout = visibleTimeout ?? idleRunnerTimeout ?? explicitTimeout ?? Self.defaultIdleRunnerTimeout
+        let hiddenTimeout = isClaude && idleRunnerTimeout == nil && explicitTimeout != nil
+            ? visibleTimeout : min(visibleTimeout, idleHiddenRunnerTimeout)
         let waited = Date().timeIntervalSince(since)
         let isVisible = agentVisibleProvider?(id) == true
         var delay = max(0, (isVisible ? visibleTimeout : hiddenTimeout) - waited)
@@ -17745,12 +17802,6 @@ final class AgentSupervisor {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.idleReapTokens[id] == token, self.idleSessionRunners[id] === runner else { return }
-            // A running shell job (a dev server) or child keeps the session;
-            // only children, never shell jobs, decide when children close.
-            if (runner as? AgentSteeringRunning)?.hasBackgroundWork == true {
-                self.scheduleIdleReap(for: id, runner: runner, since: Date(), visibleTimeout: visibleTimeout)
-                return
-            }
             // Visibility is judged when the timer fires: a tile on screen keeps
             // its session for the full setting.
             let waited = Date().timeIntervalSince(since)
@@ -17758,16 +17809,130 @@ final class AgentSupervisor {
                 self.scheduleIdleReap(for: id, runner: runner, since: since, visibleTimeout: visibleTimeout)
                 return
             }
-            self.qaIdleReapCount &+= 1
-            self.closeIdleSession(id, runner)
+            if !self.reapIdleSession(id, runner) {
+                self.scheduleIdleReap(for: id, runner: runner, visibleTimeout: visibleTimeout)
+            }
         }
     }
 
-    private func closeIdleSession(_ id: AgentID, _ runner: AgentRunning) {
+    private func observeIdleMemoryPressure() {
+        guard idleMemoryPressureSource == nil, qaClaudeIdleSystem == nil else { return }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let pressure = self.idleMemoryPressureSource?.data else { return }
+                self.idleMemoryPressure = pressure
+                self.sweepClaudeIdleSessions()
+            }
+        }
+        idleMemoryPressureSource = source
+        source.activate()
+    }
+
+    private func armClaudeIdleSweep() {
+        guard claudeIdleSweep == nil else { return }
+        claudeIdleSweep = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self else { return }
+                self.sweepClaudeIdleSessions()
+                if self.claudeIdleSessions.isEmpty {
+                    self.claudeIdleSweep = nil
+                    return
+                }
+            }
+        }
+    }
+
+    func qaSweepClaudeIdleSessions() { sweepClaudeIdleSessions() }
+    func qaSteerHandoffInFlight(_ id: AgentID) -> Bool { steerHandoffsInFlight.contains(id) }
+
+    private func sweepClaudeIdleSessions() {
+        guard !claudeIdleSessions.isEmpty else { return }
+        let system = qaClaudeIdleSystem ?? (memory: idlePhysicalMemory, pressure: idleMemoryPressure)
+        let smallMac = system.memory <= 8 * 1_024 * 1_024 * 1_024
+        let openCount = runners.keys.lazy.filter { self.records[$0]?.harness == .claudeCode }.count
+            + idleSessionRunners.keys.lazy.filter { self.records[$0]?.harness == .claudeCode }.count
+        let crowded = openCount >= (smallMac ? 4 : 8)
+        let timeouts: (visible: TimeInterval, hidden: TimeInterval)
+        if system.pressure.contains(.critical) {
+            timeouts = (0, 0)
+        } else if system.pressure.contains(.warning) || crowded {
+            timeouts = (15, 5)
+        } else {
+            timeouts = smallMac ? (40, 10) : (75, 20)
+        }
+        let now = claudeIdleNow()
+        for (id, idle) in claudeIdleSessions {
+            guard let runner = idleSessionRunners[id], ObjectIdentifier(runner) == idle.runner else {
+                claudeIdleSessions[id] = nil
+                continue
+            }
+            let timeout = agentVisibleProvider?(id) == true ? timeouts.visible : timeouts.hidden
+            if now - idle.since >= timeout || claudeHelperResultWasReceived(id) {
+                _ = reapIdleSession(id, runner)
+            }
+        }
+    }
+
+    private func claudeHelperResultWasReceived(_ id: AgentID) -> Bool {
+        guard let received = helperResultReceivedGeneration[id], received == helperTurnsFinished[id],
+              let terminal = records[id]?.latestTerminalEvent, terminal.outcome == .succeeded,
+              terminal.endedAt >= (records[id]?.latestPromptAt ?? .distantPast) else { return false }
+        return !prewarmedUnused.contains { $0.id == id }
+    }
+
+    private func reapClaudeIdleSessionAfterReceipt(_ id: AgentID) {
+        guard let idle = claudeIdleSessions[id], let runner = idleSessionRunners[id],
+              ObjectIdentifier(runner) == idle.runner, claudeHelperResultWasReceived(id) else { return }
+        reapIdleSession(id, runner)
+    }
+
+    private func reapingClaudeWouldInterruptWork(_ id: AgentID) -> Bool {
+        if runners[id] != nil || startingTurns.contains(id) || heldForReadiness[id] != nil
+            || awaitingAcceptance[id] != nil || queueAdmissionsInFlight[id] != nil
+            || queuedWorkItemsCache[id]?.isEmpty == false || deliveringSteers[id]?.isEmpty == false
+            || steerHandoffsInFlight.contains(id) || pendingForceSends[id] != nil || deferredForceSends[id] != nil
+            || turnFacts[id]?.pendingRequests.isEmpty == false || openToolItems[id]?.isEmpty == false
+            || compactingAgents.contains(id) || activeCompactionOperations.contains(id)
+            || records[id]?.inFlightCompaction != nil || contextRecoveryInFlight.contains(id)
+            || heldHelperCompletions[id] != nil || helperWakesStaging.contains(id)
+            || hasPendingArrayHelpers(id) {
+            return true
+        }
+        // Keep the sender while its result is being prepared, batched or still
+        // waiting to be read by a lead. A fully delivered result is already durable.
+        if let generation = helperTurnsFinished[id],
+           settledHelperCompletions[id]?.finishedGeneration != generation,
+           !helperParents(id).isEmpty { return true }
+        return helperCompletionBatches.values.contains { $0.updates.contains { $0.0 == id } }
+            || helperReceiptsAwaiting.values.contains { $0.contains { $0.helper == id } }
+    }
+
+    @discardableResult
+    private func reapIdleSession(_ id: AgentID, _ runner: AgentRunning) -> Bool {
+        guard idleSessionRunners[id] === runner else { return false }
+        let isClaude = records[id]?.harness == .claudeCode
+        if isClaude, reapingClaudeWouldInterruptWork(id) { return false }
+        if let native = runner as? ClaudeAgentRunner {
+            guard native.stopIfIdle() else { return false }
+            closeIdleSession(id, runner, stopped: true)
+        } else {
+            if let steering = runner as? AgentSteeringRunning,
+               steering.hasBackgroundWork || steering.hasRunningSubagents { return false }
+            if isClaude, (runner as? AgentUnsolicitedTurnReporting)?.hasUnsolicitedTurn == true { return false }
+            closeIdleSession(id, runner)
+        }
+        qaIdleReapCount &+= 1
+        return true
+    }
+
+    private func closeIdleSession(_ id: AgentID, _ runner: AgentRunning, stopped: Bool = false) {
         idleReapTokens[id] = nil
+        claudeIdleSessions[id] = nil
         idleSessionRunners[id] = nil
         prewarmedUnused.removeAll { $0.id == id }
-        runner.stop()
+        if !stopped { runner.stop() }
         interruptWorkingClaudeMirroredChildren(of: id)
         returnDeliveringSteers(for: id)
         releaseHeldHelperCompletion(id)
@@ -17791,14 +17956,15 @@ final class AgentSupervisor {
               sharedAgentControlGates[id]?.isEmpty != false else { return false }
         let runner = takePreparedCommandRunner(for: id, launch: accountLaunch(runnerLaunch(for: id, record: record)))
         guard let warming = runner as? AgentSessionPrewarming, runner.keepsSessionAliveBetweenTurns else { return false }
+        prewarmedUnused.removeAll { idleSessionRunners[$0.id] !== $0.runner }
+        if !Self.prewarmUnlimited, prewarmedUnused.count >= Self.maxUnusedPrewarmed {
+            let candidates = prewarmedUnused
+            guard candidates.contains(where: { reapIdleSession($0.id, $0.runner) }) else { return false }
+        }
         idleSessionRunners[id] = runner
         qaPrewarmCount &+= 1
         scheduleIdleReap(for: id, runner: runner)
         prewarmedUnused.append((id, runner))
-        while !Self.prewarmUnlimited, prewarmedUnused.count > Self.maxUnusedPrewarmed {
-            let oldest = prewarmedUnused.removeFirst()
-            if idleSessionRunners[oldest.id] === oldest.runner { closeIdleSession(oldest.id, oldest.runner) }
-        }
         DispatchQueue.global(qos: .userInitiated).async { try? warming.prewarm() }
         return true
     }
@@ -18004,10 +18170,19 @@ final class AgentSupervisor {
             helperWaitSteerTools[id] = nil
             // A persistent Claude session can keep its mirrored children running
             // after the parent's result. Their own result or the session's actual
-            // exit closes them; a result with no running child closes orphans. A
-            // shell job is not a child and holds none of them open.
-            if (runner as? AgentSteeringRunning)?.hasRunningSubagents != true {
-                interruptWorkingClaudeMirroredChildren(of: id)
+            // exit closes them; a result with no unreported child closes orphans.
+            // A shell job is not a child and holds none of them open. Leaving
+            // claude's roster is not a report: the notification can follow.
+            //
+            // The runner reads ahead of this thread: a child can already be
+            // closed there while its own result is still queued behind this
+            // event. Read first, then queue behind those results, so only a
+            // child that never got one is settled here.
+            if (runner as? AgentSteeringRunning)?.hasOpenSubagents != true {
+                DispatchQueue.main.async { [weak self, weak runner] in
+                    guard (runner as? AgentSteeringRunning)?.hasOpenSubagents != true else { return }
+                    self?.interruptWorkingClaudeMirroredChildren(of: id)
+                }
             }
         default:
             break
