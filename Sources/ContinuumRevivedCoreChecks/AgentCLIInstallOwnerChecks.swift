@@ -198,7 +198,7 @@ func runAgentCLIInstallOwnerChecks() {
     // The bundled "tested with" versions are the newest recorded fixture per CLI.
     let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/context-meter")
     var newest: [AgentHarness: AgentCLIVersion] = [:]
-    let cliNames: [String: AgentHarness] = ["claude": .claudeCode, "codex": .codex, "gemini": .gemini, "pi": .pi]
+    let cliNames: [String: AgentHarness] = ["claude": .claudeCode, "codex": .codex, "agy": .gemini, "pi": .pi]
     for name in (try? fileManager.contentsOfDirectory(atPath: fixtures.path)) ?? [] where name.hasSuffix(".meta.json") {
         guard let data = fileManager.contents(atPath: fixtures.appendingPathComponent(name).path),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

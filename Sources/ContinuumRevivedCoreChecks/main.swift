@@ -7002,7 +7002,7 @@ do {
 do {
     let registry = LaunchProfileRegistry()
     let ids = registry.all().map(\.id)
-    expect(ids == ["shell", "claude", "codex", "gemini", "nvim", "custom"], "Registry returns 6 built-ins in stable order, got \(ids)")
+    expect(ids == ["shell", "claude", "codex", "agy", "nvim", "custom"], "Registry returns 6 built-ins in stable order, got \(ids)")
     expect(registry.spec(for: "shell")?.title == "Shell", "shell spec has title Shell")
     expect(registry.spec(for: "shell")?.agentKind == nil, "shell spec is not an agent")
     expect(registry.spec(for: "claude")?.displayName == "Claude CLI Terminal", "claude spec is labeled as an explicit CLI terminal")

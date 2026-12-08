@@ -410,5 +410,11 @@ enum ChoiceGeometryChecks {
             try expect(row.icon?.image()?.tiffRepresentation == mark,
                        "model row \(row.id) does not draw the Gemini mark")
         }
+        // agy's ids carry the effort, so the model row names it and no second
+        // control can show a stored effort the agent never runs with.
+        try expect(rows.allSatisfy { $0.title.hasSuffix(")") }, "Gemini model rows must name their effort: \(rows.map(\.title))")
+        try expect(footer.effortButton.isHidden, "the effort picker must be hidden on the Gemini harness")
+        _ = footer.qaPickHarness(.codex)
+        try expect(!footer.effortButton.isHidden, "the effort picker must come back on Codex")
     }
 }
