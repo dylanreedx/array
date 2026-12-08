@@ -564,6 +564,11 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
             fadeTitle(to: selectedTitleOverride ?? item.title)
             titleLabel.stringValue = selectedTitleOverride ?? item.title
             setAccessibilityValue(item.title)
+        } else if let selectedTitleOverride {
+            // A value with no row of its own (a model that offers no effort list)
+            // must still be named, or the previous choice stays on the trigger.
+            titleLabel.stringValue = selectedTitleOverride
+            setAccessibilityValue(selectedTitleOverride)
         }
         setAccessibilityEnabled(isEnabled && items.contains(where: \.enabled))
         window?.invalidateCursorRects(for: self)

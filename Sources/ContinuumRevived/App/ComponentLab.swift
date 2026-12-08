@@ -5301,6 +5301,11 @@ final class ComponentLabPanel: NSObject, NSOutlineViewDataSource, NSOutlineViewD
         // Label variants are a MEASURED fit since the P5.5 corrections: 260 pt
         // cannot hold this catalogue's full titles (compact expected below), and
         // 640 pt must restore them. The review surface keeps its own size.
+        // Menu rows carry the CLI's display names, not ids, plus the record's own
+        // model when the catalogue does not list it (this surface's does not).
+        let footerCatalog = AgentModelCatalog.shared.snapshot(for: footer.qaLaunchSelection.harness)
+        let footerModelRows = (footerCatalog.models + [footer.qaSettings.model])
+            .map { footerCatalog.displayNames[$0] ?? $0 }
         footer.frame = NSRect(x: 0, y: 0, width: 260, height: footerSize.height)
         footer.layoutSubtreeIfNeeded()
         let footerDescendants = descendants(in: footer)
@@ -5312,13 +5317,20 @@ final class ComponentLabPanel: NSObject, NSOutlineViewDataSource, NSOutlineViewD
               footer.effortButton.accessibilityLabel() == "Reasoning effort, next turn",
               // Narrow shortens the closed triggers only; the menus keep every title.
               footer.qaFitTier > .full,
-              footer.qaModelTitles == AgentModelConfig.modelOptions,
+              footer.qaModelTitles == footerModelRows,
               footer.qaEffortTitles == AgentModelConfig.thinkingOptions.map(\.capitalized) else {
             throw fail("composer provider footer lost custom-only chrome, hid Next turn accessibility, kept the visible inert Next turn label, failed to shorten its triggers at 260pt, or shortened its menu rows (\(footer.qaFitTiersDescription))")
         }
+        // The record runs "xhigh" on a model with no effort list: the trigger must
+        // say so, and nothing may be cut off at a width the row says it fits.
+        let footerTriggers = [footer.harnessButton, footer.modelButton, footer.effortButton]
+        guard footer.effortButton.qaRenderedTitle == AgentComposerFooterView.abbreviatedEffort(footer.qaSettings.thinking),
+              footerTriggers.allSatisfy(\.qaTitleDrawsWithoutTruncation) else {
+            throw fail("composer provider footer at 260pt misnamed the effort or cut off a title: \(footerTriggers.map(\.qaRenderedTitle)) (\(footer.qaFitTiersDescription))")
+        }
         footer.frame.size.width = 640
         footer.layoutSubtreeIfNeeded()
-        guard footer.qaModelTitles == AgentModelConfig.modelOptions,
+        guard footer.qaModelTitles == footerModelRows,
               footer.qaEffortTitles == AgentModelConfig.thinkingOptions.map(\.capitalized),
               footer.bounds.contains(footer.modelButton.frame),
               footer.bounds.contains(footer.effortButton.frame),
@@ -5335,8 +5347,9 @@ final class ComponentLabPanel: NSObject, NSOutlineViewDataSource, NSOutlineViewD
         stateWindow.contentView = footer
         stateWindow.makeKeyAndOrderFront(nil)
         footer.layoutSubtreeIfNeeded()
-        guard let restingFill = footer.modelButton.layer?.backgroundColor else {
-            throw fail("composer provider footer has no resting fill")
+        // Inside the composer box a picker rests unfilled; hover tints it.
+        guard footer.modelButton.layer?.backgroundColor == nil else {
+            throw fail("composer provider footer picker regained a resting fill inside the composer box")
         }
         let pointerEvent = NSEvent.mouseEvent(
             with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
@@ -5344,8 +5357,8 @@ final class ComponentLabPanel: NSObject, NSOutlineViewDataSource, NSOutlineViewD
             clickCount: 1, pressure: 1
         )!
         footer.modelButton.mouseEntered(with: pointerEvent)
-        guard let hoverFill = footer.modelButton.layer?.backgroundColor,
-              hoverFill.components != restingFill.components else {
+        guard footer.modelButton.layer?.backgroundColor?.components
+                == AgentSurfaceRole.rowHover.color.cgColor(for: footer.modelButton.effectiveTokenTheme).components else {
             throw fail("composer provider footer hover did not repaint its quiet fill")
         }
         footer.modelButton.mouseExited(with: pointerEvent)
