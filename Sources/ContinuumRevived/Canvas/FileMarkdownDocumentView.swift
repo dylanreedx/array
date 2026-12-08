@@ -170,8 +170,9 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
     static func qaAttachedRegion(around visible: NSRect) -> NSRect { BodyView.attachedRegion(around: visible) }
     var qaScrollView: NSScrollView { scrollView }
 
-    /// Every string the rendered document actually shows, walked out of the live
-    /// view tree — not the parsed model. A block that parsed but never laid out
+    /// Every string the rendered document lays out, walked across `body.blockViews`
+    /// (including off-screen virtualized rows) — not the parsed model. A block
+    /// that parsed but never laid out (`frame.width == 0 || frame.height == 0`)
     /// contributes nothing here.
     func qaVisibleText() -> String {
         body.layoutSubtreeIfNeeded()
@@ -186,7 +187,7 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
             }
             view.subviews.forEach(walk)
         }
-        walk(body)
+        body.blockViews.forEach(walk)
         return collected.joined(separator: "\n")
     }
 
@@ -244,12 +245,35 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
     /// scroll views in the process to the system style. A legacy scroller takes
     /// 17 pt from the clip and the whole document re-measures for it: seconds on
     /// the main thread across a canvas of tiles. Overlay scrollers stay draggable.
+    private final class OverlayScrollerClipView: NSClipView {
+        override func setBoundsOrigin(_ newOrigin: NSPoint) {
+            if CanvasNSView.shouldDeferSubPixelClipOrigin(self, to: newOrigin) { return }
+            super.setBoundsOrigin(newOrigin)
+        }
+    }
+
     private final class OverlayScrollerView: NSScrollView {
+        private var retileGuard = CanvasNSView.ScrollViewPixelGridRetileGuard()
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            contentView = OverlayScrollerClipView()
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
         override var scrollerStyle: NSScroller.Style {
             get { super.scrollerStyle }
             set {
                 super.scrollerStyle = .overlay
             }
+        }
+
+        override func tile() {
+            if retileGuard.shouldDefer(self) { return }
+            super.tile()
+            retileGuard.didTile(self)
         }
     }
 
@@ -354,6 +378,7 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
                 row.renderer.update(view: row.view, block: row.block, context: context)
                 row.renderer.updateAccessibility(view: row.view, block: row.block, context: context)
                 row.view.stopTextViewsObservingEveryViewFrame()
+                row.view.needsLayout = true
             }
             invalidateMeasurements()
         }
@@ -576,15 +601,18 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
             // must match the width the heights came from.
             let available = max(1, (measuredWidth > 0 ? measuredWidth : width) - Self.documentInset * 2)
             var y = Self.documentInset
-            var resizedUnattached: [Int] = []
+            var unattachedNeedingLayout: [Int] = []
             for (index, row) in rows.enumerated() {
                 let frame = NSRect(x: Self.documentInset, y: y, width: available, height: row.measuredHeight)
                 // Assigning an unchanged frame still marks that subview as needing
                 // layout, and a prose block re-measures every row when it lays out.
-                // Nothing moved, so nothing is touched.
+                // Nothing moved, so nothing is touched unless an unattached row was
+                // invalidated (e.g. by a theme change) while its size stayed equal.
                 if row.view.frame != frame {
                     row.view.frame = frame
-                    if row.view.superview == nil { resizedUnattached.append(index) }
+                    if row.view.superview == nil { unattachedNeedingLayout.append(index) }
+                } else if row.view.superview == nil, row.view.needsLayout {
+                    unattachedNeedingLayout.append(index)
                 }
                 y += row.measuredHeight
                 if index + 1 < rows.count { y += Self.blockSpacing }
@@ -595,10 +623,10 @@ final class FileMarkdownDocumentView: NSView, RichInlineTextSelectionContainer {
                 lastReportedHeight = total
                 invalidateIntrinsicContentSize()
             }
-            // An unattached row still lays out at its new size, as every row does
-            // with the switch off: a table composes its text only in layout, and
-            // copy and accessibility read rows that have never been on screen.
-            for index in resizedUnattached { rows[index].view.layoutSubtreeIfNeeded() }
+            // An unattached row still lays out when resized or invalidated, as every
+            // row does with the switch off: a table composes its text only in layout,
+            // and copy and accessibility read rows that have never been on screen.
+            for index in unattachedNeedingLayout { rows[index].view.layoutSubtreeIfNeeded() }
             if virtualizesRows { updateMountedRows() }
         }
     }
