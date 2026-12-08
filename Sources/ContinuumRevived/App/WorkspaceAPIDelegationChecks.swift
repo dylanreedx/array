@@ -637,8 +637,12 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
             AgentModelCatalog.shared.resetForQA(snapshot: AgentHarnessCatalogSnapshot(
                 harness: target, readiness: .ready, models: fixture.models, displayNames: fixture.displayNames,
                 contextWindows: fixture.contextWindows, effortLevels: levels, defaultModel: fixture.defaultModel))
+            // Read the launch the message turn RUNS on. A runner prepared before
+            // the catalogue changed (composer capability inspection, f4574c840)
+            // is counted too, and must be discarded rather than run.
+            let launchesBeforeMessage = effortLaunches[child]?.count ?? 0
             message(lead, child, "after the catalogue changed")
-            if let launch = await settle(child, launch: 2, "\(target.rawValue) stale effort") {
+            if let launch = await settle(child, launch: launchesBeforeMessage + 1, "\(target.rawValue) stale effort") {
                 check(launch.effort == nil && !launch.argv(effort: launch.effort).contains { $0.contains("xhigh") },
                       "\(target.rawValue): a stale effort must not reach the CLI; launch effort \(String(describing: launch.effort)), argv effort \(launch.effortArguments)")
                 check(supervisor.records[child]?.thinking == "xhigh", "\(target.rawValue): nothing rewrites the stored effort")

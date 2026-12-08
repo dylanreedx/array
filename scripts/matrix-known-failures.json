@@ -72,14 +72,6 @@
       "evidence": "Same first failure on 3f886b38b (array/integration before plan 119) and on array/observable-intent-stable 106d5d5b2, one run each on 2026-12-08: ~/array-scratch/night-two/known-failures/candidates-main-and-stable.log",
       "added": "2026-12-08",
       "expires": "2027-01-07"
-    },
-    {
-      "leg": "--workspace-api-cross-harness-delegation-check",
-      "kind": "known-red",
-      "reason": "Fails 'delegate effort: a stale effort must not reach the CLI' for Claude Code (--effort xhigh) and Codex (model_reasoning_effort=xhigh); not from plan 119.",
-      "evidence": "Same first failure on 3f886b38b (array/integration before plan 119) and on array/observable-intent-stable 106d5d5b2, one run each on 2026-12-08: ~/array-scratch/night-two/known-failures/candidates-main-and-stable.log; also red the same way on 5040f74ac earlier that night",
-      "added": "2026-12-08",
-      "expires": "2027-01-07"
     }
   ]
 }
