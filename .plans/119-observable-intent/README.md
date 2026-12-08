@@ -1,6 +1,7 @@
 # 119 — Observable intent: asks, not counts
 
-Written 2026-12-07. Design only; nothing here is built. Evidence: [replay.md](replay.md),
+Written 2026-12-07. Approved by Dylan the same day; built in slices (section 9, and
+"As built" at the end). Evidence: [replay.md](replay.md),
 which replays the lead's night of 2026-12-06/07 (session `f4264edc`).
 
 ## 1. The problem in plain words
@@ -244,19 +245,49 @@ real supervisor.
    failures, usage and process waits in the line.
 5. **S5 — Reassignment.** `array_message_agent assign`, cross-ask reviewers, and
    `askId` on delegate. Witness: replay.
+   - Added 2026-12-07: short agent ids. `array_message_agent` fails with "could not be
+     decoded" for the 8-hex prefix tiles show, and `array_find_agent` finds nothing for
+     one. Accept a unique prefix, or return an error naming the matching full ids.
 6. **S6 — Alerts.** Phone and Mac paths (section 7), and the notification-paths map.
 
-## 10. Open questions for Dylan
+## 10. Decisions (Dylan, 2026-12-07)
 
-1. **Should every message you send to a lead open an ask on its own?** Or only when
-   the lead states one?
-   - My recommendation: open one on every message, then let the lead split it, merge
-     it, or close it as answered.
-   - The risk: if the lead skips the statement, staffing notes like "maybe a little
-     less sonnets" will flash briefly as asks.
-2. **When should finished helpers be archived?** The options are as soon as the ask
-   closes, or once you've seen the "done" line. And may the one-time sweep archive the
-   ~29 leftovers without a click?
-   - My recommendation: archive once seen or after 1 hour, and sweep only with one click.
-3. **On the phone, should one alert per finished ask replace the per-task alerts for
-   Managed leads?** My recommendation: yes. Plain agents keep today's alerts.
+1. Every message he sends to a lead opens an ask. The lead splits it, merges it, or
+   closes it as answered.
+2. A finished helper archives once its "done" line has been seen, or after 1 hour,
+   whichever comes first. The one-time sweep of the ~29 leftovers needs one click;
+   never sweep silently.
+3. For Managed leads, one phone alert per finished ask replaces the per-task alerts.
+   Plain agents keep today's alerts.
+
+## 11. As built
+
+### S1
+
+Code: `AgentSupervisor+LeadAsks.swift`. Where it differs from sections 2–6, and why:
+
+- **The ask id travels with the message.** A queued or steered message's queue item has
+  the ask's id, so there is no separate `anchors` list yet. Cancelling the message
+  withdraws the ask, and a queued message still finds its ask after a relaunch. S2 adds
+  `anchors` when merging needs them.
+- **A continuation keeps its ask.** When Array restarts a turn that ran out of usage or
+  stalled, the work belongs to the ask that turn was answering. Turns started by a
+  helper, an alert, a schedule or the CLI itself have no ask.
+- **Not in the default chain yet:** "the lead's only open ask". Nothing closes an ask
+  until S3, so "only open" would mean nothing.
+- **Live line:** the helper's own `array_status`, else just the job's title. The plan
+  said "else its latest tool line". That is a bare "Bash" or "Read" that changes several
+  times a second and makes the strip's width jump.
+- **The popover lists the asks already** (the plan had that in S2). Otherwise the strip's
+  "+2" would lead to nothing. S2 adds the intent, Correct and evidence.
+- **The posted plan no longer shows on the strip.** A lead with no ask yet and a posted
+  plan shows the word "Plan", which opens it. S2 removes it.
+- **Until S3 closes asks,** one with nothing left to do leaves the strip; the newest shows
+  as "Last: …" so the popover stays reachable, for 24 hours. A job that ended without a
+  report reads "no report yet".
+- **Until S5,** a reported helper that is messaged again shows as working while its turn
+  runs, even for a short "thanks". Hiding it would hide real follow-up work.
+- **A retry is a new attempt on the same ask**, whether it starts a new helper or continues
+  the old one. A retry without a title keeps the old title.
+- **A comment on a board card that Array delivers to a lead** also opens an ask, titled
+  "Card: …". It is something Dylan wrote to that lead.
