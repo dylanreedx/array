@@ -43565,6 +43565,18 @@ extension AppDelegate {
         acknowledgedSuccess, now: inboxCheckNow) == "1m ago",
         "an acknowledged success must retain a neutral relative completion time")
 
+    // Old ages have ONE spelling: the shared formatter's bounded range, which
+    // parked rows already paint. A hand-rolled day count read "1203d ago" beside ">999d ago".
+    let ancient = inboxCheckNow.addingTimeInterval(1203 * 86_400)
+    let ancientSpellings = [
+        AgentInbox96CellView.relativeCompletionText(acknowledgedSuccess, now: ancient),
+        AgentInbox96CellView.ownershipClock(acknowledgedSuccess, isSubagent: false, now: ancient),
+        AgentInboxSlimCellView.relativeText(
+            for: .settled(at: inboxCheckNow.addingTimeInterval(-60)), now: ancient),
+    ]
+    try expect(ancientSpellings.allSatisfy { $0 == ">999d ago" },
+               "very old ages must share one format — got \(ancientSpellings)")
+
     // P3.5, PAINTED. Both numbers read off the rendered labels.
     for (index, row) in sorted.enumerated() {
         let wanted = row.emphasis
