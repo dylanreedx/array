@@ -3191,9 +3191,12 @@ run_app_check .build/debug/Array --gesture-telemetry-check
 # re-parses an open message at its own low rate and keeps every chunk. A streamed
 # phase change refreshes the tile status, and steady text schedules nothing.
 run_app_check .build/debug/Array --streaming-ingest-check
-# While the camera moves, an off-screen agent takes no transcript work for tool
-# steps either, and nothing is lost or reordered. Off-screen window.
+# While the camera moves, an off-screen agent's tool steps never flush its held
+# backlog, and nothing is lost or reordered. Off-screen window.
 run_app_check .build/debug/Array --gesture-defer-tools-check
+# A hidden agent's turn that ends mid-pan: the same transcript, status and saved
+# archive as without the hold, and the turn end replays only the last few events.
+run_app_check .build/debug/Array --gesture-replay-parity-check
 # The one-view CoreText transcript behind ARRAY_TRANSCRIPT_RENDERER=canvas, driven
 # through a real agent tile: a delta re-lays out only its block, tail follow,
 # selection + Cmd-C, link click, and a redraw at 2x/4x zoom with no layout.

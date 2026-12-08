@@ -226,6 +226,8 @@ final class CanvasMotionWorkload {
             claudeSessionTitle: { _, _ in nil },
             transcriptStore: AgentTranscriptStore(root: support.appendingPathComponent("transcripts", isDirectory: true)))
         delegate.agentSupervisor = agents
+        // The base arm of a comparison: a held backlog waits whole for its flush.
+        agents.gestureCatchUpEnabled = env["CANVAS_MOTION_HELD_CATCHUP"] != "off"
         agents.workspaceToolsPermission = { .off }
         AgentModelCatalog.shared.resetForQA(snapshot: .init(
             harness: .codex, readiness: .ready, models: ["fixture/canvas-motion"],
@@ -676,7 +678,12 @@ final class CanvasMotionWorkload {
         let documents = agents.map(\.qaDocumentForChecks)
         let supervisorDocuments = agentIDs.compactMap { supervisor.transcriptDocumentProjection(for: $0) }
         let source = emitter.snapshot()
+        let replay = supervisor.qaGestureReplay
         return [
+            "gestureReplay": ["catchUp": supervisor.gestureCatchUpEnabled,
+                "flushEvents": replay.flushEvents, "flushMs": Double(replay.flushNanos) / 1e6, "largestFlush": replay.largestFlush,
+                "sliceEvents": replay.sliceEvents, "sliceMs": Double(replay.sliceNanos) / 1e6, "slices": replay.slices,
+                "longestSliceMs": Double(replay.longestSliceNanos) / 1e6] as [String: Any],
             "protocolTag": "fixed-anchor-finite-source-v3",
             "cost": MotionCost.read(),
             "variantName": CanvasMotionVariants.requestedValue, "variantMask": CanvasMotionVariants.mask,
