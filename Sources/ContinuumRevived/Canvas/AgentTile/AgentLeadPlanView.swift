@@ -32,6 +32,7 @@ struct LeadPlanDrawerModel: Equatable {
     var options: [String] = []
     var collapsed: Bool = false
     var asks: [LeadAskLine] = []
+    var earlierWork = 0
 }
 
 extension LeadPlanDrawerModel {
@@ -59,7 +60,7 @@ extension LeadPlanDrawerModel {
             }
             return Step(title: e.title, owner: owner, done: e.state == .done && e.ownerKind != .helpers)
         }
-        self.init(steps: steps, strays: p.tail.map(helper), decision: p.decision, options: p.options, collapsed: p.collapsed, asks: p.asks)
+        self.init(steps: steps, strays: p.tail.map(helper), decision: p.decision, options: p.options, collapsed: p.collapsed, asks: p.asks, earlierWork: p.earlierWork)
     }
 
     enum StepPhase: Equatable { case needsYou, failed, working, idle, todo, done }
@@ -98,6 +99,9 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
     var onChoose: ((String) -> Void)?
     /// Correct on an ask: its id and title.
     var onCorrect: ((String, String) -> Void)?
+    /// The asks were opened: every line in them is seen.
+    var onOpen: (() -> Void)?
+    var onArchiveEarlier: (() -> Void)?
     /// The view the popover anchors to. The status row, not this line: the
     /// line's width follows its sentence, and a panel closes when its anchor's
     /// frame changes.
@@ -264,10 +268,13 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
                           (needs ? "Needs you: " + cut(ask.line ?? ask.title, 24) : cut(ask.title, 24), needs ? .needsYou : nil)))
         }
         guard let first = items.first else {
-            // Nothing open. The line stays as the way into the recent asks, or
-            // into a posted plan.
-            if let last = g.asks.first { return [[("Last: " + cut(last.title, 40), nil)], [("Last: " + cut(last.title, 20), nil)], [("Asks", nil)]] }
-            return g.hasPlan && !g.steps.isEmpty ? [[("Plan", nil)]] : []
+            // Nothing open: what just closed, until it is seen; then nothing,
+            // unless earlier work waits for its click or an old plan is posted.
+            if let last = g.asks.first(where: \.freshlyClosed), let word = last.closedWord {
+                return [[(word + ": " + cut(last.title, 40), nil)], [(word + ": " + cut(last.title, 20), nil)], [(word, nil)]]
+            }
+            if g.earlierWork > 0 { return [[("Earlier work", nil)]] }
+            return g.asks.isEmpty && g.hasPlan && !g.steps.isEmpty ? [[("Plan", nil)]] : []
         }
         func more(_ shown: Int) -> [Part] { items.count > shown ? [("+\(items.count - shown)", nil)] : [] }
         return (items.count > 1 ? [[first.full, items[1].full] + more(2)] : [])
@@ -536,6 +543,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         let list = PlanListView(glance, zoom: zoom)
         list.onReveal = { [weak self] id in self?.close(); self?.onRevealOwner?(id) }
         list.onChoose = { [weak self] answer in self?.close(); self?.onChoose?(answer) }
+        list.onArchiveEarlier = { [weak self] in self?.close(); self?.onArchiveEarlier?() }
         list.onCorrect = { [weak self] ask, title in self?.close(); self?.onCorrect?(ask, title) }
         tip.dismiss(animated: false)
         shownScale = canvasScale
@@ -545,6 +553,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         let host = anchorHost ?? self
         let anchor = host === self ? bounds : convert(bounds, to: host)
         self.list = list
+        onOpen?()
         popover.pageZoom = zoom
         popover.presentContent(surface, size: size, anchor: anchor, relativeTo: host, placementFrame: placementFrame?(),
                                takesFocus: true, initialFirstResponder: surface, accessibilityLabel: "Plan",

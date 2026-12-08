@@ -46,12 +46,14 @@ struct PlanGlance: Equatable {
     /// has any ask of its own.
     var asks: [LeadAskLine] = []
     var showsAsks: Bool { asks.contains { !$0.unfiled } }
+    var earlierWork = 0
 
     init(_ m: LeadPlanDrawerModel, leadID: AgentID) {
         self.leadID = leadID
         decision = m.decision
         options = m.options
         asks = m.asks
+        earlierWork = m.earlierWork
         if showsAsks {
             for ask in asks {
                 if !ask.unfiled {
@@ -648,6 +650,9 @@ final class PlanListView: NSView {
     var onChoose: ((String) -> Void)?
     /// Correct on an ask: its id and title.
     var onCorrect: ((String, String) -> Void)?
+    var onArchiveEarlier: (() -> Void)?
+    /// "Earlier work": the last row, when there is any.
+    private(set) var archiveChip: ComposerReplyOptionChipButton?
     /// One Correct chip per ask the lead has stated, by ask id.
     private(set) var correctChips: [String: ComposerReplyOptionChipButton] = [:]
     override var isFlipped: Bool { true }
@@ -706,6 +711,12 @@ final class PlanListView: NSView {
             rail.setOptions(g.decision == nil ? [] : g.options.map { AgentReplyOption(label: $0) })
         }
         rail.isHidden = g.decision == nil || g.options.isEmpty
+        if g.earlierWork == 0 { archiveChip?.removeFromSuperview(); archiveChip = nil }
+        else if archiveChip == nil {
+            archiveChip = makeChip("Archive", id: "agent.leadAsks.archiveEarlier", action: #selector(archivePressed(_:)))
+            archiveChip?.toolTip = "Move these helpers to History. Their transcripts stay."
+            archiveChip?.setAccessibilityLabel("Move earlier helpers to History")
+        }
         let correctable = Dictionary(g.steps.filter(\.correctable).compactMap { s in s.askID.map { ($0, s.title) } }) { a, _ in a }
         for (id, chip) in correctChips where correctable[id] == nil { chip.removeFromSuperview(); correctChips[id] = nil }
         for (id, title) in correctable {
@@ -738,7 +749,8 @@ final class PlanListView: NSView {
     // The surface's theme changes before this view's, so the chips follow this one.
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); applyChipTokens(); needsDisplay = true }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); applyChipTokens() }
-    private func applyChipTokens() { for chip in correctChips.values { chip.applyTokens(theme: effectiveTokenTheme) } }
+    @objc private func archivePressed(_ chip: ComposerReplyOptionChipButton) { onArchiveEarlier?() }
+    private func applyChipTokens() { for chip in Array(correctChips.values) + [archiveChip].compactMap({ $0 }) { chip.applyTokens(theme: effectiveTokenTheme) } }
 
     /// A note wraps, so all of what the lead understood can be read.
     private func noteText(_ s: String, color: NSColor) -> NSAttributedString {
@@ -802,6 +814,7 @@ final class PlanListView: NSView {
     func alsoRowRect(_ j: Int) -> NSRect {
         NSRect(x: 0, y: alsoTop + alsoHeadHeight + CGFloat(j) * rowHeight, width: bounds.width, height: rowHeight)
     }
+    private var alsoBottom: CGFloat { alsoTop + alsoHeadHeight + CGFloat(alsoShown.count + (alsoMore > 0 ? 1 : 0)) * rowHeight }
     var qaAlsoNames: [String] { alsoShown.map(\.name) }
     var qaAlsoMore: Int { alsoMore }
     /// The owner column's right edge, for the steadiness witness.
@@ -819,6 +832,7 @@ final class PlanListView: NSView {
         w = ceil(min(max(w, PlanMetrics.s(notes ? 480 : 360, zoom)), maxWidth))
         var h = rowsTop + glance.steps.reduce(0) { $0 + height(of: $1, width: w) }
         h += alsoHeadHeight + CGFloat(alsoShown.count + (alsoMore > 0 ? 1 : 0)) * rowHeight
+        if glance.earlierWork > 0 { h += rowHeight }
         return NSSize(width: ceil(w), height: ceil(h + PlanMetrics.s(Space.m, zoom)))
     }
 
@@ -846,6 +860,10 @@ final class PlanListView: NSView {
             let r = rowRect(i), size = chip.intrinsicContentSize
             chip.frame = NSRect(x: bounds.width - pad - stateWidth - PlanMetrics.s(Space.m, zoom) - size.width, y: r.midY - size.height / 2,
                                 width: size.width, height: size.height)
+        }
+        if let chip = archiveChip {
+            let size = chip.intrinsicContentSize
+            chip.frame = NSRect(x: bounds.width - pad - size.width, y: alsoBottom + (rowHeight - size.height) / 2, width: size.width, height: size.height)
         }
         let band = bandRect, m = PlanMetrics.s(Space.m, zoom)
         // The chips start where the question's text starts.
@@ -939,6 +957,11 @@ final class PlanListView: NSView {
             }
             PlanInk.text(s.title, x: titleX, midY: mid, maxX: titleMax, font: PlanMetrics.title(zoom),
                          color: s.phase == .done ? PlanInk.secondary(theme) : PlanInk.primary(theme))
+        }
+        if let chip = archiveChip {
+            let n = glance.earlierWork
+            PlanInk.text("Earlier work: \(n) helper\(n == 1 ? "" : "s") no longer running", x: pad, midY: alsoBottom + rowHeight / 2,
+                         maxX: chip.frame.minX - gap, font: meta, color: PlanInk.secondary(theme))
         }
         guard !glance.also.isEmpty else { return }
         PlanInk.text(glance.showsAsks ? "Unfiled" : "Also", x: titleX, midY: alsoTop + alsoHeadHeight / 2, maxX: bounds.width - pad, font: meta, color: PlanInk.secondary(theme))

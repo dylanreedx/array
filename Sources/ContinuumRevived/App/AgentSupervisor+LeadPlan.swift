@@ -77,6 +77,8 @@ struct LeadPlanPresentation: Equatable {
     /// `.plans/119`: what Dylan asked this lead for. The strip reads only these
     /// and the decision, never a count.
     var asks: [LeadAskLine] = []
+    /// Helpers from before asks that one click puts in History.
+    var earlierWork = 0
 
     private var rows: [Step] { steps.filter { !$0.isSection } }
     var summary: String {
@@ -318,7 +320,7 @@ extension AgentSupervisor {
         }
         var out = LeadPlanPresentation(steps: steps, collapsed: lead.leadPlanCollapsed, decision: decision,
                                        options: decision == nil ? [] : (declared?.options ?? []), title: title)
-        out.entries = entries; out.tail = tail; out.counts = counts; out.asks = asks
+        out.entries = entries; out.tail = tail; out.counts = counts; out.asks = asks; out.earlierWork = earlierWorkHelpers(of: id, now: now).count
         return out
     }
 

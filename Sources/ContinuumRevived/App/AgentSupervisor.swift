@@ -1300,6 +1300,10 @@ final class AgentSupervisor {
     var leadsOnAskTurn: Set<AgentID> = []
     /// `.plans/119` S2: an ask Dylan pressed Correct on, and the draft's prefix.
     var leadAskCorrections: [AgentID: (UUID, String)] = [:]
+    /// When Dylan last opened a lead's asks, or watched its tile say Done.
+    var leadAskSeenAt: [AgentID: Date] = [:]
+    /// Array moved a lead's helpers into or out of History: the sidebar redraws.
+    var onLeadHelpersMoved: (() -> Void)?
     /// The asks each lead is busy with now; in memory, for the strip only.
     var leadWorksOn: [AgentID: Set<UUID>] = [:]
     /// Leads whose saved asks could not be read or moved aside: never written.
@@ -5602,6 +5606,10 @@ final class AgentSupervisor {
             } catch { warn("Queued message start could not be journaled; no runner started."); return false }
         }
         noteLeadTurnStart(id, ask: prepared.leadAskID ?? queuedItemID ?? prepared.queuedSource?.id, text: prompt.text)
+        // That may have taken a lead's helper out of History. `record` was read
+        // before it and is saved below, which would put the helper back.
+        record.archivedAt = records[id]?.archivedAt
+        record.closeRequestedAt = records[id]?.closeRequestedAt
         if !continuingHelperRetry.contains(id) {
             helperProviderRetryCounts[id] = nil
             updateCompanionTasks { ledger in
@@ -8674,7 +8682,10 @@ final class AgentSupervisor {
     private func startHelperWatchdog() {
         helperWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
-            Task { @MainActor in await self.sweepHelperWatchdog() }
+            Task { @MainActor in
+                await self.sweepHelperWatchdog()
+                self.sweepLeadAsks()
+            }
         }
     }
 
@@ -14452,6 +14463,9 @@ final class AgentSupervisor {
     /// real stored prompt stamp newer than the latest turn stamp — never merely an
     /// idle persistent runner. Reusing `now` here would renew the grace window on
     /// every menu open and make an ordinary ready session permanently unsnoozable.
+    /// Whether anything keeps this agent out of History (`close` refuses it).
+    func blocksSettlement(_ id: AgentID, now: Date) -> Bool { currentLifecycleFacts(for: id, now: now).blocksSettlement(now: now) }
+
     private func currentLifecycleFacts(for id: AgentID, now: Date) -> AgentLifecycleFacts {
         let turn = turnFacts[id] ?? TurnFacts()
         let hasPendingRequest = !turn.pendingRequests.isEmpty
@@ -14640,8 +14654,11 @@ final class AgentSupervisor {
     /// the stamp is cleared — otherwise the row it was revealed from would still be
     /// in History while its tile sits on the canvas. The close INTENT goes with it:
     /// a reopened agent that is still finishing a turn is not closing any more.
+    ///
+    /// `keep`: a person brought it back, so a lead's finished helper stays. A
+    /// message that wakes one from History does not count as that.
     @discardableResult
-    func reopen(agentID id: AgentID) -> Bool {
+    func reopen(agentID id: AgentID, keep: Bool = true) -> Bool {
         guard var record = records[id] else {
             warn("AgentSupervisor.reopen: no agent \(id.rawValue.uuidString)")
             return false
@@ -14651,6 +14668,7 @@ final class AgentSupervisor {
         record.closeRequestedAt = nil
         setRecord(record, for: id)
         persist(record)
+        if keep { keepLeadHelper(id) }
         return true
     }
 

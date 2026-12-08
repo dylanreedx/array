@@ -335,6 +335,39 @@ Witness: `--lead-ask-intent-check`. Where it differs from sections 4–6:
 - **A saved file this build can't read is moved aside**, not written over. Witness for both:
   `--lead-ask-results-check`.
 
+### S3
+
+Code: the S3 section of `AgentSupervisor+LeadAsks.swift`, run every 30 s with the helper
+watchdog and when a lead's turn ends. Witnesses: `--lead-ask-state-check`,
+`--lead-ask-archive-check`.
+
+- **The rule's answer is stored** (`closed`, `by: rule`), so a later "Understood" turn does not
+  reopen the ask. It closes an ask when every job is over, nothing of theirs or the lead's is
+  still alive, the lead has no open question for Dylan, and the lead has ended a turn since
+  the last report. With no jobs, the lead's own turn on that message must have completed. A
+  queued message or a failed turn never counts.
+- **Done means every job reported.** If one never did, the ask closes as **Ended**, and that job
+  reads "no report". Otherwise such a helper would keep its ask open, and itself in the
+  sidebar, for good.
+- **Strip.** A closed ask says Done, Ended, Not met or Dropped until it is seen, or for 2
+  minutes. Then the strip goes. "Last: …" is gone.
+- **Seen** means, after the close: Dylan visited the lead, opened its asks, or had its tile in
+  active view for at least 10 seconds.
+- **Helpers stay while any ask they worked on is open**, because the lead may send work back.
+  After that they go to History once the close was seen, or after 1 hour. History is
+  `close(agentID:)`: the transcript, session and checkout stay.
+- **Never archived by itself:** a helper with a tile on the canvas, one that is paused, queued
+  or waiting on a process, and one Dylan brought back, until it gets a new job.
+- **An archived helper is hidden under its live lead.** The sidebar used to draw a helper
+  wherever its lead was, so archiving alone changed nothing. Search and the asks list still
+  find it, and a message to it brings it back. The lead's "N done" line counts only the
+  helpers still listed. This also hides helpers archived by hand before this change.
+- **Earlier work.** Helpers from before asks are one row in the list with an Archive button.
+  Nothing archives them without that click. The strip says "Earlier work" when there is
+  nothing else to say.
+- **A failing check inside a report does not block Done**, because reports often list RED runs
+  on purpose. Revisit in S4.
+
 ### Left over from the S1 review
 
 - **Slash and skill commands open no ask**, so what they delegate is Unfiled.

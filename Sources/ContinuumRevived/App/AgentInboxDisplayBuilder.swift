@@ -153,8 +153,9 @@ nonisolated enum InboxDisplayBuilder {
         // Decide orphanhood against the full input, before scope/search can
         // temporarily remove a real parent. Search remains the way to find a
         // finished helper whose lead was deleted or cannot be restored.
-        let historyRows = InboxSort.promotingOrphansToRoots(InboxSort.excludingQuietOrphanedHelpers(
-            rows: newRows, openAgentId: openAgentId, searching: !query.isEmpty))
+        let listedRows = InboxSort.excludingQuietOrphanedHelpers(
+            rows: newRows, openAgentId: openAgentId, searching: !query.isEmpty)
+        let historyRows = InboxSort.promotingOrphansToRoots(listedRows)
         let sourced = historyRows.filter {
             $0.id == openAgentId || !input.hiddenSources.contains(InboxSource.key(for: $0))
         }
@@ -225,7 +226,7 @@ nonisolated enum InboxDisplayBuilder {
         let visibleIDs = Set(visible.map(\.id))
         updateSidebarCore(
             &model, input: input,
-            truth: truth, liveRows: sorted.filter { $0.lifecycle == .active }, shownIDs: visibleIDs)
+            truth: truth, listed: Set(listedRows.map(\.id)), liveRows: sorted.filter { $0.lifecycle == .active }, shownIDs: visibleIDs)
         // A fold can remove the model's original after-row without removing the
         // ancestor remainder it anchored. Re-anchor each still-visible parent's
         // affordance to the last row that remains visible in that parent's bounded
@@ -344,14 +345,15 @@ nonisolated enum InboxDisplayBuilder {
     /// Recompute the shared core over the rows the list is drawing.
     private static func updateSidebarCore(
         _ model: inout InboxDisplayModel, input: InboxDisplayInputs,
-        truth: SidebarTruth, liveRows: [AgentInboxRow], shownIDs: Set<UUID>
+        truth: SidebarTruth, listed: Set<UUID>, liveRows: [AgentInboxRow], shownIDs: Set<UUID>
     ) {
         let clearable = Set(SidebarClear.eligibleIDs(rows: truth.rows, standing: input.standingLeadIDs))
         model.sidebarClearIDs = liveRows.compactMap { clearable.contains($0.id) ? $0.id : nil }
         model.sidebarIncidents = SidebarIncidentDismissals.visible(
             SidebarIncidents.build(truth: truth, visibleLeadIDs: Set(liveRows.filter { $0.depth == 0 }.map(\.id))),
             dismissed: input.dismissedIncidents, rows: truth.rows)
-        let familyRows = truth.rows
+        // A lead's line counts the helpers the list has, not those in History.
+        let familyRows = listed.count == truth.rows.count ? truth.rows : truth.rows.filter { listed.contains($0.id) }
         let parentIDs = Set(familyRows.compactMap(\.parentId))
         var tallies: [UUID: SidebarLeadTally] = [:]
         for lead in liveRows where lead.depth == 0 && parentIDs.contains(lead.id) {

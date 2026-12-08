@@ -23,8 +23,8 @@ func runSidebarHistoryScopeChecks() throws {
             }, terminalIsUnread: unread, hasLiveRunner: liveRunner, isPinned: pinned)
     }
     let normal = AgentInboxRowBuilder.placingChildrenWithParents([
-        row(lead), row(helper, parent: lead, lifecycle: .archived(at: now)),
-        row(sublead, parent: lead, lifecycle: .archived(at: now)),
+        row(lead), row(helper, parent: lead, lifecycle: .settled(at: now)),
+        row(sublead, parent: lead, lifecycle: .settled(at: now)),
         row(grandchild, parent: sublead, lifecycle: .settled(at: now)),
         row(UUID(), whereAt: otherWorkspace),
     ])
@@ -42,6 +42,22 @@ func runSidebarHistoryScopeChecks() throws {
            "search can still find every finished orphan helper")
     expect(filtered(input, open: orphanChild).map(\.id) == input.map(\.id),
            "opening an orphan keeps its family as context")
+    // A helper archived on its own leaves its live lead's list, with its family.
+    func underLead(_ helpers: [AgentInboxRow], leadIs: InboxLifecycle = .active) -> [AgentInboxRow] {
+        AgentInboxRowBuilder.placingChildrenWithParents([row(lead, lifecycle: leadIs)] + helpers)
+    }
+    let archivedHelper = row(helper, parent: lead, lifecycle: .archived(at: now))
+    let archivedFamily = underLead([archivedHelper, row(grandchild, parent: helper)])
+    expect(filtered(archivedFamily).map(\.id) == [lead], "an archived helper family leaves its live lead")
+    expect(InboxSort.excludingQuietOrphanedHelpers(rows: archivedFamily, searching: true) == archivedFamily,
+           "search still finds a helper archived under a live lead")
+    expect(filtered(archivedFamily, open: helper) == archivedFamily, "an open archived helper stays listed")
+    for kept in [underLead([archivedHelper, row(grandchild, parent: helper, state: .working)]),
+                 underLead([row(helper, parent: lead, lifecycle: .archived(at: now), liveRunner: true)]),
+                 underLead([row(helper, parent: lead, lifecycle: .archived(at: now), pinned: true)]),
+                 underLead([archivedHelper], leadIs: .archived(at: now))] {
+        expect(filtered(kept) == kept, "live or pinned work, and an archived lead's own family, stay together")
+    }
     for state in [InboxState.working, .approval, .input] {
         let family = [orphanFamily[0], row(orphanChild, parent: orphan, state: state)]
         expect(filtered(family) == family, "a \(state) descendant keeps the orphan family visible")

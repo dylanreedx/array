@@ -863,6 +863,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         leadPlanView.leadID = agentID
         leadPlanView.onRevealOwner = { [weak self] helperID in self?.onRevealAgent?(helperID, agentID) }
         leadPlanView.onChoose = { [weak self] answer in self?.v2Composer?.acceptDecisionAnswer(answer) }
+        leadPlanView.onOpen = { [weak supervisor] in supervisor?.noteLeadAsksSeen(agentID) }
+        leadPlanView.onArchiveEarlier = { [weak supervisor] in supervisor?.archiveEarlierWork(of: agentID) }
         // Correct starts a message about that ask. Sent, it corrects the ask
         // rather than opening another (`.plans/119` S2).
         leadPlanView.onCorrect = { [weak self, weak supervisor] ask, title in

@@ -35,8 +35,11 @@ struct LeadAsk: Codable, Equatable {
     /// Dylan's correction of that intent, until the lead states it again.
     var correction: LeadAskCorrection?
     var closed: LeadAskClose?
-    /// Later messages that belong to this ask: a merged ask's or a correction's.
+    /// The messages this ask came from besides its own: merged into it, or
+    /// split to make it.
     var anchors: [UUID]?
+    /// A turn of the lead's that answered it ended well.
+    var answeredAt: Date?
 }
 
 struct LeadAskIntent: Codable, Equatable {
@@ -52,7 +55,8 @@ struct LeadAskCorrection: Codable, Equatable {
 }
 
 struct LeadAskClose: Codable, Equatable {
-    enum How: String, Codable { case done, notMet, dropped, merged }
+    /// `ended` is the rule's: a job of it never reported, so nobody can say done.
+    enum How: String, Codable { case done, notMet, dropped, merged, ended }
     var how: How
     var reason: String?
     var into: UUID?
@@ -69,6 +73,8 @@ struct LeadAskFile: Codable, Equatable {
     /// The ask of the lead's latest turn, nil when Dylan did not start it. A
     /// usage or stall continuation resumes it.
     var turnAsk: UUID?
+    /// Helpers Dylan brought back from History: not archived until a new job.
+    var kept: [UUID]?
 }
 
 /// The strip's and the popover's view of one ask, derived on read.
@@ -98,6 +104,8 @@ struct LeadAskLine: Equatable {
     /// "Done", "Not met" or "Dropped" once closed.
     var closedWord: String? = nil
     var closedReason: String? = nil
+    /// Closed a moment ago and not seen since: the strip says so.
+    var freshlyClosed = false
 }
 
 extension AgentSupervisor {
@@ -203,10 +211,17 @@ extension AgentSupervisor {
 
     // MARK: Turns
 
+    /// A helper put in History is working again: it belongs in the sidebar.
+    private func returnLeadHelper(_ id: AgentID) {
+        guard let record = records[id], record.archivedAt != nil, let lead = record.parentAgentID, isAskLead(lead) else { return }
+        if reopen(agentID: id, keep: false) { onLeadHelpersMoved?() }
+    }
+
     /// A lead's turn starts. `ask` is the id its prompt carries. A continuation
     /// Array writes for a paused or stalled turn goes on with that turn's ask;
     /// every other turn (a result, an alert, a schedule) has none.
     func noteLeadTurnStart(_ lead: AgentID, ask: UUID?, text: String) {
+        returnLeadHelper(lead)
         guard isAskLead(lead) else { return }
         let continues = text.hasPrefix(Self.usageContinuationPrompt) || text == Self.stalledContinuationPrompt
         noteLeadWorksOn(lead, ask: ask)
@@ -263,17 +278,20 @@ extension AgentSupervisor {
     /// The CLI can start its next turn by itself (a background task ended), and
     /// that turn is not Dylan's.
     func noteLeadTurnEnd(_ lead: AgentID, completed: Bool) {
-        if completed, isAskLead(lead) {
-            updateLeadAsks(lead) { f in if !f.asks.isEmpty || !f.unfiled.isEmpty { f.leadCompletedAt = Date() } }
+        guard isAskLead(lead) else { return }
+        if completed, let turn = currentLeadAsk(lead) {
+            updateLeadAsks(lead) { f in
+                // The turn answered its ask and the ones split from the same message.
+                var answered: Set<UUID> = [turn], next = [turn]
+                while let id = next.popLast() {
+                    for other in f.asks.first(where: { $0.id == id })?.anchors ?? [] where answered.insert(other).inserted { next.append(other) }
+                }
+                for i in f.asks.indices where answered.contains(f.asks[i].id) { f.asks[i].answeredAt = Date() }
+            }
         }
         leadsOnAskTurn.remove(lead)
-    }
-
-    /// When the lead last completed a turn. Quitting stops the lead and its
-    /// helpers in any order, so a stopped turn's end says nothing about theirs.
-    private func leadCompletedAt(_ lead: AgentRecord) -> Date? {
-        let latest = lead.latestTerminalEvent.flatMap { $0.outcome == .succeeded ? $0.endedAt : nil }
-        return [latest, leadAskFile(for: lead.id).leadCompletedAt].compactMap { $0 }.max()
+        // The record learns of the ended turn later in this same delivery.
+        DispatchQueue.main.async { [weak self] in self?.sweepLeadAsks() }
     }
 
     private func currentLeadAsk(_ lead: AgentID) -> UUID? {
@@ -309,6 +327,7 @@ extension AgentSupervisor {
             }
             for i in file.asks.indices { supersede(&file.asks[i].assignments) }
             supersede(&file.unfiled)
+            file.kept?.removeAll { $0 == helper.rawValue }
             // New work on an ask that was closed reopens it; on a merged one it
             // belongs to the ask it joined.
             let joined = file.asks.first { $0.id == askId }?.closed?.into ?? askId
@@ -366,7 +385,7 @@ extension AgentSupervisor {
             st.reason = try line("reason").get()
         } catch let e as WorkspaceAPIError { return .failure(e) } catch { return refuse("unreadable.") }
         if let v = o["close"] {
-            guard let t = v as? String, let how = LeadAskClose.How(rawValue: t), how != .merged else {
+            guard let t = v as? String, let how = LeadAskClose.How(rawValue: t), how != .merged, how != .ended else {
                 return refuse("close is done, notMet or dropped.")
             }
             st.close = how
@@ -480,8 +499,15 @@ extension AgentSupervisor {
     // MARK: Deriving
 
     private func leadAskJob(_ a: LeadAssignment, lead: AgentRecord, now: Date) -> LeadAskLine.Job? {
-        guard let helper = records[AgentID(rawValue: a.helperId)], a.superseded != true, helper.archivedAt == nil else { return nil }
-        return leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, now: now)
+        guard let helper = records[AgentID(rawValue: a.helperId)], a.superseded != true else { return nil }
+        var job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, now: now)
+        // In History, and still a click away from its ask.
+        if helper.archivedAt != nil {
+            let reported = helper.lastReport.map { $0.filedAt >= a.startedAt } == true
+            job.now = reported ? nil : (job.phase == .ended ? job.now : nil) ?? "no report"
+            job.phase = reported ? .done : .ended
+        }
+        return job
     }
 
     private func leadAskJob(_ helper: AgentRecord, title: String, since: Date, lead: AgentRecord, now: Date) -> LeadAskLine.Job {
@@ -555,7 +581,8 @@ extension AgentSupervisor {
         let file = leadAskFile(for: id)
         let current = isRunning(id) ? currentLeadAsk(id) : nil
         var lines = file.asks.reversed().compactMap { ask -> LeadAskLine? in
-            if ask.closed?.how == .merged { return nil }
+            // Old asks are dropped before their helpers are read.
+            if let closed = ask.closed, closed.how == .merged || now.timeIntervalSince(closed.at) > Self.leadAskRecentWindow { return nil }
             let jobs = ask.assignments.compactMap { leadAskJob($0, lead: lead, now: now) }
             var line = Self.leadAskLine(id: ask.id.uuidString, title: Self.askExcerpt(ask.intent?.understood ?? ask.words, limit: 60),
                                         jobs: jobs, leadLine: leadLine(for: ask, lead: lead, current: current, now: now))
@@ -572,9 +599,11 @@ extension AgentSupervisor {
                 case .done: "Done"
                 case .notMet: "Not met"
                 case .dropped: "Dropped"
+                case .ended: "Ended"
                 case .merged: nil
                 }
                 line.closedReason = closed.reason
+                line.freshlyClosed = leadAskFreshlyClosed(ask, lead: id, now: now)
             }
             let since = ask.closed?.at ?? jobs.compactMap(\.endedAt).max().map { max($0, ask.openedAt) } ?? ask.openedAt
             return line.phase == .quiet && now.timeIntervalSince(since) > Self.leadAskRecentWindow ? nil : line
@@ -594,5 +623,142 @@ extension AgentSupervisor {
         // Settled asks fill what room the open ones leave.
         let open = lines.filter { $0.phase != .quiet }
         return open + lines.filter { $0.phase == .quiet }.prefix(max(0, Self.leadAskPopoverLimit - open.count))
+    }
+}
+
+// MARK: - Done and archive (S3)
+
+extension AgentSupervisor {
+    /// A closed ask stays on the strip this long, unless seen first.
+    static let leadAskDoneShownFor: TimeInterval = 120
+    /// A finished helper whose Done nobody saw leaves the sidebar after this.
+    static let finishedHelperArchiveAfter: TimeInterval = 3600
+
+    /// When Dylan last looked at this lead: its tile, or its asks.
+    private func leadAsksSeenAt(_ lead: AgentID) -> Date? {
+        [records[lead]?.lastVisitedAt, leadAskSeenAt[lead]].compactMap { $0 }.max()
+    }
+
+    /// The popover was opened: every line in it has been seen.
+    func noteLeadAsksSeen(_ lead: AgentID, now: Date = Date()) {
+        guard isAskLead(lead) else { return }
+        leadAskSeenAt[lead] = now
+        noteLeadPlanActivity(lead)
+    }
+
+    func leadAskFreshlyClosed(_ ask: LeadAsk, lead: AgentID, now: Date) -> Bool {
+        guard let closed = ask.closed, closed.how != .merged, now.timeIntervalSince(closed.at) < Self.leadAskDoneShownFor else { return false }
+        return leadAsksSeenAt(lead).map { $0 < closed.at } ?? true
+    }
+
+    /// Section 3's rule: every job is over, nothing of theirs or the lead's is
+    /// alive, and the lead has since ended a turn without adding work or asking
+    /// Dylan. With no jobs, the lead's turn on the ask itself must have ended;
+    /// a message still queued has had none. Done only when every job reported:
+    /// one that never did makes it Ended, which claims nothing.
+    private func leadAskRuleClose(_ ask: LeadAsk, lead: AgentRecord, now: Date) -> LeadAskClose.How? {
+        guard ask.closed == nil, !isRunning(lead.id), !leadHasOwnBackgroundWork(lead.id, now: now),
+              lead.declaredStatus?.needsYou == nil, let ended = lead.runCompletedAt else { return nil }
+        let jobs = ask.assignments.filter { $0.superseded != true }
+        if jobs.isEmpty { return ask.answeredAt == nil ? nil : .done }
+        var how = LeadAskClose.How.done
+        for a in jobs {
+            // A helper deleted since has nothing left to wait for, or to show.
+            guard let helper = records[AgentID(rawValue: a.helperId)] else { how = .ended; continue }
+            let job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, now: now)
+            switch job.phase {
+            case .done:
+                guard let reported = job.endedAt, ended > reported, !helperMayContinue(helper.id, now: now) else { return nil }
+            case .ended: how = .ended
+            default: return nil
+            }
+        }
+        return how
+    }
+
+    /// With the helper watchdog, and when a lead's turn ends. Closes the asks
+    /// the rule finishes, then puts finished helpers in History.
+    func sweepLeadAsks(now: Date = Date()) {
+        for lead in Array(records.values) where isAskLead(lead.id) && lead.archivedAt == nil {
+            let over = leadAskFile(for: lead.id).asks.reduce(into: [UUID: LeadAskClose.How]()) { $0[$1.id] = leadAskRuleClose($1, lead: lead, now: now) }
+            if !over.isEmpty {
+                updateLeadAsks(lead.id) { f in
+                    for i in f.asks.indices { if let how = over[f.asks[i].id] { f.asks[i].closed = LeadAskClose(how: how, at: now, by: "rule") } }
+                }
+            }
+            let file = leadAskFile(for: lead.id)
+            let shown = file.asks.compactMap { $0.closed?.at }.filter { now.timeIntervalSince($0) < Self.leadAskDoneShownFor + 60 }
+            if let last = shown.max() {
+                // He is looking at the tile that says Done, and has had time to read it.
+                if now.timeIntervalSince(last) >= 10, activeViewFacts(for: lead.id).isActivelyViewed { leadAskSeenAt[lead.id] = now }
+                noteLeadPlanActivity(lead.id)
+            }
+            archiveFinishedHelpers(of: lead, file: file, now: now)
+        }
+    }
+
+    /// A helper leaves once every ask it worked on is closed and that Done was
+    /// seen, or an hour on. While an ask is open its helpers stay: the lead may
+    /// send work back to them. History keeps the transcript, session and
+    /// checkout (`close`, never the destructive `archive`).
+    private func archiveFinishedHelpers(of lead: AgentRecord, file: LeadAskFile, now: Date) {
+        var endedAt: [UUID: Date] = [:]
+        var open: Set<UUID> = []
+        for ask in file.asks {
+            for a in ask.assignments {
+                if let closed = ask.closed { endedAt[a.helperId] = max(endedAt[a.helperId] ?? .distantPast, closed.at) }
+                else { open.insert(a.helperId) }
+            }
+        }
+        for a in file.unfiled {
+            // No ask to close: the job is over, and the lead has ended a turn since.
+            guard a.superseded != true, let helper = records[AgentID(rawValue: a.helperId)] else { continue }
+            let job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, now: now)
+            if [.done, .ended].contains(job.phase), let over = job.endedAt, job.phase == .ended || (lead.runCompletedAt ?? .distantPast) > over {
+                endedAt[a.helperId] = max(endedAt[a.helperId] ?? .distantPast, over, lead.runCompletedAt ?? .distantPast)
+            } else { open.insert(a.helperId) }
+        }
+        let seen = leadAsksSeenAt(lead.id)
+        var moved = false
+        for (raw, ended) in endedAt where !open.contains(raw) {
+            let id = AgentID(rawValue: raw)
+            guard let helper = records[id], helper.archivedAt == nil, isSettledHelper(id, now: now) else { continue }
+            // Dylan brought it back from History: it stays until it gets a new job.
+            if file.kept?.contains(raw) == true { continue }
+            let since = max(ended, helper.latestTurnAt ?? .distantPast)
+            let looked = [seen, helper.lastVisitedAt].compactMap { $0 }.max().map { $0 >= since } ?? false
+            guard looked || now.timeIntervalSince(since) >= Self.finishedHelperArchiveAfter else { continue }
+            if close(agentID: id, now: now) { moved = true }
+        }
+        if moved { noteLeadPlanActivity(lead.id); onLeadHelpersMoved?() }
+    }
+
+    /// Dylan reopened a helper from History.
+    func keepLeadHelper(_ id: AgentID) {
+        guard let lead = records[id]?.parentAgentID, isAskLead(lead) else { return }
+        updateLeadAsks(lead) { f in if f.kept?.contains(id.rawValue) != true { f.kept = (f.kept ?? []) + [id.rawValue] } }
+    }
+
+    /// Nothing of it is alive. One with a tile on the canvas stays with it.
+    private func isSettledHelper(_ id: AgentID, now: Date) -> Bool {
+        records[id]?.tileId == nil && !helperMayContinue(id, now: now) && !blocksSettlement(id, now: now)
+    }
+
+    /// Helpers from before asks: on no ask, and nothing of theirs alive. They
+    /// wait for Dylan's one click.
+    func earlierWorkHelpers(of lead: AgentID, now: Date = Date()) -> [AgentID] {
+        guard isAskLead(lead) else { return [] }
+        let file = leadAskFile(for: lead)
+        let filed = Set((file.asks.flatMap(\.assignments) + file.unfiled).map(\.helperId))
+        return records.values.filter {
+            $0.parentAgentID == lead && $0.archivedAt == nil && !filed.contains($0.id.rawValue) && isSettledHelper($0.id, now: now)
+        }.map(\.id)
+    }
+
+    /// The click.
+    func archiveEarlierWork(of lead: AgentID, now: Date = Date()) {
+        for id in earlierWorkHelpers(of: lead, now: now) { close(agentID: id, now: now) }
+        noteLeadPlanActivity(lead)
+        onLeadHelpersMoved?()
     }
 }

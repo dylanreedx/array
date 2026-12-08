@@ -114,15 +114,20 @@ public struct BoundedInbox: Equatable, Sendable {
 }
 
 public enum InboxSort {
-    /// The default list omits finished helper families whose parent is absent.
+    /// The default list omits finished helper families whose parent is absent,
+    /// and helpers put in History on their own while their lead stays live.
     /// Search can still find them, and an open agent must remain visible.
     public static func excludingQuietOrphanedHelpers(
         rows: [AgentInboxRow], openAgentId: UUID? = nil, searching: Bool = false
     ) -> [AgentInboxRow] {
         guard !searching else { return rows }
         let present = Set(rows.map(\.id))
+        func leftLiveLead(_ row: AgentInboxRow) -> Bool {
+            guard case .archived = row.ownLifecycle, row.lifecycle == .active else { return false }
+            return row.parentId.map(present.contains) ?? false
+        }
         let orphans = rows.filter { row in
-            row.parentId.map { !present.contains($0) } ?? false
+            (row.parentId.map { !present.contains($0) } ?? false) || leftLiveLead(row)
         }
         guard !orphans.isEmpty else { return rows }
         var children: [UUID: [AgentInboxRow]] = [:]
@@ -147,6 +152,7 @@ public enum InboxSort {
                       !row.settlementBlocked, !row.isPinned,
                       row.attention != .woke,
                       !SidebarTruth.isWorking(row), SidebarTruth.ownQuestion(row) == nil else { return false }
+                if leftLiveLead(row) { return true }
                 switch row.ownLifecycle {
                 case .snoozed: return false
                 case .active, .settled, .archived:

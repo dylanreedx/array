@@ -285,7 +285,7 @@ enum LeadAskChecks {
         }
         try release(b, "two")
         try await AgentPresenceChecks.eventually("lead-ask: the lead did not settle", timeout: 15) { !supervisor.isRunning(lead) }
-        try await says(["Last: Clean up the sidebar"], "everything reported")
+        try await says(["Done: Clean up the sidebar"], "everything reported")
         try expect(line.qaPile.isEmpty, "finished helpers still sit on the line")
         try still("settled")
         print("Lead ask strip passed: names the ask and its live line, decision first, no tallies over six idle leftovers and a stale plan, finished work leaves")
@@ -326,9 +326,10 @@ extension LeadAskChecks {
             }
             try expect(supervisor.records[id]?.lastReport == nil, "\(what) reported")
         }
-        func gone(_ ask: String, _ when: String) async throws {
-            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == "Last: " + ask }
-            try expect(line.qaLineText == "Last: " + ask, "\(when): the line still reads \"\(line.qaLineText)\"")
+        func gone(_ ask: String, _ when: String, word: String = "Ended: ") async throws {
+            supervisor.sweepLeadAsks()
+            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == word + ask }
+            try expect(line.qaLineText == word + ask, "\(when): the line still reads \"\(line.qaLineText)\"")
             try expect(line.qaPile.isEmpty, "\(when): its helper still sits on the line")
         }
         func stays(_ words: String, _ when: String) async throws {
@@ -353,7 +354,7 @@ extension LeadAskChecks {
         try await send(b, .sendPrompt(AgentPrompt("Check the footer\nHOLD-endb")))
         try await running(b, lead, "the next turn")
         try await leadEnds("endb")
-        await attempt { try await gone("Check the footer", "ended without a report") }
+        await attempt { try await gone("Check the footer", "ended without a report", word: "Done: ") }
 
         // Stopped.
         try await send(b, .sendPrompt(AgentPrompt("Speed up search\nHOLD-stop")))
@@ -640,8 +641,9 @@ extension LeadAskChecks {
         try await AgentPresenceChecks.eventually("lead-ask: the results turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
         try await says("Ship the zoom fix: lead is waiting on a background command", "the lead's own command runs")
         tracker.publish([:])
-        try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == "Last: Ship the zoom fix" }
-        try expect(line.qaLineText == "Last: Ship the zoom fix", "nothing is left to do: the line reads \"\(line.qaLineText)\"")
+        supervisor.sweepLeadAsks()
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == "Done: Ship the zoom fix" }
+        try expect(line.qaLineText == "Done: Ship the zoom fix", "nothing is left to do: the line reads \"\(line.qaLineText)\"")
 
         // The same through Array's own wake: the result starts the lead's turn.
         supervisor.helperCompletionEnabled = { _ in true }
@@ -659,5 +661,232 @@ extension LeadAskChecks {
         try await says("Tidy the palette: lead is on the results", "the woken lead is working on the result")
         try release(b, "wake")
         print("Lead ask results passed: an ask stays open while the lead has its results (for a day at most) or a command of its own runs; an unreadable file is kept")
+    }
+}
+
+extension LeadAskChecks {
+    /// `--lead-ask-state-check` (S3). The done rule, through the production
+    /// supervisor, runner and MCP binary: not while a job runs or before the
+    /// lead has had its say; done after; an acknowledgement does not reopen it;
+    /// the strip says Done once and then goes.
+    static func runState() async throws {
+        let b = try bench("lead-ask-state")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        func closed() throws -> [String: Any]? { try rawAsks(b).first?["closed"] as? [String: Any] }
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+
+        try await send(b, .sendPrompt(AgentPrompt("Fix the zoom lag HOLD-one")))
+        try await running(b, lead, "the first turn")
+        let helper = try await delegate(b, "Benchmark zoom", task: "HOLD-bench measure zoom")
+        try await running(b, helper, "the helper")
+        supervisor.sweepLeadAsks()
+        try expect(try closed() == nil, "an ask with a running job was closed")
+
+        // Reported and settled, but the lead has not had its say.
+        let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: helper), "array_report", ["summary": "Zoom holds 60 fps"])
+        try expect(!reply.isError, "the report was refused: \(reply.reply)")
+        try release(b, "bench")
+        try await ManagedModeChecks.settled(b, helper)
+        supervisor.sweepLeadAsks()
+        try expect(try closed() == nil, "the ask closed before the lead's turn ended")
+        try expect(line.qaLineText.contains("Fix the zoom lag"), "the open ask left the line: \(line.qaLineText)")
+
+        // The lead's turn ends after the report: done, by the rule.
+        try release(b, "one")
+        try await AgentPresenceChecks.eventually("lead-ask: the lead's turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        try await AgentPresenceChecks.eventually("lead-ask: the rule did not close the ask when the lead's turn ended") { (try? closed()) != nil }
+        let close = try closed()
+        try expect(close?["how"] as? String == "done" && close?["by"] as? String == "rule", "the rule did not close the ask: \(String(describing: close))")
+        try await AgentPresenceChecks.eventually("lead-ask: the line does not say Done: \(line.qaLineText)") { line.qaLineText.hasPrefix("Done: Fix the zoom lag") }
+        try expect(line.qaPile.isEmpty, "a finished helper is still on the line")
+
+        // A message still queued behind a running turn is not done with it.
+        try await send(b, .sendPrompt(AgentPrompt("Keep going HOLD-keep")))
+        try await running(b, lead, "the busy turn")
+        try await send(b, .queue(AgentPrompt("And the palette HOLD-palette")))
+        try release(b, "keep")
+        try await AgentPresenceChecks.eventually("lead-ask: the queued turn did not start", timeout: 15) {
+            supervisor.queuedMessages(for: lead).isEmpty && supervisor.derivedStreamStatus(for: lead) == .working
+        }
+        supervisor.sweepLeadAsks()
+        try expect(try rawAsks(b).last?["closed"] == nil, "a queued message was done before its own turn")
+        try release(b, "palette")
+        try await AgentPresenceChecks.eventually("lead-ask: the queued turn did not end", timeout: 15) {
+            !supervisor.isRunning(lead) && ((try? rawAsks(b))?.allSatisfy { $0["closed"] != nil } ?? false)
+        }
+
+        // An acknowledgement turn does not reopen it.
+        try expect(supervisor.sendAgentMessage("thanks, all good", from: helper, to: lead), "the acknowledgement was refused")
+        try await AgentPresenceChecks.eventually("lead-ask: the acknowledgement turn did not end", timeout: 15) {
+            supervisor.records[lead]?.latestTurnAt.map { $0 > (supervisor.records[helper]?.lastReport?.filedAt ?? .distantFuture) } == true
+                && !supervisor.isRunning(lead)
+        }
+        supervisor.sweepLeadAsks()
+        try expect(try closed()?["how"] as? String == "done" && rawAsks(b).count == 3, "the acknowledgement reopened or opened an ask")
+
+        // Two minutes on, or once seen, the strip has nothing to say.
+        try expect(supervisor.leadAskLines(for: lead, now: Date().addingTimeInterval(130)).allSatisfy { !$0.freshlyClosed },
+                   "a done ask stays on the strip past two minutes")
+        supervisor.noteLeadAsksSeen(lead)
+        try await AgentPresenceChecks.eventually("lead-ask: a seen Done stays on the line: \(line.qaLineText)") { line.isHidden }
+
+        // A question answered inline: no job, the turn ends, done.
+        try await send(b, .sendPrompt(AgentPrompt("What did we do last night?")))
+        try await AgentPresenceChecks.eventually("lead-ask: the answer turn did not end", timeout: 15) {
+            !supervisor.isRunning(lead) && (try? rawAsks(b).count) == 4
+        }
+        supervisor.sweepLeadAsks()
+        try expect((try rawAsks(b).last?["closed"] as? [String: Any])?["how"] as? String == "done", "an answered question stayed open")
+        print("Lead ask state passed: open while a job runs and until the lead has had its say, done by the rule after, an acknowledgement does not reopen it, Done shows once and goes, an inline answer is done")
+    }
+
+    static func rawAsks(_ b: Bench) throws -> [[String: Any]] {
+        let url = AgentStore(smokeTest: false).layout.applicationSupportDirectory
+            .appendingPathComponent("lead-asks/\(b.f.agentId.rawValue.uuidString).json")
+        let o = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
+        return o["asks"] as? [[String: Any]] ?? []
+    }
+
+    /// `--lead-ask-archive-check` (S3). Helpers stay while their ask is open,
+    /// and go to History once its Done was seen or an hour on. What is read is
+    /// the drawn sidebar. Helpers from before asks go only with the click.
+    static func runArchive() async throws {
+        let b = try bench("lead-ask-archive")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        tile.removeFromSuperview()
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+        let window = SidebarParityCapture.KeyWindow(contentRect: tile.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = tile
+        window.orderFrontOffscreenForChecks()
+        defer { line.close(); window.orderOut(nil) }
+        let stills = ProcessInfo.processInfo.environment["ARRAY_STILLS_DIR"].map { URL(fileURLWithPath: $0) }
+        /// The helpers the sidebar draws under the lead, unfolded.
+        var tally = ""
+        func sidebar(_ name: String? = nil) throws -> Set<UUID> {
+            var drawn: Set<UUID> = []
+            for dark in [false, true] {
+                let f = try SidebarHelperHoverChecks.fixture(style: "duplex", dark: dark)
+                defer { f.close() }
+                f.inbox.clock = { Date() }
+                f.inbox.restoreParentFolds([lead.rawValue: true])
+                f.inbox.reload(rows: b.f.delegate.agentInboxRowsForQA())
+                f.inbox.toggleFanout(parentId: lead.rawValue)
+                f.inbox.layoutForQA()
+                if let name, let stills {
+                    try SidebarParityCapture.capture(f.inbox, to: stills.appendingPathComponent("\(name)-\(dark ? "dark" : "light").png"))
+                }
+                drawn = Set(f.inbox.rowIdsForQA)
+                tally = f.inbox.leadCountLinesForQA.first { $0.0 == lead.rawValue }?.1 ?? ""
+            }
+            return drawn
+        }
+        func archived(_ id: AgentID) -> Bool { supervisor.records[id]?.archivedAt != nil }
+        func report(_ id: AgentID, release name: String) async throws {
+            let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: id), "array_report", ["summary": "Finished"])
+            try expect(!reply.isError, "report refused: \(reply.reply)")
+            try release(b, name)
+            try await ManagedModeChecks.settled(b, id)
+        }
+        func leadEnds() async throws {
+            try await AgentPresenceChecks.eventually("lead-ask: the ask did not close after the lead's turn", timeout: 15) {
+                !supervisor.isRunning(lead) && ((try? rawAsks(b))?.allSatisfy { $0["closed"] != nil } ?? false)
+            }
+        }
+
+        var leftovers: [AgentID] = []
+        for i in 0..<4 {
+            let old = supervisor.spawn(role: nil, prompt: nil, cwd: b.f.pbRoot, harness: .claudeCode, model: ManagedModeChecks.model, thinking: "high",
+                                       projectId: b.f.projectPb, projectRoot: b.f.pbRoot, parentAgentID: lead, displayName: "Leftover \(i)")
+            let thread = AgentSupervisor.threadId(for: old), then = Date().addingTimeInterval(-7200)
+            supervisor.qaDeliver(.turnStarted(threadId: thread, turnId: "old"), to: old, now: then)
+            supervisor.qaDeliver(.turnCompleted(threadId: thread, turnId: "old", outcome: .completed, errorMessage: nil), to: old, now: then.addingTimeInterval(60))
+            supervisor.qaDeliver(.sessionStateChanged(.ready), to: old, now: then.addingTimeInterval(60))
+            leftovers.append(old)
+        }
+
+        // 1. The ask is open: a finished helper stays, for work sent back to it.
+        try await send(b, .sendPrompt(AgentPrompt("Fix zoom HOLD-one")))
+        try await running(b, lead, "the lead")
+        let first = try await delegate(b, "Benchmark zoom", task: "HOLD-bench measure")
+        let second = try await delegate(b, "Review zoom", task: "HOLD-review review")
+        try await running(b, first, "the first helper"); try await running(b, second, "the second helper")
+        try await report(first, release: "bench")
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(7200))
+        try expect(!archived(first) && !archived(second), "a helper of an open ask was archived")
+        try expect(try sidebar("sidebar-before").isSuperset(of: ([first, second] + leftovers).map(\.rawValue)), "the sidebar does not draw the helpers before any is archived")
+
+        // 2. Done, not seen: it waits the hour, then leaves the drawn sidebar.
+        try await report(second, release: "review")
+        try release(b, "one")
+        try await leadEnds()
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(3000))
+        try expect(!archived(first) && !archived(second), "a Done nobody saw archived its helpers within the hour")
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(3700))
+        try expect(archived(first) && archived(second), "the finished helpers were not archived after the hour")
+        try expect(try sidebar().isDisjoint(with: [first, second].map(\.rawValue)), "archived helpers are still drawn under their lead")
+        try expect(leftovers.allSatisfy { !archived($0) }, "the sweep took helpers from before asks")
+        try expect(FileManager.default.fileExists(atPath: supervisor.records[first]?.cwd ?? ""), "archiving removed the helper's checkout")
+
+        // 3. One Dylan brings back stays; one the lead uses again comes back.
+        try expect(supervisor.reopen(agentID: first), "the helper cannot come back from History")
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(90_000))
+        try expect(!archived(first), "a helper Dylan brought back was archived again")
+        try expect(supervisor.sendAgentMessage("HOLD-again one more look", from: lead, to: second), "the lead cannot message an archived helper")
+        try await running(b, second, "the archived helper")
+        try expect(!archived(second) && (try sidebar()).contains(second.rawValue), "an archived helper works out of sight")
+        try release(b, "again")
+        try await ManagedModeChecks.settled(b, second)
+
+        // 4. Seen: he opens the asks after Done, and the helper leaves at once.
+        try await send(b, .sendPrompt(AgentPrompt("Tidy the sidebar HOLD-two")))
+        try await running(b, lead, "the second turn")
+        let third = try await delegate(b, "Tidy sidebar", task: "HOLD-tidy tidy")
+        try await running(b, third, "the third helper")
+        try await report(third, release: "tidy")
+        try release(b, "two")
+        try await leadEnds()
+        supervisor.sweepLeadAsks()
+        try expect(!archived(third), "a helper left before its Done was seen")
+        line.open()
+        try expect(line.isOpen, "the asks did not open")
+        supervisor.sweepLeadAsks()
+        try expect(archived(third), "a helper whose Done was seen is still there")
+
+        // 4b. One that never reports: its ask ends without claiming Done, and
+        // it leaves the sidebar the same way.
+        line.close()
+        try await send(b, .sendPrompt(AgentPrompt("Try the idea HOLD-three")))
+        try await running(b, lead, "the third turn")
+        let silent = try await delegate(b, "Idea job", task: "HOLD-idea try")
+        try await running(b, silent, "the silent helper")
+        try release(b, "idea")
+        try await ManagedModeChecks.settled(b, silent)
+        try release(b, "three")
+        try await leadEnds()
+        try expect((try rawAsks(b).last?["closed"] as? [String: Any])?["how"] as? String == "ended", "an ask whose helper never reported is not Ended")
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(3700))
+        try expect(archived(silent) && !(try sidebar()).contains(silent.rawValue), "a helper that never reported stays in the sidebar")
+        line.open()
+        try expect(line.list?.glance.steps.contains { $0.title.hasPrefix("Idea job") && PlanGlance.word($0.phase) == "Ended" } == true,
+                   "the archived helper that never reported does not read Ended: \(line.list?.glance.steps.map { "\($0.title) \($0.phase)" } ?? [])")
+
+        // 5. Earlier work: Dylan's one click.
+        guard let list = line.list, let chip = list.archiveChip else { throw Failure(description: "lead-ask: no Archive for earlier work") }
+        list.layoutSubtreeIfNeeded()
+        try expect(list.bounds.contains(chip.frame) && chip.frame.width > 0, "Archive is not laid out: \(chip.frame) in \(list.bounds)")
+        try still("earlier-work", tile: tile, line: line, window: window)
+        chip.performClick(nil)
+        try expect(leftovers.allSatisfy(archived), "the click did not archive the earlier work")
+        try expect(try sidebar("sidebar-after").isDisjoint(with: leftovers.map(\.rawValue)), "earlier work is still drawn")
+        // The lead's line counts what is left, not History.
+        let left = supervisor.records.values.filter { $0.parentAgentID == lead && $0.archivedAt == nil }.count
+        try expect(tally == "\(left) done", "the lead's line counts archived helpers: \"\(tally)\" with \(left) in the list")
+        print("Lead ask archive passed: helpers stay while their ask is open, leave the drawn sidebar once Done is seen or an hour on, come back when used, stay when Dylan reopens them; earlier work goes only with the click")
     }
 }
