@@ -11,9 +11,11 @@ public struct GeminiEventTranslator {
     public struct PermissionRequestContext: Equatable, Sendable {
         public let requestID: String
         public let toolCallID: String?
-        public let allowOnceOptionID: String
-        public let allowAlwaysOptionID: String
-        public let cancelOptionID: String
+        /// The option agy offered for each answer, nil when it offered none:
+        /// an id Array made up would be a guess at agy's vocabulary.
+        public let allowOnceOptionID: String?
+        public let allowAlwaysOptionID: String?
+        public let cancelOptionID: String?
     }
 
     private var threadId: String = "gemini-unknown"
@@ -329,9 +331,9 @@ public struct GeminiEventTranslator {
             }
             return nil
         }
-        let allowOnce = option(["allow_once"]) ?? "allow"
+        let allowOnce = option(["allow_once"])
         let allowAlways = option(["allow_always"]) ?? allowOnce
-        let cancel = option(["reject_once", "reject_always"]) ?? "deny"
+        let cancel = option(["reject_once", "reject_always"])
 
         pendingPermissions[requestID] = PermissionRequestContext(
             requestID: requestID,

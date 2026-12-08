@@ -33,7 +33,9 @@ public struct RoleRegistry: Sendable {
         case .pi: return ".pi/agents"
         case .claudeCode: return ".claude/agents"
         case .codex: return ".codex/agents"
-        case .gemini: return ".gemini/agents"
+        // agy reads no role directory, so a Gemini agent's roles live where
+        // Array's own spawn path reads them.
+        case .gemini: return ".pi/agents"
         }
     }
 

@@ -227,6 +227,14 @@ public final class GeminiACPTransport: @unchecked Sendable {
         try writeLine(["jsonrpc": "2.0", "method": method, "params": params])
     }
 
+    /// Writes the notification only if `stillWanted` holds once no other frame
+    /// can be written ahead of it. Returns whether it was written.
+    public func sendNotification(method: String, params: [String: Any], if stillWanted: () -> Bool) throws -> Bool {
+        let isClosed = queue.sync { closed }
+        guard !isClosed else { throw TransportClosedError() }
+        return try writeLine(["jsonrpc": "2.0", "method": method, "params": params], if: stillWanted)
+    }
+
     /// Answer a pending `session/request_permission` request. Safe to call from
     /// any thread/queue (never blocks `queue` while writing to stdin).
     public func respondToServerRequest(requestID: String, result: [String: Any]) throws {
@@ -262,16 +270,23 @@ public final class GeminiACPTransport: @unchecked Sendable {
     }
 
     private func writeLine(_ payload: [String: Any]) throws {
+        _ = try writeLine(payload, if: { true })
+    }
+
+    @discardableResult
+    private func writeLine(_ payload: [String: Any], if stillWanted: () -> Bool) throws -> Bool {
         guard let stdin = child.standardInput else { throw TransportClosedError() }
         var data = try JSONSerialization.data(withJSONObject: payload)
         data.append(0x0A)
         writeLock.lock()
         defer { writeLock.unlock() }
+        guard stillWanted() else { return false }
         do {
             try stdin.write(contentsOf: data)
         } catch {
             throw TransportClosedError(detail: error.localizedDescription)
         }
+        return true
     }
 
     static func intID(_ raw: Any?) -> Int? {

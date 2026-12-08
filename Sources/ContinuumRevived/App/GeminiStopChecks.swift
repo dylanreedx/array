@@ -157,10 +157,39 @@ enum GeminiStopChecks {
                     return false
                 }.count
             }
-            for turn in 1...2 {
-                guard restored.send("QUICK", to: id) else { throw Failure(description: "gemini stop: restored send refused") }
+            // The tile the user watches: its status line while the notice's turn runs.
+            let tile = ManagedAgentTileNSView(tile: Tile(
+                id: UUID(), kind: .managedAgent, title: "lost-session",
+                frame: TileFrame(x: 0, y: 0, width: 540, height: 520),
+                zPosition: .fromLegacyRank(1), runtimeRef: nil,
+                metadata: TileMetadata(launchProfileId: "managed")))
+            tile.frame = NSRect(x: 0, y: 0, width: 540, height: 520)
+            let window = NSWindow(contentRect: tile.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = tile
+            window.orderFrontOffscreenForChecks()
+            defer { window.orderOut(nil) }
+            tile.bindV2ComposerState(draftStore: AgentComposerDraftStore(applicationSupportDirectory: store, debounceInterval: 0),
+                                     promptHistory: AgentPromptHistory())
+            tile.attach(agentID: id, supervisor: restored)
+            var statuses: [String] = []
+            for (turn, prompt) in [(1, "SHORT"), (2, "QUICK")] {
+                guard restored.send(prompt, to: id) else { throw Failure(description: "gemini stop: restored send refused") }
+                if turn == 1 {
+                    try await eventually("the notice's turn showed its notice") { notices(again) == 1 }
+                    while restored.isRunning(id) {
+                        tile.qaRefreshThinkingIndicatorForChecks()
+                        statuses.append("\(tile.qaTailStatusText) | \(String(describing: restored.turnSnapshot(for: id)?.state))")
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                }
                 try await eventually("restored turn \(turn) ended") { !restored.isRunning(id) && outcomes(again).count == turn }
             }
+            let failedShown = statuses.filter { $0.localizedCaseInsensitiveContains("fail") }
+            witness("lost-session notice does not read as failed", statuses.count >= 5 && failedShown.isEmpty,
+                    "\(statuses.count) readings while the turn ran, failed in \(Set(failedShown).sorted())")
+            let models = entries().filter { $0.kind == "model" }.compactMap(\.turn)
+            witness("agy gets the catalogue id without google/", !models.isEmpty && models.allSatisfy { $0 == "gemini-4-hydrogen-low" },
+                    "set_model sent \(models)")
             let replaced = restored.records[id]?.providerSessionId
             witness("missing session notice",
                     stored != nil && replaced != nil && stored != replaced && notices(seen) == 0 && notices(again) == 1
@@ -253,6 +282,9 @@ enum GeminiStopChecks {
                 active["cancel"] = threading.Event()
                 note("prompt", text)
                 threading.Thread(target=run, args=(mid, params.get("sessionId"), text), daemon=True).start()
+            elif method == "session/set_model":
+                note("model", params.get("modelId"))
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
             elif mid is not None:
                 send({"jsonrpc": "2.0", "id": mid, "result": {}})
         """
