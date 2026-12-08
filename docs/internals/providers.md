@@ -2,10 +2,10 @@
 
 Two distinct ways Array runs an agent — don't conflate them:
 
-## 1. CLI tiles (claude, codex, gemini)
+## 1. CLI tiles (claude, codex, agy)
 
 A terminal tile running the CLI interactively (`LaunchProfileRegistry`
-profiles `claude` / `codex` / `gemini`). The CLI owns everything: its login (OAuth in
+profiles `claude` / `codex` / `agy`). The CLI owns everything: its login (OAuth in
 its own flow), its model choice (`/model` inside claude), its session. Array
 contributes the augmented PATH (`ToolEnvironment` — Finder launches see
 user-level installs) and state readers that observe the running CLI to drive
@@ -17,9 +17,10 @@ Phase 4).
 
 Headless runs are owned by the `AgentHarness` persisted on each `AgentRecord`:
 Claude Code constructs only `ClaudeAgentRunner`, Codex constructs only
-`CodexAgentRunner`, Gemini constructs only `GeminiAgentRunner` (persistent
-`gemini --acp` JSON-RPC 2.0 over stdio, `array_workspace` MCP via ACP
-`mcpServers`, CLI-owned Google OAuth readiness), and Pi constructs only
+`CodexAgentRunner`, Gemini constructs only `GeminiAgentRunner` (a persistent
+`agy acp` session from Google's Antigravity CLI: JSON-RPC 2.0 over stdio,
+`array_workspace` MCP via ACP `mcpServers`, readiness from `agy models`), and
+Pi constructs only
 `PiAgentRunner`. Availability and
 authentication validate that selection; they never route to a different CLI. Settings
 seed new records only, while existing agents keep their harness across relaunches.
