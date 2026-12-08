@@ -33,6 +33,9 @@ final class OnboardingPanel {
         /// status), nil when not. May run a bounded subprocess — refresh is
         /// synchronous, so keep probes under ~a second each.
         let locate: () -> String?
+        /// What the last `locate` learned about why it failed, when that is
+        /// more exact than `missingGuidance`.
+        var failureGuidance: () -> String? = { nil }
     }
 
     var onCreateZone: (() -> Void)?
@@ -125,19 +128,22 @@ final class OnboardingPanel {
                 return "signed in (ChatGPT)"
             }
         }
-        func geminiAuthStatus() -> (() -> String?) {
-            {
-                guard let agy = locateOnPath(GeminiCLIBackend.executableName)() else { return nil }
-                // `agy models` exits 1 when signed out and lists the account's
-                // models when signed in; Array never reads agy's credentials.
-                guard let output = boundedOutput(
-                    executable: agy,
-                    arguments: GeminiCLIBackend.modelProbeArguments,
-                    environment: environment(),
-                    timeout: 5.0
-                ), GeminiCLIBackend.parseModelsListing(output) != nil else { return nil }
-                return "signed in (Google)"
+        // Read the way the model catalogue reads it (`ModelsAnswer`), so only
+        // agy's own signed-out answer tells the user to sign in.
+        var geminiFailure: String?
+        func geminiAuthStatus() -> String? {
+            geminiFailure = nil
+            guard let agy = locateOnPath(GeminiCLIBackend.executableName)() else {
+                geminiFailure = "Install agy first, then run it in a terminal to sign in."
+                return nil
             }
+            switch AgentModelCatalog.geminiModelsAnswer(executable: agy, timeout: 5.0) {
+            case .ready: return "signed in (Google)"
+            case .signedOut: break
+            case .noGeminiModels: geminiFailure = "agy answered, but this account has no Gemini models."
+            case .failed: geminiFailure = "Couldn't check agy. You may be offline or signed out. Re-check, or run agy."
+            }
+            return nil
         }
         // At least one agent CLI must be installed for managed agents to run;
         // any one satisfies it, and all can coexist and be chosen per
@@ -203,7 +209,8 @@ final class OnboardingPanel {
                 detail: "Managed agents run Gemini models through Antigravity's agy Google sign-in — no API keys.",
                 missingGuidance: "Sign in: run agy in a terminal and sign in there (Google OAuth — no API keys)",
                 connectProfileId: nil,
-                locate: geminiAuthStatus()
+                locate: geminiAuthStatus,
+                failureGuidance: { geminiFailure }
             ),
             Probe(
                 id: "pi",
@@ -459,7 +466,7 @@ final class OnboardingPanel {
             } else {
                 status.stringValue = probe.isOptional ? "○" : "✗"
                 status.textColor = probe.isOptional ? .secondaryLabelColor : .systemOrange
-                guidance.stringValue = probe.missingGuidance
+                guidance.stringValue = probe.failureGuidance() ?? probe.missingGuidance
                 guidance.textColor = .labelColor
             }
             connectButtons[probe.id]?.isEnabled = located != nil
@@ -546,6 +553,7 @@ final class OnboardingPanel {
     /// panel doesn't leak its window.
     static func runSelfCheck() throws {
         try runCodexAuthProbeSelfCheck()
+        try runGeminiAuthRowSelfCheck()
         try AppDelegate.runClaudeSessionOnboardingSelfCheck()
         final class MutableLocation: @unchecked Sendable {
             var path: String?

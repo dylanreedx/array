@@ -231,6 +231,7 @@ check --focus-scope-dispatch-check
 check --found-character-themes-check
 check --fresh-install-check
 check --gemini-agent-backend-check
+check --gemini-stop-check
 check --gesture-defer-tools-check
 check --gesture-replay-parity-check
 check --gesture-telemetry-check
@@ -318,8 +319,8 @@ check --managed-mode-persistence-check
 check --managed-run-ledger-check
 check --managed-setting-check
 check --markdown-frame-observer-check
-check --markdown-visible-rows-check
 check --markdown-park-wake-check
+check --markdown-visible-rows-check
 check --markdown-visible-rows-zoom-cost-check
 check --menu-contract-check
 check --multi-zone-render-check
@@ -903,6 +904,7 @@ leg run_app_check .build/debug/Array --focus-mode-check
 leg run_app_check .build/debug/Array --focus-scope-dispatch-check
 leg run_app_check .build/debug/Array --found-character-themes-check
 leg run_app_check .build/debug/Array --fresh-install-check
+leg run_app_check .build/debug/Array --gemini-stop-check
 leg run_app_check .build/debug/Array --gesture-defer-tools-check
 leg run_app_check .build/debug/Array --gesture-replay-parity-check
 leg run_app_check .build/debug/Array --gesture-telemetry-check
@@ -987,8 +989,8 @@ leg run_app_check .build/debug/Array --managed-mode-persistence-check
 leg run_app_check .build/debug/Array --managed-run-ledger-check
 leg run_app_check .build/debug/Array --managed-setting-check
 leg run_app_check .build/debug/Array --markdown-frame-observer-check
-leg run_app_check .build/debug/Array --markdown-visible-rows-check
 leg run_app_check .build/debug/Array --markdown-park-wake-check
+leg run_app_check .build/debug/Array --markdown-visible-rows-check
 leg run_app_check .build/debug/Array --markdown-visible-rows-zoom-cost-check
 leg run_app_check .build/debug/Array --menu-contract-check
 leg run_app_check .build/debug/Array --multi-zone-render-check

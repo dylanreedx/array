@@ -145,15 +145,34 @@ public struct GeminiEventTranslator {
         // `max_tokens` is the response's output cap, not a full context. Claude
         // and Codex end an output-capped turn as completed, so this does too,
         // and never offers context-full recovery. Not measured from agy.
-        let outcome: TurnOutcome = stopReason == "cancelled" ? .interrupted : .completed
+        // Claude and Codex show a refusal as a failed turn with its reason. ACP's
+        // `refusal` carries no text, so the reason is Array's. Not measured from agy.
+        let outcome: TurnOutcome
+        switch stopReason {
+        case "cancelled": outcome = .interrupted
+        case "refusal": outcome = .failed
+        default: outcome = .completed
+        }
 
         events.append(.turnCompleted(
             threadId: threadId,
             turnId: currentTurnId,
             outcome: outcome,
-            errorMessage: nil
+            errorMessage: outcome == .failed ? "Gemini declined to answer this request." : nil
         ))
         return events
+    }
+
+    /// agy no longer had the stored session, so this turn runs in a fresh one.
+    /// The same row Pi's discarded conversation shows.
+    public func lostSessionNotice(newSessionId: String) -> [AgentRuntimeEvent] {
+        let itemId = "gemini-session-replaced:\(newSessionId)"
+        return [
+            .itemStarted(
+                threadId: threadId, itemId: itemId, kind: .error,
+                title: "Antigravity no longer has this conversation, so Gemini started a fresh one. It doesn't remember earlier messages."),
+            .itemCompleted(threadId: threadId, itemId: itemId, kind: .error, status: .failed),
+        ]
     }
 
     // MARK: - Private Update Handlers

@@ -61,7 +61,7 @@ private func writeFakeAgy(in binDir: URL, log: URL) throws {
     let listing = "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\ngemini-4-neon-high\tGemini 4 Neon (High)\n"
     let script = """
     #!/usr/bin/env python3
-    import json, os, sys
+    import json, os, sys, threading, time
     args = sys.argv[1:]
     signed_out = os.path.exists(os.environ.get("AGY_FAKE_SIGNED_OUT_FILE", "/nonexistent"))
     def log(text):
@@ -80,6 +80,10 @@ private func writeFakeAgy(in binDir: URL, log: URL) throws {
         sys.exit(0)
     if args[:1] != ["acp"]:
         sys.exit(2)
+    log("pid " + str(os.getpid()))
+    if os.environ.get("AGY_FAKE_LINGER"):
+        # Outlives its stdin, so only a signal ends it.
+        time.sleep(120)
     known = {"gemini-4-hydrogen-low", "gemini-4-neon-high"}
     def send(obj):
         print(json.dumps(obj), flush=True)
@@ -118,13 +122,27 @@ private func writeFakeAgy(in binDir: URL, log: URL) throws {
         elif method == "session/prompt":
             sid = params.get("sessionId")
             text = "".join(b.get("text", "") for b in params.get("prompt", []))
-            if text == "FLOOD":
+            if text in ("FLOOD", "FLOODREQUESTS"):
+                # Keep reading stdin while streaming, so cancels and answers never block.
+                def drain():
+                    while os.read(0, 65536):
+                        pass
+                threading.Thread(target=drain, daemon=True).start()
                 for i in range(20000):
+                    if text == "FLOODREQUESTS" and i % 10 == 0:
+                        send({"jsonrpc": "2.0", "id": "ask-" + str(i), "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"toolCallId": "t" + str(i), "kind": "execute"}, "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]}})
                     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "x"}}}})
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
                 continue
             if text == "MAXTOKENS":
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "max_tokens"}})
+                continue
+            if text == "PAUSE":
+                time.sleep(0.5)
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+            if text == "REFUSAL":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "refusal"}})
                 continue
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello from fake agy"}}}})
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 1200, "size": 1048576}}})
@@ -463,6 +481,39 @@ private func runGeminiReviewWitnesses() throws {
     witness("S1 stop before spawn", earlyStopped && !earlyLog.contains { $0.hasPrefix("argv acp") },
             "stopped=\(earlyStopped), agy saw \(earlyLog)")
 
+    // S1b. A stop that lands after agy is spawned and before the runner owns
+    //      it: stop() finds no child to end, so the launch must end it. This
+    //      agy ignores a closed stdin, so only being terminated ends it.
+    setenv("AGY_FAKE_LINGER", "1", 1)
+    let midSpawn = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp, handshakeTimeout: 3))
+    let spawnedPid = PidBox()
+    midSpawn.beforeChildInstallForChecks = { [weak midSpawn] in
+        let deadline = Date().addingTimeInterval(10)
+        while spawnedPid.value == nil, Date() < deadline {
+            let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            // A whole line only: the fake may be mid-write.
+            spawnedPid.value = text.components(separatedBy: "\n").dropLast()
+                .first { $0.hasPrefix("pid ") }.flatMap { pid_t($0.dropFirst(4)) }
+            usleep(10_000)
+        }
+        midSpawn?.stop()
+    }
+    let midSpawnEvents = EventBox()
+    var midSpawnError: Error?
+    do { try midSpawn.run(prompt: AgentPrompt("hello")) { midSpawnEvents.append($0) } } catch { midSpawnError = error }
+    unsetenv("AGY_FAKE_LINGER")
+    var childGone = false
+    if let pid = spawnedPid.value {
+        let deadline = Date().addingTimeInterval(5)
+        repeat { childGone = kill(pid, 0) != 0; if !childGone { usleep(50_000) } } while !childGone && Date() < deadline
+        if !childGone { kill(pid, SIGKILL) }
+    }
+    midSpawn.stop()
+    _ = takeLog()
+    witness("S1b stop during spawn",
+            midSpawnError is AgentRunStopped && childGone && midSpawnEvents.all().isEmpty,
+            "error=\(String(describing: midSpawnError)), agy pid=\(String(describing: spawnedPid.value)) gone=\(childGone), events=\(midSpawnEvents.all().count)")
+
     // S2. A resume that times out, or fails for another reason, fails the turn
     //     and keeps the session: no load, no new session, no new id.
     for (label, sessionId) in [("timeout", "slow-session"), ("other error", "busy-session")] {
@@ -481,19 +532,61 @@ private func runGeminiReviewWitnesses() throws {
                 "error=\(String(describing: failure)), new ids=\(newIds), agy saw \(methods)")
     }
 
+    func turnEndings(_ prompt: String) throws -> [(TurnOutcome, String?)] {
+        let runner = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+        let events = EventBox()
+        try runner.run(prompt: AgentPrompt(prompt)) { events.append($0) }
+        runner.stop()
+        _ = takeLog()
+        return events.all().compactMap { event in
+            if case let .turnCompleted(_, _, outcome, message) = event { return (outcome, message) }
+            return nil
+        }
+    }
+
     // S4. An output-capped turn (max_tokens) completes like Claude's and
     //     Codex's, and never reads as a full context.
-    let capped = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
-    let cappedEvents = EventBox()
-    try capped.run(prompt: AgentPrompt("MAXTOKENS")) { cappedEvents.append($0) }
-    capped.stop()
-    _ = takeLog()
-    let endings = cappedEvents.all().compactMap { event -> (TurnOutcome, String?)? in
-        if case let .turnCompleted(_, _, outcome, message) = event { return (outcome, message) }
-        return nil
-    }
+    let endings = try turnEndings("MAXTOKENS")
     witness("S4 max_tokens completes", endings.count == 1 && endings[0].0 == .completed && endings[0].1 == nil,
             "turn ended \(endings)")
+
+    // A refusal is a failed turn with a reason, as Claude and Codex show it.
+    let refusals = try turnEndings("REFUSAL")
+    witness("refusal fails with a reason",
+            refusals.count == 1 && refusals[0].0 == .failed && refusals[0].1?.contains("declined") == true,
+            "turn ended \(refusals)")
+
+    // A cancel belongs to the turn it was taken for: used while the next turn
+    // is live it writes nothing, and that turn's own cancel is written. The
+    // last prompt makes agy read everything sent before it.
+    let bound = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+    func pausedTurn(_ during: (@escaping () throws -> Void) throws -> Void) throws {
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            try? bound.run(prompt: AgentPrompt("PAUSE")) { _ in }
+            finished.signal()
+        }
+        let deadline = Date().addingTimeInterval(10)
+        var cancel = bound.liveTurnInterrupt()
+        while cancel == nil, Date() < deadline { usleep(5_000); cancel = bound.liveTurnInterrupt() }
+        if let cancel { try during(cancel) }
+        _ = finished.wait(timeout: .now() + 10)
+    }
+    func cancelsSeen() throws -> Int {
+        try bound.run(prompt: AgentPrompt("hello")) { _ in }
+        return takeLog().filter { $0.hasPrefix("method session/cancel") }.count
+    }
+    var firstTurnCancel: (() throws -> Void)?
+    try pausedTurn { firstTurnCancel = $0 }
+    var lateUsed = false
+    try pausedTurn { _ in if let firstTurnCancel { try firstTurnCancel(); lateUsed = true } }
+    let late = try cancelsSeen()
+    try pausedTurn { try $0() }
+    let own = try cancelsSeen()
+    bound.stop()
+    _ = takeLog()
+    witness("a cancel stays with its turn", lateUsed && late == 0 && own == 1,
+            "late cancel used=\(lateUsed), written into the next turn=\(late), a turn's own cancel written=\(own)")
 
     // S5. A failed `agy models` that is not the signed-out answer reads as agy
     //     unavailable with its own words, never as signed out.
@@ -511,33 +604,73 @@ private func runGeminiReviewWitnesses() throws {
     }
     _ = takeLog()
 
-    // B1. 20,000 streamed frames while another thread polls what the tile
-    //     snapshot reads. The runner and transport locks must never cross.
-    let flood = GeminiAgentRunner(config: .init(model: "", cwd: tmp))
-    let polling = PollFlag()
-    let poller = Thread {
-        while polling.isOn {
-            _ = flood.canRespondToRequests
-            _ = flood.isSessionRunning
-            polling.bump()
+    // B1. 20,000 streamed frames while another thread calls each entry point
+    //     that asks the transport something. The runner and transport locks
+    //     must never cross. `landed` counts calls that really got through and
+    //     `streamed` the text events delivered, so a turn that failed, ended
+    //     early or was never raced is red too.
+    func race(_ name: String, prompt: String, _ call: @escaping @Sendable (GeminiAgentRunner, RequestBox) -> Bool) {
+        let runner = GeminiAgentRunner(config: .init(model: "", cwd: tmp))
+        let polling = PollFlag()
+        let requests = RequestBox()
+        let result = ErrorBox()
+        let streamed = PollFlag()
+        Thread { while polling.isOn { if call(runner, requests) { polling.bump() } } }.start()
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do {
+                try runner.run(prompt: AgentPrompt(prompt)) { event in
+                    if case let .requestOpened(_, id, _) = event { requests.add(id) }
+                    if case .contentDelta(_, _, .assistant, "x") = event { streamed.bump() }
+                }
+            } catch { result.set(error) }
+            finished.signal()
         }
+        let completed = finished.wait(timeout: .now() + 60) == .success
+        polling.off()
+        witness("B1 streaming while \(name)", completed && result.value == nil && polling.count > 0 && streamed.count == 20_000,
+                (completed ? "error=\(String(describing: result.value))" : "the turn hung for 60s: lock-order deadlock")
+                    + ", landed=\(polling.count), streamed=\(streamed.count)")
+        if completed { runner.stop() }
+        _ = takeLog()
     }
-    poller.start()
-    let finished = DispatchSemaphore(value: 0)
-    DispatchQueue.global().async {
-        _ = try? flood.run(prompt: AgentPrompt("FLOOD")) { _ in }
-        finished.signal()
+    race("polled", prompt: "FLOOD") { runner, _ in
+        let canRespond = runner.canRespondToRequests
+        return runner.isSessionRunning && canRespond
     }
-    let completed = finished.wait(timeout: .now() + 60) == .success
-    polling.off()
-    witness("B1 streaming while polled", completed, "the turn hung for 60s (polls=\(polling.count)): lock-order deadlock")
-    if completed { flood.stop() }
-    _ = takeLog()
+    race("interrupted", prompt: "FLOOD") { runner, _ in (try? runner.interrupt()) != nil }
+    race("answering requests", prompt: "FLOODREQUESTS") { runner, requests in
+        guard let id = requests.take() else { return false }
+        return (try? runner.respond(requestID: id, decision: .accept)) != nil
+    }
 
     if !red.isEmpty {
         fputs("FAIL: gemini review witnesses red: \(red.joined(separator: ", "))\n", stderr)
         Foundation.exit(1)
     }
+}
+
+private final class PidBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pid: pid_t?
+    var value: pid_t? {
+        get { lock.withLock { pid } }
+        set { lock.withLock { pid = newValue } }
+    }
+}
+
+private final class ErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var error: Error?
+    var value: Error? { lock.withLock { error } }
+    func set(_ new: Error) { lock.withLock { error = new } }
+}
+
+private final class RequestBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ids: [String] = []
+    func add(_ id: String) { lock.withLock { ids.append(id) } }
+    func take() -> String? { lock.withLock { ids.popLast() } }
 }
 
 private final class PollFlag: @unchecked Sendable {

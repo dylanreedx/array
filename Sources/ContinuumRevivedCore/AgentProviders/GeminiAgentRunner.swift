@@ -21,6 +21,29 @@ public enum GeminiCLIBackend {
     /// How to sign in, in the CLI's own flow.
     public static let signInInstruction = "run `agy` in a terminal and sign in there"
 
+    /// What one `agy models` run told us. The catalogue's readiness and the
+    /// onboarding row both read this, so they cannot disagree.
+    public enum ModelsAnswer: Sendable {
+        case ready(AgentHarnessCatalogSnapshot)
+        /// agy itself asked for a sign-in: the only answer that means signed out.
+        case signedOut
+        /// agy answered, with no Gemini model for this account.
+        case noGeminiModels
+        /// agy did not answer. It could be offline, signed out or broken.
+        case failed(String)
+
+        /// `output` is stdout of a clean exit, `failure` the text of a failed one.
+        public init(output: String?, failure: String?, hung: Bool) {
+            if let output {
+                self = GeminiCLIBackend.parseModelsListing(output).map { .ready($0) } ?? .noGeminiModels
+            } else if !hung, GeminiCLIBackend.isSignedOutAnswer(failure ?? "") {
+                self = .signedOut
+            } else {
+                self = .failed(hung ? AgentModelCatalog.notRespondingReason : GeminiCLIBackend.modelsFailureReason(failure))
+            }
+        }
+    }
+
     /// Whether a failed `agy models` is agy's own signed-out answer.
     public static func isSignedOutAnswer(_ output: String) -> Bool {
         output.localizedCaseInsensitiveContains("please sign in")
@@ -240,6 +263,22 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
     private var inFlightTurn = false
     private var stopRequested = false
     private var interruptRequested = false
+    /// Set when agy no longer had the stored session and a fresh one replaced
+    /// it; the next turn tells the user once.
+    private var replacedLostSession = false
+
+    /// The turn a cancel may be written for: set once its `session/prompt` is in
+    /// agy's hands, cleared when its run ends. `session/cancel` names only the
+    /// session, so `interruptLock` is held across "is it still that turn" and the
+    /// write; a later turn cannot begin in between. Taken before either queue,
+    /// never while holding one.
+    private struct InterruptibleTurn {
+        let id: UUID
+        let sessionId: String
+        let transport: GeminiACPTransport
+    }
+    private let interruptLock = NSLock()
+    private var interruptibleTurn: InterruptibleTurn?
 
     private var spawnRequestHandler: (@Sendable (SpawnRequest) -> Void)?
     private var runtimeObservationHandler: (@Sendable (AgentRuntimeObservation) -> Void)?
@@ -295,6 +334,10 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
     }
 
     // MARK: - Runner State & Capabilities
+
+    /// Checks only: runs after agy is spawned and before the runner owns it,
+    /// the window a Stop can land in with no child to end.
+    public var beforeChildInstallForChecks: (@Sendable () -> Void)?
 
     // Lock order: the transport delivers lines while holding its own queue and
     // then takes this one (`handleIncomingLine`), so nothing here may call the
@@ -367,10 +410,20 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             for event in translator.beginTurn() {
                 onEvent(event)
             }
+            if replacedLostSession {
+                replacedLostSession = false
+                for event in translator.lostSessionNotice(newSessionId: id) {
+                    onEvent(event)
+                }
+            }
             return id
         }
 
+        let turn = InterruptibleTurn(id: UUID(), sessionId: sessionId, transport: activeTransport)
         defer {
+            interruptLock.withLock {
+                if interruptibleTurn?.id == turn.id { interruptibleTurn = nil }
+            }
             queue.sync {
                 inFlightTurn = false
                 activeEventSink = nil
@@ -385,7 +438,8 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
                     "sessionId": sessionId,
                     "prompt": blocks
                 ],
-                timeout: config.promptTimeout
+                timeout: config.promptTimeout,
+                onSent: { interruptLock.withLock { interruptibleTurn = turn } }
             )
             let wasStopped = queue.sync { stopRequested }
             if wasStopped {
@@ -444,12 +498,23 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
     }
 
     public func interrupt() throws {
-        let sessionId = queue.sync { inFlightTurn ? activeSessionId : nil }
-        guard let activeTransport = liveTransport(), let sessionId else {
+        guard let interruptTurn = liveTurnInterrupt() else {
             throw RunError.launchFailed("No active Gemini turn to interrupt")
         }
-        queue.sync { interruptRequested = true }
-        try activeTransport.sendNotification(method: "session/cancel", params: ["sessionId": sessionId])
+        try interruptTurn()
+    }
+
+    /// A cancel for the turn in flight, nil until agy has its prompt. Once that
+    /// turn is over it writes nothing, so it can never end a later one.
+    public func liveTurnInterrupt() -> (() throws -> Void)? {
+        guard let turn = interruptLock.withLock({ interruptibleTurn }) else { return nil }
+        return { [self] in
+            try interruptLock.withLock {
+                guard interruptibleTurn?.id == turn.id else { return }
+                queue.sync { interruptRequested = true }
+                try turn.transport.sendNotification(method: "session/cancel", params: ["sessionId": turn.sessionId])
+            }
+        }
     }
 
     public func respond(requestID: String, decision: ApprovalDecision) throws {
@@ -555,6 +620,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             }
         )
 
+        beforeChildInstallForChecks?()
         let stoppedDuringSpawn: Bool = queue.sync {
             guard !stopRequested else { return true }
             self.child = spawned
@@ -586,6 +652,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             let systemMeta = Self.systemPromptMeta(
                 workspaceMCP: config.workspaceMCP, hostInstructions: config.hostInstructions())
             var establishedSessionId: String?
+            var lostSession = false
 
             if let priorSessionId = config.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
                !priorSessionId.isEmpty {
@@ -612,6 +679,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
                         continue
                     }
                 }
+                lostSession = establishedSessionId == nil
             }
 
             if establishedSessionId == nil {
@@ -649,6 +717,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             if let establishedSessionId {
                 queue.sync {
                     self.activeSessionId = establishedSessionId
+                    self.replacedLostSession = lostSession
                     for event in self.translator.noteSessionStarted(sessionId: establishedSessionId) {
                         onEvent(event)
                     }
