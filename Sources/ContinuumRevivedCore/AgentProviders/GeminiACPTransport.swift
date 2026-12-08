@@ -20,6 +20,17 @@ public final class GeminiACPTransport: @unchecked Sendable {
         public var isAuthenticationRequired: Bool {
             code == -32000 && message.localizedCaseInsensitiveContains("authentication required")
         }
+        /// agy's answer to `session/load` for a session it does not have:
+        /// -32002 "Session not found: <id>" (measured on agy 1.5.26).
+        public var isSessionNotFound: Bool {
+            code == -32002 && message.localizedCaseInsensitiveContains("session not found")
+        }
+        /// agy's answer to `session/resume` for a session it cannot read:
+        /// -32603 "Failed to read session <id>; retry, or load it with
+        /// session/load" (measured on agy 1.5.26).
+        public var asksForLoad: Bool {
+            code == -32603 && message.localizedCaseInsensitiveContains("load it with session/load")
+        }
     }
 
     public struct TimeoutError: Error, CustomStringConvertible, Sendable {

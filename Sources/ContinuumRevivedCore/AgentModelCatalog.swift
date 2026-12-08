@@ -786,7 +786,8 @@ public final class AgentModelCatalog: @unchecked Sendable {
         arguments: [String],
         includeStderr: Bool,
         timeout: TimeInterval,
-        hung: inout Bool
+        hung: inout Bool,
+        failure: ((String) -> Void)? = nil
     ) -> String? {
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = PiAgentRunner.augmentedPath(
@@ -834,7 +835,10 @@ public final class AgentModelCatalog: @unchecked Sendable {
         // Something is still running or still holding the output: end it all.
         if status == nil || open.contains(true) { child.terminateGroup(graceSeconds: ProcessGroupChild.Grace.harness) }
         // Zero is a normal exit with code 0.
-        guard status == 0 else { return nil }
+        guard status == 0 else {
+            if status != nil { failure?((String(data: output[1], encoding: .utf8) ?? "") + (String(data: output[0], encoding: .utf8) ?? "")) }
+            return nil
+        }
         guard let text = String(data: output[0], encoding: .utf8) else { return nil }
         return includeStderr ? text + (String(data: output[1], encoding: .utf8) ?? "") : text
     }
@@ -842,7 +846,8 @@ public final class AgentModelCatalog: @unchecked Sendable {
     /// The Gemini harness's catalogue contribution, from Antigravity's `agy`.
     /// `agy models` is both the list and the readiness signal: signed in it
     /// exits 0 with the account's models; signed out it exits 1 asking the user
-    /// to sign in. Array never reads agy's credentials.
+    /// to sign in. Only that answer reads as signed out; any other failure is
+    /// agy unavailable, with its own words. Array never reads agy's credentials.
     private func probeGeminiBackend(timeout: TimeInterval) {
         let command = GeminiAgentRunner.liveResolvedCommand()
         guard command.prefixArgs.isEmpty || probeExecutor != nil else {
@@ -855,13 +860,18 @@ public final class AgentModelCatalog: @unchecked Sendable {
 
     public func probeGeminiBackend(command: PiAgentRunner.ResolvedCommand, timeout: TimeInterval) {
         var hung = false
+        var failureText: String?
         guard let output = boundedProbeOutput(
             command: command,
             arguments: GeminiCLIBackend.modelProbeArguments,
-            timeout: timeout, hung: &hung)
+            timeout: timeout, hung: &hung, failure: { failureText = $0 })
         else {
             apply(geminiBackendAvailable: false)
-            if hung { apply(readiness: .unavailable(Self.notRespondingReason), for: .gemini) }
+            if hung {
+                apply(readiness: .unavailable(Self.notRespondingReason), for: .gemini)
+            } else if !GeminiCLIBackend.isSignedOutAnswer(failureText ?? "") {
+                apply(readiness: .unavailable(GeminiCLIBackend.modelsFailureReason(failureText)), for: .gemini)
+            }
             return
         }
         guard let snapshot = GeminiCLIBackend.parseModelsListing(output) else {
@@ -885,14 +895,16 @@ public final class AgentModelCatalog: @unchecked Sendable {
         arguments: [String],
         includeStderr: Bool = false,
         timeout: TimeInterval,
-        hung: inout Bool
+        hung: inout Bool,
+        failure: ((String) -> Void)? = nil
     ) -> String? {
         let injected = lock.withLock { () -> ProbeExecutor? in
             probeLaunchCount += 1
             return probeExecutor
         }
         if let injected { return injected(command, arguments, timeout) }
-        return Self.runProbe(command: command, arguments: arguments, includeStderr: includeStderr, timeout: timeout, hung: &hung)
+        return Self.runProbe(command: command, arguments: arguments, includeStderr: includeStderr, timeout: timeout, hung: &hung,
+                             failure: failure)
     }
     #else
     private func startProbe(timeout: TimeInterval = 5.0) { finishRefresh() }

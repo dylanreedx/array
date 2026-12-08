@@ -142,23 +142,16 @@ public struct GeminiEventTranslator {
         }
 
         let stopReason = (promptResponse["stopReason"] as? String) ?? "end_turn"
-        let outcome: TurnOutcome
-        var errorMessage: String?
-        switch stopReason {
-        case "cancelled":
-            outcome = .interrupted
-        case "max_tokens":
-            outcome = .failed
-            errorMessage = AgentContextFullRecovery.canonicalErrorMessage
-        default:
-            outcome = .completed
-        }
+        // `max_tokens` is the response's output cap, not a full context. Claude
+        // and Codex end an output-capped turn as completed, so this does too,
+        // and never offers context-full recovery. Not measured from agy.
+        let outcome: TurnOutcome = stopReason == "cancelled" ? .interrupted : .completed
 
         events.append(.turnCompleted(
             threadId: threadId,
             turnId: currentTurnId,
             outcome: outcome,
-            errorMessage: errorMessage
+            errorMessage: nil
         ))
         return events
     }

@@ -9,6 +9,7 @@ func runGeminiAgentBackendChecks() throws {
     #if os(macOS)
     try runGeminiReadinessChecks()
     try runGeminiACPFakeRunnerChecks()
+    try runGeminiReviewWitnesses()
     #endif
     print("PASS: gemini-agent-backend — agy policy and model listing, readiness from `agy models`, ACP translator + I5 purity, recorded agy session replay, and offline agy ACP runner (new, resume, load fallback, strict model, signed out)")
 }
@@ -72,6 +73,9 @@ private func writeFakeAgy(in binDir: URL, log: URL) throws {
         if signed_out:
             sys.stderr.write("Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\\n")
             sys.exit(1)
+        if os.path.exists(os.environ.get("AGY_FAKE_OFFLINE_FILE", "/nonexistent")):
+            sys.stderr.write("Error: failed to fetch models: dial tcp: network is unreachable\\n")
+            sys.exit(1)
         sys.stdout.write(\(String(reflecting: listing)))
         sys.exit(0)
     if args[:1] != ["acp"]:
@@ -95,6 +99,10 @@ private func writeFakeAgy(in binDir: URL, log: URL) throws {
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "Authentication required"}})
             else:
                 send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-new-session"}})
+        elif method == "session/resume" and params.get("sessionId") == "slow-session":
+            pass
+        elif method == "session/resume" and params.get("sessionId") == "busy-session":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error: the session is busy"}})
         elif method == "session/resume":
             if params.get("sessionId") == "known-session":
                 send({"jsonrpc": "2.0", "id": mid, "result": {}})
@@ -109,6 +117,15 @@ private func writeFakeAgy(in binDir: URL, log: URL) throws {
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Unknown model ID: " + str(params.get("modelId"))}})
         elif method == "session/prompt":
             sid = params.get("sessionId")
+            text = "".join(b.get("text", "") for b in params.get("prompt", []))
+            if text == "FLOOD":
+                for i in range(20000):
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "x"}}}})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+            if text == "MAXTOKENS":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "max_tokens"}})
+                continue
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello from fake agy"}}}})
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 1200, "size": 1048576}}})
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
@@ -410,6 +427,128 @@ private func runGeminiACPFakeRunnerChecks() throws {
     signedOut.stop()
 }
 #endif
+
+/// The five review findings (gemini-agy.md B1, S1, S2, S4, S5), each through
+/// the production runner and transport against the fake agy. Each prints its
+/// own verdict so one run shows every witness; any red fails the leg.
+private func runGeminiReviewWitnesses() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("agy-review-\(UUID().uuidString)", isDirectory: true)
+    let binDir = tmp.appendingPathComponent("bin", isDirectory: true)
+    try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+    let log = tmp.appendingPathComponent("agy.log")
+    try writeFakeAgy(in: binDir, log: log)
+    let oldPath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+    setenv("PATH", "\(binDir.path):\(oldPath)", 1)
+    defer { setenv("PATH", oldPath, 1) }
+    func takeLog() -> [String] {
+        let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        try? "".write(to: log, atomically: true, encoding: .utf8)
+        return text.split(separator: "\n").map(String.init)
+    }
+    var red: [String] = []
+    func witness(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String) {
+        print("WITNESS \(name): \(ok ? "PASS" : "FAIL — " + detail())")
+        if !ok { red.append(name) }
+    }
+
+    // S1. A stop that lands before the spawn holds: no agy, no turn.
+    let early = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+    early.stop()
+    var earlyStopped = false
+    do { try early.run(prompt: AgentPrompt("hello")) { _ in } } catch is AgentRunStopped { earlyStopped = true } catch {}
+    early.stop()
+    let earlyLog = takeLog()
+    witness("S1 stop before spawn", earlyStopped && !earlyLog.contains { $0.hasPrefix("argv acp") },
+            "stopped=\(earlyStopped), agy saw \(earlyLog)")
+
+    // S2. A resume that times out, or fails for another reason, fails the turn
+    //     and keeps the session: no load, no new session, no new id.
+    for (label, sessionId) in [("timeout", "slow-session"), ("other error", "busy-session")] {
+        let runner = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp, sessionId: sessionId,
+                                                     handshakeTimeout: 2))
+        let observed = ObservationBox()
+        runner.observeRuntimeObservations { observed.append($0) }
+        var failure: Error?
+        do { try runner.run(prompt: AgentPrompt("again")) { _ in } } catch { failure = error }
+        runner.stop()
+        let methods = takeLog().filter { $0.hasPrefix("method session/") }
+        let newIds = observed.all().filter { if case .providerSessionId = $0 { return true }; return false }
+        witness("S2 resume \(label) keeps the session",
+                failure != nil && !(failure is AgentRunStopped) && newIds.isEmpty
+                    && !methods.contains { $0.hasPrefix("method session/new") || $0.hasPrefix("method session/load") },
+                "error=\(String(describing: failure)), new ids=\(newIds), agy saw \(methods)")
+    }
+
+    // S4. An output-capped turn (max_tokens) completes like Claude's and
+    //     Codex's, and never reads as a full context.
+    let capped = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+    let cappedEvents = EventBox()
+    try capped.run(prompt: AgentPrompt("MAXTOKENS")) { cappedEvents.append($0) }
+    capped.stop()
+    _ = takeLog()
+    let endings = cappedEvents.all().compactMap { event -> (TurnOutcome, String?)? in
+        if case let .turnCompleted(_, _, outcome, message) = event { return (outcome, message) }
+        return nil
+    }
+    witness("S4 max_tokens completes", endings.count == 1 && endings[0].0 == .completed && endings[0].1 == nil,
+            "turn ended \(endings)")
+
+    // S5. A failed `agy models` that is not the signed-out answer reads as agy
+    //     unavailable with its own words, never as signed out.
+    let offlineFile = tmp.appendingPathComponent("offline")
+    try "".write(to: offlineFile, atomically: true, encoding: .utf8)
+    setenv("AGY_FAKE_OFFLINE_FILE", offlineFile.path, 1)
+    let offline = AgentModelCatalog()
+    offline.probeGeminiBackend(command: .init(executable: binDir.appendingPathComponent("agy").path, prefixArgs: []), timeout: 10)
+    unsetenv("AGY_FAKE_OFFLINE_FILE")
+    let offlineReadiness = offline.snapshot(for: .gemini).readiness
+    if case let .unavailable(reason) = offlineReadiness {
+        witness("S5 offline is unavailable, not signed out", reason.contains("network is unreachable"), "reason \(reason)")
+    } else {
+        witness("S5 offline is unavailable, not signed out", false, "readiness \(offlineReadiness)")
+    }
+    _ = takeLog()
+
+    // B1. 20,000 streamed frames while another thread polls what the tile
+    //     snapshot reads. The runner and transport locks must never cross.
+    let flood = GeminiAgentRunner(config: .init(model: "", cwd: tmp))
+    let polling = PollFlag()
+    let poller = Thread {
+        while polling.isOn {
+            _ = flood.canRespondToRequests
+            _ = flood.isSessionRunning
+            polling.bump()
+        }
+    }
+    poller.start()
+    let finished = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        _ = try? flood.run(prompt: AgentPrompt("FLOOD")) { _ in }
+        finished.signal()
+    }
+    let completed = finished.wait(timeout: .now() + 60) == .success
+    polling.off()
+    witness("B1 streaming while polled", completed, "the turn hung for 60s (polls=\(polling.count)): lock-order deadlock")
+    if completed { flood.stop() }
+    _ = takeLog()
+
+    if !red.isEmpty {
+        fputs("FAIL: gemini review witnesses red: \(red.joined(separator: ", "))\n", stderr)
+        Foundation.exit(1)
+    }
+}
+
+private final class PollFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = true
+    private var polls = 0
+    var isOn: Bool { lock.withLock { on } }
+    var count: Int { lock.withLock { polls } }
+    func bump() { lock.withLock { polls += 1 } }
+    func off() { lock.withLock { on = false } }
+}
 
 private final class ObservationBox: @unchecked Sendable {
     private let lock = NSLock()

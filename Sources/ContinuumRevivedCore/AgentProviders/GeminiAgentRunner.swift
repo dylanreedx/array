@@ -21,6 +21,21 @@ public enum GeminiCLIBackend {
     /// How to sign in, in the CLI's own flow.
     public static let signInInstruction = "run `agy` in a terminal and sign in there"
 
+    /// Whether a failed `agy models` is agy's own signed-out answer.
+    public static func isSignedOutAnswer(_ output: String) -> Bool {
+        output.localizedCaseInsensitiveContains("please sign in")
+    }
+
+    /// The readiness text for any other failed `agy models`: agy's last line,
+    /// minus its "Fetching available models..." preamble.
+    public static func modelsFailureReason(_ output: String?) -> String {
+        let line = (output ?? "").split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .last { !$0.isEmpty && !$0.hasPrefix("Fetching available models") }
+        guard let line else { return "agy models failed" }
+        return "agy models failed: " + SecretRedactor.redactLocalDiagnostics(String(line.prefix(200)))
+    }
+
     /// `google/<id>` catalogue id -> the exact `agy` model id.
     public static func modelArgument(forCatalogId id: String) -> String {
         guard let slash = id.firstIndex(of: "/") else { return id }
@@ -281,8 +296,17 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
 
     // MARK: - Runner State & Capabilities
 
+    // Lock order: the transport delivers lines while holding its own queue and
+    // then takes this one (`handleIncomingLine`), so nothing here may call the
+    // transport while holding this queue. Copy it out, then ask (as
+    // CodexAgentRunner does).
+    private func liveTransport() -> GeminiACPTransport? {
+        let candidate = queue.sync { stopRequested ? nil : transport }
+        return candidate?.isOpen == true ? candidate : nil
+    }
+
     public var isSessionRunning: Bool {
-        queue.sync { !stopRequested && transport?.isOpen == true }
+        liveTransport() != nil
     }
 
     public var advertisedCommandNames: Set<String>? {
@@ -290,7 +314,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
     }
 
     public var canRespondToRequests: Bool {
-        queue.sync { !stopRequested && transport?.isOpen == true }
+        liveTransport() != nil
     }
 
     public var acceptsSteerNow: Bool { false }
@@ -420,23 +444,19 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
     }
 
     public func interrupt() throws {
-        let (activeTransport, sessionId): (GeminiACPTransport, String) = try queue.sync {
-            guard let t = transport, t.isOpen, let sid = activeSessionId, inFlightTurn else {
-                throw RunError.launchFailed("No active Gemini turn to interrupt")
-            }
-            interruptRequested = true
-            return (t, sid)
+        let sessionId = queue.sync { inFlightTurn ? activeSessionId : nil }
+        guard let activeTransport = liveTransport(), let sessionId else {
+            throw RunError.launchFailed("No active Gemini turn to interrupt")
         }
+        queue.sync { interruptRequested = true }
         try activeTransport.sendNotification(method: "session/cancel", params: ["sessionId": sessionId])
     }
 
     public func respond(requestID: String, decision: ApprovalDecision) throws {
-        let (activeTransport, context): (GeminiACPTransport, GeminiEventTranslator.PermissionRequestContext?) = try queue.sync {
-            guard !stopRequested, let t = transport, t.isOpen else {
-                throw GeminiACPTransport.TransportClosedError()
-            }
-            return (t, translator.permissionContext(for: requestID))
+        guard let activeTransport = liveTransport() else {
+            throw GeminiACPTransport.TransportClosedError()
         }
+        let context = queue.sync { translator.permissionContext(for: requestID) }
 
         let outcomePayload: [String: Any]
         switch decision {
@@ -482,13 +502,13 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
     private func ensureSessionStarted(
         onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void
     ) throws -> GeminiACPTransport {
-        if let existing: GeminiACPTransport = queue.sync(execute: {
-            guard !stopRequested, let t = transport, t.isOpen, activeSessionId != nil else { return nil }
-            activeEventSink = onEvent
-            return t
-        }) {
+        if let existing = liveTransport(), queue.sync(execute: { activeSessionId != nil }) {
+            queue.sync { activeEventSink = onEvent }
             return existing
         }
+        // A stop that landed before the spawn holds: nothing is launched.
+        // Like every other runner, nothing clears `stopRequested`.
+        if queue.sync(execute: { stopRequested }) { throw AgentRunStopped() }
 
         if let workspaceMCP = config.workspaceMCP {
             do {
@@ -535,13 +555,20 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             }
         )
 
-        queue.sync {
-            self.stopRequested = false
+        let stoppedDuringSpawn: Bool = queue.sync {
+            guard !stopRequested else { return true }
             self.child = spawned
             self.transport = newTransport
             self.stderrTail = tail
             self.activeEventSink = onEvent
             wireTranslatorCallbacksLocked()
+            return false
+        }
+        if stoppedDuringSpawn {
+            newTransport.shutdown()
+            spawned.standardError.readabilityHandler = nil
+            spawned.terminateGroup(graceSeconds: ProcessGroupChild.Grace.harness)
+            throw AgentRunStopped()
         }
 
         do {
@@ -566,9 +593,12 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
                     "sessionId": priorSessionId, "cwd": config.cwd.path, "mcpServers": mcpServers,
                 ]
                 if let systemMeta { params["_meta"] = systemMeta }
-                // `session/resume` reopens without replaying history. agy answers
-                // a session it cannot read with "load it with session/load", so
-                // load (history replay suppressed) is the fallback, then a fresh
+                // `session/resume` reopens without replaying history. Only agy's
+                // own answers for a session it does not have move on: resume's
+                // "load it with session/load" goes to load (history replay
+                // suppressed), and load's -32002 "Session not found" to a fresh
+                // session, like Codex's unknown-thread self-heal. Anything else,
+                // a timeout included, fails the launch and the record keeps its
                 // session (measured on agy 1.5.26).
                 for method in ["session/resume", "session/load"] where establishedSessionId == nil {
                     let replays = method == "session/load"
@@ -577,11 +607,8 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
                     do {
                         _ = try newTransport.sendRequest(method: method, params: params, timeout: config.handshakeTimeout)
                         establishedSessionId = priorSessionId
-                    } catch let stopped as AgentRunStopped {
-                        throw stopped
-                    } catch let rpc as GeminiACPTransport.RPCError where rpc.isAuthenticationRequired {
-                        throw rpc
-                    } catch {
+                    } catch let rpc as GeminiACPTransport.RPCError
+                                where replays ? rpc.isSessionNotFound : (rpc.asksForLoad || rpc.isSessionNotFound) {
                         continue
                     }
                 }
