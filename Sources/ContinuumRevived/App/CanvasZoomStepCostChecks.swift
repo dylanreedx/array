@@ -326,14 +326,20 @@ enum CanvasZoomStepCostChecks {
         guard let rootPath = env["CONTINUUM_PROJECT_ROOT"], let supportPath = env["CONTINUUM_APP_SUPPORT"] else {
             throw Failure(description: "requires isolated CONTINUUM_PROJECT_ROOT and CONTINUUM_APP_SUPPORT")
         }
-        let fixture = try CanvasMotionWorkload(root: URL(fileURLWithPath: rootPath),
-            support: URL(fileURLWithPath: supportPath), markdownCount: 24, agentCount: 8, offscreen: true)
-        defer { fixture.close() }
-        let canvas = fixture.canvas
-        if env["CANVAS_ZOOM_STEP_COST_PICTURES"] == "1" { canvas.occlusionVisibilityProvider = { true } }
         let hooks = env["CANVAS_ZOOM_STEP_COST_NO_HOOKS"] != "1"
         countsInstructions = env["CANVAS_ZOOM_STEP_COST_REPORT"] == "1"
         if hooks { installHooks() }
+        // The non-report witness asserts all >=32 code blocks inside the 4 visible
+        // Markdown tiles stay mounted for grid-retile verification.
+        if env["CANVAS_ZOOM_STEP_COST_REPORT"] != "1" && hooks {
+            MarkdownVisibleRowsConfig.qaOverride = false
+        }
+        let fixture = try CanvasMotionWorkload(root: URL(fileURLWithPath: rootPath),
+            support: URL(fileURLWithPath: supportPath), markdownCount: 24, agentCount: 8, offscreen: true)
+        MarkdownVisibleRowsConfig.qaOverride = nil
+        defer { fixture.close() }
+        let canvas = fixture.canvas
+        if env["CANVAS_ZOOM_STEP_COST_PICTURES"] == "1" { canvas.occlusionVisibilityProvider = { true } }
         // The boot mount's far-parking passes park the 24 off-view tiles' bodies,
         // as in the probe after its warmup and in any settled app.
         await spin(Double(env["CANVAS_ZOOM_STEP_COST_WARMUP"] ?? "") ?? 3)
