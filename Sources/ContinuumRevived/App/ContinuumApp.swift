@@ -992,6 +992,20 @@ enum ContinuumApp {
             NSApp.run()
         }
         // Off-screen agents' tool steps wait out a gesture; off-screen window.
+        if CommandLine.arguments.contains("--gesture-replay-parity-check") {
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                do {
+                    try await GestureReplayParityChecks.run()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
         if CommandLine.arguments.contains("--gesture-defer-tools-check") {
             _ = NSApplication.shared
             NSApp.setActivationPolicy(.prohibited)

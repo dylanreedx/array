@@ -14920,9 +14920,26 @@ final class AgentSupervisor {
 
     /// Mid-turn events of an agent nobody can see, held while the camera moves
     /// (`FrameGovernor`). Strict FIFO per agent; flushed before anything newer is
-    /// applied, so nothing is lost or reordered.
+    /// applied, so nothing is lost or reordered. `catchUpGestureIngest` works the
+    /// queues down during the gesture: held whole, they all replayed inside the
+    /// frame in which the agents' turns ended. An empty queue means caught up but
+    /// not yet saved; the flush removes it.
     private var gestureDeferredIngest: [AgentID: [AgentRuntimeEvent]] = [:]
     private static let gestureDeferredIngestCap = 4_096
+    private static let gestureCatchUpInterval: TimeInterval = 1.0 / 30
+    private static let gestureCatchUpBudgetNanos: UInt64 = 1_000_000
+    private var gestureCatchUpTimer: Timer?
+    /// A witness switch: off, a backlog waits whole for its flush, so one binary
+    /// can measure both arms.
+    var gestureCatchUpEnabled = true
+    /// QA: held events applied by a newer event's flush (a turn end) and by
+    /// catch-up slices, and the main-thread CPU each took.
+    struct GestureReplayTally {
+        var flushEvents = 0, flushNanos: UInt64 = 0, largestFlush = 0
+        var sliceEvents = 0, sliceNanos: UInt64 = 0, slices = 0, longestSliceNanos: UInt64 = 0
+    }
+    private(set) var qaGestureReplay = GestureReplayTally()
+    func qaGestureBacklog(for id: AgentID) -> Int { gestureDeferredIngest[id]?.count ?? 0 }
     /// QA: events the canonical/projection ingest actually ran for (main-thread cost paid).
     private(set) var qaTranscriptIngestCount = 0
 
@@ -14933,7 +14950,45 @@ final class AgentSupervisor {
         if !gestureDeferredIngest.isEmpty {
             FrameGovernor.shared.noteDeferred(owner: self) { [weak self] in self?.drainGestureDeferredIngest() }
         }
+        guard !held.isEmpty else {
+            scheduleTranscriptPersist(for: id, final: false)
+            return
+        }
         for event in held { ingestTranscriptEvent(event, for: id, gestureDrain: true) }
+    }
+
+    private func armGestureCatchUp() {
+        guard gestureCatchUpEnabled, gestureCatchUpTimer == nil else { return }
+        let timer = Timer(timeInterval: Self.gestureCatchUpInterval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.catchUpGestureIngest() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        gestureCatchUpTimer = timer
+    }
+
+    /// One slice: the oldest event of the longest queue, until the budget is
+    /// spent. Saving waits for the flush, as it did when the events themselves
+    /// waited: a save mid-gesture would copy the transcript.
+    private func catchUpGestureIngest() {
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        var spent: UInt64 = 0
+        repeat {
+            guard let id = gestureDeferredIngest.max(by: { $0.value.count < $1.value.count })?.key,
+                  gestureDeferredIngest[id]?.isEmpty == false else {
+                gestureCatchUpTimer?.invalidate()
+                gestureCatchUpTimer = nil
+                break
+            }
+            let event = gestureDeferredIngest[id]!.removeFirst()
+            ingestTranscriptEvent(event, for: id, gestureDrain: true, persist: false)
+            qaGestureReplay.sliceEvents += 1
+            spent = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- start
+        } while spent < Self.gestureCatchUpBudgetNanos
+        guard spent > 0 else { return }
+        qaGestureReplay.slices += 1
+        qaGestureReplay.sliceNanos &+= spent
+        qaGestureReplay.longestSliceNanos = max(qaGestureReplay.longestSliceNanos, spent)
     }
 
     private func drainGestureDeferredIngest() {
@@ -14948,17 +15003,24 @@ final class AgentSupervisor {
         if (gestureDeferredIngest[id]?.count ?? 0) >= Self.gestureDeferredIngestCap { return false }
         gestureDeferredIngest[id, default: []].append(event)
         governor.noteDeferred(owner: self) { [weak self] in self?.drainGestureDeferredIngest() }
+        armGestureCatchUp()
         return true
     }
 
     private func ingestTranscriptEvent(_ event: AgentRuntimeEvent, for id: AgentID, bypassReload: Bool = false,
-                                       gestureDrain: Bool = false) {
+                                       gestureDrain: Bool = false, persist: Bool = true) {
         let hitchTag = MainThreadActivity.begin("transcript-ingest")
         defer { hitchTag.end() }
         guard transcriptStore != nil else { return }
         if !bypassReload, !gestureDrain {
             if event.holdsDuringGesture, deferIngestForGesture(event, for: id) { return }
-            flushGestureDeferredIngest(for: id)
+            if let held = gestureDeferredIngest[id]?.count {
+                let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                flushGestureDeferredIngest(for: id)
+                qaGestureReplay.flushNanos &+= clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- start
+                qaGestureReplay.flushEvents += held
+                qaGestureReplay.largestFlush = max(qaGestureReplay.largestFlush, held)
+            }
         }
         if !bypassReload, deferUntilTranscriptReloaded(id, { [weak self] in self?.ingestTranscriptEvent(event, for: id, bypassReload: true) }) { return }
         qaTranscriptIngestCount &+= 1
@@ -14982,7 +15044,7 @@ final class AgentSupervisor {
             }
             if candidates.count == 1 { _ = capture.bindIdentity(identity, to: candidates[0].id) }
         }
-        scheduleTranscriptPersist(for: id, final: Self.isTranscriptPersistBoundary(event))
+        if persist { scheduleTranscriptPersist(for: id, final: Self.isTranscriptPersistBoundary(event)) }
     }
 
     /// QA: the time to live of a newly created tool-detail store.

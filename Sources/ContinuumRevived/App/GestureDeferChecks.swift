@@ -78,12 +78,12 @@ enum GestureDeferChecks {
 
     /// `--gesture-defer-tools-check`: a working agent sends a tool step every few
     /// seconds, and each one used to flush the chunks held for it, in the middle
-    /// of the pan. While the camera moves, an agent nobody can see takes no
-    /// transcript work for tool steps either; another writer (a local notice)
-    /// lands the backlog first; everything arrives, in order, afterwards.
+    /// of the pan. While the camera moves, a tool step of an agent nobody can see
+    /// never flushes its backlog: the steps are held and land only through the
+    /// paced catch-up, in order. Another writer (a local notice) lands the rest
+    /// first; everything has arrived, in order, afterwards.
     ///
-    /// RED with only content chunks held: every off-screen agent gains its tool
-    /// rows during the gesture.
+    /// RED with only content chunks held: the tool steps force flushes mid-gesture.
     static func runTools() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let rootPath = env["CONTINUUM_PROJECT_ROOT"], let supportPath = env["CONTINUUM_APP_SUPPORT"] else {
@@ -126,9 +126,12 @@ enum GestureDeferChecks {
         for item in shown where toolRows(item.agent) != expected {
             throw Failure(description: "positive control: an on-screen agent has tool rows \(toolRows(item.agent)), expected \(expected)")
         }
-        let leaked = hidden.map { toolRows($0.agent).count }
-        guard leaked.allSatisfy({ $0 == 0 }) else {
-            throw Failure(description: "off-screen agents took tool rows during the gesture: \(leaked)")
+        let replay = supervisor.qaGestureReplay
+        guard replay.flushEvents == 0, replay.sliceEvents > 0 else {
+            throw Failure(description: "tool steps flushed \(replay.flushEvents) held events during the gesture; the catch-up applied \(replay.sliceEvents)")
+        }
+        for item in hidden where !expected.starts(with: toolRows(item.agent)) {
+            throw Failure(description: "the catch-up applied tool rows out of order: \(toolRows(item.agent))")
         }
 
         // Another writer lands the held events before its own row.
@@ -147,7 +150,7 @@ enum GestureDeferChecks {
         for item in hidden where toolRows(item.agent) != expected {
             throw Failure(description: "after the gesture an off-screen agent has tool rows \(toolRows(item.agent)), expected \(expected)")
         }
-        print("[gesture-defer-tools] \(shown.count) on screen streamed; \(hidden.count) off screen: 0 tool rows in motion, all 10 rows in order after")
+        print("[gesture-defer-tools] \(shown.count) on screen streamed; \(hidden.count) off screen: 0 forced flushes, \(replay.sliceEvents) events in \(replay.slices) slices, all 10 rows in order")
     }
 
     static func run() async throws {

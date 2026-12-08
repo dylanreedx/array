@@ -15,7 +15,9 @@ import ContinuumRevivedCore
 /// - Visible work is never deferred. Only callers whose subject is not on screen
 ///   ask `agentIsVisible`, and a visible agent streams exactly as before.
 /// - Boundaries (turn end, requests, errors) are never held: the caller flushes
-///   its backlog and applies the boundary at once.
+///   its backlog and applies the boundary at once. A backlog that can grow long
+///   is therefore worked down in small slices during the gesture (the supervisor's
+///   `catchUpGestureIngest`), or the boundary replays all of it in one frame.
 ///
 /// No pending work, no timer: the settle poll runs only while something waits.
 @MainActor
