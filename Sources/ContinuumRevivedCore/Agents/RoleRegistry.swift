@@ -210,14 +210,18 @@ public struct RoleRegistry: Sendable {
         guard let role = byID[roleId] else { throw Failure.unknownRole(roleId) }
         var model = fallback.model
         if let declared = role.model {
-            guard AgentModelConfig.modelOptions(for: harness).contains(declared) else {
+            // Gemini roles name an exact agy id from Gemini's own catalogue;
+            // every other harness keeps the pi catalogue check it always had.
+            guard AgentModelConfig.modelOptions(for: harness == .gemini ? .gemini : .pi).contains(declared) else {
                 throw Failure.unqualifiedModel(role: roleId, model: declared)
             }
             model = declared
         }
         var thinking = fallback.thinking
         if let declared = role.reasoning {
-            guard AgentModelConfig.supportedEffort(declared, model: model, harness: .pi) != nil else {
+            // agy's effort is part of the model id; a separate level would be
+            // accepted here and then never run.
+            guard harness != .gemini, AgentModelConfig.supportedEffort(declared, model: model, harness: .pi) != nil else {
                 throw Failure.unknownReasoning(role: roleId, reasoning: declared)
             }
             thinking = declared
