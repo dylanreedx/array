@@ -4721,6 +4721,7 @@ final class AgentInboxView: NSView, NSTableViewDataSource, NSTableViewDelegate,
         }
         if let slim = cell as? AgentInboxSlimCellView {
             slim.setNesting(nesting(atTableRow: row))
+            slim.sharesLeadCardUnderlay = ownsSubagents
         }
         applyActiveIndicatorStyle(to: cell)
         let rowDisclosure = disclosure(for: model)
@@ -12633,6 +12634,12 @@ final class AgentInboxSlimCellView: NSTableCellView, AgentInboxRowCell {
         applyFitTier()
     }
 
+    /// True when lead cards in this list carry the ownership underlay (the subagent
+    /// ownership mode), so this row's selection fill starts from the same shade.
+    var sharesLeadCardUnderlay = false {
+        didSet { if sharesLeadCardUnderlay != oldValue { needsLayout = true } }
+    }
+
     func setNesting(_ nesting: InboxNesting) {
         self.nesting = nesting
         cardBottomConstraint?.constant = -CGFloat(
@@ -12973,10 +12980,13 @@ final class AgentInboxSlimCellView: NSTableCellView, AgentInboxRowCell {
             cardTop: Double(card.frame.minY + bleed),
             cardHeight: Double(card.frame.height),
             rowHeight: Double(bounds.height + bleed * 2))
-        // The same starting shade as a lead card, so a selected (or hovered) parked
-        // row and a selected card paint one fill.
-        card.underlayAlpha = InboxGroupBackgroundView.interactionUnderlay(
-            dark: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+        // Only where lead cards sit on an ownership underlay does a selected (or
+        // hovered) parked row start from that same shade; otherwise a card has none
+        // and the parked row must not invent one.
+        card.underlayAlpha = sharesLeadCardUnderlay
+            ? InboxGroupBackgroundView.interactionUnderlay(
+                dark: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+            : 0
         applyFitTier()
     }
 
