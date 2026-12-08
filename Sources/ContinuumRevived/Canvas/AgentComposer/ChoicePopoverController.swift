@@ -8,10 +8,12 @@ private final class ChoicePanel: NSPanel {
     /// A film run's panel never becomes key: a key non-activating panel takes the
     /// user's keyboard from whatever app they are in. Its list is still the panel's
     /// first responder, and the film's real clicks still choose rows.
-    override var canBecomeKey: Bool { !FilmScene.isRequested }
+    override var canBecomeKey: Bool { !FilmScene.isRequested && !isLeaving }
     #else
-    override var canBecomeKey: Bool { true }
+    override var canBecomeKey: Bool { !isLeaving }
     #endif
+    /// Playing its exit: no longer a menu, so it must not hold the keyboard.
+    var isLeaving = false
     override var canBecomeMain: Bool { false }
 }
 
@@ -1034,6 +1036,11 @@ final class ChoicePopoverController {
                 finishLeaving()
                 panel.ignoresMouseEvents = true
                 let parent = parentWindow
+                // The controller has let go, so keys must reach the window the
+                // menu came from now, not 120 ms later when the panel orders out:
+                // a Tab or Return typed during the exit went to the dying panel.
+                (panel as? ChoicePanel)?.isLeaving = true
+                if panel.isKeyWindow, let parent, parent.canBecomeKey { parent.makeKey() }
                 qaLeavingPanel = panel
                 let removal = DispatchWorkItem { [weak self, weak parent] in
                     parent?.removeChildWindow(panel)
