@@ -1296,6 +1296,8 @@ final class AgentSupervisor {
     var leadAskDirectory: URL { store.layout.applicationSupportDirectory.appendingPathComponent("lead-asks", isDirectory: true) }
     /// `AgentSupervisor+LeadAsks` is the only writer of these two.
     var leadAskFiles: [AgentID: LeadAskFile] = [:]
+    /// `.plans/119` S6: leads whose closed asks' phone tasks are due a re-check.
+    var leadTaskSyncPending: Set<AgentID> = []
     /// Leads whose running turn Array started, so `LeadAskFile.turnAsk` is its ask.
     var leadsOnAskTurn: Set<AgentID> = []
     /// `.plans/119` S2: an ask Dylan pressed Correct on, and the draft's prefix.
@@ -9110,6 +9112,8 @@ final class AgentSupervisor {
         record.declaredStatus = status
         guard persist(record) else { return false }
         onSelfReportChanged?(id)
+        // A helper's "needs you" holds its lead's closed ask, on the strip and the phone.
+        noteLeadPlanActivity(id)
         return true
     }
 

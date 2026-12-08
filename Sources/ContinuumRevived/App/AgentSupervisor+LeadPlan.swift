@@ -333,6 +333,8 @@ extension AgentSupervisor {
     /// Stream events and supervisor state changes share one coalesced refresh.
     /// An observer attached later reads the current presentation on attachment.
     func noteLeadPlanActivity(_ id: AgentID) {
+        // The phone's hold on a closed ask reads the same state, with or without a tile.
+        noteLeadTaskWork(id)
         guard !leadPlanObservers.isEmpty else { return }
         let wasIdle = leadPlanActivityPending.isEmpty
         leadPlanActivityPending.insert(id)

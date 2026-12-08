@@ -949,7 +949,33 @@ extension LeadAskChecks {
         try await AgentPresenceChecks.eventually("lead-ask: the pan turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
         let quiet = try task(with: lead, besides: earlier)
         try expect(quiet != nil && quiet?.membershipComplete == false, "a dropped ask's task would alert: \(says(quiet))")
-        print("Lead ask phone passed: a lead's task stays unfinished while its ask is open, though every run settled; it finishes once when the rule closes the ask; a dropped ask's task stays quiet")
+
+        // The lead closes an ask while its helper still needs Dylan: no early "finished".
+        let beforeAsker = Set(try supervisor.companionTaskSnapshot().tasks.map(\.taskID))
+        try await send(b, .sendPrompt(AgentPrompt("Check the pan numbers\nHOLD-three")))
+        try await running(b, lead, "the pan numbers turn")
+        let asker = try await delegate(b, "Pan numbers", task: "HOLD-ask measure pan")
+        try await running(b, asker, "the asking helper")
+        let asked = try await WorkspaceAgentReportChecks.call(b.configuration(for: asker), "array_status", ["now": "Waiting", "needsYou": "Which fixture, big or huge?"])
+        try expect(!asked.isError, "the helper's question was refused: \(asked.reply)")
+        try release(b, "ask")
+        try await ManagedModeChecks.settled(b, asker)
+        let closing = try await WorkspaceAgentReportChecks.call(b.configuration(for: lead), "array_status", ["now": "Closing", "ask": ["close": "done"]])
+        try expect(!closing.isError, "the close was refused: \(closing.reply)")
+        try release(b, "three")
+        try await AgentPresenceChecks.eventually("lead-ask: the pan numbers turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        try await Task.sleep(for: .seconds(1))
+        let waiting = try task(with: asker, besides: beforeAsker)
+        try expect(waiting?.members.allSatisfy({ $0.state == .succeeded }) == true,
+                   "nonvacuity: every run of the closed ask's task should have settled: \(says(waiting))")
+        try expect(waiting?.membershipComplete == false, "the phone would hear 'finished' while the helper needs Dylan: \(says(waiting))")
+        // Its question is answered: the task finishes, once.
+        let answered = try await WorkspaceAgentReportChecks.call(b.configuration(for: asker), "array_status", ["now": "Using the big fixture"])
+        try expect(!answered.isError, "the helper's update was refused: \(answered.reply)")
+        try await AgentPresenceChecks.eventually("lead-ask: the settled ask's task did not finish: \(says(try? task(with: asker, besides: beforeAsker)))", timeout: 10) {
+            (try? task(with: asker, besides: beforeAsker))?.membershipComplete == true
+        }
+        print("Lead ask phone passed: a lead's task stays unfinished while its ask is open, though every run settled; it finishes once when the rule closes the ask; a dropped ask's task stays quiet; a closed ask's task waits for a helper that needs Dylan")
     }
 
     static func rawAsks(_ b: Bench) throws -> [[String: Any]] {

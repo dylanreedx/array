@@ -433,6 +433,10 @@ Code: `CompanionTaskLedger.holdOpen`, the S6 part of `AgentSupervisor+LeadAsks.s
   answers, and that task stays incomplete while the ask is open. When the ask closes as done,
   not met or ended, the task is released and the relay decides once: "Task finished", or "Task
   failed" if a run in it failed. No relay change, so it works with the relay already deployed.
+- **Only once the ask has settled.** A closed ask's task stays held while any of its jobs is
+  working or needs Dylan, the strip's test, and is released when the last one settles. So a lead
+  that closes an ask while a helper runs or asks Dylan something sends no early "finished".
+  Witness: the last step of `--lead-ask-phone-check`.
 - **Quiet for good:** a dropped ask, and a lead turn that answers no ask (a helper's result, an
   alert). What such a turn does reaches Dylan through the ask it works for. A merged ask follows
   the one it joined.

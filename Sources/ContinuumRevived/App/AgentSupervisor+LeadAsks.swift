@@ -169,8 +169,8 @@ extension AgentSupervisor {
         guard file != before else { return }
         // S6: an ask closing (or reopening) releases (or holds) its tasks.
         let tasks = Set(file.asks.flatMap { $0.tasks ?? [] })
-        for task in tasks where Self.leadTaskReleased(task, in: before) != Self.leadTaskReleased(task, in: file) {
-            holdCompanionTask(task, !Self.leadTaskReleased(task, in: file))
+        for task in tasks where leadTaskReleased(task, lead: lead, in: before) != leadTaskReleased(task, lead: lead, in: file) {
+            holdCompanionTask(task, !leadTaskReleased(task, lead: lead, in: file))
         }
         file.asks = file.asks.suffix(Self.leadAskFileLimit)
         file.unfiled = file.unfiled.suffix(Self.leadAskFileLimit)
@@ -347,7 +347,52 @@ extension AgentSupervisor {
             }
         } }
         guard ask != nil || isRoot else { return }
-        holdCompanionTask(task, !Self.leadTaskReleased(task, in: leadAskFile(for: lead)))
+        holdCompanionTask(task, !leadTaskReleased(task, lead: lead, in: leadAskFile(for: lead)))
+    }
+
+    /// The asks closed, and none of their work is still running or waiting on
+    /// Dylan: the strip's test. A close while a helper works or asks Dylan
+    /// something keeps the task held until that job settles.
+    func leadTaskReleased(_ task: UUID, lead: AgentID, in file: LeadAskFile) -> Bool {
+        guard Self.leadTaskReleased(task, in: file) else { return false }
+        guard let record = records[lead] else { return true }
+        var asks = file.asks.filter { $0.tasks?.contains(task) == true }
+        var i = 0
+        while i < asks.count, i < 16 {
+            if let into = asks[i].closed?.into, !asks.contains(where: { $0.id == into }),
+               let joined = file.asks.first(where: { $0.id == into }) { asks.append(joined) }
+            i += 1
+        }
+        let now = Date()
+        return !asks.contains { ask in
+            let newest = ask.assignments.map(\.startedAt).max()
+            return ask.assignments.contains { a in
+                guard let job = leadAskJob(a, lead: record, newest: newest, now: now) else { return false }
+                return job.phase == .working || job.phase == .needsYou
+            }
+        }
+    }
+
+    /// A helper's or the lead's state changed: a closed ask's task whose last
+    /// job just settled is released now. Coalesced; runs with no tile open.
+    func noteLeadTaskWork(_ id: AgentID) {
+        let lead = records[id]?.parentAgentID ?? id
+        guard isAskLead(lead) else { return }
+        let wasIdle = leadTaskSyncPending.isEmpty
+        leadTaskSyncPending.insert(lead)
+        guard wasIdle else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.leadPlanActivityCadence))
+            guard let self else { return }
+            let leads = self.leadTaskSyncPending
+            self.leadTaskSyncPending = []
+            for lead in leads {
+                let file = self.leadAskFile(for: lead)
+                for task in Set(file.asks.filter { $0.closed != nil }.flatMap { $0.tasks ?? [] }) {
+                    self.holdCompanionTask(task, !self.leadTaskReleased(task, lead: lead, in: file))
+                }
+            }
+        }
     }
 
     /// Every ask the task served has closed as done, not met or ended. A
