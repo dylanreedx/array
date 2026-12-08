@@ -24,7 +24,11 @@ func runCompanionTaskLedgerChecks() throws {
     try taskExpect(try completeA() == false, "a held task must publish as unfinished")
     try taskExpect(try CompanionTaskLedger(applicationSupportDirectory: root).snapshot().tasks.first { $0.taskID == a.taskID }?.membershipComplete == false,
                    "the hold must survive a reload")
+    try ledger.holdOpen(taskID: a.taskID, true, settlingFor: agent)
+    try taskExpect(try CompanionTaskLedger(applicationSupportDirectory: root).settlingTasks == [agent: [a.taskID]],
+                   "a reload must know which lead's closed ask the task waits for")
     try ledger.holdOpen(taskID: a.taskID, false)
+    try taskExpect(ledger.settlingTasks.isEmpty, "a released task must not wait for anything")
     try taskExpect(try completeA() == true, "releasing the hold must complete the task again")
     let two = try ledger.snapshot()
     try taskExpect(a.taskID != b.taskID && two.tasks.first { $0.taskID == b.taskID }?.members.first?.state == .running,

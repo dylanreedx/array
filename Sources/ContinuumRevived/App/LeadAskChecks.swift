@@ -903,6 +903,135 @@ extension LeadAskChecks {
     /// finished once when the rule closes the ask. The relay's policy (T-02
     /// quiet, T-06 one completion) is its own witness's.
     static func runPhone() async throws {
+        // Each on its own bench, so one failure does not hide the next.
+        var failures: [String] = []
+        for (name, run) in [("close", phoneClose), ("earlier turn", phoneEarlierTurn), ("relaunch", phoneRelaunch)] as [(String, @MainActor () async throws -> Void)] {
+            do { try await run() } catch { failures.append("[\(name)] \(error)") }
+        }
+        guard failures.isEmpty else { throw Failure(description: failures.joined(separator: "\nFAIL: ")) }
+    }
+
+    private static func phoneTask(_ supervisor: AgentSupervisor, _ id: UUID?) throws -> CompanionTaskSnapshot? {
+        try supervisor.companionTaskSnapshot().tasks.first { $0.taskID == id }
+    }
+    private static func leadSays(_ b: Bench, _ ask: [String: Any]) async throws {
+        let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: b.f.agentId), "array_status", ["now": "Working", "ask": ask])
+        try expect(!reply.isError, "array_status refused \(ask): \(reply.reply)")
+    }
+
+    /// A helper started in one turn still runs when a later turn, in another
+    /// phone task, closes the ask: the later task waits for it too.
+    private static func phoneEarlierTurn() async throws {
+        let b = try bench("lead-ask-phone-earlier")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        func ended(_ what: String) async throws {
+            try await AgentPresenceChecks.eventually("lead-ask: \(what) did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        }
+        try await send(b, .sendPrompt(AgentPrompt("Measure startup\nHOLD-one")))
+        try await running(b, lead, "the first turn")
+        let slow = try await delegate(b, "Measure startup", task: "HOLD-slow measure startup")
+        try await running(b, slow, "the slow helper")
+        try release(b, "one")
+        try await ended("the first turn")
+        let earlier = Set(try supervisor.companionTaskSnapshot().tasks.map(\.taskID))
+        let ask = try rawAsks(b).last?["id"] as? String ?? ""
+
+        try await send(b, .sendPrompt(AgentPrompt("And on battery\nHOLD-two")))
+        try await running(b, lead, "the second turn")
+        try await leadSays(b, ["mergeInto": ask])
+        try await leadSays(b, ["askId": ask, "close": "done"])
+        try release(b, "two")
+        try await ended("the second turn")
+        try await Task.sleep(for: .seconds(1))
+        let later = try supervisor.companionTaskSnapshot().tasks.first { !earlier.contains($0.taskID) }
+        try expect(supervisor.isRunning(slow) && later?.members.map(\.agentID) == [lead.rawValue] && later?.members.first?.state == .succeeded,
+                   "nonvacuity: the later task should hold only the lead's settled run while the helper runs: \(String(describing: later))")
+        try expect(later?.membershipComplete == false, "the phone would hear 'finished' while a helper from an earlier turn runs")
+        try release(b, "slow")
+        try await ManagedModeChecks.settled(b, slow)
+        try await AgentPresenceChecks.eventually("lead-ask: the later task did not finish once the helper settled", timeout: 10) {
+            (try? phoneTask(supervisor, later?.taskID))?.membershipComplete == true
+        }
+        print("Lead ask phone, earlier turn passed: a later turn's task waits for a helper an earlier turn started")
+    }
+
+    /// Array quits while a closed ask is held. The relaunch re-checks it once,
+    /// through the production restore, and "finished" goes out exactly once.
+    private static func phoneRelaunch() async throws {
+        let b = try bench("lead-ask-phone-relaunch")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        try await send(b, .sendPrompt(AgentPrompt("Check the pan numbers\nHOLD-one")))
+        try await running(b, lead, "the lead's turn")
+        let asker = try await delegate(b, "Pan numbers", task: "HOLD-ask measure pan")
+        try await running(b, asker, "the asking helper")
+        try expect(supervisor.declareStatus(.init(now: "Waiting", needsYou: "Which fixture?", declaredAt: Date()), for: asker), "setup: the question was refused")
+        try release(b, "ask")
+        try await ManagedModeChecks.settled(b, asker)
+        try await leadSays(b, ["close": "done"])
+        try release(b, "one")
+        try await AgentPresenceChecks.eventually("lead-ask: the lead's turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        let task = try supervisor.companionTaskSnapshot().tasks.first { $0.members.contains { $0.agentID == asker.rawValue } }?.taskID
+        try expect(try phoneTask(supervisor, task)?.membershipComplete == false, "nonvacuity: the closed ask's task should be held before the quit")
+        // Leads with nothing held. A launch must not open their asks.
+        let store = AgentStore(smokeTest: false)
+        guard let model = supervisor.records[lead] else { throw Failure(description: "lead-ask: no lead record") }
+        for i in 0..<20 {
+            var other = AgentRecord(id: AgentID(rawValue: UUID()), displayName: "Other lead \(i)", harness: model.harness, model: model.model,
+                                    thinking: model.thinking, cwd: model.cwd, projectId: model.projectId, createdAt: Date(), lastActivityAt: Date())
+            other.mode = model.mode
+            try store.upsert(other)
+        }
+        supervisor.stopAll()
+
+        /// What the relay is sent for this task, over every launch.
+        var sent: [Bool] = []
+        func launch() -> AgentSupervisor {
+            let s = AgentSupervisor(store: AgentStore(smokeTest: false))
+            s.onCompanionTasksChanged = { [weak s] in
+                if let s, let t = try? phoneTask(s, task) { sent.append(t.membershipComplete) }
+            }
+            s.configureManagedMode(defaults: b.settings); s.restore()
+            if let t = try? phoneTask(s, task) { sent.append(t.membershipComplete) }
+            return s
+        }
+        func finished() -> Int { zip([false] + sent, sent).filter { !$0 && $1 }.count }
+        var wrong: [String] = []
+
+        // 1. The helper still needs Dylan: the hold stays.
+        var app = launch()
+        try await Task.sleep(for: .seconds(1))
+        if finished() != 0 { wrong.append("a relaunch said 'finished' while the helper needs Dylan") }
+        let opened = app.leadAskFiles.keys.filter { $0 != lead }.count
+        if opened != 0 { wrong.append("the launch opened the asks of \(opened) leads with nothing held") }
+
+        // 2. Its question is answered, and Array quits before it can act on that.
+        try expect(app.declareStatus(.init(now: "Using the big fixture", declaredAt: Date()), for: asker), "the answer was refused")
+        app.stopAll()
+        try expect(try phoneTask(app, task)?.membershipComplete == false, "nonvacuity: the quit should come before the release")
+        try await Task.sleep(for: .seconds(1))
+        app = launch()
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { finished() == 1 }
+        if finished() != 1 { wrong.append("everything settled, and the relaunch said 'finished' \(finished()) times") }
+
+        // 3. Later work on the closed ask, and another launch, say nothing more.
+        _ = app.declareStatus(.init(now: "Waiting", needsYou: "One more thing?", declaredAt: Date()), for: asker)
+        try await Task.sleep(for: .seconds(1))
+        _ = app.declareStatus(.init(now: "Never mind", declaredAt: Date()), for: asker)
+        try await Task.sleep(for: .seconds(1))
+        app.stopAll()
+        app = launch()
+        try await Task.sleep(for: .seconds(1))
+        app.stopAll()
+        if finished() != 1 || sent.last != true { wrong.append("'finished' went out \(finished()) times: \(sent)") }
+        try expect(wrong.isEmpty, wrong.joined(separator: "; "))
+        print("Lead ask phone, relaunch passed: a held task stays held while its helper needs Dylan, finishes once after the relaunch that finds it settled, and no other lead's asks are opened")
+    }
+
+    private static func phoneClose() async throws {
         let b = try bench("lead-ask-phone")
         defer { b.tearDown() }
         let supervisor = b.supervisor, lead = b.f.agentId

@@ -72,6 +72,10 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         /// open, so the task is not finished whatever its runs say. Optional
         /// so ledgers written before it still decode.
         var heldOpen: Bool?
+        /// The lead whose closed ask still has work running or waiting on the
+        /// user: all that keeps the task held. Read back at launch, so only
+        /// such a lead's asks are opened then.
+        var settlingFor: UUID?
     }
     private struct Run: Codable, Equatable {
         var task: UUID
@@ -641,10 +645,19 @@ public final class CompanionTaskLedger: @unchecked Sendable {
 
     /// `.plans/119` S6: hold a task as unfinished while the lead's ask it
     /// serves is open; release it when the ask closes. Quiet while held.
-    public func holdOpen(taskID: UUID, _ held: Bool) throws {
+    public func holdOpen(taskID: UUID, _ held: Bool, settlingFor lead: UUID? = nil) throws {
         try change { next in
-            guard next.tasks[taskID] != nil, (next.tasks[taskID]!.heldOpen ?? false) != held else { return }
+            guard let task = next.tasks[taskID], (task.heldOpen ?? false) != held || task.settlingFor != lead else { return }
             next.tasks[taskID]!.heldOpen = held ? true : nil
+            next.tasks[taskID]!.settlingFor = held ? lead : nil
+        }
+    }
+
+    /// Tasks held only until a closed ask's work settles, by lead.
+    public var settlingTasks: [UUID: Set<UUID>] {
+        lock.lock(); defer { lock.unlock() }
+        return file.tasks.reduce(into: [:]) { result, task in
+            if let lead = task.value.settlingFor { result[lead, default: []].insert(task.key) }
         }
     }
 

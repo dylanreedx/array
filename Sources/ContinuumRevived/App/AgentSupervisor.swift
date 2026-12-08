@@ -1296,7 +1296,9 @@ final class AgentSupervisor {
     var leadAskDirectory: URL { store.layout.applicationSupportDirectory.appendingPathComponent("lead-asks", isDirectory: true) }
     /// `AgentSupervisor+LeadAsks` is the only writer of these two.
     var leadAskFiles: [AgentID: LeadAskFile] = [:]
-    /// `.plans/119` S6: leads whose closed asks' phone tasks are due a re-check.
+    /// `.plans/119` S6: phone tasks held only until a closed ask's work settles,
+    /// as the ledger has them; and the leads due a re-check.
+    var settlingLeadTasks: [AgentID: Set<UUID>] = [:]
     var leadTaskSyncPending: Set<AgentID> = []
     /// Leads whose running turn Array started, so `LeadAskFile.turnAsk` is its ask.
     var leadsOnAskTurn: Set<AgentID> = []
@@ -2928,6 +2930,7 @@ final class AgentSupervisor {
         self.warn = warn
         do { self.companionTaskLedger = try CompanionTaskLedger(applicationSupportDirectory: store.layout.applicationSupportDirectory) }
         catch { self.companionTaskTrackingHealthy = false; warn("Companion task tracking unavailable; no task completion can be inferred.") }
+        for (lead, tasks) in companionTaskLedger?.settlingTasks ?? [:] { settlingLeadTasks[AgentID(rawValue: lead)] = tasks }
         self.upsertRecord = upsertRecord ?? { record in try store.upsert(record) }
         if let upsertRecord {
             self.upsertRecordBatch = { records in
@@ -4560,6 +4563,8 @@ final class AgentSupervisor {
         restoreHelperMessageSubscriptions()
         LaunchTimeline.shared.mark("restore.subscriptions")
         settleHelpersCutOffByRestart()
+        // Every helper's state is known: work that settled as Array quit is seen now.
+        for lead in settlingLeadTasks.keys { noteLeadTaskWork(lead) }
         scheduleLegacyHelperTitleRepair(in: report.restored.compactMap { records[$0] })
         if AgentRecordArchiveConfig.enabled(defaults: recordArchiveDefaults) {
             archiveMayHoldRecords = true
@@ -6796,6 +6801,7 @@ final class AgentSupervisor {
     /// snapshot because `stop` mutates `runners`.
     func stopAll() {
         queueSweepTask?.cancel(); queueSweepTask = nil
+        leadTaskSyncPending = []
         relaunchWakePump?.cancel(); relaunchWakePump = nil
         claudeIdleSweep?.cancel(); claudeIdleSweep = nil
         claudeIdleSessions.removeAll()
@@ -9409,9 +9415,12 @@ final class AgentSupervisor {
     }
 
     /// `.plans/119` S6: a lead's task stays unfinished while its ask is open.
-    func holdCompanionTask(_ taskID: UUID, _ held: Bool) {
-        updateCompanionTasks { try $0.holdOpen(taskID: taskID, held) }
+    /// `settlingFor`: the ask closed, and only its live work keeps the hold.
+    func holdCompanionTask(_ taskID: UUID, _ held: Bool, settlingFor lead: AgentID? = nil) {
+        updateCompanionTasks { try $0.holdOpen(taskID: taskID, held, settlingFor: lead?.rawValue) }
     }
+    /// Its queue from the last launch is still being read.
+    func isQueueHydrating(_ id: AgentID) -> Bool { companionQueueHydrationPending.contains(id) }
 
     private func companionParentRun(for id: AgentID) -> CompanionTaskRunHandle? {
         var result: CompanionTaskRunHandle?
@@ -16762,6 +16771,7 @@ final class AgentSupervisor {
                 }
             }
             self.companionQueueHydrationPending.remove(id)
+            self.noteLeadTaskWork(id)
             if !messages.isEmpty || previousQueuedAt != self.sidebarQueuedTurnStart(for: id) {
                 self.notifyTurnCapabilitiesChanged(id)
             }
