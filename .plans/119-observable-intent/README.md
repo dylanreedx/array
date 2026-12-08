@@ -283,8 +283,13 @@ Code: `AgentSupervisor+LeadAsks.swift`. Where it differs from sections 2–6, an
 - **The posted plan no longer shows on the strip.** A lead with no ask yet and a posted
   plan shows the word "Plan", which opens it. S2 removes it.
 - **Until S3 closes asks,** one with nothing left to do leaves the strip; the newest shows
-  as "Last: …" so the popover stays reachable, for 24 hours. A job that ended without a
-  report reads "no report yet".
+  as "Last: …" so the popover stays reachable, for 24 hours.
+- **A job that ends without a report** (its turn ended, it was stopped, or it failed) leaves
+  the strip once the lead has ended a turn since, or after 24 hours. Until then it reads
+  "no report yet". In the popover it stays as "Ended … no report", never Done. A helper that
+  will go on by itself stays on the strip and says why: paused for usage, waiting on a
+  background command, a queued message, or helpers of its own. Witness:
+  `--lead-ask-ended-check`.
 - **Until S5,** a reported helper that is messaged again shows as working while its turn
   runs, even for a short "thanks". Hiding it would hide real follow-up work.
 - **A retry is a new attempt on the same ask**, whether it starts a new helper or continues

@@ -271,6 +271,7 @@ check --launch-trace-guard-check
 check --layout-commit-scope-check
 check --layout-commit-truth-check
 check --lead-ask-anchor-check
+check --lead-ask-ended-check
 check --lead-ask-strip-check
 check --lead-character-check
 check --lead-checkout-ledger-check
@@ -934,6 +935,7 @@ leg run_app_check .build/debug/Array --launch-trace-guard-check
 leg run_app_check .build/debug/Array --layout-commit-scope-check
 leg run_app_check .build/debug/Array --layout-commit-truth-check
 leg run_app_check .build/debug/Array --lead-ask-anchor-check
+leg run_app_check .build/debug/Array --lead-ask-ended-check
 leg run_app_check .build/debug/Array --lead-ask-strip-check
 leg run_app_check .build/debug/Array --lead-character-check
 leg run_app_check .build/debug/Array --lead-checkout-ledger-check

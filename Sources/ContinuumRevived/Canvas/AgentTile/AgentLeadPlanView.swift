@@ -229,7 +229,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         guard let glance else { orbs.forEach { $0.removeFromSuperview() }; orbs = []; return }
         // The helpers on what the line names first, not every helper.
         let shown = glance.asks.first { $0.phase != .quiet }?.jobs.map(\.helper) ?? []
-        let ranked = PlanGlance.pressing(glance.helpers.filter { $0.phase != .done && shown.contains($0.id) }).prefix(4)
+        let ranked = PlanGlance.pressing(glance.helpers.filter { $0.phase != .done && $0.phase != .ended && shown.contains($0.id) }).prefix(4)
         var next: [PlanOrbView] = []
         for h in ranked {
             let kind = PlanOrbView.Kind.agent(h.id, working: true)

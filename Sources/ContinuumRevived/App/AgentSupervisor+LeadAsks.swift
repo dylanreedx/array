@@ -49,8 +49,11 @@ struct LeadAskLine: Equatable {
         var title: String
         var model: String
         var phase: PlanGlance.Phase
-        /// The helper's own latest `array_status`, since this job began.
+        /// The helper's own latest `array_status`, since this job began; for a
+        /// job that is not running, why.
         var now: String?
+        /// When a job that is over ended.
+        var endedAt: Date?
     }
     var id: String
     var title: String
@@ -64,7 +67,8 @@ struct LeadAskLine: Equatable {
 extension AgentSupervisor {
     /// Nothing closes an ask yet, so the oldest fall off the file.
     static let leadAskFileLimit = 100
-    /// A settled ask stays in the popover this long.
+    /// A settled ask stays in the popover this long. A job with no report that
+    /// nothing will continue stays on the strip no longer than this.
     static let leadAskRecentWindow: TimeInterval = 24 * 3600
     static let leadAskPopoverLimit = 8
 
@@ -222,24 +226,55 @@ extension AgentSupervisor {
 
     private func leadAskJob(_ helper: AgentRecord, title: String, since: Date, lead: AgentRecord, now: Date) -> LeadAskLine.Job {
         let state = liveLeadPlanState(of: helper)
-        let phase: PlanGlance.Phase = switch leadPlanBucket(of: helper, state: state, lead: lead, now: now) {
-        case .needsYou: state == .failed ? .failed : .needsYou
-        case .working: .working
-        // A report ends the job. A later turn that ends without one (an
-        // acknowledgement) does not reopen it.
-        case .waiting, .finished: helper.lastReport.map { $0.filedAt >= since } == true ? .done : .idle
+        let reported = helper.lastReport.flatMap { $0.filedAt >= since ? $0.filedAt : nil }
+        let phase: PlanGlance.Phase
+        var why: String?, endedAt: Date?
+        switch leadPlanBucket(of: helper, state: state, lead: lead, now: now) {
+        case .needsYou: phase = state == .failed ? .failed : .needsYou
+        case .working:
+            phase = .working
+            // Array resumes it by itself, so it counts as working, as in the sidebar.
+            if usagePauses[helper.id] != nil { why = "paused for usage" }
+        case .waiting, .finished:
+            // A report ends the job. A later turn that ends without one (an
+            // acknowledgement) does not reopen it.
+            if let reported { phase = .done; endedAt = reported }
+            else if let ended = endedWithoutReport(helper, since: since, lead: lead, now: now) {
+                phase = .ended; endedAt = ended
+                why = switch helper.latestTerminalEvent?.outcome {
+                case .failed, .runtimeError: "failed, no report"
+                case .interrupted, .cancelled: "stopped, no report"
+                default: "no report"
+                }
+            } else {
+                phase = .idle
+                why = usagePauses[helper.id] != nil ? "paused for usage"
+                    : idleWaitingFact(for: helper.id, now: now) != nil ? "waiting on a background command" : "no report yet"
+            }
         }
         let status = helper.declaredStatus.flatMap { $0.declaredAt >= since ? $0 : nil }
         let model = helper.harness.flatMap { AgentModelCatalog.shared.displayName(for: helper.model, harness: $0) } ?? helper.model
         return .init(helper: helper.id, title: title, model: model, phase: phase,
-                     now: phase == .needsYou ? status?.needsYou : phase == .working ? status?.now : nil)
+                     now: phase == .needsYou ? status?.needsYou : why ?? (phase == .working ? status?.now : nil), endedAt: endedAt)
+    }
+
+    /// When a job with no report ended, once nothing will continue it and the
+    /// lead has ended a turn since (its chance to retry), or a day has passed.
+    /// Nil while it is still open. The job is over, not done.
+    private func endedWithoutReport(_ helper: AgentRecord, since: Date, lead: AgentRecord, now: Date) -> Date? {
+        // A turn cut off by a quit has a start and no end.
+        let ended = [helper.runCompletedAt, helper.failedAt, helper.latestTurnAt].compactMap { $0 }.max().flatMap { $0 >= since ? $0 : nil }
+        let leadSince = ended.flatMap { e in lead.runCompletedAt.map { $0 > e } } ?? false
+        guard leadSince || now.timeIntervalSince(ended ?? since) > Self.leadAskRecentWindow,
+              !helperMayContinue(helper.id, now: now) else { return nil }
+        return ended ?? since
     }
 
     private static func leadAskLine(id: String, title: String, jobs: [LeadAskLine.Job], leadLine: String?, unfiled: Bool = false) -> LeadAskLine {
         func text(_ j: LeadAskLine.Job) -> String {
             switch j.phase {
             case .failed: "\(j.title) failed"
-            case .idle: "\(j.title), no report yet"
+            case .idle: "\(j.title), \(j.now ?? "no report yet")"
             default: j.now.map { "\(j.title): \($0)" } ?? j.title
             }
         }
@@ -264,7 +299,8 @@ extension AgentSupervisor {
             let line = Self.leadAskLine(id: ask.id.uuidString, title: Self.askExcerpt(ask.words, limit: 60),
                                         jobs: ask.assignments.compactMap { leadAskJob($0, lead: lead, now: now) },
                                         leadLine: current == ask.id ? said ?? "lead is on it" : nil)
-            return line.phase == .quiet && now.timeIntervalSince(ask.openedAt) > Self.leadAskRecentWindow ? nil : line
+            let settled = line.jobs.compactMap(\.endedAt).max().map { max($0, ask.openedAt) } ?? ask.openedAt
+            return line.phase == .quiet && now.timeIntervalSince(settled) > Self.leadAskRecentWindow ? nil : line
         }
         // Live helpers on no ask: unfiled work, and helpers from before asks.
         let filed = Set(file.asks.flatMap(\.assignments).map(\.helperId))

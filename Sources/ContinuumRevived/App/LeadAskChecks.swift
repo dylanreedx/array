@@ -26,6 +26,9 @@ enum LeadAskChecks {
         import re
             # The last one: a helper's message also names its lead, after the lead's own prompt.
             held = re.findall('HOLD-([a-z]+)', json.dumps(o))
+            if 'FAIL-turn' in json.dumps(o):
+                emit({'type':'result','subtype':'error_during_execution','is_error':True,'session_id':sid,'result':'the fixture turn failed','duration_ms':1,'num_turns':1})
+                continue
             if held:
                 while not os.path.exists(os.path.join('\(b.binDir.path)', 'release-' + held[-1])): fixture_pause(.02)
         """)
@@ -264,5 +267,126 @@ enum LeadAskChecks {
         try expect(line.qaPile.isEmpty, "finished helpers still sit on the line")
         try still("settled")
         print("Lead ask strip passed: names the ask and its live line, decision first, no tallies over six idle leftovers and a stale plan, finished work leaves")
+    }
+}
+
+extension LeadAskChecks {
+    /// `--lead-ask-ended-check`. A helper that never reports must not keep its
+    /// ask on the line for good, however its turn ended; one that will go on by
+    /// itself (paused for usage, or waiting on a process) must.
+    static func runEnded() async throws {
+        let b = try bench("lead-ask-ended")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        // Wide enough for the line to say why, not only what.
+        tile.removeFromSuperview()
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+        let window = SidebarParityCapture.KeyWindow(contentRect: tile.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = tile
+        window.orderFrontOffscreenForChecks()
+        defer { line.close(); window.orderOut(nil) }
+        let tracker = AgentProcessTracker(internalPathPrefixes: [])
+        let previous = supervisor.processTracker
+        supervisor.processTracker = tracker
+        tracker.onJobsEnded = nil
+        defer { supervisor.processTracker = previous }
+
+        func leadEnds(_ name: String) async throws {
+            try release(b, name)
+            try await AgentPresenceChecks.eventually("lead-ask: the lead's turn \(name) did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        }
+        /// The helper's turn is over and reported nothing.
+        func over(_ id: AgentID, _ what: String) async throws {
+            try await AgentPresenceChecks.eventually("lead-ask: \(what) did not end", timeout: 15) {
+                supervisor.records[id]?.runCompletedAt != nil && !supervisor.isRunning(id)
+            }
+            try expect(supervisor.records[id]?.lastReport == nil, "\(what) reported")
+        }
+        func gone(_ ask: String, _ when: String) async throws {
+            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == "Last: " + ask }
+            try expect(line.qaLineText == "Last: " + ask, "\(when): the line still reads \"\(line.qaLineText)\"")
+            try expect(line.qaPile.isEmpty, "\(when): its helper still sits on the line")
+        }
+        func stays(_ words: String, _ when: String) async throws {
+            // Longer than the line's repaint cadence, so a late repaint counts.
+            try await Task.sleep(for: .milliseconds(800))
+            try expect(line.qaLineText.contains(words), "\(when): the line reads \"\(line.qaLineText)\", not \"\(words)\"")
+        }
+        func row(_ title: String) -> PlanGlance.Step? { line.glance?.steps.first { $0.title.hasPrefix(title) } }
+
+        var failures: [String] = []
+        func attempt(_ body: () async throws -> Void) async { do { try await body() } catch { failures.append("\(error)") } }
+
+        // Ended. The lead's turn ends first, so the job is open until it has had another.
+        try await send(b, .sendPrompt(AgentPrompt("Tidy the palette\nHOLD-enda")))
+        try await running(b, lead, "the first turn")
+        let ended = try await delegate(b, "Palette job", task: "HOLD-palette tidy")
+        try await running(b, ended, "the palette helper")
+        try await leadEnds("enda")
+        try release(b, "palette")
+        try await over(ended, "the palette helper")
+        try await stays("Palette job, no report yet", "the lead has not had a turn since")
+        try await send(b, .sendPrompt(AgentPrompt("Check the footer\nHOLD-endb")))
+        try await running(b, lead, "the next turn")
+        try await leadEnds("endb")
+        await attempt { try await gone("Check the footer", "ended without a report") }
+
+        // Stopped.
+        try await send(b, .sendPrompt(AgentPrompt("Speed up search\nHOLD-stop")))
+        try await running(b, lead, "the search turn")
+        let stopped = try await delegate(b, "Search job", task: "HOLD-search measure")
+        try await running(b, stopped, "the search helper")
+        supervisor.stop(stopped)
+        try await over(stopped, "the stopped helper")
+        try await leadEnds("stop")
+        await attempt { try await gone("Speed up search", "stopped without a report") }
+
+        // Failed, then the lead ended a turn.
+        try await send(b, .sendPrompt(AgentPrompt("Fix the export\nHOLD-fail")))
+        try await running(b, lead, "the export turn")
+        let failed = try await delegate(b, "Export job", task: "FAIL-turn export")
+        try await over(failed, "the failing helper")
+        try expect(supervisor.records[failed]?.latestTerminalEvent?.outcome == .failed, "the helper did not fail: \(String(describing: supervisor.records[failed]?.latestTerminalEvent))")
+        try await leadEnds("fail")
+        await attempt { try await gone("Fix the export", "failed and handled") }
+
+        // All three are still in the list, and none reads as finished well.
+        for title in ["Palette job", "Search job", "Export job"] {
+            let found = row(title)
+            if found.map({ $0.title.contains("no report") && PlanGlance.word($0.phase) == "Ended" }) != true {
+                failures.append("\(title) in the list reads \(String(describing: found))")
+            }
+        }
+        guard failures.isEmpty else { throw Failure(description: failures.joined(separator: "\n")) }
+
+        // Waiting on a process of its own: still open after the lead's turn.
+        try await send(b, .sendPrompt(AgentPrompt("Run the long benchmark\nHOLD-wait")))
+        try await running(b, lead, "the benchmark turn")
+        let waiting = try await delegate(b, "Benchmark job", task: "HOLD-long bench")
+        try await running(b, waiting, "the benchmark helper")
+        tracker.knownAgents = { [waiting] }
+        tracker.publish([waiting.rawValue.uuidString: [AgentBackgroundJob(id: "job-4242", owner: waiting.rawValue.uuidString, rootPid: 4242,
+            pids: [4242], startTimes: [:], label: "swift build", commandLine: "swift build", ports: [], startedAt: Date(), detached: true)]])
+        try release(b, "long")
+        try await over(waiting, "the benchmark helper")
+        try await leadEnds("wait")
+        try await stays("Benchmark job, waiting on a background", "its process still runs")
+        tracker.publish([:])
+        try await gone("Run the long benchmark", "its process ended and nothing followed")
+
+        // Paused for usage: a failed turn that Array resumes by itself.
+        try await send(b, .sendPrompt(AgentPrompt("Review the release\nHOLD-pause")))
+        try await running(b, lead, "the review turn")
+        let paused = try await delegate(b, "Review job", task: "FAIL-turn review")
+        try await over(paused, "the paused helper")
+        guard let stop = AgentUsageLimitStop.classify(errorMessage: "You've hit your usage limit", now: Date()) else { throw Failure(description: "lead-ask: no usage stop") }
+        supervisor.qaSetUsagePause(AgentUsagePause(harness: .claudeCode, accountId: nil, stop: stop, stoppedAt: Date(), resumesAutomatically: true), for: paused)
+        try await leadEnds("pause")
+        try await stays("Review job: paused for usage", "the helper is paused")
+        supervisor.qaSetUsagePause(nil, for: paused)
+        try await gone("Review the release", "the pause ended and nothing followed")
+        print("Lead ask ended passed: ended, stopped and failed jobs leave the line after the lead's turn and stay listed as Ended; waiting and paused helpers stay on it")
     }
 }

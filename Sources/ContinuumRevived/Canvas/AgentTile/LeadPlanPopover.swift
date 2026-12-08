@@ -10,7 +10,8 @@ import QuartzCore
 
 /// What the line and the popover show, derived once from the model.
 struct PlanGlance: Equatable {
-    enum Phase: Equatable { case needsYou, failed, working, idle, done, todo }
+    /// `ended`: over without a report, so neither waiting nor done.
+    enum Phase: Equatable { case needsYou, failed, working, idle, done, ended, todo }
     /// `ask`: the row is something Dylan asked for; the rows under it are its jobs.
     enum Owner: Equatable { case lead, you, helper(Int), unassigned, ask }
     struct Helper: Equatable {
@@ -139,6 +140,7 @@ struct PlanGlance: Equatable {
         case .failed: ["Failed", age(ago)].compactMap { $0 }.joined(separator: " · ")
         case .working: "Running"
         case .idle: "Waiting"
+        case .ended: "Ended"
         case .done: "Done"
         case .todo: nil
         }
@@ -185,7 +187,7 @@ enum PlanInk {
         case .failed: .accentFailed
         case .working: .accentWorking
         case .done: .accentDone
-        case .idle, .todo: nil
+        case .idle, .ended, .todo: nil
         }
     }
     static func ring(_ p: PlanGlance.Phase, theme: TokenTheme) -> NSColor {
@@ -427,7 +429,7 @@ enum PlanOrbHover {
         case .needsYou: "questionmark.circle.fill"
         case .failed: "exclamationmark.triangle.fill"
         case .done: "checkmark.circle"
-        case .working, .idle, .todo: nil
+        case .working, .idle, .ended, .todo: nil
         }
     }
     static func stateText(_ h: PlanGlance.Helper) -> String { PlanGlance.word(h.phase, ago: h.ago) ?? "" }

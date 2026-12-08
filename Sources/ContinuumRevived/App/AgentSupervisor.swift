@@ -11352,6 +11352,7 @@ final class AgentSupervisor {
 
     private func usagePausesChanged(_ id: AgentID) {
         notifyTurnCapabilitiesChanged(id)
+        noteLeadPlanActivity(id)
         onUsagePausesChanged?()
     }
 
@@ -11994,6 +11995,14 @@ final class AgentSupervisor {
     var heldBackgroundGrace: TimeInterval = 30
     static let helperNoReportStatus = "ended its turn without filing a report"
     static let helperBackgroundRunningStatus = "ended its turn with background work still running"
+
+    /// `.plans/119`: something will start this helper's next turn, or it is in
+    /// one: a turn, a pause for usage, a queued or held message, a process or
+    /// helper of its own.
+    func helperMayContinue(_ id: AgentID, now: Date) -> Bool {
+        isRunning(id) || usagePauses[id] != nil || queuedWorkItemsCache[id]?.isEmpty == false || heldForReadiness[id] != nil
+            || heldHelperCompletions[id] != nil || idleWaitingFact(for: id, now: now) != nil || helperHasBackgroundWork(id)
+    }
 
     private func helperHasBackgroundWork(_ id: AgentID) -> Bool {
         if let runner = (runners[id] ?? idleSessionRunners[id]) as? AgentSteeringRunning,
