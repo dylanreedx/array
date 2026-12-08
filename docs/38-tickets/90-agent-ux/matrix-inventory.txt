@@ -313,6 +313,7 @@ check --managed-run-ledger-check
 check --managed-setting-check
 check --markdown-frame-observer-check
 check --markdown-visible-rows-check
+check --markdown-park-wake-check
 check --markdown-visible-rows-zoom-cost-check
 check --menu-contract-check
 check --multi-zone-render-check
@@ -976,6 +977,7 @@ leg run_app_check .build/debug/Array --managed-run-ledger-check
 leg run_app_check .build/debug/Array --managed-setting-check
 leg run_app_check .build/debug/Array --markdown-frame-observer-check
 leg run_app_check .build/debug/Array --markdown-visible-rows-check
+leg run_app_check .build/debug/Array --markdown-park-wake-check
 leg run_app_check .build/debug/Array --markdown-visible-rows-zoom-cost-check
 leg run_app_check .build/debug/Array --menu-contract-check
 leg run_app_check .build/debug/Array --multi-zone-render-check

@@ -3117,6 +3117,9 @@ run_app_check .build/debug/Array --zoom-reflow-check
 # interleaved pairs: switch on must repaint fewer layers every pair, at most half
 # the Markdown text views, and never remount a row during a zoom. ms reported only.
 run_app_check .build/debug/Array --markdown-visible-rows-zoom-cost-check
+# A tile far-parked while its Markdown is scrolled or resized must come back with
+# every row the clip shows attached.
+run_app_check .build/debug/Array --markdown-park-wake-check
 # AppKit makes every text view outside a clip view observe EVERY view's frame
 # changes; a visible-rows document's unattached rows made one unrelated frame
 # change cost 423 µs instead of 2.5 in the motion scene.

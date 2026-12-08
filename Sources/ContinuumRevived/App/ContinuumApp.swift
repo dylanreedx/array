@@ -3712,6 +3712,23 @@ enum ContinuumApp {
 
         // Zoom cost with the visible-rows switch on and off, interleaved pairs
         // in the motion workload's real scene, off-screen.
+        if CommandLine.arguments.contains("--markdown-park-wake-check") {
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            Task { @MainActor in
+                do {
+                    try await MarkdownParkWakeChecks.run()
+                    print("ContinuumRevivedMarkdownParkWakeChecks passed")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+            return
+        }
+
         if CommandLine.arguments.contains("--markdown-visible-rows-zoom-cost-check") {
             _ = NSApplication.shared
             NSApp.setActivationPolicy(.prohibited)

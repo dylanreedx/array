@@ -51,7 +51,7 @@ final class CanvasMotionWorkload {
     /// `CANVAS_MOTION_SUBAGENTS`: tile-less helpers folded under the agents above.
     private let subagentIDs: [AgentID]
     let agentTileIDs: [UUID]
-    private let markdownTileIDs: [UUID]
+    let markdownTileIDs: [UUID]
     private let defaults: UserDefaults
     private let defaultsName: String
     private var closed = false
