@@ -530,6 +530,49 @@ func runAgentSteeringChecks(waitInputOnly: Bool = false, helperCompletionOnly: B
             }
         }
 
+        // A busy main thread: claude's whole stream, the subagent's success
+        // included, is read before Array handles the lead's result. The result
+        // must not mark that subagent interrupted just because the runner has
+        // already closed it. Main is held until the runner is past the stream.
+        do {
+            final class Box: @unchecked Sendable { var runner: ClaudeAgentRunner? }
+            let box = Box()
+            let h = try Harness(.claude, idleTimeout: nil, makeRunner: { launch in
+                let runner = AgentSupervisor.productionRunner(for: launch)
+                box.runner = runner as? ClaudeAgentRunner
+                return runner
+            })
+            defer { h.tearDown() }
+            onPath(h)
+            let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("ContinuumRevivedCoreChecks/Fixtures/claude-async-subagent.jsonl")
+            try FileManager.default.copyItem(at: fixture, to: h.bin.appendingPathComponent("replay.jsonl"))
+            h.supervisor.qaClaudeIdleSystem = (24 * gib, .normal)
+            let child = AgentID(rawValue: AgentRecord.observedChildID(
+                parentAgentID: h.id.rawValue, toolUseID: "toolu_0164hvbb7oKHD8HqnBRJVh8E"))
+            // Every outcome the child is given, not only the last: a success
+            // arriving afterwards would hide an "interrupted" the user saw.
+            var childOutcomes: [TurnOutcome] = []
+            let observer = h.supervisor.addDeliveredEventObserver { id, event in
+                if id == child, case let .turnCompleted(_, _, outcome, _) = event { childOutcomes.append(outcome) }
+            }
+            defer { h.supervisor.removeDeliveredEventObserver(observer) }
+            try expect(h.supervisor.send("REPLAY", to: h.id), "busy main: send refused")
+            func streamRead() -> Bool {
+                guard let runner = box.runner else { return false }
+                return runner.hasUnsolicitedTurn && !runner.hasBackgroundWork && !runner.hasOpenSubagents
+            }
+            let deadline = Date().addingTimeInterval(10)
+            while !streamRead(), Date() < deadline { usleep(10_000) }
+            try expect(streamRead(), "busy main: the runner never read the whole stream")
+            try await eventually("busy main: the subagent never settled") {
+                childOutcomes.contains(.completed)
+            }
+            try expect(childOutcomes == [.completed],
+                       "busy main: the subagent only reported success, but Array gave it \(childOutcomes)")
+        }
+
         print("Claude idle checks passed: adaptive limits, protected work, helper process exit, same-session resume, early-exit wake and subagent notification gap")
         return
     }

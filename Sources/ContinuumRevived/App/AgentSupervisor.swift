@@ -18101,8 +18101,16 @@ final class AgentSupervisor {
             // exit closes them; a result with no unreported child closes orphans.
             // A shell job is not a child and holds none of them open. Leaving
             // claude's roster is not a report: the notification can follow.
+            //
+            // The runner reads ahead of this thread: a child can already be
+            // closed there while its own result is still queued behind this
+            // event. Read first, then queue behind those results, so only a
+            // child that never got one is settled here.
             if (runner as? AgentSteeringRunning)?.hasOpenSubagents != true {
-                interruptWorkingClaudeMirroredChildren(of: id)
+                DispatchQueue.main.async { [weak self, weak runner] in
+                    guard (runner as? AgentSteeringRunning)?.hasOpenSubagents != true else { return }
+                    self?.interruptWorkingClaudeMirroredChildren(of: id)
+                }
             }
         default:
             break
