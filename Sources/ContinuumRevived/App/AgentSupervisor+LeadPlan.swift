@@ -74,6 +74,9 @@ struct LeadPlanPresentation: Equatable {
     var options: [String] = []
     /// Header text when the drawer is not just a plan ("Helpers · 1 working").
     var title: String? = nil
+    /// `.plans/119`: what Dylan asked this lead for. The strip reads only these
+    /// and the decision, never a count.
+    var asks: [LeadAskLine] = []
 
     private var rows: [Step] { steps.filter { !$0.isSection } }
     var summary: String {
@@ -302,7 +305,8 @@ extension AgentSupervisor {
             }
         }
         let decision = declared?.needsYou
-        guard !steps.isEmpty || decision != nil else { return nil }
+        let asks = leadAskLines(for: id, now: now)
+        guard !steps.isEmpty || decision != nil || !asks.isEmpty else { return nil }
         var title: String?
         if plan.isEmpty || !roster.isEmpty {
             var parts = ["Helpers"]
@@ -314,7 +318,7 @@ extension AgentSupervisor {
         }
         var out = LeadPlanPresentation(steps: steps, collapsed: lead.leadPlanCollapsed, decision: decision,
                                        options: decision == nil ? [] : (declared?.options ?? []), title: title)
-        out.entries = entries; out.tail = tail; out.counts = counts
+        out.entries = entries; out.tail = tail; out.counts = counts; out.asks = asks
         return out
     }
 

@@ -3066,6 +3066,21 @@ enum ContinuumApp {
             }
             NSApp.run()
         }
+        // `.plans/119`: what Dylan asked a lead for, and what is happening to it.
+        if CommandLine.arguments.contains("--lead-ask-anchor-check") || CommandLine.arguments.contains("--lead-ask-strip-check") {
+            let strip = CommandLine.arguments.contains("--lead-ask-strip-check")
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    if strip { try await LeadAskChecks.runStrip() } else { try await LeadAskChecks.runAnchor() }
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
         // The lead footer and the sidebar agree on helper state (2026-12-04).
         if CommandLine.arguments.contains("--sidebar-footer-idle-check") {
             _ = NSApplication.shared

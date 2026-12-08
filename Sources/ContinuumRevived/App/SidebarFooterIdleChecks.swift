@@ -91,7 +91,7 @@ enum SidebarFooterIdleChecks {
         }
         func footerLine(_ phase: String) throws -> String {
             footer.layoutSubtreeIfNeeded()
-            if let stillsDir {
+            if let stillsDir, !footer.isHidden {
                 try ManagedLeadPlanChecks.stills(tile, view: footer, to: stillsDir, name: "footer-\(phase)")
             }
             return footer.qaLineText
@@ -108,7 +108,7 @@ enum SidebarFooterIdleChecks {
         guard mid.working == 2, mid.chips == ["working", "working"] else {
             throw Failure(description: "mid-turn: the sidebar did not show two working helpers: \(report.joined(separator: "; "))")
         }
-        guard midFooter.contains("2 running"), !midFooter.contains("idle") else {
+        guard footer.presentation?.counts.working == 2, midFooter.contains("Unfiled"), !midFooter.contains("idle") else {
             throw Failure(description: "mid-turn: the footer disagrees with the sidebar: \(report.joined(separator: "; "))")
         }
 
@@ -127,7 +127,7 @@ enum SidebarFooterIdleChecks {
         let end = try sidebar("done")
         let endFooter = try footerLine("done")
         report.append("finished: sidebar \"\(end.line)\" chips \(end.chips), footer \"\(endFooter)\"")
-        guard end.working == 0, end.done == 2, !endFooter.contains("running"), !endFooter.contains("idle") else {
+        guard end.working == 0, end.done == 2, endFooter.isEmpty else {
             throw Failure(description: "finished: the footer and sidebar disagree: \(report.joined(separator: "; "))")
         }
         var unexpectedEvents: [String] = []
@@ -177,7 +177,7 @@ enum SidebarFooterIdleChecks {
             let line = try footerLine(phase)
             report.append("\(phase): \(line)")
             if footer.presentation?.counts.working != (running ? 1 : 0)
-                || line.contains("running") != running {
+                || line.contains("Unfiled") != running {
                 stale.append("\(phase) expected Running=\(running), got \"\(line)\"")
             }
         }

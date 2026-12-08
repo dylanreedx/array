@@ -45,6 +45,10 @@ extension WorkspaceAPIService {
         // Never refused: entries Array cannot use are left out and named.
         let prepared = request.contract?.prepared(checkoutRoot: record.checkoutRoot)
         let generationAtDispatch = runtime.interactionGeneration
+        // `.plans/119`: the ask this delegation serves, read at request time
+        // (approval can outlast the turn that asked): its retryOf's ask, else
+        // the ask of the user-started turn it runs in, else unfiled.
+        let askAtRequest = supervisor.leadAskForDelegation(lead: agentId, retryOf: request.retryOf)
 
         // 2. Reserve the operation BEFORE any effect (§10.2). Same key + same
         //    payload replays; same key + different payload conflicts; an evicted
@@ -300,6 +304,10 @@ extension WorkspaceAPIService {
                 op.childAgentId = childId
             }
             if let delegatedCard { adoptDelegatedCard(delegatedCard, child: childId, lead: agentId) }
+            // A continued retry too: the same helper, but a new attempt, so an
+            // older report does not count for it.
+            supervisor.recordLeadAssignment(lead: agentId, helper: childId, title: spawnRequest.displayLabel, task: request.task,
+                                            requestId: requestId, retryOf: request.retryOf, askId: askAtRequest)
             // The child's first turn is agent-started too: it continues the chain.
             recordMessageChain(target: childId, hops: messageChainHops(for: agentId) + 1)
             let child = supervisor.records[childId]

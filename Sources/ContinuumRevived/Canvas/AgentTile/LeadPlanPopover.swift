@@ -11,7 +11,8 @@ import QuartzCore
 /// What the line and the popover show, derived once from the model.
 struct PlanGlance: Equatable {
     enum Phase: Equatable { case needsYou, failed, working, idle, done, todo }
-    enum Owner: Equatable { case lead, you, helper(Int), unassigned }
+    /// `ask`: the row is something Dylan asked for; the rows under it are its jobs.
+    enum Owner: Equatable { case lead, you, helper(Int), unassigned, ask }
     struct Helper: Equatable {
         var id: AgentID
         var name: String
@@ -34,10 +35,30 @@ struct PlanGlance: Equatable {
     var decision: String?
     var options: [String] = []
 
+    /// `.plans/119`: what the strip says, and the popover's rows once the lead
+    /// has any ask of its own.
+    var asks: [LeadAskLine] = []
+    var showsAsks: Bool { asks.contains { !$0.unfiled } }
+
     init(_ m: LeadPlanDrawerModel, leadID: AgentID) {
         self.leadID = leadID
         decision = m.decision
         options = m.options
+        asks = m.asks
+        if showsAsks {
+            for ask in asks {
+                if !ask.unfiled {
+                    let phase: Phase = switch ask.phase { case .needsYou: .needsYou; case .working: .working; case .waiting: .idle; case .quiet: .todo }
+                    steps.append(.init(title: ask.title, owner: .ask, phase: phase))
+                }
+                for job in ask.jobs {
+                    helpers.append(.init(id: job.helper, name: job.title, model: job.model, phase: job.phase, step: ask.unfiled ? nil : steps.count))
+                    guard !ask.unfiled else { continue }
+                    steps.append(.init(title: job.now.map { "\(job.title): \($0)" } ?? job.title, owner: .helper(helpers.count - 1), phase: job.phase))
+                }
+            }
+            return
+        }
         func phase(_ p: LeadPlanDrawerModel.Phase) -> Phase {
             switch p { case .needsYou: .needsYou; case .failed: .failed; case .working: .working; case .idle: .idle; case .done: .done }
         }
@@ -97,9 +118,10 @@ struct PlanGlance: Equatable {
     }
     /// Most pressing first, as the line's pile stacks them: needing him or
     /// failed, then running, then idle; ties keep creation order.
-    static func pressing(_ hs: [Helper]) -> [Helper] {
+    static func pressing(_ hs: [Helper]) -> [Helper] { pressing(hs, phase: \.phase) }
+    static func pressing<T>(_ items: [T], phase: (T) -> Phase) -> [T] {
         func rank(_ p: Phase) -> Int { switch p { case .needsYou, .failed: 0; case .working: 1; case .idle: 2; default: 3 } }
-        return hs.enumerated().sorted { (rank($0.element.phase), $0.offset) < (rank($1.element.phase), $1.offset) }.map(\.element)
+        return items.enumerated().sorted { (rank(phase($0.element)), $0.offset) < (rank(phase($1.element)), $1.offset) }.map(\.element)
     }
     /// Helpers the plan does not name, live ones only (finished work is not
     /// news): the card's "Also" rows, so every helper is a click away.
@@ -116,7 +138,7 @@ struct PlanGlance: Equatable {
         case .needsYou: "Needs you"
         case .failed: ["Failed", age(ago)].compactMap { $0 }.joined(separator: " · ")
         case .working: "Running"
-        case .idle: "Idle"
+        case .idle: "Waiting"
         case .done: "Done"
         case .todo: nil
         }
@@ -125,7 +147,7 @@ struct PlanGlance: Equatable {
     /// whose own orb already says it.
     func ownerWord(_ s: Step) -> String? {
         switch s.owner {
-        case .lead: nil
+        case .lead, .ask: nil
         case .you: "You"
         case .unassigned: "Not started"
         case .helper(let i): helpers[i].model
@@ -380,7 +402,7 @@ enum PlanOrbs {
         case .helper(let i): .agent(g.helpers[i].id, working: true)
         case .lead: .agent(g.leadID, working: false)
         case .you: .you
-        case .unassigned: nil
+        case .unassigned, .ask: nil
         }
     }
     static func phase(_ s: PlanGlance.Step, in g: PlanGlance) -> PlanGlance.Phase {
@@ -664,7 +686,7 @@ final class PlanListView: NSView {
         }
         rail.isHidden = g.decision == nil || g.options.isEmpty
         setAccessibilityHelp((g.steps.enumerated().map { i, s in
-            ["\(i + 1). \(s.title)", g.ownerWord(s), PlanGlance.word(s.phase, ago: g.ago(of: s))].compactMap { $0 }.joined(separator: ", ")
+            [g.showsAsks ? s.title : "\(i + 1). \(s.title)", g.ownerWord(s), PlanGlance.word(s.phase, ago: g.ago(of: s))].compactMap { $0 }.joined(separator: ", ")
         } + g.also.map { "Also: \($0.name), \(PlanOrbHover.stateText($0))" }).joined(separator: "; "))
         needsLayout = true
         needsDisplay = true
@@ -797,9 +819,11 @@ final class PlanListView: NSView {
         let theme = effectiveTokenTheme
         let meta = PlanMetrics.meta(zoom)
         let headerMid = pad + headerHeight / 2
-        PlanInk.text(glance.hasPlan ? "Plan" : "Helpers", x: pad, midY: headerMid, maxX: bounds.width - pad, font: .token(.title, zoom: zoom), color: PlanInk.primary(theme))
-        PlanInk.text("\(glance.done) of \(glance.steps.count) done", x: pad, midY: headerMid, maxX: bounds.width - pad,
-                     font: meta, color: PlanInk.secondary(theme), alignRight: true)
+        PlanInk.text(glance.showsAsks ? "Asks" : glance.hasPlan ? "Plan" : "Helpers", x: pad, midY: headerMid, maxX: bounds.width - pad, font: .token(.title, zoom: zoom), color: PlanInk.primary(theme))
+        if !glance.showsAsks {
+            PlanInk.text("\(glance.done) of \(glance.steps.count) done", x: pad, midY: headerMid, maxX: bounds.width - pad,
+                         font: meta, color: PlanInk.secondary(theme), alignRight: true)
+        }
         if let d = glance.decision {
             let band = bandRect
             // The decision band: a full, even tint of its state; no edge.
@@ -819,8 +843,18 @@ final class PlanListView: NSView {
         let ownerRight = stateLeft - gap
         for (i, s) in glance.steps.enumerated() {
             let mid = rowRect(i).midY
-            PlanInk.text("\(i + 1)", x: pad, midY: mid, maxX: orbX, font: .monospacedDigitSystemFont(ofSize: meta.pointSize, weight: .medium),
-                         color: PlanInk.secondary(theme))
+            if !glance.showsAsks {
+                PlanInk.text("\(i + 1)", x: pad, midY: mid, maxX: orbX, font: .monospacedDigitSystemFont(ofSize: meta.pointSize, weight: .medium),
+                             color: PlanInk.secondary(theme))
+            }
+            // An ask is a heading at the panel's inset; its jobs sit under it.
+            if s.owner == .ask {
+                PlanInk.text(s.title, x: pad, midY: mid, maxX: stateLeft - gap, font: .token(.title, zoom: zoom), color: PlanInk.primary(theme))
+                if s.phase != .todo, let w = PlanGlance.word(s.phase) {
+                    PlanInk.pill(w, s.phase, x: bounds.width - pad, midY: mid, font: meta, theme: theme, zoom: zoom, alignRight: true)
+                }
+                continue
+            }
             if let w = PlanGlance.word(s.phase, ago: glance.ago(of: s)) {
                 PlanInk.pill(w, s.phase, x: bounds.width - pad, midY: mid, font: meta, theme: theme, zoom: zoom, alignRight: true)
             }
@@ -834,7 +868,7 @@ final class PlanListView: NSView {
                          color: s.phase == .done ? PlanInk.secondary(theme) : PlanInk.primary(theme))
         }
         guard !glance.also.isEmpty else { return }
-        PlanInk.text("Also", x: titleX, midY: alsoTop + alsoHeadHeight / 2, maxX: bounds.width - pad, font: meta, color: PlanInk.secondary(theme))
+        PlanInk.text(glance.showsAsks ? "Unfiled" : "Also", x: titleX, midY: alsoTop + alsoHeadHeight / 2, maxX: bounds.width - pad, font: meta, color: PlanInk.secondary(theme))
         for (j, h) in alsoShown.enumerated() {
             let mid = alsoRowRect(j).midY
             // The state as the line's orb hover says it: the sidebar's glyph and

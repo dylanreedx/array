@@ -31,6 +31,7 @@ struct LeadPlanDrawerModel: Equatable {
     var decision: String? = nil
     var options: [String] = []
     var collapsed: Bool = false
+    var asks: [LeadAskLine] = []
 }
 
 extension LeadPlanDrawerModel {
@@ -58,7 +59,7 @@ extension LeadPlanDrawerModel {
             }
             return Step(title: e.title, owner: owner, done: e.state == .done && e.ownerKind != .helpers)
         }
-        self.init(steps: steps, strays: p.tail.map(helper), decision: p.decision, options: p.options, collapsed: p.collapsed)
+        self.init(steps: steps, strays: p.tail.map(helper), decision: p.decision, options: p.options, collapsed: p.collapsed, asks: p.asks)
     }
 
     enum StepPhase: Equatable { case needsYou, failed, working, idle, todo, done }
@@ -80,8 +81,9 @@ extension LeadPlanDrawerModel {
 }
 
 /// The resting line in the status row, beside the context meter: a pile of up
-/// to four helper orbs (the most pressing in front) and one sentence, "0 of 5 ·
-/// 1 running · 2 idle · 2 need you". A click opens the whole plan in a
+/// to four helper orbs (the most pressing in front) and what Dylan asked for
+/// with what is happening to it, "Fix the zoom lag: Benchmark: pair 3 of 5 ·
+/// +2". Never a tally of helpers (`.plans/119`). A click opens the whole plan in a
 /// `ChoicePopoverController` panel above it; a second click, Escape or a click
 /// elsewhere closes it. Everything updates in place.
 @MainActor
@@ -200,7 +202,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         defer { qaOnUpdate?(value) }
         presentation = value
         glance = value.flatMap { p in leadID.map { PlanGlance(LeadPlanDrawerModel(from: p), leadID: $0) } }
-        let hide = glance == nil
+        let hide = glance.map { candidates($0).isEmpty } ?? true
         if hide, isOpen { popover.dismiss() }
         rebuildPile()
         refit()
@@ -225,7 +227,9 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
     /// the pile only changes when a helper's state does.
     private func rebuildPile() {
         guard let glance else { orbs.forEach { $0.removeFromSuperview() }; orbs = []; return }
-        let ranked = PlanGlance.pressing(glance.helpers.filter { $0.phase != .done }).prefix(4)
+        // The helpers on what the line names first, not every helper.
+        let shown = glance.asks.first { $0.phase != .quiet }?.jobs.map(\.helper) ?? []
+        let ranked = PlanGlance.pressing(glance.helpers.filter { $0.phase != .done && shown.contains($0.id) }).prefix(4)
         var next: [PlanOrbView] = []
         for h in ranked {
             let kind = PlanOrbView.Kind.agent(h.id, working: true)
@@ -243,20 +247,29 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         needsLayout = true
     }
 
+    /// What the line may say, widest first: the decision and the open asks,
+    /// most pressing first, each with its live line.
     private func candidates(_ g: PlanGlance) -> [[(String, PlanGlance.Phase?)]] {
-        let progress: (String, PlanGlance.Phase?) = ("\(g.done) of \(g.steps.count)", nil)
-        let attention: (String, PlanGlance.Phase?)? = g.needsYou > 0 ? ("\(g.needsYou) need\(g.needsYou == 1 ? "s" : "") you", .needsYou) : nil
-        var full = g.hasPlan ? [progress] : []
-        if g.working > 0 { full.append(("\(g.working) running", nil)) }
-        if g.idle > 0 { full.append(("\(g.idle) idle", nil)) }
-        if let attention { full.append(attention) }
-        // Narrower: what needs him survives longest, then progress.
-        guard g.hasPlan else {
-            // No plan: what needs him, else the helpers' own count.
-            let count: (String, PlanGlance.Phase?) = ("\(g.helpers.count) helper\(g.helpers.count == 1 ? "" : "s")", nil)
-            return [full.isEmpty ? [count] : full, [attention ?? count]]
+        typealias Part = (String, PlanGlance.Phase?)
+        func cut(_ s: String, _ n: Int) -> String { AgentSupervisor.askExcerpt(s, limit: n) }
+        // Each item in its full and its short wording.
+        var items: [(full: Part, short: Part)] = []
+        if let d = g.decision { items.append((("Needs you: " + cut(d, 48), .needsYou), ("Needs you: " + cut(d, 24), .needsYou))) }
+        for ask in g.asks where ask.phase != .quiet {
+            let needs = ask.phase == .needsYou
+            let said = ask.line.map { ": " + cut($0, 44) } ?? ""
+            items.append(((needs ? "Needs you: " + cut(ask.line ?? ask.title, 48) : cut(ask.title, 32) + said, needs ? .needsYou : nil),
+                          (needs ? "Needs you: " + cut(ask.line ?? ask.title, 24) : cut(ask.title, 24), needs ? .needsYou : nil)))
         }
-        return [full, [progress] + (attention.map { [$0] } ?? []), [attention ?? progress]]
+        guard let first = items.first else {
+            // Nothing open. The line stays as the way into the recent asks, or
+            // into a posted plan.
+            if let last = g.asks.first { return [[("Last: " + cut(last.title, 40), nil)], [("Last: " + cut(last.title, 20), nil)], [("Asks", nil)]] }
+            return g.hasPlan && !g.steps.isEmpty ? [[("Plan", nil)]] : []
+        }
+        func more(_ shown: Int) -> [Part] { items.count > shown ? [("+\(items.count - shown)", nil)] : [] }
+        return (items.count > 1 ? [[first.full, items[1].full] + more(2)] : [])
+            + [[first.full] + more(1), [first.short] + more(1), [first.short], [first.0.1 == nil ? ("Asks", nil) : ("Needs you", .needsYou)]]
     }
 
     private func width(of p: [(String, PlanGlance.Phase?)]) -> CGFloat {
@@ -274,7 +287,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
             let all = candidates(g)
             parts = all.first { width(of: $0) <= widthBudget } ?? all.last ?? []
         } else { parts = [] }
-        setAccessibilityLabel(glance.map { "Plan: " + candidates($0)[0].map(\.0).joined(separator: ", ") })
+        setAccessibilityLabel(glance.map { "Asks: " + (candidates($0).first ?? []).map(\.0).joined(separator: ", ") })
         setAccessibilityValue(isOpen ? "open" : "closed")
         invalidateIntrinsicContentSize()
         needsLayout = true
@@ -283,7 +296,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
     }
 
     /// The width it takes at its fullest, which the row charges first.
-    var naturalWidth: CGFloat { glance.map { width(of: candidates($0)[0]) } ?? 0 }
+    var naturalWidth: CGFloat { glance.flatMap { candidates($0).first }.map(width(of:)) ?? 0 }
 
     override var intrinsicContentSize: NSSize {
         // The status row's content height (its 28 pt less 4 pt insets).
