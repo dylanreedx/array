@@ -321,7 +321,8 @@ Witness: `--lead-ask-intent-check`. Where it differs from sections 4–6:
 - **The brief** (228 of 230 words) swaps "Plan first…" for the ask sentence.
 - **An ask stays open while the lead works on its results.** From a helper's report until the
   lead ends a turn, the strip says "results are in" or "lead is on the results". It also
-  stays while a background command of the lead's own runs. Which ask a turn Dylan did not
+  stays while a background command of the lead's own runs. A report older than a day no longer
+  counts, so a lead that is stopped, fails or is quit after a report cannot hold the line. Which ask a turn Dylan did not
   start is about is only used for this line, never to place a delegation.
 - **Only a turn the lead completed counts** for "results are in" and for jobs without a report.
   Quitting stops the lead and its helpers in any order, so a stopped lead's end time could make

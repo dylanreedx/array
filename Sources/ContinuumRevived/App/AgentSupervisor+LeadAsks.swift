@@ -230,11 +230,13 @@ extension AgentSupervisor {
     }
 
     /// A helper of this ask reported and the lead has not completed a turn since.
-    private func leadHasResults(of ask: LeadAsk, lead: AgentID) -> Bool {
+    /// A report older than a day no longer counts: a lead stopped, failed or
+    /// quit after it may never complete another turn.
+    private func leadHasResults(of ask: LeadAsk, lead: AgentID, now: Date = Date()) -> Bool {
         let ended = records[lead].flatMap(leadCompletedAt) ?? .distantPast
         return ask.closed == nil && ask.assignments.contains { a in
             guard a.superseded != true, let at = records[AgentID(rawValue: a.helperId)]?.lastReport?.filedAt else { return false }
-            return at >= a.startedAt && at > ended
+            return at >= a.startedAt && at > ended && now.timeIntervalSince(at) <= Self.leadAskRecentWindow
         }
     }
 
@@ -244,7 +246,7 @@ extension AgentSupervisor {
         if running, current == ask.id {
             return lead.declaredStatus.flatMap { $0.declaredAt >= ask.openedAt ? $0.now : nil } ?? "lead is on it"
         }
-        if leadHasResults(of: ask, lead: lead.id) { return running ? "lead is on the results" : "results are in" }
+        if leadHasResults(of: ask, lead: lead.id, now: now) { return running ? "lead is on the results" : "results are in" }
         guard leadWorksOn[lead.id]?.contains(ask.id) == true else { return nil }
         if running { return "lead is on the results" }
         return leadHasOwnBackgroundWork(lead.id, now: now) ? "lead is waiting on a background command" : nil

@@ -621,6 +621,11 @@ extension LeadAskChecks {
         try release(b, "fix")
         try await ManagedModeChecks.settled(b, helper)
         try await says("Ship the zoom fix: results are in", "the helper reported and the lead has not read it")
+        // A lead that never completes another turn (stopped, failed, quit) does
+        // not keep it there past a day.
+        let dayLater = Date().addingTimeInterval(AgentSupervisor.leadAskRecentWindow + 60)
+        let stale = supervisor.leadAskLines(for: lead, now: dayLater).first { $0.title.hasPrefix("Ship the zoom fix") }
+        try expect(stale?.line != "results are in", "a day-old report still says results are in: \(String(describing: stale))")
 
         // The turn that reads the result is not one Dylan started.
         try expect(supervisor.sendAgentMessage("HOLD-read the fix is in", from: helper, to: lead), "the helper's message was refused")
@@ -653,6 +658,6 @@ extension LeadAskChecks {
         try await AgentPresenceChecks.eventually("lead-ask: the result did not wake the lead", timeout: 40) { supervisor.derivedStreamStatus(for: lead) == .working }
         try await says("Tidy the palette: lead is on the results", "the woken lead is working on the result")
         try release(b, "wake")
-        print("Lead ask results passed: an ask stays open while the lead has its results or a command of its own runs; an unreadable file is kept")
+        print("Lead ask results passed: an ask stays open while the lead has its results (for a day at most) or a command of its own runs; an unreadable file is kept")
     }
 }
