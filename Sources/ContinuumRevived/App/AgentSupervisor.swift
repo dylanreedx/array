@@ -10300,8 +10300,6 @@ final class AgentSupervisor {
     private var pendingHelperCheckoutSweeps: [UUID: ([(AgentID, WorktreeManager.FinishedCheckoutOutcome)]) -> Void] = [:]
     /// Removals claimed and not finished; a launch for one of these helpers waits.
     private var returningCheckouts: [AgentID: DispatchGroup] = [:]
-    /// QA: runs on the queue after a checkout is claimed, before it is removed.
-    var qaHelperCheckoutClaimed: (@Sendable (AgentID) -> Void)?
 
     private struct HelperCheckout: Sendable {
         let id: AgentID
@@ -10409,7 +10407,6 @@ final class AgentSupervisor {
                                        completion: (() -> Void)?,
                                        candidates: @escaping @Sendable () -> [HelperCheckout]) {
         let worktrees = self.worktrees
-        let claimed = qaHelperCheckoutClaimed
         let claim: @Sendable (HelperCheckout, DispatchGroup) -> Bool = { [weak self] checkout, group in
             DispatchQueue.main.sync { MainActor.assumeIsolated { self?.claimReturn(checkout, rule: rule, group: group) ?? false } }
         }
@@ -10419,7 +10416,6 @@ final class AgentSupervisor {
                 let group = DispatchGroup()
                 group.enter()
                 guard claim(checkout, group) else { group.leave(); continue }
-                claimed?(checkout.id)
                 let outcome = worktrees.reclaimFinishedCheckout(
                     repo: checkout.repo, path: checkout.path, branch: checkout.branch,
                     deletesEmptyBranch: deletingEmptyBranches.contains(checkout.id))
@@ -18654,6 +18650,9 @@ final class AgentSupervisor {
               runners[id] == nil, idleSessionRunners[id] == nil,
               !pendingModeRestarts.contains(id), !contextRecoveryInFlight.contains(id),
               helperProviderRetryErrors[id] == nil,
+              // Typing must not wait on main for its checkout's removal; the
+              // send that follows waits, then recreates it.
+              returningCheckouts[id] == nil,
               sharedAgentControlGates[id]?.isEmpty != false else { return false }
         let runner = takePreparedCommandRunner(for: id, launch: accountLaunch(runnerLaunch(for: id, record: record)))
         guard let warming = runner as? AgentSessionPrewarming, runner.keepsSessionAliveBetweenTurns else { return false }

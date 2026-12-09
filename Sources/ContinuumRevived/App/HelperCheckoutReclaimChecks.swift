@@ -16,7 +16,7 @@ enum HelperCheckoutReclaimChecks {
         let b = try H.bench("helper-checkout-reclaim"); defer { b.tearDown() }
         let root = try H.managedRepository(b)
         // A real checkout's build output is ignored, as in this repository.
-        try ".array/\n.worktrees/\n.build/\n.env\nmanaged-argv.jsonl\nmanaged-release*\n"
+        try ".array/\n.worktrees/\n.build/\n.env\nmanaged-argv.jsonl\nmanaged-release*\nThirdParty/\n.DS_Store\n.swiftpm/\n"
             .write(to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
         try H.git(root, ["add", ".gitignore"])
         try H.git(root, ["commit", "-qm", "test: ignore build output"])
@@ -219,12 +219,14 @@ enum HelperCheckoutReclaimChecks {
         shell.terminate()
 
         // 11 · A message sent while a sweep is removing the helper's checkout
-        // waits for that removal, then runs in a recreated, valid checkout.
+        // waits for that removal, then runs in a recreated, valid checkout. The
+        // pause sits just before `git worktree remove`, after the process scan
+        // and the status check, so only the claim protects the turn.
         let raced = try await helper("raced helper")
         let claimed = DispatchSemaphore(value: 0)
-        let racedID = raced.id
-        b.supervisor.qaHelperCheckoutClaimed = { id in
-            guard id == racedID else { return }
+        let racedPath = WorktreeManager.resolved(raced.root)
+        WorktreeManager.beforeRemoveForQA = { path in
+            guard WorktreeManager.resolved(path) == racedPath else { return }
             claimed.signal()
             Thread.sleep(forTimeInterval: 1.5)
         }
@@ -236,7 +238,7 @@ enum HelperCheckoutReclaimChecks {
         let racedSent = try await message(raced.id, "HOLD during the sweep")
         let racedCwd = await capturedCwd(raced.id)
         await sweeping.value
-        b.supervisor.qaHelperCheckoutClaimed = nil
+        WorktreeManager.beforeRemoveForQA = nil
         check(!racedSent.isError && racedCwd.map(WorktreeManager.resolved) == WorktreeManager.resolved(raced.root),
               "race", "the turn did not start in the helper's checkout: \(racedCwd?.path ?? "none")")
         check((try? H.git(raced.root, ["rev-parse", "--abbrev-ref", "HEAD"])) == raced.branch,
@@ -291,7 +293,26 @@ enum HelperCheckoutReclaimChecks {
         check(strandedText.contains("could not recreate it, so nothing ran"),
               "recreate-failure", "the turn's failure does not say the checkout could not be recreated")
 
+        // 15 · Ignored output that comes back by itself does not keep a tree:
+        // the GhosttyKit symlink nearly every checkout holds, .swiftpm and
+        // .DS_Store. Checkout and branch go; the link's target stays.
+        let linked = try await helper("symlinked helper")
+        let linkTarget = b.binDir.appendingPathComponent("GhosttyKit.xcframework", isDirectory: true)
+        try fm.createDirectory(at: linkTarget, withIntermediateDirectories: true)
+        try fm.createDirectory(at: linked.root.appendingPathComponent("ThirdParty"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: linked.root.appendingPathComponent("ThirdParty/GhosttyKit.xcframework"), withDestinationURL: linkTarget)
+        try fm.createDirectory(at: linked.root.appendingPathComponent(".swiftpm/xcode"), withIntermediateDirectories: true)
+        try Data(count: 16).write(to: linked.root.appendingPathComponent(".swiftpm/xcode/package.xcworkspace"))
+        try Data(count: 16).write(to: linked.root.appendingPathComponent(".DS_Store"))
+        try expect(b.supervisor.requestClose(agentID: linked.id), "the symlinked helper was not closed")
+        await waitFor("rebuildable", "a closed helper holding only a symlink, .swiftpm and .DS_Store never had its checkout returned") {
+            notice(linked.id).contains("removed this helper's checkout")
+        }
+        check(!fm.fileExists(atPath: linked.root.path), "rebuildable", "its checkout is still on disk: \(notice(linked.id))")
+        check(branchTip(linked.branch) == nil, "rebuildable", "its branch with no commits of its own was kept")
+        check(fm.fileExists(atPath: linkTarget.path), "rebuildable", "removing the checkout removed the symlink's target")
+
         try expect(failures.isEmpty, failures.joined(separator: "; "))
-        print("PASS helper checkout reclaim: a closed clean helper loses checkout and branch; one with commits loses the checkout and keeps the branch; a dirty one keeps its tree, loses .build and says so; a live agent's launch checkout is untouched; a low-space delegation sweeps first, then refuses plainly or goes ahead; a settled helper is swept past the age; a message recreates a returned checkout from its branch or recorded commit and runs the turn there, as it does for one removed by hand, without dropping another worktree's record; ignored files and a process in the folder keep a tree; a message mid-sweep waits and runs in a valid checkout; no removal runs on main; a starting-commit fallback is said; a failed recreate fails the turn plainly")
+        print("PASS helper checkout reclaim: a closed clean helper loses checkout and branch; one with commits loses the checkout and keeps the branch; a dirty one keeps its tree, loses .build and says so; a live agent's launch checkout is untouched; a low-space delegation sweeps first, then refuses plainly or goes ahead; a settled helper is swept past the age; a message recreates a returned checkout from its branch or recorded commit and runs the turn there, as it does for one removed by hand, without dropping another worktree's record; ignored files and a process in the folder keep a tree; a message mid-sweep waits and runs in a valid checkout; no removal runs on main; a starting-commit fallback is said; a failed recreate fails the turn plainly; a symlink, .swiftpm and .DS_Store do not keep a tree")
     }
 }

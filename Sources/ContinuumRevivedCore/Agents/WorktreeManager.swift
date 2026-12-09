@@ -421,7 +421,7 @@ public struct WorktreeManager: Sendable {
             if lines.contains(where: { !$0.hasPrefix("!! ") }) {
                 return kept("it has uncommitted changes")
             }
-            let ignored = lines.map { String($0.dropFirst(3)) }.filter { $0 != ".build/" }
+            let ignored = lines.map { String($0.dropFirst(3)) }.filter { !Self.isRebuildable($0, in: path) }
             if !ignored.isEmpty {
                 return kept("it has ignored files: " + ignored.prefix(3).joined(separator: ", ")
                             + (ignored.count > 3 ? ", and \(ignored.count - 3) more" : ""))
@@ -432,6 +432,7 @@ public struct WorktreeManager: Sendable {
             let unique = try runGit(["rev-list", "--count", "refs/heads/\(branch)", "--not",
                                      "--exclude=\(branch)", "--branches", "--remotes"], repo: repo)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            Self.beforeRemoveForQA?(path)
             try remove(repo: repo, path: path, force: false)
             guard unique == "0", deletesEmptyBranch else { return .removed(branchDeleted: false, tip: tip) }
             // Deleted only if it still points where it was counted.
@@ -467,6 +468,33 @@ public struct WorktreeManager: Sendable {
             throw WorktreeError.gitFailed(arguments: ["worktree", "add", path.path], exitCode: 128,
                                           stderr: "branch \(branch) is gone and no commit was recorded for it")
         }
+    }
+
+    /// Runs just before a finished checkout's `git worktree remove`, after every
+    /// check that keeps it. Checks only.
+    nonisolated(unsafe) public static var beforeRemoveForQA: (@Sendable (URL) -> Void)?
+
+    /// Ignored output that comes back by itself, so it does not keep a finished
+    /// checkout: build products, and anything that is only symlinks (the
+    /// GhosttyKit link `scripts/prepare-ghosttykit.sh` makes in nearly every
+    /// checkout). `.env`, `qa-runs/`, `.array/`, `.worktrees/` and the like stay
+    /// work. `entry` is one `git status --ignored` path, relative to `checkout`.
+    static let rebuildableIgnoredNames: Set<String> = [".build", ".build-film", ".swiftpm", ".DS_Store"]
+    static func isRebuildable(_ entry: String, in checkout: URL) -> Bool {
+        let relative = entry.hasSuffix("/") ? String(entry.dropLast()) : entry
+        if rebuildableIgnoredNames.contains((relative as NSString).lastPathComponent) { return true }
+        let url = checkout.appendingPathComponent(relative)
+        if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { return true }
+        // A folder passes only when it holds symlinks and nothing else; the
+        // enumerator does not follow them.
+        guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+              let items = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey]) else { return false }
+        var links = 0
+        for case let item as URL in items {
+            let values = try? item.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+            if values?.isSymbolicLink == true { links += 1 } else if values?.isDirectory != true { return false }
+        }
+        return links > 0
     }
 
     /// Processes whose current directory is `path` or inside it.
