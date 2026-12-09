@@ -2711,41 +2711,143 @@ final class AgentSupervisor {
     static let heldAgentMessageLifetime: TimeInterval = 24 * 3600
 
     /// Why a message to `id` is held rather than queued to run, in words for
-    /// its sender; nil when the queue is not paused. A paused queue runs only
-    /// when the user resumes it, so "queued" alone told the sender a lie.
-    /// `pending` counts the sender's held messages to `id`, with `adding`
-    /// for one not yet in the queue.
+    /// its sender; nil when nothing holds it. The words are `queueHold`'s, so
+    /// the reply, inspect and the liveness map say the same thing. `pending`
+    /// counts the sender's messages to `id`, with `adding` for one not yet in
+    /// the queue.
     func agentMessageHoldReason(for id: AgentID, sender: AgentID, adding: Int = 0) -> String? {
-        guard pausedQueues.contains(id) else { return nil }
+        guard let hold = queueHold(for: id, adding: adding) else { return nil }
         let pending = adding + (queuedWorkItemsCache[id] ?? []).filter {
             if case .prompt(let m) = $0 { return !m.isSteer && m.agentMessageContext?.caller == sender }
             return false
         }.count
         let name = records[id]?.humanDisplayName ?? "The agent"
-        let why: String
-        switch queuePauseReasons[id] ?? .held {
-        case .afterStop: why = "is paused after a Stop"
-        case .afterRelaunch: why = "is paused after Array relaunched"
-        case .afterCompaction: why = "is paused because a compaction did not finish"
-        case .unconfirmed: why = "is paused because an earlier input's delivery is unconfirmed"
-        case .held: why = "is paused"
-        case .usage: why = "is paused because its account hit its usage limit"
-        }
-        if queuePauseReasons[id] == .usage {
-            // When, from the same pause the resume tick reads: a message only
-            // stays held while no account its next turn could use has room.
-            let when: String
-            if let pause = usagePauses[id], !pause.resumesAutomatically {
-                when = "It waits for someone to press Resume, then runs held messages in order"
-            } else if let reset = usagePauses[id]?.resetsAt {
-                when = "Array resumes it at \(AgentUsagePause.clock(reset, now: usagePauseNow())), when usage returns, and then runs held messages in order; nobody needs to press Resume"
-            } else {
-                when = "Array resumes it as soon as a usage reading shows room and then runs held messages in order; nobody needs to press Resume"
-            }
-            return "Held (\(pending) pending from you): \(name) \(why). \(when). A held message older than 24 h is bundled into a 'while you were away' note on its next turn, never dropped."
-        }
-        return "Held (\(pending) pending from you): \(name) \(why). Held messages run in order, each as sent, only when the user resumes it; one held longer than 24 h is bundled into a 'while you were away' note on its next turn, never dropped, and you are told."
+        return "Held (\(pending) pending from you): \(name) is \(hold.message). Held messages run in order, each as sent; one held longer than 24 h is bundled into a 'while you were away' note on its next turn, never dropped. array_stop_agent withdraws them."
     }
+
+    /// Why `id` is not in a turn although work waits for it, and what starts
+    /// it; nil when nothing waits or it can start now. The one source of the
+    /// held reason. 2026-12-08: three helpers sharing the lead's checkout waited
+    /// hours behind siblings writing it, while message said "queued", inspect
+    /// "finished" and stop "alreadyIdle". `adding` counts a message not yet queued.
+    func queueHold(for id: AgentID, adding: Int = 0) -> AgentQueueHold? {
+        // A paused queue holds its work even while a turn is still running.
+        guard let record = records[id], runners[id] == nil || pausedQueues.contains(id) else { return nil }
+        let queued = adding + (queuedWorkItemsCache[id] ?? []).filter { item in
+            if case .prompt(let m) = item { return !m.helperNote }
+            return true
+        }.count
+        let now = usagePauseNow()
+        if let pause = usagePauses[id] {
+            let account = accounts.first { $0.id == pause.accountId }?.label ?? "its account"
+            let until = pause.resetsAt.map { " until \(AgentUsagePause.clock($0, now: now))" } ?? ""
+            let timing = usageResumeTiming(id, pause, now: now)
+            var message = "held: \(pause.providerName) usage limit on \(account)\(until); "
+            if !pause.resumesAutomatically {
+                message += "it waits for someone to press Resume"
+            } else if let next = timing?.account, next.id != pause.accountId {
+                message += "Array resumes it on \(next.label)" + (timing?.readyAt.map { $0 <= now ? " now" : " at \(AgentUsagePause.clock($0, now: now))" } ?? " when it has room") + ", nobody needs to press Resume"
+            } else if let reset = pause.resetsAt {
+                message += "Array resumes it at \(AgentUsagePause.clock(reset, now: now)), when usage returns; nobody needs to press Resume"
+            } else {
+                message += "Array resumes it as soon as a usage reading shows room; nobody needs to press Resume"
+            }
+            return AgentQueueHold(reason: .usageLimit, message: message, queued: queued,
+                                  resumesAt: pause.resumesAutomatically ? (timing?.readyAt ?? pause.resetsAt) : nil,
+                                  resumesAutomatically: pause.resumesAutomatically)
+        }
+        guard queued > 0 else { return nil }
+        if pausedQueues.contains(id) {
+            let reason = queuePauseReasons[id] ?? .held
+            let (code, why): (AgentQueueHold.Reason, String) = switch reason {
+            case .afterStop: (.pausedAfterStop, "paused after a Stop; it runs only when someone resumes it")
+            case .afterRelaunch: (.pausedAfterRelaunch, "paused after Array relaunched; it runs with the next message from a live agent, or when someone resumes it")
+            case .afterCompaction: (.pausedAfterCompaction, "paused because a compaction did not finish; it runs when someone resumes it")
+            case .unconfirmed: (.unconfirmedInput, "paused because an earlier input's delivery is unconfirmed; it runs when someone resumes it")
+            case .usage: (.usageLimit, "paused because its account hit its usage limit; Array resumes it when usage returns, nobody needs to press Resume")
+            case .held: (.paused, "paused; it runs when someone resumes it")
+            }
+            return AgentQueueHold(reason: code, message: "held: " + why, queued: queued,
+                                  resumesAutomatically: reason == .usage)
+        }
+        if isSessionHeld(id) {
+            let place = externalHolds[id].map { "open in \($0)" } ?? "open in a terminal"
+            return AgentQueueHold(reason: .sessionElsewhere, message: "held: its session is \(place); it runs when that lets go",
+                                  queued: queued, resumesAutomatically: true)
+        }
+        if let writer = otherHelperWriting(checkoutOf: record) {
+            let dir = URL(fileURLWithPath: record.cwd).lastPathComponent
+            return AgentQueueHold(reason: .checkoutWriter,
+                message: "held: \(writer) is writing the same checkout (\(dir)); it starts by itself when that helper's turn ends",
+                queued: queued, resumesAutomatically: true)
+        }
+        return nil
+    }
+
+    /// `agent.stop` for one helper. Afterwards nothing a lead, a peer or a person
+    /// sent it can start a turn: those queued messages are withdrawn (each agent
+    /// sender gets an interrupted result) and a usage pause ends without its
+    /// continuation. Results and notes from its own sub-helpers stay queued and
+    /// are still delivered: the queue is never left paused for them, since only
+    /// a person can lift a Stop's pause (review of a0f168690, blocker 1).
+    ///
+    /// Order matters. New turns are blocked first (the queue pauses), then the
+    /// runner stops and items are cancelled, and the stop's own pause lifts only
+    /// once the cancellations have reached the store. A drain already in flight
+    /// rechecks `canDrainQueue` after each hop and finds the queue paused, so it
+    /// cannot start a turn on a message stop has answered for.
+    func stopHelperWork(_ id: AgentID) -> (wasRunning: Bool, withdrawn: Int, endedUsagePause: Bool, resultsLeft: Int) {
+        // A pause someone set before this Stop is theirs to lift, not ours. A
+        // usage pause is the exception: this Stop ends it, so its pause goes too.
+        let token = UUID()
+        if !pausedQueues.contains(id) || queuePauseReasons[id] == .usage {
+            pauseQueue(id, .afterStop)
+            apiStopHolds[id] = token
+        }
+        func withdrawable(_ m: AgentComposerQueuedMessage) -> Bool { !m.helperNote && !m.helperCompletion }
+        let reason = "Withdrawn by array_stop_agent before its turn started; it will not run."
+        var withdrawn = 0
+        // A message launched but not yet accepted would otherwise be put back
+        // at the front of the queue when its runner dies.
+        if let launching = awaitingAcceptance[id], withdrawable(launching) {
+            awaitingAcceptance[id] = nil
+            if cancelQueuedMessage(launching.id, for: id, reason: reason, message: launching) { withdrawn += 1 }
+        }
+        let wasRunning = isRunning(id)
+        if wasRunning { stop(id) }
+        for item in queuedWorkItemsCache[id] ?? [] {
+            guard case .prompt(let m) = item, withdrawable(m) else { continue }
+            if cancelQueuedMessage(m.id, for: id, reason: reason) { withdrawn += 1 }
+        }
+        let endedUsagePause = usagePauses.removeValue(forKey: id) != nil
+        if endedUsagePause {
+            usageFreed.remove(id)
+            usageResumeRetryAt[id] = nil
+            appendAgentDiagnostics("usage pause ended by agent.stop; no continuation", agentID: id)
+            usagePausesChanged(id)
+        }
+        let resultsLeft = (queuedWorkItemsCache[id] ?? []).filter { item in
+            if case .prompt(let m) = item { return m.helperCompletion && !m.helperNote }
+            return false
+        }.count
+        // Lift the stop's own pause behind every queue operation already
+        // scheduled, the cancellations above included.
+        let previous = queueOpTasks[id]
+        queueOpTasks[id] = Task { @MainActor [weak self] in
+            if let previous { await previous.value }
+            guard let self, self.apiStopHolds[id] == token else { return }
+            self.apiStopHolds[id] = nil
+            guard self.pausedQueues.contains(id), self.queuePauseReasons[id] == .afterStop else { return }
+            self.pausedQueues.remove(id)
+            self.queuePauseReasons[id] = nil
+            self.notifyTurnCapabilitiesChanged(id)
+            if self.runners[id] == nil { self.drainQueue(for: id) }
+        }
+        if withdrawn > 0 || endedUsagePause { notifyTurnCapabilitiesChanged(id) }
+        return (wasRunning, withdrawn, endedUsagePause, resultsLeft)
+    }
+    /// The pause each in-flight `stopHelperWork` owns; a later pause is not its to lift.
+    private var apiStopHolds: [AgentID: UUID] = [:]
 
     private var signalKilledAgents: Set<AgentID> = []
     /// "Claude Code exited (code 143) without finishing the turn": 128 + signal.
@@ -8779,6 +8881,10 @@ final class AgentSupervisor {
     private func recordHelperLiveness(_ id: AgentID, _ state: HelperLiveness, lastProgressAt: Date,
                                       liveChildren: Int, openToolCalls: Int, subHelpers: Int = 0,
                                       detail: String? = nil, now: Date) {
+        // Not in a turn with work that cannot start is held, never finished:
+        // the same reading inspect and the message reply use.
+        var state = state, detail = detail
+        if state == .finished, let hold = queueHold(for: id) { state = .held; detail = hold.message }
         let since = helperLiveness[id].flatMap { $0.state == state ? $0.since : nil } ?? now
         helperLiveness[id] = HelperLivenessFact(state: state, since: since, lastProgressAt: lastProgressAt,
                                                 liveChildren: liveChildren, openToolCalls: openToolCalls,
@@ -8991,7 +9097,7 @@ final class AgentSupervisor {
                 // Already recorded finished and nothing to clear: this pass
                 // would write back what is there. Most helpers in a long-lived
                 // store are like this, so the sweep's cost follows live ones.
-                if !retrying, helperLiveness[id]?.state == .finished, helperProgress[id] == nil,
+                if !retrying, helperLiveness[id]?.state == .finished, queueHold(for: id) == nil, helperProgress[id] == nil,
                    pendingHelperAlerts[id] == nil, queuedHelperAlerts[id] == nil, !helperAlertsInFlight.contains(id),
                    !needsYou { continue }
                 recordHelperLiveness(id, retrying ? .busy : .finished,
@@ -9057,7 +9163,7 @@ final class AgentSupervisor {
             let fact = stallAlerts || running ? observed : nil
             let kind: HelperAlertKind?
             switch fact?.state {
-            case .waitingOnHelper?, .working?, .finished?: kind = nil
+            case .waitingOnHelper?, .working?, .finished?, .held?: kind = nil
             case .waitingOnChild?, .waitingOnToolCall?: kind = quiet >= helperWaitCeiling ? .stillWaiting : nil
             case .stalled?: kind = quiet >= helperStallAlertAfter ? .stalled : nil
             case .busy?, .waitingOnModel?, .blocked?, nil: kind = quiet >= helperWatchdogThreshold ? .noProgress : nil
@@ -16957,11 +17063,18 @@ final class AgentSupervisor {
     /// Deletes one visible chip. Direct manipulation of Array's own queue,
     /// never the turn in flight — the two-verb Stop stays two verbs: the
     /// primary control still means only "interrupt the current turn".
-    func cancelQueuedMessage(_ messageID: UUID, for id: AgentID, reason: String? = nil) {
-        guard let store = submissionRecoveryStore else { return }
-        if let item = queuedWorkItemsCache[id]?.first(where: { $0.id == messageID }),
-           case .prompt(let message) = item {
-            guard cancelAgentMessage(message, for: id, reason: reason) else { return }
+    /// True when the item was cancelled. `message` stands in for one no longer
+    /// in the cache (a send in flight), so its sender still gets a result.
+    @discardableResult
+    func cancelQueuedMessage(_ messageID: UUID, for id: AgentID, reason: String? = nil,
+                             message fallback: AgentComposerQueuedMessage? = nil) -> Bool {
+        guard let store = submissionRecoveryStore else { return false }
+        let cached: AgentComposerQueuedMessage? = queuedWorkItemsCache[id]?.first(where: { $0.id == messageID }).flatMap {
+            if case .prompt(let message) = $0 { return message }
+            return nil
+        }
+        if let message = cached ?? fallback {
+            guard cancelAgentMessage(message, for: id, reason: reason) else { return false }
             releaseQueuedAttachments(of: [message], for: id)
         }
         updateCompanionTasks { try $0.cancelQueued(messageID) }
@@ -16975,6 +17088,7 @@ final class AgentSupervisor {
             _ = await store.removeQueuedMessage(id: messageID, for: id)
             await self?.queueRemovalLanded([messageID], for: id)
         }
+        return true
     }
 
     private func queueRemovalLanded(_ ids: [UUID], for id: AgentID) {
@@ -17239,6 +17353,7 @@ final class AgentSupervisor {
             catch { self.pauseQueue(id, .held); self.warn("Durable agent message awaits queue storage recovery."); return }
             await self.bundleStaleAgentMessages(for: id, store: store)
             guard self.canDrainQueue(for: id), var next = await store.nextWorkItem(for: id) else { return }
+            await self.qaAfterDrainSelect?(id)
             // A helper note never starts a turn: it rides along with the next
             // result, or joins a running turn. Notes alone leave the lead idle.
             if case .prompt(let first) = next, first.helperNote {
@@ -17531,6 +17646,8 @@ final class AgentSupervisor {
     /// before the store write, so a check can end the turn in that gap.
     var qaAfterQueueAdmission: (@MainActor () async -> Void)?
     var qaBeforeQueueDrain: (@MainActor () async -> Void)?
+    /// Witness seam: a drain has read its next item from the store and is about to admit it.
+    var qaAfterDrainSelect: (@MainActor (AgentID) async -> Void)?
     /// Holds a cancel's durable removal, so a check can queue beside it.
     var qaBeforeQueueRemoval: (@Sendable () async -> Void)?
     /// How long an acknowledged interrupt may take to end the turn before

@@ -369,8 +369,11 @@ enum HelperRetryWorktreeChecks {
         try expect(!queued.isError && !r.supervisor.isRunning(earlier) && r.supervisor.isRunning(later)
                    && !FileManager.default.fileExists(atPath: earlierCapture.path),
                    "a re-messaged helper was refused, or started writing the checkout another helper is writing: \(queued.reply)")
-        let delivery = (queued.reply["result"] as? [String: Any])?["delivery"] as? String
-        try expect(delivery == AgentMessageDelivery.queued.rawValue, "the message was not reported queued: \(queued.reply)")
+        // Held, not "queued": it waits for the sibling, and says so (2026-12-08).
+        let admitted = queued.reply["result"] as? [String: Any]
+        try expect(admitted?["delivery"] as? String == AgentMessageDelivery.held.rawValue
+                   && (admitted?["heldReason"] as? String)?.contains("writing the same checkout") == true,
+                   "the message was not reported held behind the writer: \(queued.reply)")
         try await finish(r, later)
         // This bench runs Claude. Its per-session capture records the actual
         // stdin message, including turns on an existing runner.
@@ -384,7 +387,7 @@ enum HelperRetryWorktreeChecks {
                    && AgentSupervisor.sharesWritableCheckout(r.supervisor.records[earlier]!, r.supervisor.records[later]!),
                    "helpers with their own worktree directory were treated as sharing one")
         r.supervisor.stopAll()
-        print("Helper checkout writers passed: the first helper shares with no worktree made; two delegations in one moment get one checkout each; a finished helper re-messaged while another writes the checkout is queued, never refused, and runs once it finishes")
+        print("Helper checkout writers passed: the first helper shares with no worktree made; two delegations in one moment get one checkout each; a finished helper re-messaged while another writes the checkout is held with the writer named, never refused, and runs once it finishes")
 
         // A native spawn that lands while a delegation's git step runs off main
         // takes the shared checkout first. The delegation must then get its own

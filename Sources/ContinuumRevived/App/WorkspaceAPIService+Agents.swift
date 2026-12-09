@@ -192,6 +192,19 @@ extension WorkspaceAPIService {
                                                    openToolCalls: response.liveness?.openToolCalls ?? 0,
                                                    subHelpers: response.liveness?.subHelpers ?? 0, detail: stall.message)
         }
+        // Work waiting that cannot start is a hold, never "finished".
+        if let hold = supervisor.queueHold(for: target.id) {
+            response.held = hold
+            response.liveness = HelperLivenessFact(state: .held, since: response.liveness?.since ?? target.lastActivityAt,
+                lastProgressAt: response.liveness?.lastProgressAt ?? target.lastActivityAt,
+                liveChildren: response.liveness?.liveChildren ?? 0, openToolCalls: 0,
+                subHelpers: response.liveness?.subHelpers ?? 0, detail: hold.message)
+        } else if let fact = response.liveness, fact.state == .held {
+            // The sweep recorded a hold that has since gone (withdrawn, or the
+            // writer finished); until it runs again the helper is finished.
+            response.liveness = HelperLivenessFact(state: .finished, since: fact.since, lastProgressAt: fact.lastProgressAt,
+                liveChildren: fact.liveChildren, openToolCalls: fact.openToolCalls, subHelpers: fact.subHelpers, detail: nil)
+        }
         response.contextDiet = HelperContextDiet.status(for: target)
         response.headlessCalls = supervisor.processTracker.flatMap { AgentProcessAttribution.headlessCallsLabel($0.headlessCallCount(for: target.id)) }
         if let document {

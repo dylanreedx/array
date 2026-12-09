@@ -320,6 +320,9 @@ public struct AgentInspectResponse: Codable, Equatable, Sendable {
     /// on a live child process, stalled, blocked, finished). Absent for an
     /// agent no one delegated to or messaged.
     public var liveness: HelperLivenessFact?
+    /// Set when the agent is not in a turn and has work waiting that cannot
+    /// start yet: why, how much, and when it starts. Liveness reads `held`.
+    public var held: AgentQueueHold?
     /// Stored launch policy and explicit unknown/unsupported scope.
     public var contextDiet: HelperContextDietStatus?
     /// "ran 12 headless claude calls": `claude -p` processes this agent's scripts

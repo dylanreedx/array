@@ -46,6 +46,11 @@ public enum HelperLiveness: String, Codable, Equatable, Sendable {
     case stalled
     /// Blocked on an explicit request (an approval or other needs-you).
     case blocked
+    /// Not in a turn, with work it cannot start yet: a usage limit, a sibling
+    /// writing its checkout, a paused queue. `detail` says why and, when
+    /// known, until when. Never reported as `finished`: a lead read
+    /// "finished" for hours while messages waited, and started duplicates.
+    case held
     /// Not in a turn. A finished helper is never stalled.
     case finished
 
@@ -117,5 +122,41 @@ public struct HelperLivenessFact: Codable, Equatable, Sendable {
         self.openToolCalls = openToolCalls
         self.subHelpers = subHelpers
         self.detail = detail
+    }
+}
+
+/// Why an agent that is not in a turn has work that cannot start yet, and
+/// when it will. One reading, shared by `agent.message`, `agent.inspect` and
+/// `agent.stop`, so the three never disagree.
+public struct AgentQueueHold: Codable, Equatable, Sendable {
+    public enum Reason: String, Codable, Sendable {
+        /// The agent's account hit its usage limit.
+        case usageLimit
+        /// Another helper of the same lead is writing the same directory.
+        case checkoutWriter
+        case pausedAfterStop
+        case pausedAfterRelaunch
+        case pausedAfterCompaction
+        case unconfirmedInput
+        case paused
+        /// Its session is open in another app or a terminal.
+        case sessionElsewhere
+    }
+    public var reason: Reason
+    /// One sentence for a lead: "held: Claude usage limit on Work until 7:10 PM".
+    public var message: String
+    /// Queued items that would start a turn (notes excluded).
+    public var queued: Int
+    /// When Array expects to start it, when known.
+    public var resumesAt: Date?
+    /// Whether Array starts it by itself (false: it waits for a person).
+    public var resumesAutomatically: Bool
+
+    public init(reason: Reason, message: String, queued: Int, resumesAt: Date? = nil, resumesAutomatically: Bool) {
+        self.reason = reason
+        self.message = message
+        self.queued = queued
+        self.resumesAt = resumesAt
+        self.resumesAutomatically = resumesAutomatically
     }
 }

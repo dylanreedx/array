@@ -320,9 +320,12 @@ public struct AgentRevealResult: Codable, Equatable, Sendable {
 /// What the HOST OBSERVED of the delivery, and nothing more. `delivered` — the
 /// child's own send path took the text and started a turn with it; `queued` —
 /// admitted behind a running turn or earlier queued work, and runs by itself
-/// when they finish; `held` — admitted to a PAUSED queue, which runs only when
-/// the user resumes it (`heldReason` says why), expires after 24 h, and is
-/// replaced by the sender's next message; `refused` — the send path declined
+/// when they finish; `held` — admitted but unable to start yet: the queue is
+/// paused, a usage limit holds it, its session is open elsewhere, or a sibling
+/// is writing the same checkout. `heldReason` says why and whether it starts by
+/// itself (a usage reset, the sibling's turn ending) or only when someone
+/// resumes it. It expires after 24 h and is replaced by the sender's next
+/// message; `refused` — the send path declined
 /// and the child was never prompted. It is never the child's ANSWER: that is
 /// collected the existing way.
 public enum AgentMessageDelivery: String, Codable, Sendable {
@@ -455,7 +458,7 @@ public struct AgentMessageResult: Codable, Equatable, Sendable {
     public var queuePosition: Int?
     /// Why the send path declined, when `delivery == .refused`.
     public var refusalReason: String?
-    /// Why the message waits for the user, when `delivery == .held`.
+    /// Why the message cannot start now and what starts it, when `delivery == .held`.
     public var heldReason: String?
     /// Said plainly when `delivery == .note`, so a sender that needed action
     /// knows to pass wake.

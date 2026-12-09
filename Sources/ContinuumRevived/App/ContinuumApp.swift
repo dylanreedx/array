@@ -5180,6 +5180,23 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        // A held helper says so through message, inspect and stop, and a stop
+        // leaves nothing to start it later (2026-12-08: "queued", "finished",
+        // "alreadyIdle" while messages waited hours behind a sibling writer).
+        if CommandLine.arguments.contains("--held-helper-truth-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await HeldHelperTruthChecks.run()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         // Every usage-pause path agrees: failover, "usage back" note, a lead's message.
         if CommandLine.arguments.contains("--usage-hold-truth-check") {
             _ = NSApplication.shared
