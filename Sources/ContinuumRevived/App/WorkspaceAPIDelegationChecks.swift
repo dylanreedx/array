@@ -210,6 +210,9 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
     var effortLaunches: [AgentID: [EffortLaunch]] = [:]
     var effortLeads: Set<AgentID> = []
     let effortCompactions = EffortCompactionCounter()
+    // The launches whose runner was actually given a prompt, in order. A runner
+    // can be built and never run (composer capability inspection).
+    let effortRuns = EffortRunLog()
     let supervisor = AgentSupervisor(store: AgentStore(
         applicationSupportDirectory: URL(fileURLWithPath: appSupportPath, isDirectory: true)
             .appendingPathComponent("workspace-api-delegation-check", isDirectory: true)), makeRunner: { launch -> AgentRunning in
@@ -223,9 +226,12 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
                 }
             }
             if let lead = launch.record.parentAgentID, effortLeads.contains(lead) {
+                let id = launch.record.id
+                let config = effortLaunches[id]?.last
                 return EffortFixtureRunner(
-                    codexThread: launch.record.harness == .codex ? "effort-thread-\(launch.record.id.rawValue.uuidString)" : nil,
-                    compactions: effortCompactions)
+                    codexThread: launch.record.harness == .codex ? "effort-thread-\(id.rawValue.uuidString)" : nil,
+                    compactions: effortCompactions,
+                    onPrompt: { if let config { effortRuns.add(config, for: id) } })
             }
             let runner = ScriptedAgentRunner(script: [.turnStarted(threadId: "fixture", turnId: "done"),
                                                       .turnCompleted(threadId: "fixture", turnId: "done", outcome: .completed, errorMessage: nil)])
@@ -494,6 +500,15 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
             check(ok, "\(what): launch \(launch) must run and settle; saw \(effortLaunches[id]?.count ?? 0)")
             return ok ? effortLaunches[id]?[launch - 1] : nil
         }
+        /// The launch that RAN the one prompt sent since `runs` were counted.
+        func settleRun(_ id: AgentID, after runs: Int, _ what: String) async -> EffortLaunch? {
+            let ok = await waitUntil(timeout: 10, pollInterval: 0.02) {
+                effortRuns.runs(of: id).count > runs && !supervisor.isRunning(id)
+            }
+            let ran = effortRuns.runs(of: id)
+            check(ok && ran.count == runs + 1, "\(what): exactly one runner must run the prompt; \(ran.count - runs) did")
+            return ok ? ran[runs] : nil
+        }
         func expectEffort(_ launch: EffortLaunch?, _ effort: String, resumed: Bool, _ what: String) {
             guard let launch else { return }
             check(launch.resumed == resumed, "\(what): expected a \(resumed ? "resumed" : "first") launch")
@@ -637,8 +652,12 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
             AgentModelCatalog.shared.resetForQA(snapshot: AgentHarnessCatalogSnapshot(
                 harness: target, readiness: .ready, models: fixture.models, displayNames: fixture.displayNames,
                 contextWindows: fixture.contextWindows, effortLevels: levels, defaultModel: fixture.defaultModel))
+            // Read the runner that RAN the message turn, not the next one built.
+            // Composer capability inspection (f4574c840) can have prepared one
+            // before the catalogue changed, and can build another afterwards.
+            let runsBeforeMessage = effortRuns.runs(of: child).count
             message(lead, child, "after the catalogue changed")
-            if let launch = await settle(child, launch: 2, "\(target.rawValue) stale effort") {
+            if let launch = await settleRun(child, after: runsBeforeMessage, "\(target.rawValue) stale effort") {
                 check(launch.effort == nil && !launch.argv(effort: launch.effort).contains { $0.contains("xhigh") },
                       "\(target.rawValue): a stale effort must not reach the CLI; launch effort \(String(describing: launch.effort)), argv effort \(launch.effortArguments)")
                 check(supervisor.records[child]?.thinking == "xhigh", "\(target.rawValue): nothing rewrites the stored effort")
@@ -648,14 +667,13 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
             // record, left off the launch.
             let retryable = await waitUntil(timeout: 5, pollInterval: 0.02) { staleFailed.map { supervisor.mayRetry($0, from: lead) } ?? false }
             check(retryable, "\(target.rawValue): the stale helper must be retryable")
-            // Read the failed helper's launch count BEFORE the retry: a Claude retry
-            // continues it, and the continued launch is recorded by the call itself.
-            let launchesBeforeRetry = staleFailed.map { effortLaunches[$0]?.count ?? 0 } ?? 0
+            // Read the failed helper's run count BEFORE the retry: a Claude retry
+            // continues it, and the continued run can be recorded by the call itself.
+            let runsBeforeRetry = staleFailed.map { effortRuns.runs(of: $0).count } ?? 0
             if let staleFailed, let retried = childId(delegateEffort(lead, ["task": "stale retry", "retryOf": staleFailed.rawValue.uuidString]), "\(target.rawValue) stale inherited retry") {
                 check(supervisor.records[retried]?.thinking == "xhigh", "\(target.rawValue): the retry must inherit the stale effort, got \(String(describing: supervisor.records[retried]?.thinking))")
-                // A Claude retry continues the same helper: its NEXT launch is the one read.
-                let staleLaunch = retried == staleFailed ? launchesBeforeRetry + 1 : 1
-                if let launch = await settle(retried, launch: staleLaunch, "\(target.rawValue) stale inherited retry") {
+                // A Claude retry continues the same helper: its NEXT run is the one read.
+                if let launch = await settleRun(retried, after: retried == staleFailed ? runsBeforeRetry : 0, "\(target.rawValue) stale inherited retry") {
                     check(launch.effort == nil && launch.effortArguments.isEmpty,
                           "\(target.rawValue): an inherited stale effort must not reach the CLI; launch effort \(String(describing: launch.effort)), argv effort \(launch.effortArguments)")
                 }
@@ -1804,18 +1822,28 @@ final class EffortCompactionCounter: @unchecked Sendable {
     func add() { lock.withLock { value += 1 } }
 }
 
+/// The launch config of every runner that was given a prompt, per agent.
+private final class EffortRunLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var launches: [AgentID: [EffortLaunch]] = [:]
+    func runs(of id: AgentID) -> [EffortLaunch] { lock.withLock { launches[id] ?? [] } }
+    func add(_ launch: EffortLaunch, for id: AgentID) { lock.withLock { launches[id, default: []].append(launch) } }
+}
+
 /// A delegate-effort helper's CLI: completes each turn (fails one whose prompt
 /// says EFFORT-FAIL, so it can be retried), reports a Codex thread so the next
 /// turn resumes it, and completes a manual compaction.
 private final class EffortFixtureRunner: AgentRunning, AgentCompactionRunning, @unchecked Sendable {
     private let codexThread: String?
     private let compactions: EffortCompactionCounter
+    private let onPrompt: @Sendable () -> Void
     private let lock = NSLock()
     private var observer: (@Sendable (AgentRuntimeObservation) -> Void)?
 
-    init(codexThread: String?, compactions: EffortCompactionCounter) {
+    init(codexThread: String?, compactions: EffortCompactionCounter, onPrompt: @escaping @Sendable () -> Void) {
         self.codexThread = codexThread
         self.compactions = compactions
+        self.onPrompt = onPrompt
     }
 
     var compactionCapabilities: AgentCompactionCapabilities {
@@ -1823,6 +1851,7 @@ private final class EffortFixtureRunner: AgentRunning, AgentCompactionRunning, @
     }
 
     func run(prompt: AgentPrompt, onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) throws {
+        onPrompt()
         if let codexThread { lock.withLock { observer }?(.threadId(codexThread)) }
         let turn = UUID().uuidString
         let failed = prompt.text.contains("EFFORT-FAIL")

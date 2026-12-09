@@ -423,11 +423,19 @@ private func captureBrowserPermissionSheet(_ h: BrowserHardeningHarness, name: S
             sheet.displayIfNeeded()
         }
         CATransaction.flush()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
-        guard let image = CGWindowListCreateImage(.null, .optionIncludingWindow,
-            CGWindowID(sheet.windowNumber), [.boundsIgnoreFraming, .bestResolution]),
-            let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
-            throw WorkspaceAPIChecks.Failure(message: "browser permission sheet could not render its compositor window")
+        // Render the sheet's own view tree in process. The window-server image
+        // (CGWindowListCreateImage) needs Screen Recording access and returns
+        // nil for an off-screen check run, which failed the scenario rather
+        // than the sheet.
+        var rendered: Data?
+        sheet.appearance?.performAsCurrentDrawingAppearance {
+            if let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+                content.cacheDisplay(in: content.bounds, to: rep)
+                rendered = rep.representation(using: .png, properties: [:])
+            }
+        }
+        guard let data = rendered else {
+            throw WorkspaceAPIChecks.Failure(message: "browser permission sheet could not render its view tree")
         }
         try data.write(to: root.appendingPathComponent(name + "-" + label + ".png"))
     }

@@ -195,21 +195,24 @@ enum SidebarProductionCorpus {
             // longer says `Done`, but keeps the durable terminal time as neutral
             // relative context rather than going blank.
             expected.stateLabel = "now"
+        // Since 8001bd6dc ("show only working, needs you and done on rows") a
+        // row draws no outcome word: every finished turn, whatever its outcome
+        // and whether or not it was visited, shows its completion age.
         case .interrupted:
             expected.titleContains = "work that ends"
-            expected.stateLabel = "Interrupted"
+            expected.stateLabel = "now"
         case .cancelled:
             expected.titleContains = "work that ends"
-            expected.stateLabel = "Cancelled"
+            expected.stateLabel = "now"
         case .failed:
             expected.titleContains = "work that ends failed"
-            expected.stateLabel = "Failed"
+            expected.stateLabel = "now"
         case .runtimeError:
             expected.titleContains = "touch a missing binary"
-            expected.stateLabel = "Failed"      // indistinguishable from a failed turn
+            expected.stateLabel = "now"
         case .neverVisitedCompletion:
             expected.titleContains = "finish while nobody is looking"
-            expected.stateLabel = "Done"
+            expected.stateLabel = "now"
         case .codexOpenAI:
             expected.titleContains = "Codex on an OpenAI model"
             expected.stateLabel = ""
@@ -990,9 +993,11 @@ enum SidebarProductionCorpus {
         let outcomeStates = [Flow.succeeded, .interrupted, .cancelled].compactMap { flow in
             results.first { $0.flow == flow }?.row?.stateLabel
         }
-        try expect(outcomeStates == ["now", "Interrupted", "Cancelled"],
-                   "§4.6: success, interruption and cancellation must remain distinct; "
-                   + "got \(outcomeStates)")
+        // 8001bd6dc retired §4.6's distinct outcome words on rows: a finished
+        // turn is "done" there, whatever its outcome, and reads as its age.
+        try expect(outcomeStates == ["now", "now", "now"],
+                   "success, interruption and cancellation must all read as their "
+                   + "completion age on the row; got \(outcomeStates)")
 
         // The gate §6/P0.1 names: a declared inventory mapping each production flow
         // to its resulting row and surface. A corpus nobody has written down is a

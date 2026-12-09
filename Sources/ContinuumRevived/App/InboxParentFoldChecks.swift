@@ -655,12 +655,20 @@ enum InboxParentFoldChecks {
         quiet.layoutForQA()
         try expect(quiet.rowIdsForQA.contains(askingChildren[0]),
                    "a child waiting on approval must open the group you never touched")
+        // A failed child does not: since 8001bd6dc ("show only working, needs
+        // you and done on rows") a failure reads as done, and only a child that
+        // needs you opens an untouched group.
         quiet.reload(rows: rows(askingChildState: .failed))
         quiet.layoutForQA()
-        try expect(quiet.rowIdsForQA.contains(askingChildren[0]), "…and so must a failed child")
+        try expect(!quiet.rowIdsForQA.contains(askingChildren[0]),
+                   "a failed child reads as done and must not open the group you never touched")
         let opened = makeInbox(rows(askingChildState: .failed, failureOpened: true), appearance: .darkAqua, windows: &windows)
         try expect(!opened.rowIdsForQA.contains(askingChildren[0]),
-                   "a failure you already opened must not open the group again")
+                   "a failure you already opened must not open the group either")
+        quiet.reload(rows: rows(askingChildState: .approval))
+        quiet.layoutForQA()
+        try expect(quiet.rowIdsForQA.contains(askingChildren[0]),
+                   "the approval child must reopen the group before it is folded by hand")
         // …and never one you folded.
         try expect(quiet.clickDisclosureForQA(id: askingParent), "the asking parent's triangle could not be clicked")
         quiet.layoutForQA()
@@ -670,14 +678,15 @@ enum InboxParentFoldChecks {
         try expect(!quiet.rowIdsForQA.contains(askingChildren[0]),
                    "a group you folded must stay folded when a child reports in")
         if SidebarDensityProposal.production.isTwoLine {
-            // Plan 106: no tucked cards; the folded lead raises the ask itself.
-            try expect(quiet.onScreenCardForQA(id: askingParent)?.selfReportTextForQA?.string.hasPrefix("Needs you") == true,
+            // Plan 106: no tucked cards; the folded lead raises the ask itself,
+            // in its question band since 8001bd6dc, not its tail.
+            try expect(quiet.onScreenCardForQA(id: askingParent)?.leadQuestionTextForQA?.hasPrefix("Needs you") == true,
                        "the folded asking lead does not raise its subagent's ask")
         } else {
         try expect(quiet.tuckedCardsForQA(id: askingParent)?.count == 2,
                    "the folded asking parent shows its two children as tucked cards")
         }
-        return "auto-expand: approval and unopened failed children open an untouched group; an opened failure does not; a folded one stays folded"
+        return "auto-expand: an approval child opens an untouched group; a failed child, opened or not, does not; a folded one stays folded"
     }
 
     // MARK: - The app's own wiring
