@@ -1222,7 +1222,7 @@ final class AgentSupervisor {
     /// uncapped buffer for the lifetime of the app. A re-attached tile therefore
     /// shows the recent transcript, not the whole one; the durable transcript is
     /// not this buffer's job.
-    static let replayCap = 500
+    nonisolated static let replayCap = 500
 
     private let store: AgentStore
     private(set) var runLedger: ManagedRunLedger
@@ -1855,7 +1855,92 @@ final class AgentSupervisor {
     /// stamped with it, so a tile still reading its tail can place the notice
     /// after exactly the events that preceded it (`AgentLocalNotice.afterEvent`).
     private var tailEventCount: [AgentID: UInt64] = [:]
-    private var history: [AgentID: [AgentRuntimeEvent]] = [:]
+    /// Fixed-capacity ring buffer for bounded per-agent event replay history.
+    /// Avoids O(N) `removeFirst` shifts and dictionary copy-on-write on each token.
+    private struct BoundedEventRing: ExpressibleByArrayLiteral {
+        private var storage: [AgentRuntimeEvent]
+        private var head = 0
+        private var length = 0
+        private let capacity: Int
+
+        init(capacity: Int = AgentSupervisor.replayCap) {
+            self.capacity = max(1, capacity)
+            self.storage = []
+        }
+
+        init(arrayLiteral elements: AgentRuntimeEvent...) {
+            self.capacity = AgentSupervisor.replayCap
+            if elements.count > capacity {
+                self.storage = Array(elements.suffix(capacity))
+            } else {
+                self.storage = elements
+            }
+            self.head = 0
+            self.length = self.storage.count
+        }
+
+        var isEmpty: Bool { length == 0 }
+        var count: Int { length }
+
+        var last: AgentRuntimeEvent? {
+            guard length > 0 else { return nil }
+            return storage[(head + length - 1) % storage.count]
+        }
+
+        mutating func append(_ event: AgentRuntimeEvent) {
+            if storage.count < capacity && head == 0 {
+                storage.append(event)
+                length = storage.count
+                return
+            }
+            if length < capacity {
+                if storage.count < capacity {
+                    var ordered = elements
+                    ordered.reserveCapacity(min(capacity, max(ordered.count + 1, 16)))
+                    ordered.append(event)
+                    storage = ordered
+                    head = 0
+                    length = ordered.count
+                } else {
+                    storage[(head + length) % capacity] = event
+                    length += 1
+                }
+            } else {
+                storage[head] = event
+                head = (head + 1) % capacity
+            }
+        }
+
+        mutating func replaceAll(with element: AgentRuntimeEvent) {
+            storage = [element]
+            head = 0
+            length = 1
+        }
+
+        func last(where predicate: (AgentRuntimeEvent) -> Bool) -> AgentRuntimeEvent? {
+            guard length > 0 else { return nil }
+            let cap = storage.count
+            for offset in stride(from: length - 1, through: 0, by: -1) {
+                let item = storage[(head + offset) % cap]
+                if predicate(item) { return item }
+            }
+            return nil
+        }
+
+        var elements: [AgentRuntimeEvent] {
+            guard length > 0 else { return [] }
+            if head == 0 && length == storage.count { return storage }
+            let cap = storage.count
+            var result: [AgentRuntimeEvent] = []
+            result.reserveCapacity(length)
+            for offset in 0..<length {
+                result.append(storage[(head + offset) % cap])
+            }
+            return result
+        }
+    }
+
+    private var history: [AgentID: BoundedEventRing] = [:]
     /// C4: the semantic document, built here so it exists whether or not any
     /// tile is attached — a tile-less child (the common case at fan-out) used
     /// to persist nothing, because the only `saveSnapshot` call site lived
@@ -1863,9 +1948,31 @@ final class AgentSupervisor {
     /// means this stays empty; a check that never passes a store pays nothing.
     private var transcriptProjections: [AgentID: ManagedAgentTranscriptModel] = [:]
     private var transcriptPersistenceTasks: [AgentID: Task<Void, Never>] = [:]
+    private struct PersistedDiskStat: Equatable {
+        let dev: Int32
+        let ino: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: Int64
+    }
+
+    nonisolated private static func diskStat(at url: URL) -> PersistedDiskStat? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return PersistedDiskStat(
+            dev: info.st_dev,
+            ino: info.st_ino,
+            mtimeSec: info.st_mtimespec.tv_sec,
+            mtimeNsec: info.st_mtimespec.tv_nsec,
+            size: info.st_size
+        )
+    }
+
     private var transcriptPersistDebounce: [AgentID: Task<Void, Never>] = [:]
     private var transcriptPersistDeadline: [AgentID: ContinuousClock.Instant] = [:]
     private var transcriptSaveWanted: Set<AgentID> = []
+    private var persistedDiskRecords: [AgentID: (stat: PersistedDiskStat, record: AgentRecord)] = [:]
+    private var streamingRecordPersistTasks: [AgentID: Task<Void, Never>] = [:]
     /// Queue 91 P2 host-local projection. Never persisted or published: it carries
     /// concrete checkout/current/tool-target URLs that are outside I5's wire model.
     private var locationProjectors: [AgentID: AgentLocationProjector] = [:]
@@ -15018,7 +15125,7 @@ final class AgentSupervisor {
         if canonicalTranscriptPreflightFailures.contains(id) { startCanonicalTranscriptPreflight(for: id) }
         let reload = releasedTranscripts[id] == nil ? nil : startTranscriptReload(for: id)
         let snapshot = reload == nil ? transcriptProjections[id]?.rebound(to: threadId) : nil
-        let recent = reload == nil ? (history[id] ?? []) : []
+        let recent = reload == nil ? (history[id]?.elements ?? []) : []
         let tail = AsyncStream<AgentRuntimeEvent> { continuation in
             // Compatibility supervisors without a transcript store still use the
             // historical snapshot-then-tail contract. Production has `snapshot`
@@ -15046,7 +15153,7 @@ final class AgentSupervisor {
     /// yielded before the subscriber is registered, so it cannot miss an event that
     /// arrives during attach and cannot see the tail before the history.
     func events(for id: AgentID) -> AsyncStream<AgentRuntimeEvent> {
-        let replay = history[id] ?? []
+        let replay = history[id]?.elements ?? []
         return AsyncStream { continuation in
             for event in replay {
                 continuation.yield(event)
@@ -15091,7 +15198,7 @@ final class AgentSupervisor {
             if facts.execution == .working, !facts.didFail { return .working }
         }
         return deriveAgentStatus(signals: deriveStatusSignals(
-            from: history[id] ?? [], threadId: Self.threadId(for: id), engineStatus: .idle))
+            from: history[id]?.elements ?? [], threadId: Self.threadId(for: id), engineStatus: .idle))
     }
 
     func subscriberCount(for id: AgentID) -> Int {
@@ -15630,6 +15737,18 @@ final class AgentSupervisor {
 
     static let hiddenTranscriptPersistWindow: Duration = .seconds(2)
 
+    private func flushCanonicalStreamingMarkupIfPresent(for id: AgentID) -> Bool {
+        guard canonicalTranscriptProjections[id] != nil else { return true }
+        let rejected = canonicalTranscriptProjections[id]!.rejectedMutationCount
+        _ = canonicalTranscriptProjections[id]!.flushPendingStreamingMarkup()
+        if canonicalTranscriptProjections[id]!.rejectedMutationCount != rejected {
+            canonicalTranscriptProjections[id] = nil
+            blockTranscriptPersistence(for: id)
+            return false
+        }
+        return true
+    }
+
     private func scheduleTranscriptPersist(for id: AgentID, final: Bool) {
         guard transcriptStore != nil else { return }
         // A reload installs an internal model before draining its FIFO. Never
@@ -15650,13 +15769,8 @@ final class AgentSupervisor {
             if canonicalTranscriptReady.contains(id), !canonicalTranscriptSeparate.contains(id),
                projection.rejectedMutationCount != rejected { blockTranscriptPersistence(for: id); return }
         }
-        if final, canonicalTranscriptProjections[id] != nil {
-            let rejected = canonicalTranscriptProjections[id]!.rejectedMutationCount
-            _ = canonicalTranscriptProjections[id]!.flushPendingStreamingMarkup()
-            if canonicalTranscriptProjections[id]!.rejectedMutationCount != rejected {
-                canonicalTranscriptProjections[id] = nil
-                blockTranscriptPersistence(for: id); return
-            }
+        if final, !flushCanonicalStreamingMarkupIfPresent(for: id) {
+            return
         }
         guard transcriptProjections[id] != nil else { return }
         if final {
@@ -15724,6 +15838,13 @@ final class AgentSupervisor {
             while let self, !Task.isCancelled, self.transcriptSaveWanted.remove(id) != nil,
                   self.transcriptProjections[id] != nil {
                 let preparationStart = self.qaSaveTimingStart()
+                // Flush deferred canonical open-stream markdown right before snapshotting.
+                if self.canonicalTranscriptSeparate.contains(id),
+                   !self.flushCanonicalStreamingMarkupIfPresent(for: id) {
+                    self.transcriptSaveWanted.remove(id)
+                    self.qaSaveTimingEnd(preparationStart, phase: .savePreparation, id: id)
+                    break
+                }
                 // The detached task owns the copy and frees it, off the main thread.
                 let document = self.canonicalTranscriptSeparate.contains(id)
                     ? self.canonicalTranscriptProjections[id]?.document : self.transcriptProjections[id]?.document
@@ -15883,7 +16004,8 @@ final class AgentSupervisor {
 
     private func separateCanonicalTranscriptIfNeeded(_ id: AgentID) {
         guard canonicalTranscriptReady.contains(id), !canonicalTranscriptSeparate.contains(id) else { return }
-        let model = transcriptProjections[id] ?? ManagedAgentTranscriptModel(threadId: Self.threadId(for: id))
+        var model = transcriptProjections[id] ?? ManagedAgentTranscriptModel(threadId: Self.threadId(for: id))
+        model.defersStreamingMarkupUntilFlush = true
         canonicalTranscriptProjections[id] = model
         canonicalTranscriptSeparate.insert(id)
     }
@@ -16001,6 +16123,7 @@ final class AgentSupervisor {
                         var value = ManagedAgentTranscriptModel(threadId: threadID, resuming: copy,
                                                                status: .idle, finalAssistantSource: nil)
                         value.streamingParsesPerSecond = rate
+                        value.defersStreamingMarkupUntilFlush = true
                         let elapsed = measure ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) &- start : 0
                         return (value, elapsed)
                     }.value
@@ -16011,6 +16134,7 @@ final class AgentSupervisor {
                 } else {
                     model = ManagedAgentTranscriptModel(threadId: Self.threadId(for: id))
                     model.streamingParsesPerSecond = Self.transcriptStreamingParsesPerSecond
+                    model.defersStreamingMarkupUntilFlush = true
                 }
                 var totalReplayed = 0
                 while true {
@@ -16293,14 +16417,7 @@ final class AgentSupervisor {
         if !canonicalTranscriptSeparate.contains(id), projection.rejectedMutationCount != rejected {
             blockTranscriptPersistence(for: id); return
         }
-        if canonicalTranscriptProjections[id] != nil {
-            let rejected = canonicalTranscriptProjections[id]!.rejectedMutationCount
-            _ = canonicalTranscriptProjections[id]!.flushPendingStreamingMarkup()
-            if canonicalTranscriptProjections[id]!.rejectedMutationCount != rejected {
-                canonicalTranscriptProjections[id] = nil
-                blockTranscriptPersistence(for: id); return
-            }
-        }
+        guard flushCanonicalStreamingMarkupIfPresent(for: id) else { return }
         let savedProjection = canonicalTranscriptSeparate.contains(id) ? canonicalTranscriptProjections[id] : projection
         guard let savedProjection else { return }
         if savedTranscriptVersions[id] == savedProjection.document.version, let generation = savedTranscriptGenerations[id] {
@@ -16383,9 +16500,10 @@ final class AgentSupervisor {
 
     /// Keeps only the last terminal event: what recovery and status read.
     private func trimHistoryToSummary(_ id: AgentID) {
-        guard let buffer = history[id], buffer.count > 1 else { return }
+        guard var buffer = history[id], buffer.count > 1, let fallback = buffer.last else { return }
         let terminal = buffer.last(where: { if case .turnCompleted = $0 { return true }; return false })
-        history[id] = [terminal ?? buffer[buffer.count - 1]]
+        buffer.replaceAll(with: terminal ?? fallback)
+        history[id] = buffer
     }
 
     private static func transcriptEvidence(_ document: AgentDocument) -> AgentDocument {
@@ -16494,7 +16612,11 @@ final class AgentSupervisor {
             canonicalTranscriptProtectedPrefix[id] = document.entries.count
             // A released transcript holds no provider history: release refuses
             // local-only history and a seed refuses a released transcript.
-            if canonicalTranscriptSeparate.contains(id) { canonicalTranscriptProjections[id] = resumed }
+            if canonicalTranscriptSeparate.contains(id) {
+                var canonical = resumed
+                canonical.defersStreamingMarkupUntilFlush = true
+                canonicalTranscriptProjections[id] = canonical
+            }
             transcriptProjections[id] = resumed
         }
         var totalReplayed = 0
@@ -18603,12 +18725,7 @@ final class AgentSupervisor {
             locationProjectors[id]?.ingest(event, at: now)
         }
 
-        var buffer = history[id] ?? []
-        buffer.append(event)
-        if buffer.count > Self.replayCap {
-            buffer.removeFirst(buffer.count - Self.replayCap)
-        }
-        history[id] = buffer
+        history[id, default: BoundedEventRing(capacity: Self.replayCap)].append(event)
 
         // C4: fed here rather than by the tile, so a child that never gets a
         // tile (the common case at fan-out) is not silently unsaved. `deliver`
@@ -18707,8 +18824,11 @@ final class AgentSupervisor {
             // `.userInputRequested` are not persist-worthy, so without this the
             // agent would read `.neutral` in memory and come back `.settled` on the
             // next launch.
-            if Self.isPersistWorthy(event) || unsettled || watchedCompletion
-                || contextTelemetryChanged { persist(record) }
+            if Self.isImmediatePersistWorthy(event) || unsettled || watchedCompletion || contextTelemetryChanged {
+                persist(record)
+            } else if Self.isPersistWorthy(event) {
+                scheduleStreamingRecordPersist(for: id)
+            }
         }
         if let pendingWatchedArrival, pendingWatchedArrival.3 != AgentAwarenessDecision.none {
             onWatchedTerminalArrival?(
@@ -19060,6 +19180,31 @@ final class AgentSupervisor {
         turnFacts[id] = facts
     }
 
+    nonisolated static func isImmediatePersistWorthy(_ event: AgentRuntimeEvent) -> Bool {
+        switch event {
+        case .turnCompleted, .childAgentSpawned, .runtimeError, .compactionChanged:
+            return true
+        case let .sessionStateChanged(state):
+            return state == .ready || state == .stopped || state == .error
+        case .turnStarted, .itemStarted, .itemCompleted,
+             .contentDelta, .requestOpened, .requestResolved, .userInputRequested,
+             .userInputResolved, .tokenUsageUpdated, .contextWindowUpdated,
+             .semanticSignal:
+            return false
+        }
+    }
+
+    private func scheduleStreamingRecordPersist(for id: AgentID) {
+        guard streamingRecordPersistTasks[id] == nil else { return }
+        streamingRecordPersistTasks[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, !Task.isCancelled else { return }
+            self.streamingRecordPersistTasks[id] = nil
+            guard let latest = self.records[id] else { return }
+            self.persist(latest)
+        }
+    }
+
     nonisolated static func isPersistWorthy(_ event: AgentRuntimeEvent) -> Bool {
         switch event {
         case .sessionStateChanged, .turnStarted, .turnCompleted, .childAgentSpawned, .runtimeError,
@@ -19239,14 +19384,22 @@ final class AgentSupervisor {
 
     @discardableResult
     private func persist(_ record: AgentRecord, requiringPreviousName previous: AgentRecord? = nil) -> Bool {
+        streamingRecordPersistTasks.removeValue(forKey: record.id)?.cancel()
         do {
             let result = try withAgentStoreLock { () -> (record: AgentRecord, previousDisplayName: String?)? in
                 var candidate = record
+                let recordURL = store.layout.agentFile(id: record.id)
+                let preStat = previous == nil ? Self.diskStat(at: recordURL) : nil
                 // Ordinary mutations (rename, tile binding, lifecycle, and
                 // activity) may come from a supervisor restored before another
                 // supervisor allocated a child. Read the durable parent while the
                 // same store-level lock is held and never lower its high-water.
-                let durable = try store.load(id: record.id)
+                let durable: AgentRecord?
+                if let preStat, let cached = persistedDiskRecords[record.id], cached.stat == preStat {
+                    durable = cached.record
+                } else {
+                    durable = try store.load(id: record.id)
+                }
                 if let previous {
                     guard let durable, Self.sameNaming(durable, previous) else { return nil }
                 }
@@ -19258,6 +19411,11 @@ final class AgentSupervisor {
                     )
                 }
                 try upsertRecord(candidate)
+                if let postStat = Self.diskStat(at: recordURL) {
+                    persistedDiskRecords[record.id] = (stat: postStat, record: candidate)
+                } else {
+                    persistedDiskRecords.removeValue(forKey: record.id)
+                }
                 return (record: candidate, previousDisplayName: durable?.displayName)
             }
             guard let persisted = result else { return false }

@@ -538,6 +538,7 @@ check --tile-agent-bubble-drag-check
 check --tile-agent-icon-styles-check
 check --tile-character-check
 check --tile-chrome-canvas-check
+check --tile-chrome-return-check
 check --tile-chrome-scale-check
 check --tile-drag-grab-check
 check --tile-insert-slide-check
@@ -672,6 +673,7 @@ check --zone-tier-transition-check
 check --zone-tile-detach-sweep-check
 check --zone-tile-hydration-check
 check --zone-unacquired-project-check
+check --zoom-chrome-sync-check
 check --zoom-reflow-check
 leg run env IOS_PREVIEW_PROOF_OUT="$MATRIX_RESULTS/ios-preview-proof" scripts/check-ios-preview-proof.sh --prepare-only
 leg run git diff --check
@@ -1200,6 +1202,7 @@ leg run_app_check .build/debug/Array --tile-agent-bubble-drag-check
 leg run_app_check .build/debug/Array --tile-agent-icon-styles-check
 leg run_app_check .build/debug/Array --tile-character-check
 leg run_app_check .build/debug/Array --tile-chrome-canvas-check
+leg run_app_check .build/debug/Array --tile-chrome-return-check
 leg run_app_check .build/debug/Array --tile-chrome-scale-check
 leg run_app_check .build/debug/Array --tile-drag-grab-check
 leg run_app_check .build/debug/Array --tile-insert-slide-check
@@ -1323,6 +1326,7 @@ leg run_app_check .build/debug/Array --zone-tier-transition-check
 leg run_app_check .build/debug/Array --zone-tile-detach-sweep-check
 leg run_app_check .build/debug/Array --zone-tile-hydration-check
 leg run_app_check .build/debug/Array --zone-unacquired-project-check
+leg run_app_check .build/debug/Array --zoom-chrome-sync-check
 leg run_app_check .build/debug/Array --zoom-reflow-check
 leg run_app_check scripts/check-slash-command-data.sh .build/debug/Array --command-resource-watch-check
 leg run_app_check scripts/check-slash-command-data.sh .build/debug/Array --slash-command-supervisor-check
