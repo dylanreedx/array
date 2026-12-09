@@ -5388,9 +5388,6 @@ final class AgentSupervisor {
         observed: Bool,
         createdAt: Date
     ) -> AgentRecord? {
-        // The claim below adopts the durable parent, so a parent write still
-        // waiting on the streaming debounce (its turn-start stamp) goes first.
-        if streamingRecordPersistTasks[parentAgentID] != nil, let live = records[parentAgentID] { persist(live) }
         do {
             return try withAgentStoreLock {
                 // The durable parent is authoritative. Falling back to the
@@ -5505,7 +5502,16 @@ final class AgentSupervisor {
                     requiredNextOrdinal: ordinal + 1,
                     childID: id
                 )
-                setRecord(durableParent, for: parentAgentID)
+                // Keep the live parent: the durable copy can lag it by the
+                // streaming save debounce. Raise only what the claim owns, the
+                // same merge `persist` makes.
+                if var live = records[parentAgentID] {
+                    live.automaticCharacterIndex = durableParent.automaticCharacterIndex ?? live.automaticCharacterIndex
+                    live.nextChildOrdinal = max(live.nextChildOrdinal, durableParent.nextChildOrdinal)
+                    setRecord(live, for: parentAgentID)
+                } else {
+                    setRecord(durableParent, for: parentAgentID)
+                }
                 return committedChild
             }
         } catch {

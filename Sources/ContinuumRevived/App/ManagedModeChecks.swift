@@ -259,5 +259,42 @@ enum ManagedModeChecks {
             legacy.stopAll()
         }
         print("Managed mode persistence checks passed: lead mode survives restore; absent/unknown/malformed mode decodes free then reconciles to the app default")
+        try await childClaimKeepsParent()
+    }
+
+    /// A helper delegated inside the two-second record-save debounce after its
+    /// parent's turn starts. The claim raises the parent's child high-water and
+    /// leaves its live turn-start fields alone, in memory and, once the debounce
+    /// writes, on disk.
+    static func childClaimKeepsParent() async throws {
+        let b = try bench("managed-child-claim"); defer { b.tearDown() }
+        let s = b.supervisor
+        let parent = try await delegate(b, mode: "managed", label: "HOLD claim")
+        try await AgentPresenceChecks.eventually("child claim: the parent's turn did not start", timeout: 15) {
+            s.isRunning(parent) && s.records[parent]?.latestTurnAt != nil
+        }
+        let before = s.records[parent]!
+        let cwd = URL(fileURLWithPath: before.cwd, isDirectory: true)
+        _ = s.spawn(role: nil, prompt: nil, cwd: cwd, harness: .claudeCode, model: model,
+                    thinking: AgentModelConfig.defaultThinking, parentAgentID: parent)
+        func same(_ r: AgentRecord?) -> String? {
+            guard let r else { return "absent" }
+            if r.latestTurnAt == nil { return "latestTurnAt nil" }
+            if abs(r.latestTurnAt!.timeIntervalSince(before.latestTurnAt!)) > 0.001 { return "latestTurnAt \(r.latestTurnAt!) vs \(before.latestTurnAt!)" }
+            if r.lastActivityAt.timeIntervalSince(before.lastActivityAt) < -0.001 { return "lastActivityAt stepped back \(r.lastActivityAt) < \(before.lastActivityAt)" }
+            return nil
+        }
+        let live = s.records[parent]
+        try expect(same(live) == nil, "child claim: in memory, \(same(live) ?? "")")
+        try expect((live?.nextChildOrdinal ?? 0) > before.nextChildOrdinal, "child claim: the parent's child high-water did not rise")
+        let store = AgentStore(smokeTest: false)
+        do {
+            try await AgentPresenceChecks.eventually("on disk", timeout: 5) { same(try? store.load(id: parent)) == nil }
+        } catch {
+            throw Failure(description: "child claim: on disk, \(same(try? store.load(id: parent)) ?? "")")
+        }
+        try Data().write(to: cwd.appendingPathComponent("managed-release"))
+        try await settled(b, parent)
+        print("Managed mode child claim passed: a helper delegated 0-2 s into its parent's turn leaves latestTurnAt and lastActivityAt as they were, in memory and on disk")
     }
 }
