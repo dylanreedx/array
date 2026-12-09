@@ -472,16 +472,24 @@ extension LeadAskChecks {
         try? await AgentPresenceChecks.eventually("", timeout: 5) { (try? told(b).finished.count) == 1 }
         let after = try told(b)
         try expect(after.finished.count == 1 && after.failed == failed.failed, "after the retry the phone hears finished \(after.finished.count) times, failed \(after.failed.count)")
+        print("Lead ask phone, failed turn passed: a lead's turn that fails before delegating says failed once, and its retry finishes once")
+    }
 
-        // With a helper at work the failure is not the end of it: quiet.
-        try await turn(b, "Measure pan FAIL-later", hold: "pan")
+    /// With a helper at work the lead's failure is not the end of it: quiet. On
+    /// its own bench: a helper's prompt names its lead, and so its first message.
+    static func phoneFailedWithHelper() async throws {
+        let b = try bench("lead-ask-phone-failed-helper")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        try await turn(b, "Measure pan", hold: "pan")
         let pan = try await delegate(b, "Measure pan", task: "HOLD-slowpan measure")
         try await running(b, pan, "the pan helper")
         supervisor.qaDeliver(.turnCompleted(threadId: AgentSupervisor.threadId(for: lead), turnId: "failed:pan", outcome: .failed, errorMessage: "the turn failed"), to: lead)
         try await Task.sleep(for: .seconds(1))
-        try expect(try told(b).failed == failed.failed, "the phone hears \"failed\" while the ask's helper still works")
+        try expect(try told(b).failed.isEmpty, "the phone hears \"failed\" while the ask's helper still works")
         try release(b, "pan"); try release(b, "slowpan")
-        print("Lead ask phone, failed turn passed: a lead's turn that fails before delegating says failed once, its retry finishes once, and a failure with a helper at work stays quiet")
+        print("Lead ask phone, failed with a helper passed: a lead's failure while a helper works stays quiet")
     }
 
     /// The lead's turn that Array starts with a helper's result.

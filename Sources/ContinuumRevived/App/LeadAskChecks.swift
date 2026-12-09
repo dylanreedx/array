@@ -935,7 +935,7 @@ extension LeadAskChecks {
     /// quiet, T-06 one completion) is its own witness's.
     static func runPhone() async throws {
         try await scenarios([("close", phoneClose), ("earlier turn", phoneEarlierTurn), ("relaunch", phoneRelaunch),
-                             ("one alert", phoneOneAlert), ("failed turn", phoneFailedTurn),
+                             ("one alert", phoneOneAlert), ("failed turn", phoneFailedTurn), ("failed with a helper", phoneFailedWithHelper),
                              ("retry", phoneRetry), ("cut off", phoneCutOff), ("failed result", phoneFailedResult), ("follow-up", phoneFollowUp)])
     }
 
