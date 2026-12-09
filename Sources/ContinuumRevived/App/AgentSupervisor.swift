@@ -2609,12 +2609,18 @@ final class AgentSupervisor {
     /// `pending` counts the sender's held messages to `id`, with `adding`
     /// for one not yet in the queue.
     func agentMessageHoldReason(for id: AgentID, sender: AgentID, adding: Int = 0) -> String? {
-        guard pausedQueues.contains(id) else { return nil }
         let pending = adding + (queuedWorkItemsCache[id] ?? []).filter {
             if case .prompt(let m) = $0 { return !m.isSteer && m.agentMessageContext?.caller == sender }
             return false
         }.count
         let name = records[id]?.humanDisplayName ?? "The agent"
+        guard pausedQueues.contains(id) else {
+            // Not paused, yet it cannot start: a sibling writes its directory.
+            // That wait has no end anyone can see, so it is a hold, not "queued".
+            guard runners[id] == nil, let record = records[id], let writer = otherHelperWriting(checkoutOf: record) else { return nil }
+            let dir = URL(fileURLWithPath: record.cwd).lastPathComponent
+            return "Held (\(pending) pending from you): \(name) waits because \(writer) is writing the same checkout (\(dir)). It starts by itself when that helper's turn ends and runs held messages in order. array_stop_agent withdraws them."
+        }
         let why: String
         switch queuePauseReasons[id] ?? .held {
         case .afterStop: why = "is paused after a Stop"
@@ -2638,6 +2644,93 @@ final class AgentSupervisor {
             return "Held (\(pending) pending from you): \(name) \(why). \(when). A held message older than 24 h is bundled into a 'while you were away' note on its next turn, never dropped."
         }
         return "Held (\(pending) pending from you): \(name) \(why). Held messages run in order, each as sent, only when the user resumes it; one held longer than 24 h is bundled into a 'while you were away' note on its next turn, never dropped, and you are told."
+    }
+
+    /// Why `id` is not in a turn although work waits for it, and when that work
+    /// starts; nil when nothing waits or it can start now. 2026-12-08: three
+    /// helpers sharing the lead's checkout waited hours behind siblings writing
+    /// it, while message said "queued", inspect "finished" and stop "alreadyIdle".
+    func queueHold(for id: AgentID) -> AgentQueueHold? {
+        guard runners[id] == nil, let record = records[id] else { return nil }
+        let queued = (queuedWorkItemsCache[id] ?? []).filter { item in
+            if case .prompt(let m) = item { return !m.helperNote }
+            return true
+        }.count
+        let now = usagePauseNow()
+        if let pause = usagePauses[id] {
+            let account = accounts.first { $0.id == pause.accountId }?.label ?? "its account"
+            let until = pause.resetsAt.map { "until \(AgentUsagePause.clock($0, now: now))" } ?? "until a usage reading shows room"
+            let timing = usageResumeTiming(id, pause, now: now)
+            var message = "held: \(pause.providerName) usage limit on \(account) \(until)"
+            if let next = timing?.account, next.id != pause.accountId {
+                message += "; it resumes on \(next.label)" + (timing?.readyAt.map { $0 <= now ? " now" : " at \(AgentUsagePause.clock($0, now: now))" } ?? " when it has room")
+            }
+            if !pause.resumesAutomatically { message += "; it waits for someone to press Resume" }
+            return AgentQueueHold(reason: .usageLimit, message: message, queued: queued,
+                                  resumesAt: pause.resumesAutomatically ? (timing?.readyAt ?? pause.resetsAt) : nil,
+                                  resumesAutomatically: pause.resumesAutomatically)
+        }
+        guard queued > 0 else { return nil }
+        if pausedQueues.contains(id) {
+            let reason = queuePauseReasons[id] ?? .held
+            let (code, why): (AgentQueueHold.Reason, String) = switch reason {
+            case .afterStop: (.pausedAfterStop, "paused after a Stop; it runs only when someone resumes it")
+            case .afterRelaunch: (.pausedAfterRelaunch, "paused after Array relaunched; it runs with the next message from a live agent, or when someone resumes it")
+            case .afterCompaction: (.pausedAfterCompaction, "paused because a compaction did not finish; it runs when someone resumes it")
+            case .unconfirmed: (.unconfirmedInput, "paused because an earlier input's delivery is unconfirmed; it runs when someone resumes it")
+            case .usage: (.usageLimit, "paused for a usage limit; it runs when usage returns")
+            case .held: (.paused, "paused; it runs when someone resumes it")
+            }
+            return AgentQueueHold(reason: code, message: "held: " + why, queued: queued,
+                                  resumesAutomatically: reason == .usage)
+        }
+        if isSessionHeld(id) {
+            let place = externalHolds[id].map { "open in \($0)" } ?? "open in a terminal"
+            return AgentQueueHold(reason: .sessionElsewhere, message: "held: its session is \(place); it runs when that lets go",
+                                  queued: queued, resumesAutomatically: true)
+        }
+        if let writer = otherHelperWriting(checkoutOf: record) {
+            let dir = URL(fileURLWithPath: record.cwd).lastPathComponent
+            return AgentQueueHold(reason: .checkoutWriter,
+                message: "held: \(writer) is writing the same checkout (\(dir)); it starts by itself when that helper's turn ends",
+                queued: queued, resumesAutomatically: true)
+        }
+        return nil
+    }
+
+    /// `agent.stop`'s queue half: a stopped helper starts nothing later by
+    /// itself. Messages from agents waiting for it are withdrawn (each sender
+    /// gets an interrupted result) and a usage pause ends without its
+    /// continuation turn. What a person queued stays, held after the Stop.
+    /// 2026-12-09: "alreadyIdle", then the held release turn ran seconds later.
+    func withdrawHeldWorkForStop(_ id: AgentID) -> (withdrawn: Int, endedUsagePause: Bool, remaining: Int) {
+        var withdrawn = 0
+        for item in queuedWorkItemsCache[id] ?? [] {
+            guard case .prompt(let m) = item, !m.helperNote, !m.helperCompletion,
+                  m.agentMessageContext != nil || AgentMessageEnvelope.classify(m.text).isAgentMessage else { continue }
+            cancelQueuedMessage(m.id, for: id, reason: "Withdrawn by array_stop_agent before its turn started; it will not run.")
+            withdrawn += 1
+        }
+        let endedUsagePause = usagePauses.removeValue(forKey: id) != nil
+        if endedUsagePause {
+            usageFreed.remove(id)
+            usageResumeRetryAt[id] = nil
+            appendAgentDiagnostics("usage pause ended by agent.stop; no continuation", agentID: id)
+            usagePausesChanged(id)
+        }
+        let remaining = (queuedWorkItemsCache[id] ?? []).filter { item in
+            if case .prompt(let m) = item { return !m.helperNote }
+            return true
+        }.count
+        if remaining > 0 {
+            pauseQueue(id, .afterStop)
+        } else if pausedQueues.contains(id), queuePauseReasons[id] != .unconfirmed {
+            // Nothing left to hold: a later message starts it again at once.
+            pausedQueues.remove(id)
+            queuePauseReasons[id] = nil
+        }
+        if withdrawn > 0 || endedUsagePause { notifyTurnCapabilitiesChanged(id) }
+        return (withdrawn, endedUsagePause, remaining)
     }
 
     private var signalKilledAgents: Set<AgentID> = []
@@ -8941,7 +9034,7 @@ final class AgentSupervisor {
             let fact = stallAlerts || running ? observed : nil
             let kind: HelperAlertKind?
             switch fact?.state {
-            case .waitingOnHelper?, .working?, .finished?: kind = nil
+            case .waitingOnHelper?, .working?, .finished?, .held?: kind = nil
             case .waitingOnChild?, .waitingOnToolCall?: kind = quiet >= helperWaitCeiling ? .stillWaiting : nil
             case .stalled?: kind = quiet >= helperStallAlertAfter ? .stalled : nil
             case .busy?, .waitingOnModel?, .blocked?, nil: kind = quiet >= helperWatchdogThreshold ? .noProgress : nil

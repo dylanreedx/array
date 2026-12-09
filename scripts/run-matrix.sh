@@ -2180,6 +2180,9 @@ run_app_check .build/debug/Array --helper-retry-retire-check
 run_app_check .build/debug/Array --usage-stop-queue-check
 # Failover, the "usage back" note, a lead's message and the hold agree (2026-11-25).
 run_app_check .build/debug/Array --usage-hold-truth-check
+# A held helper is reported held (why, until when) by message, inspect and
+# stop, and stop withdraws what would start it later (2026-12-08).
+run_app_check .build/debug/Array --held-helper-truth-check
 run_app_check .build/debug/Array --agent-account-manage-check
 # Real installed-provider warning/compaction/task-retention acceptance spends
 # subscription usage. Opt in explicitly; ordinary matrix runs stay offline.

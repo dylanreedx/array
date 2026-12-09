@@ -90,7 +90,7 @@ Rank the managed agents Array knows in your checkout (under Agent permissions Fr
 
 ### `array_inspect_agent`
 
-Bounded, attributed evidence about ONE agent by agentId: identity, observed status, lastActivityAt, latestPromptAt/latestTurnAt, terminalOutcome, promptTitle, a byte-capped excerpt of its most recent transcript items ({kind, at, text}, newest last, `recentEventsTruncated` when cut), checkout-relative referencedFiles, evidenceSource and observedAt. Everything is a projection of what Array observed. `transcriptAvailable: false` with a note means Array holds no evidence — NOT that the agent did nothing. Inspecting yourself needs no approval. Inspecting another agent asks the user in Array, unless Agent permissions is Free and the agent is in your project. Read-only: never messages, interrupts or steers the agent.
+Bounded, attributed evidence about ONE agent by agentId: identity, observed status, lastActivityAt, latestPromptAt/latestTurnAt, terminalOutcome, promptTitle, a byte-capped excerpt of its most recent transcript items ({kind, at, text}, newest last, `recentEventsTruncated` when cut), checkout-relative referencedFiles, evidenceSource and observedAt. A helper not in a turn whose work cannot start yet reads liveness.state 'held', never 'finished', with held: {reason, message, queued, resumesAt, resumesAutomatically}, for example 'held: Claude usage limit on Work until 7:10 PM'. Everything is a projection of what Array observed. `transcriptAvailable: false` with a note means Array holds no evidence — NOT that the agent did nothing. Inspecting yourself needs no approval. Inspecting another agent asks the user in Array, unless Agent permissions is Free and the agent is in your project. Read-only: never messages, interrupts or steers the agent.
 
 For a helper (an agent another agent delegated or messaged), the answer also carries `liveness`, Array's observed reading as of its last 30-second check: `state` (`working`, `busy`, `waitingOnHelper`, `waitingOnChild`, `waitingOnToolCall`, `waitingOnModel`, `stalled`, `blocked` or `finished`), `since`, `lastProgressAt`, `liveChildren`, `openToolCalls`, `subHelpers` and `detail` (one word: what it is busy with, the command's first word or the tool's name). It is an observation, present whatever the stall-alert setting, and never a verdict that the helper failed.
 
@@ -289,6 +289,17 @@ runs only when the user resumes that agent.
   result reaches you like any other.
 - Do not wait on a held message. Work around the paused agent or tell the
   user.
+
+Two holds end by themselves, and `heldReason` says so: a helper whose
+sibling is writing the same checkout starts when that sibling's turn ends,
+and a helper paused on a usage limit resumes at the reset (or at once on
+another account with room). `array_inspect_agent` reports either as
+`liveness.state: "held"` with a `held` object (`reason`, `message`,
+`queued`, `resumesAt`, `resumesAutomatically`), never as `finished`.
+`array_stop_agent` on a held helper withdraws the messages agents sent it
+and drops a usage pause's continuation, so it starts nothing later; it is
+listed under `stopped` with `withdrawnMessages` and `was`. Messages a person
+queued stay held and are listed under `stillQueued`.
 
 ### `array_update_agent`
 

@@ -455,7 +455,7 @@ public struct AgentMessageResult: Codable, Equatable, Sendable {
     public var queuePosition: Int?
     /// Why the send path declined, when `delivery == .refused`.
     public var refusalReason: String?
-    /// Why the message waits for the user, when `delivery == .held`.
+    /// Why the message cannot start now and what starts it, when `delivery == .held`.
     public var heldReason: String?
     /// Said plainly when `delivery == .note`, so a sender that needed action
     /// knows to pass wake.
