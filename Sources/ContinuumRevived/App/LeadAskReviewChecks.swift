@@ -512,7 +512,7 @@ extension LeadAskChecks {
         _ = try ManagedLeadPlanChecks.mountLead(b)
         try await turn(b, "Measure startup", hold: "one")
         let first = Date()
-        let failing = try await delegate(b, "Startup HOLD-wakea", task: "FAIL-turn measure")
+        let failing = try await delegate(b, "Startup HOLD-wakea", task: "FAIL-once measure")
         try await AgentPresenceChecks.eventually("lead-ask: the helper did not fail", timeout: 15) {
             supervisor.records[failing]?.latestTerminalEvent?.outcome == .failed && !supervisor.isRunning(failing)
         }
@@ -546,7 +546,10 @@ extension LeadAskChecks {
         try await leadEnds(b, "one")
         b.supervisor.stopAll()
         func launch() -> AgentSupervisor {
-            let s = AgentSupervisor(store: AgentStore(smokeTest: false))
+            let store = AgentStore(smokeTest: false)
+            // A result reaches the lead through its saved queue.
+            let s = AgentSupervisor(store: store, submissionRecoveryStore: AgentComposerDraftStore(
+                applicationSupportDirectory: store.layout.applicationSupportDirectory, debounceInterval: 0))
             s.helperCompletionEnabled = { _ in true }
             s.configureManagedMode(defaults: b.settings); s.restore()
             return s

@@ -26,7 +26,10 @@ enum LeadAskChecks {
         import re
             # The last one: a helper's message also names its lead, after the lead's own prompt.
             held = re.findall('HOLD-([a-z]+)', json.dumps(o))
-            if 'FAIL-turn' in json.dumps(o):
+            # FAIL-once fails one turn: the lead's turn on that result quotes the task.
+            once = os.path.join('\(b.binDir.path)', 'failed-once')
+            if 'FAIL-turn' in json.dumps(o) or ('FAIL-once' in json.dumps(o) and not os.path.exists(once)):
+                open(once, 'w').close()
                 emit({'type':'result','subtype':'error_during_execution','is_error':True,'session_id':sid,'result':'the fixture turn failed','duration_ms':1,'num_turns':1})
                 continue
             if held:
