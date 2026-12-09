@@ -594,7 +594,8 @@ extension LeadAskChecks {
         supervisor.sweepLeadAsks(now: Date().addingTimeInterval(2 * 86_400))
         try await Task.sleep(for: .seconds(1))
         try expect(supervisor.leadAskFile(for: lead).asks.first?.closed?.how == .ended, "nonvacuity: the ask did not end by itself")
-        try expect(try told(b) == heard, "the ask ended by itself and the phone hears more: \(try told(b))")
+        let later = try told(b)
+        try expect(later == heard, "the ask ended by itself and the phone hears more: \(later)")
         print("Lead ask phone, failed result passed: a lead's turn on a failed helper's result that fails too says \"failed\" once")
     }
 
