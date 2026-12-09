@@ -296,10 +296,13 @@ and a helper paused on a usage limit resumes at the reset (or at once on
 another account with room). `array_inspect_agent` reports either as
 `liveness.state: "held"` with a `held` object (`reason`, `message`,
 `queued`, `resumesAt`, `resumesAutomatically`), never as `finished`.
-`array_stop_agent` on a held helper withdraws the messages agents sent it
-and drops a usage pause's continuation, so it starts nothing later; it is
-listed under `stopped` with `withdrawnMessages` and `was`. Messages a person
-queued stay held and are listed under `stillQueued`.
+`array_stop_agent` withdraws every message queued for the helper, whoever
+sent it (you, another agent or a person), and drops a usage pause's
+continuation, so nothing they sent starts it later. A held helper is listed
+under `stopped` with `withdrawnMessages` and `was`. Results from the helper's
+own helpers stay queued and are still delivered; `stillQueued` lists them.
+New turns are blocked before anything is cancelled, so a turn already about
+to start cannot run a withdrawn message.
 
 ### `array_update_agent`
 

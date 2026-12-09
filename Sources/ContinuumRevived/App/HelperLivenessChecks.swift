@@ -309,7 +309,18 @@ enum HelperLivenessChecks {
                     let died = await waitUntil(timeout: 15, pollInterval: 0.02) { !supervisor.isRunning(claude) }
                     try expect(died, "the helper outlived its killed process")
                     try await sweep()
-                    check(state(claude) == .finished, "a helper whose process died: \(fact(claude))")
+                    // A kill requeues the unanswered message and pauses the queue: then it
+                    // is held, with the one held reason; otherwise finished.
+                    check(state(claude) == (supervisor.queueHold(for: claude) == nil ? .finished : .held)
+                          && supervisor.helperLiveness[claude]?.openToolCalls == 0
+                          && supervisor.helperLiveness[claude]?.detail == supervisor.queueHold(for: claude)?.message,
+                          "a helper whose process died: \(fact(claude))")
+                    // Withdraw what the kill left held, so the sections after
+                    // this one start from a finished helper, as written.
+                    for m in supervisor.queuedMessages(for: claude) { supervisor.cancelQueuedMessage(m.id, for: claude) }
+                    supervisor.resumeQueue(for: claude)
+                    try await sweep()
+                    check(state(claude) == .finished, "a died helper with nothing held: \(fact(claude))")
                     try await restartClaude(harness)
                     progress(claude)
                     now = now.addingTimeInterval(150)

@@ -7,10 +7,11 @@ extension WorkspaceAPIService {
     /// only tool that reached a helper, `agent.message`, queues behind its turn.
     ///
     /// This is the teardown stop (`AgentSupervisor.stop`): the helper's process
-    /// ends before this returns. Messages from agents still waiting for it, and
-    /// a usage pause's continuation, are withdrawn, so nothing starts it later
-    /// (`withdrawHeldWorkForStop`); a held helper is reported stopped, with what
-    /// held it, never "alreadyIdle". A later message to the helper starts it
+    /// ends before this returns. Every message a lead, peer or person queued for
+    /// it, and a usage pause's continuation, is withdrawn, so nothing they sent
+    /// starts it later (`stopHelperWork`); results from its own helpers are still
+    /// delivered. A held helper is reported stopped, with what held it, never
+    /// "alreadyIdle". A later message to the helper starts it
     /// again. Scope is the caller's own DESCENDANTS (children, their children,
     /// ...), nothing else; a target out of that scope is refused with a
     /// message that names nothing about other agents.
@@ -43,26 +44,21 @@ extension WorkspaceAPIService {
         var stopped: [[String: Any]] = [], idle: [[String: Any]] = [], stillQueued: [[String: Any]] = []
         for id in targets {
             var entry: [String: Any] = ["agentId": id.rawValue.uuidString, "name": supervisor.records[id]?.humanDisplayName ?? ""]
-            let running = supervisor.isRunning(id)
-            // A held helper is not idle: its waiting messages would start a turn
-            // later. They are withdrawn here, before the runner is torn down.
-            let hold = running ? nil : supervisor.queueHold(for: id)
-            let cleared = supervisor.withdrawHeldWorkForStop(id)
-            if cleared.withdrawn > 0 { entry["withdrawnMessages"] = cleared.withdrawn }
-            if running {
-                supervisor.stop(id)
-                stopped.append(entry)
-            } else if cleared.withdrawn > 0 || cleared.endedUsagePause {
+            // A held helper is not idle: its waiting messages would start a turn later.
+            let hold = supervisor.isRunning(id) ? nil : supervisor.queueHold(for: id)
+            let done = supervisor.stopHelperWork(id)
+            if done.withdrawn > 0 { entry["withdrawnMessages"] = done.withdrawn }
+            if done.wasRunning || done.withdrawn > 0 || done.endedUsagePause {
                 if let hold { entry["was"] = hold.message }
-                if cleared.endedUsagePause { entry["usagePauseEnded"] = true }
+                if done.endedUsagePause { entry["usagePauseEnded"] = true }
                 stopped.append(entry)
             } else {
                 idle.append(entry)
             }
-            if cleared.remaining > 0 {
+            if done.resultsLeft > 0 {
                 var left = entry
-                left["queued"] = cleared.remaining
-                left["note"] = "\(cleared.remaining) queued by a person stay, held after this Stop. They run only when someone resumes this agent."
+                left["queued"] = done.resultsLeft
+                left["note"] = "\(done.resultsLeft) result(s) from its own helpers stay queued and are still delivered to it; that starts a turn to read them."
                 stillQueued.append(left)
             }
         }

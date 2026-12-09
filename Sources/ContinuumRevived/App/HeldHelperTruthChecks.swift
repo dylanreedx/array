@@ -52,8 +52,17 @@ enum HeldHelperTruthChecks {
         try expect(!reply.isError, "\(name) failed: \(reply.reply)")
         return reply.reply["result"] as? [String: Any] ?? [:]
     }
-    static func message(_ b: Bench, _ helper: AgentID, _ text: String) async throws -> [String: Any] {
-        try await tool(b, "array_message_agent", ["agentId": helper.rawValue.uuidString, "text": text, "idempotencyKey": UUID().uuidString])
+    static func message(_ b: Bench, _ helper: AgentID, _ text: String, key: String = UUID().uuidString) async throws -> [String: Any] {
+        try await tool(b, "array_message_agent", ["agentId": helper.rawValue.uuidString, "text": text, "idempotencyKey": key])
+    }
+    /// Polls without throwing: an outcome, not a setup step.
+    static func eventually(timeout: TimeInterval = 15, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return condition()
     }
     /// The anti-polling rule refuses a second inspect inside 5 minutes; its clock moves on.
     static var pollOffset: TimeInterval = 0
@@ -76,6 +85,7 @@ enum HeldHelperTruthChecks {
 
     static func run() async throws {
         try await siblingWriterHold()
+        try await stopRacesDrain()
         try await usageHold()
         guard failures.isEmpty else {
             throw Failure(description: "\(failures.count) held-helper-truth case(s) failed:\n" + failures.joined(separator: "\n"))
@@ -102,13 +112,21 @@ enum HeldHelperTruthChecks {
                    && WorktreeManager.resolved(URL(fileURLWithPath: b.supervisor.records[later]!.cwd)) == WorktreeManager.resolved(root)
                    && b.supervisor.isRunning(later), "setup: both helpers share the lead's checkout and the later one writes it")
 
-        let sent = try await message(b, earlier, "PLAIN WRITER-HELD pick the review up again")
+        let key = UUID().uuidString
+        let sent = try await message(b, earlier, "PLAIN WRITER-HELD pick the review up again", key: key)
         try await Task.sleep(for: .milliseconds(300))
         try expect(!b.supervisor.isRunning(earlier), "setup: the earlier helper must wait while its sibling writes")
         let reason = sent["heldReason"] as? String ?? ""
         check(sent["delivery"] as? String == "held" && reason.contains(writer) && reason.contains("writing the same checkout"),
                    "a message that cannot start while \(writer) writes the checkout must be held and say so, got \(short(sent))")
         step("1a message says held behind \(writer)")
+
+        // Review item 3: the same key again replays the first answer, held, with its reason.
+        let replay = try await message(b, earlier, "PLAIN WRITER-HELD pick the review up again", key: key)
+        check(replay["delivery"] as? String == "held" && replay["heldReason"] as? String == sent["heldReason"] as? String
+              && replay["operationId"] as? String == sent["operationId"] as? String,
+              "a same-key replay of a held message must say held with the same reason, got \(short(replay))")
+        step("1a2 a same-key replay stays held with the same reason")
 
         let seen = try await inspect(b, earlier)
         let liveness = seen["liveness"] as? [String: Any] ?? [:]
@@ -117,6 +135,14 @@ enum HeldHelperTruthChecks {
                    && (held["message"] as? String ?? "").contains(writer) && held["queued"] as? Int == 1,
                    "inspect must say held behind \(writer), never finished, got liveness \(short(liveness)) held \(short(held))")
         step("1b inspect says held, not finished")
+
+        // Review item 4: one reason. The liveness map, inspect and the reply agree.
+        await b.supervisor.sweepHelperWatchdog()
+        let mapped = b.supervisor.helperLiveness[earlier]
+        let heldMessage = held["message"] as? String ?? "<none>"
+        check(mapped?.state.rawValue == "held" && mapped?.detail == heldMessage && reason.contains(heldMessage),
+              "the liveness map, inspect and the message reply must give one reason, got map \(String(describing: mapped)) inspect \(heldMessage) reply \(reason)")
+        step("1b2 the liveness map and the reply say what inspect says")
 
         let stopped = try await stop(b, earlier)
         let entry = (stopped["stopped"] as? [[String: Any]] ?? []).first { $0["agentId"] as? String == earlier.rawValue.uuidString } ?? [:]
@@ -131,6 +157,75 @@ enum HeldHelperTruthChecks {
         check(after["held"] == nil && (after["liveness"] as? [String: Any])?["state"] as? String != "held",
                    "once withdrawn, nothing is held: \(short(after))")
         step("1c stop withdraws, no late turn")
+
+        func prompt(_ id: AgentID) -> String { (try? String(contentsOf: captureFile(id), encoding: .utf8)) ?? "" }
+        /// The later helper writes the checkout again, in a new held turn.
+        func rearmWriter(_ label: String) async throws {
+            let sid = AgentSupervisor.claudeRunnerConfig(for: b.supervisor.records[later]!).sessionId
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: b.supervisor.records[later]!.cwd).appendingPathComponent("managed-release-" + sid))
+            _ = try await message(b, later, "HOLD \(label)")
+            try await waitFor("setup: \(writer) writes the checkout again") { b.supervisor.isRunning(later) }
+        }
+
+        // 1d. Review blocker 1: a result from the helper's own helper survives a stop.
+        try await rearmWriter("second write")
+        _ = try await message(b, earlier, "PLAIN STOPPED-WORK must never run")
+        let result = UUID()
+        try await b.supervisor.stageScheduledWakeup(result, text: b.supervisor.agentMessageText("CHILD-RESULT for the review", from: later),
+                                                    for: earlier, helperSteer: true)
+        b.supervisor.finishScheduledAdmission(result)
+        let stoppedWithResult = try await stop(b, earlier)
+        let withResult = (stoppedWithResult["stopped"] as? [[String: Any]] ?? []).first { $0["agentId"] as? String == earlier.rawValue.uuidString } ?? [:]
+        let left = (stoppedWithResult["stillQueued"] as? [[String: Any]] ?? []).first ?? [:]
+        check(withResult["withdrawnMessages"] as? Int == 1 && left["queued"] as? Int == 1
+              && (left["note"] as? String ?? "").contains("still delivered"),
+              "stop must withdraw the lead's message, keep the helper result and say it will be delivered, got \(short(stoppedWithResult))")
+        try await HelperRetryWorktreeChecks.finish(b, later)
+        let delivered = await eventually { prompt(earlier).contains("CHILD-RESULT") }
+        check(delivered && !prompt(earlier).contains("STOPPED-WORK") && !b.supervisor.isQueuePaused(for: earlier),
+              "after stop, the queued helper result must still be delivered, and the stopped message never run (paused \(b.supervisor.isQueuePaused(for: earlier)), prompt \(prompt(earlier).prefix(300)))")
+        if delivered { try await waitFor("setup: the result turn settles") { !b.supervisor.isRunning(earlier) } }
+        let again = try await message(b, earlier, "PLAIN AFTER-STOP-AGAIN start again")
+        let restarted = await eventually { prompt(earlier).contains("AFTER-STOP-AGAIN") }
+        check(again["delivery"] as? String != "held" && restarted,
+              "a message after the stop must start the helper again, not wait for a person, got \(short(again))")
+        step("1d stop keeps sub-helper results and leaves the queue running")
+        if b.supervisor.isRunning(earlier) { try await HelperRetryWorktreeChecks.finish(b, earlier) }
+
+    }
+
+    // MARK: 1e. Review item 2: stop lands while a drain has already picked the next item.
+    // An agent's message was already safe here (sendPrepared refuses one whose
+    // outbox entry stop cancelled); a person's follow-up has no outbox entry, so
+    // only stop blocking new turns before it cancels keeps it from running.
+
+    static func stopRacesDrain() async throws {
+        let b = try HelperRetryWorktreeChecks.bench("held-race"); defer { b.tearDown() }
+        _ = try HelperRetryWorktreeChecks.managedRepository(b)
+        func prompt(_ id: AgentID) -> String {
+            let file = b.binDir.appendingPathComponent("capture-\(AgentSupervisor.claudeRunnerConfig(for: b.supervisor.records[id]!).sessionId).json")
+            return (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        }
+        let helper = try HelperRetryWorktreeChecks.child(await HelperRetryWorktreeChecks.request(b, task: "HOLD first turn", title: "Review status strip"))
+        _ = try await HelperRetryWorktreeChecks.capture(b, helper)
+        try expect(b.supervisor.isRunning(helper), "setup: the helper is in its first turn")
+        let typed = await b.supervisor.accept(.queue(AgentPrompt("PLAIN RACE-TYPED must never run")), for: helper)
+        try expect(typed == .accepted, "setup: a person queues a follow-up, got \(typed)")
+        final class Box { var reply: [String: Any]?; var armed = true }
+        let race = Box()
+        b.supervisor.qaAfterDrainSelect = { id in
+            guard id == helper, race.armed else { return }
+            race.armed = false
+            race.reply = (try? await stop(b, helper)) ?? [:]
+        }
+        defer { b.supervisor.qaAfterDrainSelect = nil }
+        try await HelperRetryWorktreeChecks.finish(b, helper)
+        try await waitFor("setup: the drain picks the follow-up and the stop lands") { race.reply != nil }
+        try await Task.sleep(for: .milliseconds(1500))
+        let raced = (race.reply?["stopped"] as? [[String: Any]] ?? []).first ?? [:]
+        check(raced["withdrawnMessages"] as? Int == 1 && !prompt(helper).contains("RACE-TYPED") && !b.supervisor.isRunning(helper),
+              "a drain already in flight must not start a follow-up stop withdrew (stop \(short(race.reply ?? [:])), running \(b.supervisor.isRunning(helper)), follow-up ran \(prompt(helper).contains("RACE-TYPED")))")
+        step("1e stop blocks a drain already in flight")
     }
 
     // MARK: 2-3. A usage limit.
