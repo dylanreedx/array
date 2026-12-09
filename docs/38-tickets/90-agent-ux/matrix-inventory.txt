@@ -533,6 +533,7 @@ check --tile-agent-bubble-drag-check
 check --tile-agent-icon-styles-check
 check --tile-character-check
 check --tile-chrome-canvas-check
+check --tile-chrome-return-check
 check --tile-chrome-scale-check
 check --tile-drag-grab-check
 check --tile-insert-slide-check
@@ -1190,6 +1191,7 @@ leg run_app_check .build/debug/Array --tile-agent-bubble-drag-check
 leg run_app_check .build/debug/Array --tile-agent-icon-styles-check
 leg run_app_check .build/debug/Array --tile-character-check
 leg run_app_check .build/debug/Array --tile-chrome-canvas-check
+leg run_app_check .build/debug/Array --tile-chrome-return-check
 leg run_app_check .build/debug/Array --tile-chrome-scale-check
 leg run_app_check .build/debug/Array --tile-drag-grab-check
 leg run_app_check .build/debug/Array --tile-insert-slide-check

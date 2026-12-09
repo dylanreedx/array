@@ -832,60 +832,52 @@ class TileNSView: NSView, TokenThemed {
         return true
     }
 
+    /// The chrome a far park takes off the tile, beside the body. Subclasses add
+    /// what they mount directly on `self`. Out of the world plane, none of it is
+    /// in AppKit's zoom backing cascade.
+    var farParkedChrome: [NSView] {
+        ([titleBar, cornerOverlay, underBar, ownershipOutline, affordanceOverlay, stickyHead] as [NSView?]).compactMap { $0 }
+    }
+    /// The tile's subviews, back to front, when its chrome was taken off.
+    private var farParkedOrder: [NSView] = []
+    /// A theme or corner-style change walked the window while the chrome was out of it.
+    private var farParkedChromeIsStale = false
+
+    private func detachFarParkedChrome() {
+        farParkedOrder = subviews
+        farParkedChromeIsStale = false
+        for view in farParkedChrome { view.removeFromSuperview() }
+    }
+
+    /// Put the chrome back in the order it was taken off, before the body goes in:
+    /// `installContentView` then places the body as it does on any tile. Chrome
+    /// made while parked (a new outline) goes on top, as it does on any tile.
+    private func restoreFarParkedChrome() {
+        let chrome = farParkedChrome
+        let order = farParkedOrder.filter { view in view.superview === self || chrome.contains { $0 === view } }
+        farParkedOrder = []
+        var below: NSView?
+        for view in order {
+            if view.superview !== self { addSubview(view, positioned: below == nil ? .below : .above, relativeTo: below) }
+            below = view
+        }
+        for view in chrome where view.superview !== self { addSubview(view) }
+    }
+
+    /// The walks that apply a theme or a corner style cover the views in a window.
+    /// Between two themes of one appearance AppKit sends the returned views nothing.
+    private func refreshReturnedChromeStyle() {
+        guard farParkedChromeIsStale else { return }
+        farParkedChromeIsStale = false
+        for view in farParkedChrome { CornerStyleController.refresh(view) }
+    }
+
     /// Park the body while the tile is far off screen, with nothing in its place.
     ///
     /// Zooming resizes the world plane, and AppKit then walks every view inside it
     /// — on screen or not — re-snapping each scroll view's clip. A live tile no one
     /// can see paid that on every camera step. No bake: nobody is looking, and
     /// the body keeps laying out and streaming in the park.
-    /// Subclasses override to detach or re-attach chrome they mount directly
-    /// onto `self` when the body moves to `surfaceParkView`. Keeping detached
-    /// views out of `worldPlane` avoids AppKit's zoom backing cascade on off-screen tiles.
-    func detachFarParkedChrome() {
-        titleBar?.removeFromSuperview()
-        cornerOverlay?.removeFromSuperview()
-        underBar?.removeFromSuperview()
-        ownershipOutline?.removeFromSuperview()
-        affordanceOverlay?.removeFromSuperview()
-        stickyHead?.removeFromSuperview()
-    }
-
-    func restoreFarParkedChrome() {
-        if let cornerOverlay, cornerOverlay.superview !== self {
-            if let contentView, contentView.superview === self {
-                addSubview(cornerOverlay, positioned: .above, relativeTo: contentView)
-            } else {
-                addSubview(cornerOverlay)
-            }
-            cornerOverlay.frame = bounds
-        }
-        if let underBar, underBar.superview !== self {
-            if let contentView, contentView.superview === self {
-                addSubview(underBar, positioned: .above, relativeTo: contentView)
-            } else {
-                addSubview(underBar)
-            }
-        }
-        if let titleBar, titleBar.superview !== self {
-            if let contentView, contentView.superview === self {
-                addSubview(titleBar, positioned: .above, relativeTo: contentView)
-            } else {
-                addSubview(titleBar)
-            }
-        }
-        if let ownershipOutline, ownershipOutline.superview !== self {
-            addSubview(ownershipOutline, positioned: .above, relativeTo: nil)
-            ownershipOutline.frame = bounds
-        }
-        if let affordanceOverlay, affordanceOverlay.superview !== self {
-            addSubview(affordanceOverlay, positioned: .above, relativeTo: nil)
-            affordanceOverlay.frame = bounds
-        }
-        if let stickyHead, stickyHead.superview !== self {
-            addSubview(stickyHead, positioned: .above, relativeTo: nil)
-        }
-    }
-
     @discardableResult
     func parkBodyFarOffscreen(park: NSView) -> Bool {
         guard surfaceResidency == .native,
@@ -893,6 +885,7 @@ class TileNSView: NSView, TokenThemed {
               body === contentView else { return false }
         let bodySize = body.bounds.size
         if surfacesTitleAccessory { titleBar?.surfaceAccessory() }
+        detachFarParkedChrome()
         body.removeFromSuperview()
         contentView = nil
         body.frame = CGRect(origin: .zero, size: bodySize)
@@ -900,7 +893,6 @@ class TileNSView: NSView, TokenThemed {
         parkedBody = body
         surfaceResidency = .surfaced
         isFarParked = true
-        detachFarParkedChrome()
         farParkStateDidChange()
         if ParkedBackingStore.releaseEnabled {
             // One turn later: the reparent above leaves each layer with a
@@ -932,6 +924,7 @@ class TileNSView: NSView, TokenThemed {
         isFarParked = false
         farParkStateDidChange()
         body.removeFromSuperview()
+        if wasFarParked { restoreFarParkedChrome() }
         installContentView(body)
         Self.qaPromoteMs += (ProcessInfo.processInfo.systemUptime - start) * 1_000
         parkedBody = nil
@@ -946,8 +939,10 @@ class TileNSView: NSView, TokenThemed {
         surfaceResidency = .native
         titleBar?.restoreAccessory()
         if wasFarParked {
-            restoreFarParkedChrome()
+            refreshReturnedChromeStyle()
             invalidateAppliedZoomChromeState()
+            if let cornerOverlay, cornerOverlay.frame != bounds { cornerOverlay.frame = bounds }
+            if let affordanceOverlay, affordanceOverlay.frame != bounds { affordanceOverlay.frame = bounds }
             layoutChrome()
             layoutContentView()
             layoutOwnershipMark()
@@ -1102,6 +1097,9 @@ class TileNSView: NSView, TokenThemed {
         layer?.applyCorner(.tile)
         layer?.backgroundColor = SurfaceToken.tileBody.color.cgColor(in: self)
         layer?.borderColor = LineToken.borderStrong.color.cgColor(in: self)
+        // The tile stays in the window while its chrome is out of it, so a theme
+        // or corner-style walk still reaches this.
+        if isFarParked { farParkedChromeIsStale = true }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -2340,7 +2338,9 @@ class TileNSView: NSView, TokenThemed {
            let body = subviews.firstIndex(of: contentView), index != body + 1 {
             addSubview(underBar, positioned: .above, relativeTo: contentView)
         }
-        if let outline = ownershipOutline, subviews.last !== outline, subviews.last !== affordanceOverlay {
+        // The pinned head, once there is one, stays over the outline.
+        if let outline = ownershipOutline, subviews.last !== outline, subviews.last !== affordanceOverlay,
+           stickyHead == nil || subviews.last !== stickyHead {
             addSubview(outline, positioned: affordanceOverlay == nil ? .above : .below, relativeTo: affordanceOverlay)
         }
     }
@@ -2452,6 +2452,9 @@ class TileNSView: NSView, TokenThemed {
     /// QA: laid-out title-bar frame (world units). On-screen height is
     /// `height * zoom`. Drives `--tile-chrome-scale-check`.
     var qaTitleBarFrame: CGRect { titleBar?.frame ?? .zero }
+    var qaTitleBarWindow: NSWindow? { titleBar?.window }
+    /// The state a hover leaves the resize brackets in, all four at once.
+    func qaShowCornerBrackets() { cornerOverlay?.qaShowBrackets() }
     /// Redraws the title bar has asked for. A camera move must not raise this.
     var qaTitleBarRedrawCount: Int { titleBar?.qaRedrawInvalidationCount ?? 0 }
     /// Draws the title bar actually EXECUTED — the rasterization side of the
@@ -4591,6 +4594,13 @@ private final class CornerOverlayView: NSView, TokenThemed {
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.12)
         layer.opacity = opacity
+        CATransaction.commit()
+    }
+
+    func qaShowBrackets() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for shape in cornerLayers.values { shape.opacity = 0.6 }
         CATransaction.commit()
     }
 
