@@ -487,6 +487,17 @@ Code: `CompanionTaskLedger.holdOpen`, the S6 part of `AgentSupervisor+LeadAsks.s
   about. A Done ask speaks through a task without a failure in it when there is one.
 - **A helper stays while one below it needs Dylan or is unfinished.**
 
+### Strip width: one pill
+
+Dylan liked the strip but not its width: two questions filled the row and were still cut off.
+
+- **One short pill** with the most urgent state: needs you, failed, results in, working, waiting.
+  Two or more add the count ("2 need you"). At most one quiet count follows ("3 working").
+- **This replaces "no counts" from section 5**, for what is open only. Helpers are never
+  tallied. Work on no ask counts per job, and each question counts, also two on one ask.
+- **The sentences** are in the tooltip, the accessibility label and the popover.
+- Witness: `--lead-ask-strip-check`; a question over a failure in `--lead-ask-needs-you-check`.
+
 ### Left over from the S1 review
 
 - **Slash and skill commands open no ask**, so what they delegate is Unfiled.

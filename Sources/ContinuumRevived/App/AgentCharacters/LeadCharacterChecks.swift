@@ -83,8 +83,8 @@ enum LeadCharacterChecks {
         // The line redraws from a main-queue task, which a nested run loop does not run.
         tile.detach()
         tile.attach(agentID: lead, supervisor: supervisor)
-        try expect(pump(until: { !footer.isHidden && footer.qaPile.count == helpers.count && footer.qaLineText.contains("no report yet") }),
-                   "cut-off helpers show as unfinished: \"\(footer.qaLineText)\" with \(footer.qaPile.count) orbs")
+        try expect(pump(until: { !footer.isHidden && footer.qaPile.count == helpers.count && footer.detail.contains("no report yet") }),
+                   "cut-off helpers show as unfinished: \"\(footer.detail)\" with \(footer.qaPile.count) orbs")
         supervisor.archiveEarlierWork(of: lead)
         try expect(helpers.allSatisfy { supervisor.records[$0]?.archivedAt == nil }, "Archive took unfinished helpers")
         let orbs = footer.qaPile

@@ -81,11 +81,11 @@ extension LeadAskChecks {
         defer { tile.detach() }
         try expect(app.leadAskFile(for: lead).asks.isEmpty && app.leadAskFile(for: lead).unfiled.isEmpty, "nonvacuity: the lead has asks")
         var wrong: [String] = []
-        let want = "Unfiled: Offline maps, no report yet"
+        let want = "Waiting: Offline maps, no report yet"
         func onTheLine(_ when: String) async {
-            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == want }
-            if line.qaLineText != want || line.qaPile.map(\.kind) != [.agent(cut, working: true)] {
-                wrong.append("\(when) the line reads \"\(line.qaLineText)\" with \(line.qaPile.count) orbs, not \"\(want)\"")
+            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.detail == want }
+            if line.detail != want || line.qaPile.map(\.kind) != [.agent(cut, working: true)] {
+                wrong.append("\(when) the line reads \"\(line.detail)\" with \(line.qaPile.count) orbs, not \"\(want)\"")
             }
         }
         await onTheLine("after the relaunch")

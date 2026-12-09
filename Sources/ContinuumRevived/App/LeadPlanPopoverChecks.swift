@@ -133,7 +133,7 @@ extension ManagedLeadPlanChecks {
         let marked = (g.decision == nil ? 0 : 1) + g.steps.filter { PlanGlance.isAttention($0.phase) }.count
             + g.strays.filter { PlanGlance.isAttention($0.phase) }.count
         try expect(g.steps.map(\.phase) == [.working, .failed, .todo, .todo, .todo], "step states: \(g.steps.map(\.phase))")
-        try expect(marked == 2 && g.needsYou == 2 && line.sentence.hasPrefix("Needs you: "), "the line \(line.sentence) does not lead with what the popover marks")
+        try expect(marked == 2 && g.needsYou == 2 && line.sentence.hasPrefix("Needs you"), "the line \(line.sentence) does not lead with what the popover marks")
         try expect(g.also.map(\.phase) == [.idle, .idle], "the Also rows are not the two idle helpers: \(g.also.map { "\($0.name) \($0.phase)" })")
 
         // 3. A click opens it, with the shared entrance.
@@ -232,7 +232,7 @@ extension ManagedLeadPlanChecks {
         // 9. When the decision goes, the line names the failed helper instead.
         try expect(supervisor.declareStatus(AgentDeclaredStatus(now: "Restarting the redesign", plan: supervisor.records[lead]?.declaredStatus?.plan,
                                                                 declaredAt: Date(), planDeclaredAt: Date()), for: lead), "status refused")
-        try await AgentPresenceChecks.eventually("the line did not move on from the decision: \(line.sentence)") { line.glance?.needsYou == 1 && line.sentence.contains("failed") }
+        try await AgentPresenceChecks.eventually("the line did not move on from the decision: \(line.sentence)") { line.glance?.needsYou == 1 && line.sentence.hasPrefix("Failed") }
 
         // 9b. The whole section is one control: a click anywhere on the line,
         // an orb, the gap after the pile or the hover fill's pad, opens the

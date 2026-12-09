@@ -95,8 +95,8 @@ enum LeadAskChecks {
         // 2. A rename never reaches the job's title.
         try await running(b, bench, "the benchmark helper")
         _ = supervisor.rename(agentID: bench, to: "Decide numbers section 4")
-        try await AgentPresenceChecks.eventually("lead-ask: the line does not name the ask and the delegate title: \(line.qaLineText)") {
-            line.qaLineText.contains("Fix the zoom lag") && line.qaLineText.contains("Benchmark zoom") && !line.qaLineText.contains("section 4")
+        try await AgentPresenceChecks.eventually("lead-ask: the line does not name the ask and the delegate title: \(line.detail)") {
+            line.detail.contains("Fix the zoom lag") && line.detail.contains("Benchmark zoom") && !line.detail.contains("section 4")
         }
 
         // 3. Queued messages: a cancelled one leaves no ask, the other's turn is its own.
@@ -167,15 +167,15 @@ enum LeadAskChecks {
         defer { restored.stopAll() }
         tile.detach(); tile.attach(agentID: lead, supervisor: restored)
         defer { tile.detach() }
-        try expect(line.qaLineText.contains("Clean up the sidebar") || line.qaLineText.contains("Fix the zoom lag"),
-                   "the asks did not survive a relaunch: \(line.qaLineText)")
+        try expect(line.detail.contains("Clean up the sidebar") || line.detail.contains("Fix the zoom lag"),
+                   "the asks did not survive a relaunch: \(line.detail)")
         // The quit cut the job off: it is still open on its ask, not over, once
         // the relaunch has settled and nothing will continue it.
         try await AgentPresenceChecks.eventually("lead-ask: the relaunched helper never settled", timeout: 15) {
             !restored.helperMayContinue(retry, now: Date())
         }
         let job = restored.leadAskLines(for: lead).flatMap(\.jobs).first { $0.helper == retry }
-        try expect(job != nil && job?.phase != .ended, "quitting ended unfinished work: \(String(describing: job)), line \(line.qaLineText)")
+        try expect(job != nil && job?.phase != .ended, "quitting ended unfinished work: \(String(describing: job)), line \(line.detail)")
         restored.sweepLeadAsks()
         let cut = restored.leadAskFile(for: lead).asks[0]
         try expect(cut.closed == nil && restored.records[retry]?.archivedAt == nil, "quitting closed unfinished work: \(String(describing: cut.closed))")
@@ -223,11 +223,11 @@ enum LeadAskChecks {
         }
         /// The line says `words` and, whatever it says, tallies nothing.
         func says(_ words: [String], _ when: String) async throws {
-            try? await AgentPresenceChecks.eventually("", timeout: 8) { words.allSatisfy(line.qaLineText.contains) }
-            let text = line.qaLineText
+            try? await AgentPresenceChecks.eventually("", timeout: 8) { words.allSatisfy(line.detail.contains) }
+            let text = line.detail
             try expect(words.allSatisfy(text.contains), "\(when): the line reads \"\(text)\", not \(words)")
-            let tally = #"(?i)\bidle\b|\d+ of \d+|\d+ (running|working|waiting|needs? you|helpers?)\b"#
-            for said in [text, line.accessibilityLabel() ?? ""] {
+            let tally = #"(?i)\bidle\b|\d+ of \d+|\d+ (running|helpers?)\b"#
+            for said in [line.qaLineText, text, line.accessibilityLabel() ?? ""] {
                 try expect(said.range(of: tally, options: .regularExpression) == nil, "\(when): the line counts: \"\(said)\"")
             }
             try expect(!line.isHidden && line.frame.width > 0, "\(when): the line is not shown")
@@ -236,6 +236,35 @@ enum LeadAskChecks {
             let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: id), tool, args)
             try expect(!reply.isError, "\(tool) refused: \(reply.reply)")
         }
+
+        /// The pill's exact words, at its natural width however wide the row
+        /// is, with every question in the tooltip, the label and, on a click, the list.
+        func pill(_ words: String, questions: [String], under limit: CGFloat, _ name: String) async throws {
+            try? await AgentPresenceChecks.eventually("", timeout: 8) { line.qaLineText == words }
+            tile.layoutSubtreeIfNeeded()
+            try expect(line.qaLineText == words, "\(name): the strip reads \"\(line.qaLineText)\", not \"\(words)\"")
+            try expect(line.frame.width == line.naturalWidth && line.frame.width < limit, "\(name): the strip is \(line.frame.width) pt wide, natural \(line.naturalWidth)")
+            let spoken = line.accessibilityLabel() ?? ""
+            try expect(questions.allSatisfy { line.detail.contains($0) && spoken.contains($0) }, "\(name): a question is cut or missing: \(line.detail)")
+            print("strip \(name): \"\(words)\" \(line.frame.width) pt")
+            try still(name)
+            try still(name + "-narrow", width: 380)
+            // However little room the row has, the question is what stays.
+            let first = words.components(separatedBy: " · ")[0]
+            for width in [CGFloat(380), 300, 260] {
+                window.setContentSize(NSSize(width: width, height: 620)); tile.layoutSubtreeIfNeeded()
+                try expect(line.qaLineText.hasPrefix(first) && line.frame.width == line.intrinsicContentSize.width && tile.bounds.contains(tile.convert(line.bounds, from: line)),
+                           "\(name): in a \(width) pt tile the strip reads \"\(line.qaLineText)\" at \(line.frame.width) of \(line.intrinsicContentSize.width) pt")
+            }
+            window.setContentSize(NSSize(width: 960, height: 620)); tile.layoutSubtreeIfNeeded()
+            line.open()
+            let listed = line.list?.glance.steps.map(\.title) ?? []
+            try expect(questions.allSatisfy(listed.contains), "\(name): the list misses a question: \(listed)")
+            try still(name + "-open")
+            line.close()
+        }
+        let lid = "Keep the Mac plugged in with the lid open tonight so the release can finish?"
+        let pot = "Design mock-up of two redesigned tiles: try the pot or the plain one?"
 
         // His leftovers: helpers from before asks, idle, and a stale plan.
         for i in 0..<6 {
@@ -248,11 +277,14 @@ enum LeadAskChecks {
         try await send(b, .sendPrompt(AgentPrompt("Fix the zoom lag on big canvases\nHOLD-one")))
         try await running(b, lead, "the first turn")
         try await says(["Fix the zoom lag on big canvases"], "the lead alone is working")
+        try await call(lead, "array_status", ["now": "Waiting on you", "needsYou": lid])
+        try await pill("Needs you", questions: [lid], under: 130, "one-question")
+        try await call(lead, "array_status", ["now": "Measuring"])
         let zoom = try await delegate(b, "Benchmark zoom", task: "HOLD-bench measure zoom")
         try await running(b, zoom, "the benchmark helper")
         try await call(zoom, "array_status", ["now": "pair 3 of 5 on Release"])
         // The helper's own words may hold numbers; the line adds none.
-        try await AgentPresenceChecks.eventually("lead-ask: no live line: \(line.qaLineText)") { line.qaLineText.contains("Benchmark zoom: pair 3") }
+        try await AgentPresenceChecks.eventually("lead-ask: no live line: \(line.detail)") { line.detail.contains("Benchmark zoom: pair 3") }
         try await call(zoom, "array_status", ["now": "measuring on Release"])
         try await says(["Fix the zoom lag on big canvases", "Benchmark zoom: measuring on Release"], "a helper is working")
         try expect(line.qaPile.map(\.kind) == [.agent(zoom, working: true)], "the orbs are not that ask's helper: \(line.qaPile.map(\.kind))")
@@ -266,6 +298,14 @@ enum LeadAskChecks {
         try await running(b, sidebar, "the sidebar helper")
         try await says(["Clean up the sidebar", "Fix the zoom lag"], "two asks are open")
         try still("working")
+        try await call(lead, "array_status", ["now": "Waiting on you", "needsYou": lid])
+        try await pill("Needs you · 1 working", questions: [lid], under: 240, "mix")
+        guard let zoomAsk = supervisor.leadAskLines(for: lead).first(where: { $0.title.hasPrefix("Fix the zoom lag") })?.id else {
+            throw Failure(description: "lead-ask: the zoom ask is gone")
+        }
+        try await call(lead, "array_status", ["now": "Waiting on you", "needsYou": pot, "askId": zoomAsk])
+        try await pill("2 need you", questions: [lid, pot], under: 200, "two-questions")
+        try await call(lead, "array_status", ["now": "Measuring", "askId": zoomAsk])
 
         // The lead's decision comes first, in words.
         try await call(lead, "array_status", ["now": "Waiting on you", "needsYou": "Ship zoom tonight?", "options": ["Ship it", "Hold"]])
@@ -337,14 +377,14 @@ extension LeadAskChecks {
         }
         func gone(_ ask: String, _ when: String, word: String = "Ended: ") async throws {
             supervisor.sweepLeadAsks()
-            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == word + ask }
-            try expect(line.qaLineText == word + ask, "\(when): the line still reads \"\(line.qaLineText)\"")
+            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.detail == word + ask }
+            try expect(line.detail == word + ask, "\(when): the line still reads \"\(line.detail)\"")
             try expect(line.qaPile.isEmpty, "\(when): its helper still sits on the line")
         }
         func stays(_ words: String, _ when: String) async throws {
             // Longer than the line's repaint cadence, so a late repaint counts.
             try await Task.sleep(for: .milliseconds(800))
-            try expect(line.qaLineText.contains(words), "\(when): the line reads \"\(line.qaLineText)\", not \"\(words)\"")
+            try expect(line.detail.contains(words), "\(when): the line reads \"\(line.detail)\", not \"\(words)\"")
         }
         func row(_ title: String) -> PlanGlance.Step? { line.glance?.steps.first { $0.title.hasPrefix(title) } }
 
@@ -484,8 +524,8 @@ extension LeadAskChecks {
         try expect(asks.count == 2 && helpers(asks[0]["assignments"] as? [[String: Any]] ?? []) == [bench.rawValue.uuidString]
                    && helpers(asks[1]["assignments"] as? [[String: Any]] ?? []) == [tidy.rawValue.uuidString],
                    "each delegation did not land on the ask stated before it: \(asks)")
-        try await AgentPresenceChecks.eventually("lead-ask: the line does not name what the lead understood: \(line.qaLineText)") {
-            line.qaLineText.contains("Zoom lags on big canvases") || line.qaLineText.contains("Sidebar rows are untidy")
+        try await AgentPresenceChecks.eventually("lead-ask: the line does not name what the lead understood: \(line.detail)") {
+            line.detail.contains("Zoom lags on big canvases") || line.detail.contains("Sidebar rows are untidy")
         }
 
         // 2. A later message that belongs to an open ask merges into it.
@@ -550,13 +590,13 @@ extension LeadAskChecks {
         func zoomLine() -> LeadAskLine? { supervisor.leadAskLines(for: lead).first { $0.id == zoomAsk } }
         try expect(zoomLine()?.phase == .working && zoomLine()?.closedWord == "Not met",
                    "closing the ask hid its running work: \(String(describing: zoomLine()))")
-        try await AgentPresenceChecks.eventually("lead-ask: the closed ask's running work is not on the line: \(line.qaLineText)") {
-            line.qaLineText.contains("Zoom lags") || line.qaLineText.contains("Benchmark")
+        try await AgentPresenceChecks.eventually("lead-ask: the closed ask's running work is not on the line: \(line.detail)") {
+            line.detail.contains("Zoom lags") || line.detail.contains("Benchmark")
         }
         for name in ["bench", "pan"] { try release(b, name) }
-        try await AgentPresenceChecks.eventually("lead-ask: the closed ask is still on the line after its work settled: \(line.qaLineText)", timeout: 15) {
-            zoomLine()?.phase == .quiet && !line.qaLineText.contains("Zoom lags") && !line.qaLineText.contains("Benchmark")
-                && line.qaLineText.contains("Only the lead's own helpers")
+        try await AgentPresenceChecks.eventually("lead-ask: the closed ask is still on the line after its work settled: \(line.detail)", timeout: 15) {
+            zoomLine()?.phase == .quiet && !line.detail.contains("Zoom lags") && !line.detail.contains("Benchmark")
+                && line.detail.contains("Only the lead's own helpers")
         }
         line.open()
         try expect(line.list?.glance.steps.contains { $0.title == "Zoom lags on big canvases" && $0.closed == "Not met" } == true,
@@ -609,10 +649,10 @@ extension LeadAskChecks {
         tracker.onJobsEnded = nil
         defer { supervisor.processTracker = previous }
         func says(_ words: String, _ when: String) async throws {
-            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText.contains(words) }
+            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.detail.contains(words) }
             // Past the line's repaint cadence, so a later repaint counts.
             try await Task.sleep(for: .milliseconds(600))
-            try expect(line.qaLineText.contains(words), "\(when): the line reads \"\(line.qaLineText)\", not \"\(words)\"")
+            try expect(line.detail.contains(words), "\(when): the line reads \"\(line.detail)\", not \"\(words)\"")
         }
 
         // A file from some other build.
@@ -658,8 +698,8 @@ extension LeadAskChecks {
         try await says("Ship the zoom fix: lead is waiting on swift build", "the lead's own command runs")
         tracker.publish([:])
         supervisor.sweepLeadAsks()
-        try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == "Done: Ship the zoom fix" }
-        try expect(line.qaLineText == "Done: Ship the zoom fix", "nothing is left to do: the line reads \"\(line.qaLineText)\"")
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { line.detail == "Done: Ship the zoom fix" }
+        try expect(line.detail == "Done: Ship the zoom fix", "nothing is left to do: the line reads \"\(line.detail)\"")
 
         // The same through Array's own wake: the result starts the lead's turn.
         supervisor.helperCompletionEnabled = { _ in true }
@@ -712,7 +752,7 @@ extension LeadAskChecks {
         try await ManagedModeChecks.settled(b, helper)
         supervisor.sweepLeadAsks()
         try expect(try closed() == nil, "the ask closed before the lead's turn ended")
-        try expect(line.qaLineText.contains("Fix the zoom lag"), "the open ask left the line: \(line.qaLineText)")
+        try expect(line.detail.contains("Fix the zoom lag"), "the open ask left the line: \(line.detail)")
 
         // The lead's turn ends after the report: done, by the rule.
         try release(b, "one")
@@ -720,7 +760,7 @@ extension LeadAskChecks {
         try await AgentPresenceChecks.eventually("lead-ask: the rule did not close the ask when the lead's turn ended") { (try? closed()) != nil }
         let close = try closed()
         try expect(close?["how"] as? String == "done" && close?["by"] as? String == "rule", "the rule did not close the ask: \(String(describing: close))")
-        try await AgentPresenceChecks.eventually("lead-ask: the line does not say Done: \(line.qaLineText)") { line.qaLineText.hasPrefix("Done: Fix the zoom lag") }
+        try await AgentPresenceChecks.eventually("lead-ask: the line does not say Done: \(line.detail)") { line.detail.hasPrefix("Done: Fix the zoom lag") }
         try expect(line.qaPile.isEmpty, "a finished helper is still on the line")
 
         // A message still queued behind a running turn is not done with it.
@@ -751,7 +791,7 @@ extension LeadAskChecks {
         try expect(supervisor.leadAskLines(for: lead, now: Date().addingTimeInterval(130)).allSatisfy { !$0.freshlyClosed },
                    "a done ask stays on the strip past two minutes")
         supervisor.noteLeadAsksSeen(lead)
-        try await AgentPresenceChecks.eventually("lead-ask: a seen Done stays on the line: \(line.qaLineText)") { line.isHidden }
+        try await AgentPresenceChecks.eventually("lead-ask: a seen Done stays on the line: \(line.detail)") { line.isHidden }
 
         // A question answered inline: no job, the turn ends, done.
         try await send(b, .sendPrompt(AgentPrompt("What did we do last night?")))
@@ -921,13 +961,13 @@ extension LeadAskChecks {
 
         // 11:53. What Dylan saw as "0 of 6 · 3 running · 29 idle" names his asks.
         // The bedtime ask leads: its misfiled job is the one still running.
-        try await AgentPresenceChecks.eventually("lead-ask: the strip does not name an ask: \(line.qaLineText)") {
-            ["Zoom and pan 50% faster", "Compaction never gets stuck", "Going to bed"].contains(where: line.qaLineText.contains)
+        try await AgentPresenceChecks.eventually("lead-ask: the strip does not name an ask: \(line.detail)") {
+            ["Zoom and pan 50% faster", "Compaction never gets stuck", "Going to bed"].contains(where: line.detail.contains)
         }
         let listed = supervisor.leadAskLines(for: lead).filter { $0.phase != .quiet }.map(\.title)
         try expect(listed.contains("Zoom and pan 50% faster") && listed.contains("Compaction never gets stuck") && listed.contains { $0.hasPrefix("Going to bed") }
                    && !listed.contains("Sidebar switching is obvious"), "the open asks are not the ones still working: \(listed)")
-        let text = line.qaLineText
+        let text = line.detail
         try expect(!text.contains("idle") && !text.contains(" of "), "the strip counts again: \(text)")
         print("Lead ask replay passed: two asks in one message file apart, askId files the bedtime and helper-started turns' work and a wrong one creates nothing, unfiled work names the open asks, a reviewer's tile id hands it a second ask's job, its first job stays done, the first ask closes while it works on the second, the strip names asks")
     }
@@ -1324,11 +1364,11 @@ extension LeadAskChecks {
             try await AgentPresenceChecks.eventually("lead-ask: the lead's turn \(name) did not end", timeout: 15) { !supervisor.isRunning(lead) }
         }
         func says(_ words: [String], _ when: String, not: [String] = []) async throws {
-            func right() -> Bool { words.allSatisfy(line.qaLineText.contains) && !not.contains(where: line.qaLineText.contains) }
+            func right() -> Bool { words.allSatisfy(line.detail.contains) && !not.contains(where: line.detail.contains) }
             try? await AgentPresenceChecks.eventually("", timeout: 6) { right() }
             // Past the line's repaint cadence, so a later repaint counts.
             try await Task.sleep(for: .milliseconds(600))
-            try expect(right(), "\(when): the line reads \"\(line.qaLineText)\", not \(words) without \(not)")
+            try expect(right(), "\(when): the line reads \"\(line.detail)\", not \(words) without \(not)")
         }
         func asks() throws -> [(id: String, question: String?, closed: String?)] {
             try rawAsks(b).map { ($0["id"] as? String ?? "", ($0["decision"] as? [String: Any])?["question"] as? String,
@@ -1400,6 +1440,10 @@ extension LeadAskChecks {
                    "an unhandled failure does not need Dylan: \(String(describing: export())) \(seen())")
         try expect(export(Date().addingTimeInterval(25 * 3600))?.phase != .needsYou, "a day-old failure still needs Dylan")
 
+        // A failure never covers the older question.
+        try? await AgentPresenceChecks.eventually("", timeout: 6) { line.qaLineText == "Needs you · 1 failed" }
+        try expect(line.qaLineText == "Needs you · 1 failed", "a failure hides the question: \(line.qaLineText)")
+
         // 5. A chip answers its own ask: no new ask, the question goes, the failure stays.
         line.open()
         try expect(line.list?.answerRails[both[0].id]?.qaPressChip(titled: "Ship Stable") == true, "the answer could not be pressed")
@@ -1407,7 +1451,7 @@ extension LeadAskChecks {
         try await send(b, .sendPrompt(AgentPrompt("Ship Stable HOLD-answer")))
         try await running(b, lead, "the answer's turn")
         try expect(try asks().count == 2 && (try asks())[0].question == nil && (try asks())[0].closed == nil, "the answer is not on its ask: \(seen())")
-        try await says(["Needs you: Export job failed", "Get the release out"], "the answer is being acted on", not: ["Stable 0.7.66"])
+        try await says(["Failed: Export job failed", "Get the release out"], "the answer is being acted on", not: ["Stable 0.7.66"])
         try await leadEnds("answer")
         supervisor.sweepLeadAsks()
         try await AgentPresenceChecks.eventually("lead-ask: the answered ask did not close") { (try? asks().first?.closed) == "done" }
@@ -1418,13 +1462,13 @@ extension LeadAskChecks {
         _ = try await status(["now": "Again", "ask": ["mergeInto": both[1].id]])
         let again = try await delegate(b, "Export again", task: "HOLD-again export")
         try await running(b, again, "the replacement")
-        try await says(["Fix the export"], "a replacement runs", not: ["Needs you"])
+        try await says(["Fix the export"], "a replacement runs", not: ["Needs you", "need you", "Failed"])
         let report = try await WorkspaceAgentReportChecks.call(b.configuration(for: again), "array_report",
             ["summary": "Exported", "checks": [["what": "RED before the fix", "result": "fail"]]])
         try expect(!report.isError, "the report was refused: \(report.reply)")
         try release(b, "again")
         try await ManagedModeChecks.settled(b, again)
-        try await says(["Fix the export"], "the replacement reported a failing check", not: ["Needs you"])
+        try await says(["Fix the export"], "the replacement reported a failing check", not: ["Needs you", "need you", "Failed"])
         try await leadEnds("three")
         print("Lead ask needs-you passed: each question stays on its ask until answered or settled, a chip answers its own ask, a failure is the lead's first and Dylan's only when nothing replaced it")
     }

@@ -81,10 +81,50 @@ extension LeadPlanDrawerModel {
     }
 }
 
+/// What the line's one pill can say, most urgent first.
+enum LeadStripState: Int, CaseIterable {
+    case needsYou, failed, results, working, waiting
+
+    func words(_ n: Int) -> String {
+        switch self {
+        case .needsYou: n == 1 ? "Needs you" : "\(n) need you"
+        case .failed: n == 1 ? "Failed" : "\(n) failed"
+        case .results: n == 1 ? "Results in" : "\(n) results in"
+        case .working: n == 1 ? "Working" : "\(n) working"
+        case .waiting: n == 1 ? "Waiting" : "\(n) waiting"
+        }
+    }
+    var phase: PlanGlance.Phase {
+        switch self {
+        case .needsYou: .needsYou
+        case .failed: .failed
+        case .results: .done
+        case .working: .working
+        case .waiting: .idle
+        }
+    }
+}
+
+extension LeadAskLine {
+    /// What this ask puts on the strip, each with its words in full: every
+    /// question on it, the lead's or a helper's, and every failure; else the ask
+    /// itself. Work filed on no ask has only its jobs.
+    var stripItems: [(LeadStripState, String)] {
+        guard phase != .quiet else { return [] }
+        var items: [(LeadStripState, String)] = decision.map { [(.needsYou, $0.question)] } ?? []
+        items += jobs.filter { $0.phase == .needsYou }.map { (.needsYou, $0.text) }
+        items += jobs.filter { $0.phase == .failed }.map { (.failed, $0.text) }
+        if unfiled { return items + jobs.filter { !PlanGlance.isAttention($0.phase) }.map { ($0.phase == .working ? .working : .waiting, $0.text) } }
+        guard items.isEmpty else { return items }
+        return [(line == Self.resultsIn ? .results : phase == .waiting ? .waiting : .working, title + (line.map { ": " + $0 } ?? ""))]
+    }
+}
+
 /// The resting line in the status row, beside the context meter: a pile of up
-/// to four helper orbs (the most pressing in front) and what Dylan asked for
-/// with what is happening to it, "Fix the zoom lag: Benchmark: pair 3 of 5 ·
-/// +2". Never a tally of helpers (`.plans/119`). A click opens the whole plan in a
+/// to four helper orbs (the most pressing in front) and one short pill with the
+/// most urgent state, "2 need you", then at most one quiet count, "3 working".
+/// It counts what Dylan asked for, never helpers (`.plans/119`); the sentences
+/// are in the tooltip and the list. A click opens the whole plan in a
 /// `ChoicePopoverController` panel above it; a second click, Escape or a click
 /// elsewhere closes it. Everything updates in place.
 @MainActor
@@ -236,7 +276,8 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
     private func rebuildPile() {
         guard let glance else { orbs.forEach { $0.removeFromSuperview() }; orbs = []; return }
         // The helpers on what the line names first, not every helper.
-        let shown = glance.asks.first { $0.phase != .quiet }?.jobs.map(\.helper) ?? []
+        let open = glance.asks.filter { $0.phase != .quiet }
+        let shown = (open.first { $0.stripItems.first?.0 == .needsYou } ?? open.first)?.jobs.map(\.helper) ?? []
         let ranked = PlanGlance.pressing(glance.helpers.filter { $0.phase != .done && $0.phase != .ended && shown.contains($0.id) }).prefix(4)
         var next: [PlanOrbView] = []
         for h in ranked {
@@ -255,32 +296,39 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         needsLayout = true
     }
 
-    /// What the line may say, widest first: the decision and the open asks,
-    /// most pressing first, each with its live line.
-    private func candidates(_ g: PlanGlance) -> [[(String, PlanGlance.Phase?)]] {
-        typealias Part = (String, PlanGlance.Phase?)
-        func cut(_ s: String, _ n: Int) -> String { AgentSupervisor.askExcerpt(s, limit: n) }
-        // Each item in its full and its short wording.
-        var items: [(full: Part, short: Part)] = []
-        if let d = g.decision { items.append((("Needs you: " + cut(d, 48), .needsYou), ("Needs you: " + cut(d, 24), .needsYou))) }
-        for ask in g.asks where ask.phase != .quiet {
-            let needs = ask.phase == .needsYou
-            let said = ask.line.map { ": " + cut($0, 44) } ?? ""
-            items.append(((needs ? "Needs you: " + cut(ask.line ?? ask.title, 48) : cut(ask.title, 32) + said, needs ? .needsYou : nil),
-                          (needs ? "Needs you: " + cut(ask.line ?? ask.title, 24) : cut(ask.title, 24), needs ? .needsYou : nil)))
+    /// Everything open, with its words in full, by state, most urgent first.
+    private func open(_ g: PlanGlance) -> [(state: LeadStripState, items: [String])] {
+        let all = (g.decision.map { [(LeadStripState.needsYou, $0)] } ?? []) + g.asks.flatMap(\.stripItems)
+        return LeadStripState.allCases.compactMap { state in
+            let items = all.filter { $0.0 == state }.map(\.1)
+            return items.isEmpty ? nil : (state, items)
         }
-        guard let first = items.first else {
-            // Nothing open: what just closed, until it is seen; then nothing,
+    }
+
+    /// What the line may say, widest first: the pill with the quiet count, then the pill alone.
+    private func candidates(_ g: PlanGlance) -> [[(String, PlanGlance.Phase?)]] {
+        let groups = open(g)
+        guard let first = groups.first else {
+            // Nothing open: how the last one closed, until it is seen; then nothing,
             // unless earlier work waits for its click or an old plan is posted.
-            if let last = g.asks.first(where: \.freshlyClosed), let word = last.closedWord {
-                return [[(word + ": " + cut(last.title, 40), nil)], [(word + ": " + cut(last.title, 20), nil)], [(word, nil)]]
-            }
+            if let word = g.asks.first(where: \.freshlyClosed)?.closedWord { return [[(word, .ended)]] }
             if g.earlierWork > 0 { return [[("Earlier work", nil)]] }
             return g.asks.isEmpty && g.hasPlan && !g.steps.isEmpty ? [[("Plan", nil)]] : []
         }
-        func more(_ shown: Int) -> [Part] { items.count > shown ? [("+\(items.count - shown)", nil)] : [] }
-        return (items.count > 1 ? [[first.full, items[1].full] + more(2)] : [])
-            + [[first.full] + more(1), [first.short] + more(1), [first.short], [first.0.1 == nil ? ("Asks", nil) : ("Needs you", .needsYou)]]
+        let pill = (first.state.words(first.items.count), Optional(first.state.phase))
+        guard groups.count > 1 else { return [[pill]] }
+        let n = groups[1].items.count
+        return [[pill, (n == 1 ? "1 " + groups[1].state.words(1).lowercased() : groups[1].state.words(n), nil)], [pill]]
+    }
+
+    /// The whole of what the pill stands for: the tooltip and the spoken label.
+    var detail: String {
+        guard let g = glance else { return "" }
+        let groups = open(g)
+        if groups.isEmpty, let last = g.asks.first(where: \.freshlyClosed), let word = last.closedWord { return word + ": " + last.title }
+        if groups.isEmpty { return candidates(g).first?.first?.0 ?? "" }
+        return groups.map { $0.state.words($0.items.count) + ($0.items.count == 1 ? ": " : ":\n") + $0.items.joined(separator: "\n") }
+            .joined(separator: "\n")
     }
 
     private func width(of p: [(String, PlanGlance.Phase?)]) -> CGFloat {
@@ -298,7 +346,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
             let all = candidates(g)
             parts = all.first { width(of: $0) <= widthBudget } ?? all.last ?? []
         } else { parts = [] }
-        setAccessibilityLabel(glance.map { "Asks: " + (candidates($0).first ?? []).map(\.0).joined(separator: ", ") })
+        setAccessibilityLabel(glance == nil ? nil : "Asks: " + detail)
         setAccessibilityValue(isOpen ? "open" : "closed")
         invalidateIntrinsicContentSize()
         needsLayout = true
@@ -323,6 +371,14 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
             x += orbSide - overlap
         }
         stackPile()
+        // The words only: an orb has its own card. Read when shown, so never old.
+        removeAllToolTips()
+        let start = pileWidth + (orbs.isEmpty ? 0 : gap)
+        if bounds.width > start { addToolTip(NSRect(x: start, y: 0, width: bounds.width - start, height: bounds.height), owner: self, userData: nil) }
+    }
+
+    @objc func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        isOpen ? "" : detail
     }
 
     private func stackPile() {
