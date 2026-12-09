@@ -2004,7 +2004,7 @@ final class CanvasNSView: NSView, TokenThemed {
         return count
     }
 
-    nonisolated override var isFlipped: Bool { true }
+    override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
     /// Kept separate from `NSResponder.undoManager`: editable descendants ask
@@ -4675,9 +4675,6 @@ final class CanvasNSView: NSView, TokenThemed {
         if !agentChromeRestedForMotion, chromeRestPays, cameraDriver.isApplying || pointerPanActive {
             agentChromeRestedForMotion = true
             restAgentChromeForCameraMotion()
-            if cameraDriver.isCameraSessionActive {
-                restTitleAccessoriesForCameraMotion()
-            }
         }
         // Any writer other than the driver — a navigation snap, a pointer-pan
         // drag, a restore, a self-check — owns the camera now: gesture state
@@ -4759,13 +4756,8 @@ final class CanvasNSView: NSView, TokenThemed {
     /// exactly once.
     var isCameraDriverStepInFlight: Bool { cameraDriver.isApplying }
 
-    private struct WeakTileView {
-        weak var view: TileNSView?
-    }
-
     /// Set at a camera gesture's first step, cleared when it settles.
     private var agentChromeRestedForMotion = false
-    private var titleAccessoriesSurfacedForMotion: [WeakTileView] = []
     /// QA legacy arm: rest the hovered live tile at a PAN's first step, as 0.7.56 did.
     nonisolated(unsafe) static var qaRestsChromeOnPan = false
 
@@ -4778,25 +4770,8 @@ final class CanvasNSView: NSView, TokenThemed {
         }
     }
 
-    private func restTitleAccessoriesForCameraMotion() {
-        let views = Array(tileViews.values) + tileLayers.flatMap { Array($0.tileViews.values) }
-        for view in views where !view.isFarParked && view.surfacesTitleAccessory && view.surfaceResidency == .native {
-            if view.surfaceTitleAccessoryForMotion() {
-                titleAccessoriesSurfacedForMotion.append(WeakTileView(view: view))
-            }
-        }
-    }
-
-    private func restoreTitleAccessoriesAfterCameraMotion() {
-        for entry in titleAccessoriesSurfacedForMotion {
-            entry.view?.restoreTitleAccessoryAfterMotion()
-        }
-        titleAccessoriesSurfacedForMotion.removeAll(keepingCapacity: true)
-    }
-
     private func cameraGestureDidSettle() {
         agentChromeRestedForMotion = false
-        restoreTitleAccessoriesAfterCameraMotion()
         updateAgentOrbRenderScale()
         // Resting text sits on whole device pixels again: one retile per scroll
         // view whose grid re-snap waited out the gesture.
@@ -7814,8 +7789,6 @@ final class CanvasNSView: NSView, TokenThemed {
         guard !agentChromeRestedForMotion else { return }
         agentChromeRestedForMotion = true
         restAgentChromeForCameraMotion()
-        // The first camera step sees the flag above and skips its own copy of this.
-        restTitleAccessoriesForCameraMotion()
         // Draw the resting picture now, in this turn, not in the first frame's display.
         for case let agent as ManagedAgentTileNSView in Array(tileViews.values) + tileLayers.flatMap({ Array($0.tileViews.values) }) {
             agent.qaChromeCanvas?.displayIfNeeded()
@@ -7844,121 +7817,23 @@ final class CanvasNSView: NSView, TokenThemed {
     /// Views whose pixel-grid re-snap waited for the settle: code-block scroll
     /// views (`CodeBlockScrollView.tile`) and their clips (`CodeBlockClipView`).
     private let pixelGridRetiles = NSHashTable<NSView>.weakObjects()
-    private struct WeakSplitView {
-        weak var view: CanvasZoomDeferredSplitView?
-    }
-    private var deferredSplitViewBackingChanges: [ObjectIdentifier: WeakSplitView] = [:]
 
     func deferPixelGridRetile(_ view: NSView) { pixelGridRetiles.add(view) }
 
-    func noteDeferredSplitViewBackingChange(_ splitView: CanvasZoomDeferredSplitView) {
-        qaSplitViewBackingDeferrals += 1
-        deferredSplitViewBackingChanges[ObjectIdentifier(splitView)] = WeakSplitView(view: splitView)
-    }
-
-    /// Shared guard for nested `NSScrollView`s whose `tile()` during an active
-    /// camera gesture only re-snaps the clip view to the moving device-pixel grid.
-    @MainActor
-    struct ScrollViewPixelGridRetileGuard {
-        private struct TileInputs: Equatable {
-            let size: NSSize
-            let documentSize: NSSize?
-            let contentInsets: NSEdgeInsets
-            let scrollerStyle: NSScroller.Style
-            let hasHorizontalScroller: Bool
-            let hasVerticalScroller: Bool
-            let autohidesScrollers: Bool
-
-            static func == (lhs: TileInputs, rhs: TileInputs) -> Bool {
-                abs(lhs.size.width - rhs.size.width) < 0.5
-                    && abs(lhs.size.height - rhs.size.height) < 0.5
-                    && ((lhs.documentSize == nil && rhs.documentSize == nil)
-                        || (lhs.documentSize.flatMap { l in rhs.documentSize.map { r in abs(l.width - r.width) < 0.5 && abs(l.height - r.height) < 0.5 } } ?? false))
-                    && NSEdgeInsetsEqual(lhs.contentInsets, rhs.contentInsets)
-                    && lhs.scrollerStyle == rhs.scrollerStyle
-                    && lhs.hasHorizontalScroller == rhs.hasHorizontalScroller
-                    && lhs.hasVerticalScroller == rhs.hasVerticalScroller
-                    && lhs.autohidesScrollers == rhs.autohidesScrollers
-            }
-        }
-
-        private var lastTiledInputs: TileInputs?
-
-        mutating func shouldDefer(_ scroll: NSScrollView) -> Bool {
-            let inputs = TileInputs(
-                size: scroll.bounds.size,
-                documentSize: scroll.documentView?.frame.size,
-                contentInsets: scroll.contentInsets,
-                scrollerStyle: scroll.scrollerStyle,
-                hasHorizontalScroller: scroll.hasHorizontalScroller,
-                hasVerticalScroller: scroll.hasVerticalScroller,
-                autohidesScrollers: scroll.autohidesScrollers
-            )
-            if inputs == lastTiledInputs,
-               let canvas = CanvasNSView.enclosing(scroll),
-               canvas.defersPixelGridRetile {
-                canvas.deferPixelGridRetile(scroll)
-                return true
-            }
-            return false
-        }
-
-        mutating func didTile(_ scroll: NSScrollView) {
-            lastTiledInputs = TileInputs(
-                size: scroll.bounds.size,
-                documentSize: scroll.documentView?.frame.size,
-                contentInsets: scroll.contentInsets,
-                scrollerStyle: scroll.scrollerStyle,
-                hasHorizontalScroller: scroll.hasHorizontalScroller,
-                hasVerticalScroller: scroll.hasVerticalScroller,
-                autohidesScrollers: scroll.autohidesScrollers
-            )
-        }
-    }
-
-    @MainActor
-    static func shouldDeferSubPixelClipOrigin(_ clip: NSClipView, to newOrigin: NSPoint) -> Bool {
-        let pixel = clip.convertFromBacking(NSRect(x: 0, y: 0, width: 1, height: 1)).size
-        if newOrigin != clip.bounds.origin,
-           abs(newOrigin.x - clip.bounds.origin.x) < abs(pixel.width),
-           abs(newOrigin.y - clip.bounds.origin.y) < abs(pixel.height),
-           let canvas = enclosing(clip), canvas.defersPixelGridRetile {
-            canvas.deferPixelGridRetile(clip)
-            return true
-        }
-        return false
-    }
-
     /// QA: views still waiting for their settle retile.
     var qaDeferredPixelGridRetileCount: Int { pixelGridRetiles.count }
-    /// QA: split views still waiting for their settle backing change, and how
-    /// many times one was put off.
-    var qaDeferredSplitViews: [CanvasZoomDeferredSplitView] { deferredSplitViewBackingChanges.values.compactMap(\.view) }
-    private(set) var qaSplitViewBackingDeferrals = 0
 
     private func flushPixelGridRetiles() {
-        let pendingSplits = deferredSplitViewBackingChanges
-        deferredSplitViewBackingChanges.removeAll(keepingCapacity: true)
-        for entry in pendingSplits.values {
-            guard let split = entry.view, split.window != nil else { continue }
-            split.flushDeferredBackingProperties()
-        }
-        let pending = pixelGridRetiles.allObjects
-        pixelGridRetiles.removeAllObjects()
-        for view in pending {
-            if let scroll = view as? NSScrollView {
-                scroll.tile()
-            } else if !(view is NSClipView) {
-                view.needsLayout = true
-            }
-        }
-        for view in pending {
+        for view in pixelGridRetiles.allObjects {
             if let clip = view as? NSClipView {
                 // The re-snap the cascade asked for, now on the resting grid:
                 // `setBounds` is the call that snaps the origin to device pixels.
                 clip.bounds = clip.bounds
+            } else {
+                view.needsLayout = true
             }
         }
+        pixelGridRetiles.removeAllObjects()
     }
 
     /// The canvas a view is mounted under, if any.
@@ -15517,7 +15392,7 @@ private final class CanvasUndoSelfCheckDelegate: CanvasNSViewDelegate {
 private final class WorkspaceTransitionLabelView: NSView {
     let text: String
 
-    nonisolated override var isFlipped: Bool { true }
+    override var isFlipped: Bool { true }
 
     init(text: String) {
         self.text = text
@@ -15566,7 +15441,7 @@ private final class WorkspaceTransitionLabelView: NSView {
 /// materializes with a small fade + scale pop. Click-transparent. Lifecycle
 /// mirrors `FocusBorderOverlayView`.
 final class DragGhostOverlayView: NSView, CornerStyled {
-    nonisolated override var isFlipped: Bool { true }
+    override var isFlipped: Bool { true }
     /// What the ghost previews, which decides its radius: a tile's (scaled by
     /// the canvas zoom, as the tile itself is) or a zone's.
     private(set) var role: CornerRole = .tile
@@ -15712,7 +15587,7 @@ final class FocusBorderOverlayView: NSView, CornerStyled {
         return visible.copy(using: &translation)
     }
 
-    nonisolated override var isFlipped: Bool { true }
+    override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -15959,7 +15834,7 @@ final class ZoneChromeNSView: NSView {
     /// zone in draw(_:) replays a large translucent fill at every camera scale.
     private final class HeaderDrawingView: NSView {
         weak var owner: ZoneChromeNSView?
-        nonisolated override var isFlipped: Bool { true }
+        override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func draw(_ dirtyRect: NSRect) { owner?.drawHeader() }
     }
@@ -16090,7 +15965,7 @@ final class ZoneChromeNSView: NSView {
         CGRect(x: 0, y: 0, width: bounds.width, height: min(headerHeight, bounds.height))
     }
 
-    nonisolated override var isFlipped: Bool { true }
+    override var isFlipped: Bool { true }
 
     init(placement: ZonePlacement, presentation: ZonePresentation) {
         self.placement = placement
@@ -16257,7 +16132,7 @@ private final class NavModeOverlayNSView: NSView {
         }
     }
 
-    nonisolated override var isFlipped: Bool { true }
+    override var isFlipped: Bool { true }
 
     init(canvas: CanvasNSView) {
         self.canvas = canvas
@@ -16371,43 +16246,5 @@ private final class NavModeOverlayNSView: NSView {
         NSColor.black.withAlphaComponent(0.62).setFill()
         background.fill()
         text.draw(at: CGPoint(x: rect.minX + padding.width, y: rect.minY + padding.height), withAttributes: attributes)
-    }
-}
-
-/// Split view hosted on the zoomed canvas plane: suppresses scale-only
-/// `viewDidChangeBackingProperties()` relayout/redraw churn during active zoom
-/// gestures and flushes once when the camera settles, while guarding zero-sized
-/// hydration resizes.
-@MainActor
-class CanvasZoomDeferredSplitView: NSSplitView {
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        layerContentsRedrawPolicy = .onSetNeedsDisplay
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        layerContentsRedrawPolicy = .onSetNeedsDisplay
-    }
-
-    override func resizeSubviews(withOldSize oldSize: NSSize) {
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        super.resizeSubviews(withOldSize: oldSize)
-    }
-
-    override func viewDidChangeBackingProperties() {
-        if let canvas = CanvasNSView.enclosing(self), canvas.defersPixelGridRetile {
-            canvas.noteDeferredSplitViewBackingChange(self)
-            return
-        }
-        super.viewDidChangeBackingProperties()
-    }
-
-    /// QA: backing changes handed on at a settle.
-    private(set) var qaBackingFlushes = 0
-
-    func flushDeferredBackingProperties() {
-        qaBackingFlushes += 1
-        super.viewDidChangeBackingProperties()
     }
 }

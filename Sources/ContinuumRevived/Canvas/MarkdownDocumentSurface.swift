@@ -7,7 +7,12 @@ import ContinuumRevivedCore
 /// Layout gives it a size, and the stock implementation manufactures a stray
 /// one-point pane in that state. Deferring only that impossible resize keeps the
 /// first real layout authoritative.
-private final class MarkdownSplitView: CanvasZoomDeferredSplitView {}
+private final class MarkdownSplitView: NSSplitView {
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        super.resizeSubviews(withOldSize: oldSize)
+    }
+}
 
 extension MarkdownDocumentMode {
     var segmentIndex: Int {

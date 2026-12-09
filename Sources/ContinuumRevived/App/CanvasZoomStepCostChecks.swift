@@ -311,17 +311,6 @@ enum CanvasZoomStepCostChecks {
         }
     }
 
-    /// Split views mounted in the visible tiles.
-    private static func splitViews(in canvas: CanvasNSView) -> [CanvasZoomDeferredSplitView] {
-        var found: [CanvasZoomDeferredSplitView] = []
-        func walk(_ view: NSView) {
-            if let split = view as? CanvasZoomDeferredSplitView { found.append(split) }
-            view.subviews.forEach(walk)
-        }
-        canvas.visibleTileViews.forEach(walk)
-        return found
-    }
-
     static func codeBlockScrollViews(in canvas: CanvasNSView) -> [CodeBlockScrollView] {
         var found: [CodeBlockScrollView] = []
         func walk(_ view: NSView) {
@@ -337,20 +326,14 @@ enum CanvasZoomStepCostChecks {
         guard let rootPath = env["CONTINUUM_PROJECT_ROOT"], let supportPath = env["CONTINUUM_APP_SUPPORT"] else {
             throw Failure(description: "requires isolated CONTINUUM_PROJECT_ROOT and CONTINUUM_APP_SUPPORT")
         }
-        let hooks = env["CANVAS_ZOOM_STEP_COST_NO_HOOKS"] != "1"
-        countsInstructions = env["CANVAS_ZOOM_STEP_COST_REPORT"] == "1"
-        if hooks { installHooks() }
-        // The non-report witness asserts all >=32 code blocks inside the 4 visible
-        // Markdown tiles stay mounted for grid-retile verification.
-        if env["CANVAS_ZOOM_STEP_COST_REPORT"] != "1" && hooks {
-            MarkdownVisibleRowsConfig.qaOverride = false
-        }
         let fixture = try CanvasMotionWorkload(root: URL(fileURLWithPath: rootPath),
             support: URL(fileURLWithPath: supportPath), markdownCount: 24, agentCount: 8, offscreen: true)
-        MarkdownVisibleRowsConfig.qaOverride = nil
         defer { fixture.close() }
         let canvas = fixture.canvas
         if env["CANVAS_ZOOM_STEP_COST_PICTURES"] == "1" { canvas.occlusionVisibilityProvider = { true } }
+        let hooks = env["CANVAS_ZOOM_STEP_COST_NO_HOOKS"] != "1"
+        countsInstructions = env["CANVAS_ZOOM_STEP_COST_REPORT"] == "1"
+        if hooks { installHooks() }
         // The boot mount's far-parking passes park the 24 off-view tiles' bodies,
         // as in the probe after its warmup and in any settled app.
         await spin(Double(env["CANVAS_ZOOM_STEP_COST_WARMUP"] ?? "") ?? 3)
@@ -391,9 +374,6 @@ enum CanvasZoomStepCostChecks {
         }
         gestureStartGeometry = Dictionary(uniqueKeysWithValues: codeBlocks.map { (ObjectIdentifier($0), nil) })
         let startZoom = canvas.viewport.zoom
-        let splits = splitViews(in: canvas)
-        let flushesBefore = splits.map(\.qaBackingFlushes)
-        let deferralsBefore = canvas.qaSplitViewBackingDeferrals
         // Zoom IN only, so the gesture ends on a different pixel grid than it began.
         let motion = await measure(canvas, posts: 24) { _ in 1.03 }
         report(motion)
@@ -428,24 +408,6 @@ enum CanvasZoomStepCostChecks {
         guard canvas.qaDeferredPixelGridRetileCount == 0 else {
             throw Failure(description: "\(canvas.qaDeferredPixelGridRetileCount) deferred retiles survived the settle")
         }
-        guard !splits.isEmpty, canvas.qaSplitViewBackingDeferrals > deferralsBefore else {
-            throw Failure(description: "positive control: \(splits.count) split views on screen, none put off a backing change during the zoom")
-        }
-        let unflushed = zip(splits, flushesBefore).filter { $0.qaBackingFlushes == $1 }.count
-        guard canvas.qaDeferredSplitViews.isEmpty, unflushed == 0 else {
-            throw Failure(description: "split views after the settle: \(canvas.qaDeferredSplitViews.count) still waiting, \(unflushed) of \(splits.count) never got their backing change")
-        }
-        // A row under the title bar reserves its height at the top of the body.
-        let rows = canvas.visibleTileViews.filter { $0.qaUnderBarFrame != nil }
-        guard !rows.isEmpty else { throw Failure(description: "positive control: no visible tile has an under-bar") }
-        let misplaced = rows.filter { view in
-            guard let body = view.qaContentViewFrame, let row = view.qaUnderBarFrame else { return false }
-            return abs(body.minY - view.contentTopInsetWorldHeight) > 0.01
-                || row.maxY > body.minY + TileNSView.minScreenGrabPx - TileNSView.titleBarHeight + 0.5
-        }.count
-        guard misplaced == 0 else {
-            throw Failure(description: "\(misplaced) of \(rows.count) bodies were not under their under-bar after the settle")
-        }
         // Guard: re-applying a clip's bounds at rest (the call the backing cascade
         // makes, which snaps to device pixels) moves nothing.
         let offGrid = codeBlockScrollViews(in: canvas).filter { scroll in
@@ -473,7 +435,7 @@ enum CanvasZoomStepCostChecks {
             throw Failure(description: "\(moved) code blocks changed geometry when retiled at rest")
         }
         print("[zoom-step-cost] \(motion.steps) zoom steps: \(requests) code-block retile requests deferred, 0 grid-only re-snaps; \(clipOriginRequests) sub-pixel clip re-snaps deferred, 0 reached AppKit; "
-              + "every deferred retile ran at settle; \(splits.count) split views got their backing change and \(rows.count) under-bar bodies rest under their row")
+              + "every deferred retile ran at settle")
     }
 
     /// `--zoom-reflow-check`: zooming out and back re-wraps no text. A tile's

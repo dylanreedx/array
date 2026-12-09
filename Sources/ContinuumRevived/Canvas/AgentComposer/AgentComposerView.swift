@@ -68,35 +68,6 @@ private struct TriggerRestrictedCompletionSource: AgentCompletionSuggestionSourc
 /// Isolated custom composer shell. The surface and focus treatment are owned here
 /// while `ComposerTextView` remains the native editing engine.
 @MainActor
-private final class ComposerScrollView: NSScrollView {
-    private var retileGuard = CanvasNSView.ScrollViewPixelGridRetileGuard()
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        let clip = ComposerClipView()
-        clip.drawsBackground = false
-        contentView = clip
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { nil }
-
-    override func tile() {
-        guard !retileGuard.shouldDefer(self) else { return }
-        super.tile()
-        retileGuard.didTile(self)
-    }
-}
-
-@MainActor
-private final class ComposerClipView: NSClipView {
-    override func setBoundsOrigin(_ newOrigin: NSPoint) {
-        guard !CanvasNSView.shouldDeferSubPixelClipOrigin(self, to: newOrigin) else { return }
-        super.setBoundsOrigin(newOrigin)
-    }
-}
-
-@MainActor
 final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, AgentPageZoomScalable {
     let variant: AgentComposerVariant
     let textView: ComposerTextView
@@ -286,7 +257,7 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
             maximumVisibleLines: variant.maximumVisibleLines
         )
         textView = ComposerTextView(frame: .zero)
-        scrollView = ComposerScrollView(frame: .zero)
+        scrollView = NSScrollView(frame: .zero)
         attachmentRail = ComposerImageAttachmentRailView(frame: .zero)
         attachmentRailHeightConstraint = attachmentRail.heightAnchor.constraint(equalToConstant: 0)
         fileReferenceRail = ComposerFileReferenceRailView(frame: .zero)
@@ -299,7 +270,6 @@ final class AgentComposerView: NSView, TokenThemed, ComposerTextViewObserver, Ag
         super.init(frame: frameRect)
 
         wantsLayer = true
-        layerContentsRedrawPolicy = .never
         layer?.cornerRadius = Self.cornerRadius(zoom: pageZoom)
         layer?.masksToBounds = false
 

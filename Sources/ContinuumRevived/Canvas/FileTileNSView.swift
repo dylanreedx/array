@@ -89,8 +89,8 @@ final class FileTileNSView: TileNSView, NSTextViewDelegate, NSSplitViewDelegate 
     var onNavigateDocument: ((URL, UUID, EditorDocumentOpenDisposition) -> Void)?
 
     private weak var languageServiceManager: EditorLanguageServiceManager?
-    private let markdownEditorSplit = CanvasZoomDeferredSplitView()
-    private let editorSplitView = CanvasZoomDeferredSplitView()
+    private let markdownEditorSplit = NSSplitView()
+    private let editorSplitView = NSSplitView()
     private let documentContainer = NSView()
     private var fileBrowser: FileTreeBrowserView?
     private var sidebarButton: NSButton?
@@ -569,7 +569,6 @@ final class FileTileNSView: TileNSView, NSTextViewDelegate, NSSplitViewDelegate 
         editorSplitView.dividerStyle = .thin
         editorSplitView.autosaveName = nil
         documentContainer.wantsLayer = true
-        documentContainer.layerContentsRedrawPolicy = .never
 
         if let rootPath = tile.metadata.documentLocation?.checkoutRootPath {
             let persisted = tile.metadata.fileEditorViewState
@@ -664,10 +663,14 @@ final class FileTileNSView: TileNSView, NSTextViewDelegate, NSSplitViewDelegate 
         promoteForIncomingFocus()
         editorSplitView.subviews.forEach { $0.removeFromSuperview() }
         documentContainer.subviews.forEach { $0.removeFromSuperview() }
-        documentBody.translatesAutoresizingMaskIntoConstraints = true
-        documentBody.autoresizingMask = [.width, .height]
-        documentBody.frame = documentContainer.bounds
+        documentBody.translatesAutoresizingMaskIntoConstraints = false
         documentContainer.addSubview(documentBody)
+        NSLayoutConstraint.activate([
+            documentBody.leadingAnchor.constraint(equalTo: documentContainer.leadingAnchor),
+            documentBody.trailingAnchor.constraint(equalTo: documentContainer.trailingAnchor),
+            documentBody.topAnchor.constraint(equalTo: documentContainer.topAnchor),
+            documentBody.bottomAnchor.constraint(equalTo: documentContainer.bottomAnchor)
+        ])
         if editorState.sidebarExpanded, let browser = fileBrowser {
             editorSplitView.addSubview(browser)
             editorSplitView.addSubview(documentContainer)

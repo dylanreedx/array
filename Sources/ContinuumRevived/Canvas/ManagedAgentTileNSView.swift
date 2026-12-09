@@ -1374,8 +1374,6 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
 
     func qaAwaitReferenceDrop() async { await referenceDropTask?.value }
 
-    override var farParkedChrome: [NSView] { super.farParkedChrome + [awarenessBorder] }
-
     override func layout() {
         super.layout()
         awarenessBorder.frame = bounds.insetBy(dx: 2, dy: 2)
@@ -1425,7 +1423,6 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     var qaAcknowledgmentAnimationCount: Int { awarenessBorder.qaActiveAnimationCount }
     var qaAcknowledgmentHasScheduledWork: Bool { awarenessBorder.qaHasScheduledAcknowledgmentWork }
     var qaAwarenessBorderIsHidden: Bool { awarenessBorder.isHidden }
-    var qaAwarenessBorderCornerRadius: CGFloat { awarenessBorder.layer?.cornerRadius ?? -1 }
     var qaAcknowledgmentPlan: AgentCompletionAcknowledgmentPlan? { awarenessBorder.qaAcknowledgmentPlan }
     var qaAcknowledgmentAnimationRepeatCount: Float? { awarenessBorder.qaAcknowledgmentAnimationRepeatCount }
     var qaAcknowledgmentAnimationTotalDuration: TimeInterval? { awarenessBorder.qaAcknowledgmentAnimationTotalDuration }

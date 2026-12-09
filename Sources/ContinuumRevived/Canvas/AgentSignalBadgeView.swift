@@ -97,13 +97,12 @@ final class AgentSignalBadgeView: NSView, AgentPageZoomScalable {
 
 @MainActor
 final class AgentSignalBorderView: NSView, CornerStyled {
-    nonisolated override var isFlipped: Bool { true }
+    override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layerContentsRedrawPolicy = .never
         applyCornerStyle()
         layer?.borderWidth = CGFloat(LineWidth.hairline)
         isHidden = true

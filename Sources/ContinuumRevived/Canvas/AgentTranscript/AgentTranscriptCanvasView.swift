@@ -527,7 +527,7 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
         imageRequests.values.forEach { $0.cancel() }
     }
 
-    nonisolated override var isFlipped: Bool { true }
+    override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
 
