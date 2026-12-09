@@ -53,8 +53,8 @@ enum LeadCharacterChecks {
         inbox.window?.appearance = NSAppearance(named: .aqua)
     }
 
-    private static func assertFooterPackSwitch(tile: ManagedAgentTileNSView, helpers: [AgentID],
-                                               settings: AgentCharacterSettingsModel) throws {
+    private static func assertFooterPackSwitch(tile: ManagedAgentTileNSView, lead: AgentID, helpers: [AgentID],
+                                               supervisor: AgentSupervisor, settings: AgentCharacterSettingsModel) throws {
         let controller = AgentCharacterController.shared
         let footer = tile.qaLeadPlanView
         guard let window = tile.window else { throw Failure(description: "the lead tile has no window") }
@@ -69,8 +69,24 @@ enum LeadCharacterChecks {
         window.appearance = NSAppearance(named: .aqua)
         tile.wakeChrome()
         tile.layoutSubtreeIfNeeded()
-        try expect(pump(until: { footer.window === window && !footer.isHidden && footer.glance?.idle == helpers.count }),
-                   "the mounted lead footer shows all three idle helpers")
+        // Idle helpers on no ask are no status: the line offers to archive them.
+        try expect(pump(until: { footer.window === window && !footer.isHidden && footer.qaLineText == "Earlier work" && footer.qaPile.isEmpty }),
+                   "idle helpers with no ask read \"Earlier work\", not a count: \"\(footer.qaLineText)\" with \(footer.qaPile.count) orbs")
+        // A turn cut off before it finished is unfinished work: it keeps its orb,
+        // and Archive does not take it.
+        for id in helpers {
+            let thread = AgentSupervisor.threadId(for: id)
+            supervisor.qaDeliver(.turnStarted(threadId: thread, turnId: "cut"), to: id)
+            supervisor.qaDeliver(.turnCompleted(threadId: thread, turnId: "cut", outcome: .interrupted, errorMessage: nil), to: id)
+            supervisor.qaDeliver(.sessionStateChanged(.ready), to: id)
+        }
+        // The line redraws from a main-queue task, which a nested run loop does not run.
+        tile.detach()
+        tile.attach(agentID: lead, supervisor: supervisor)
+        try expect(pump(until: { !footer.isHidden && footer.qaPile.count == helpers.count && footer.qaLineText.contains("no report yet") }),
+                   "cut-off helpers show as unfinished: \"\(footer.qaLineText)\" with \(footer.qaPile.count) orbs")
+        supervisor.archiveEarlierWork(of: lead)
+        try expect(helpers.allSatisfy { supervisor.records[$0]?.archivedAt == nil }, "Archive took unfinished helpers")
         let orbs = footer.qaPile
         let ids = orbs.compactMap { orb -> AgentID? in
             if case .agent(let id, _) = orb.kind { return id }
@@ -262,7 +278,7 @@ enum LeadCharacterChecks {
                    "adding and removing a lead keeps the second lead's icon")
         tileView.attach(agentID: lead, supervisor: supervisor)
         let settings = AgentCharacterSettingsModel(defaults: defaults, importsDirectory: imports, home: root, loadNow: false)
-        try assertFooterPackSwitch(tile: tileView, helpers: helpers, settings: settings)
+        try assertFooterPackSwitch(tile: tileView, lead: lead, helpers: helpers, supervisor: supervisor, settings: settings)
         try assertPack("first run")
         try captureStills(ids: [lead] + helpers + [nested, lone], supervisor: supervisor, inbox: inbox, tileView: tileView)
 
@@ -313,6 +329,6 @@ enum LeadCharacterChecks {
 
         tileView.detach()
         supervisor.stopAll()
-        return "Lead character checks passed: the mounted footer swaps all three sprites from Ducks to Street Sigils in light and dark and repaints when switched back with the tile resting; distinct lead icons survive store restore; legacy coverage: the lead draws its own character in its row and header, its 3 helpers draw characters 0, 1, 2 in delegation order, a helper that delegates and its helper never draw lead art, a restored store draws the same, a manual pick wins on a helper and on the lead, a lone agent keeps its hash, and a set with no lead art keeps the lead's helper character with its helpers after it"
+        return "Lead character checks passed: idle helpers with no ask read Earlier work, cut-off ones stay on the line and out of Archive; the mounted footer swaps all three sprites from Ducks to Street Sigils in light and dark and repaints when switched back with the tile resting; distinct lead icons survive store restore; legacy coverage: the lead draws its own character in its row and header, its 3 helpers draw characters 0, 1, 2 in delegation order, a helper that delegates and its helper never draw lead art, a restored store draws the same, a manual pick wins on a helper and on the lead, a lone agent keeps its hash, and a set with no lead art keeps the lead's helper character with its helpers after it"
     }
 }
