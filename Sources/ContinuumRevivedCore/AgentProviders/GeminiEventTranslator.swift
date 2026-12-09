@@ -113,7 +113,7 @@ public struct GeminiEventTranslator {
         case "session/update":
             guard let update = params["update"] as? [String: Any],
                   let kind = update["sessionUpdate"] as? String else { return [] }
-            if suppressHistoryReplay, kind != "available_commands_update" {
+            if suppressHistoryReplay, kind != "available_commands_update", kind != "session_info_update" {
                 return []
             }
             return translateSessionUpdate(kind: kind, update: update)
@@ -135,10 +135,21 @@ public struct GeminiEventTranslator {
         if let usage = promptResponse["usage"] as? [String: Any] {
             let input = Self.intValue(usage["inputTokens"]) ?? 0
             let output = Self.intValue(usage["outputTokens"]) ?? 0
+            let cachedRead = Self.intValue(usage["cachedReadTokens"])
+            let cachedWrite = Self.intValue(usage["cachedWriteTokens"])
             if input > 0 || output > 0 {
+                var snapshot = TokenUsageSnapshot(inputTokens: input, outputTokens: output, totalCostUsd: nil)
+                if cachedRead != nil || cachedWrite != nil {
+                    let uncached = max(0, input - (cachedRead ?? 0) - (cachedWrite ?? 0))
+                    snapshot.typedCounts = TokenUsageSnapshot.TypedCounts(
+                        uncachedInput: uncached,
+                        cacheRead: cachedRead,
+                        cacheWrite: cachedWrite,
+                        output: output)
+                }
                 events.append(.tokenUsageUpdated(
                     threadId: threadId,
-                    snapshot: TokenUsageSnapshot(inputTokens: input, outputTokens: output, totalCostUsd: nil)
+                    snapshot: snapshot
                 ))
             }
         }

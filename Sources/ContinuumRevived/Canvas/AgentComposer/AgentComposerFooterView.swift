@@ -77,6 +77,24 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         harnessButton.onSelection = { [weak self] item in self?.pick(harness: AgentHarness(rawValue: item.id)) }
         modelButton.onSelection = { [weak self] item in self?.pick(model: item.id) }
         effortButton.onSelection = { [weak self] item in self?.pick(thinking: item.id) }
+        if let providerButton = modelButton as? ProviderModelButton {
+            providerButton.explicitGroupsProvider = { [weak self] in
+                guard let self else { return ([], AgentHarnessConfig.defaultHarness.rawValue) }
+                return (self.providerGroupsForPicker(), self.selectedHarness.rawValue)
+            }
+            providerButton.onGroupModelSelection = { [weak self] groupID, item in
+                guard let self else { return }
+                if let harness = AgentHarness(rawValue: groupID) {
+                    self.pick(harness: harness, model: item.id)
+                } else {
+                    self.pick(model: item.id)
+                }
+            }
+        }
+        // Unified dual-menu: the provider logo rail now lives inside the
+        // model picker popover and the active provider logo rides on
+        // `modelButton`, leaving two clean controls: [Logo Model] [Effort].
+        harnessButton.isHidden = true
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(modelCatalogDidRefresh(_:)),
@@ -96,6 +114,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = pickerGap
+        stack.setCustomSpacing(0, after: harnessButton)
         // The trailing spacer is not a control, so it gets no gap: with one the
         // row costs THREE gaps while `requiredWidth`/`qaFitsCurrentTitles` cost
         // two, and the fit decision approves a tier that is exactly one gap too
@@ -142,6 +161,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
     func applyPageZoom(_ zoom: AgentPageZoom) {
         pageZoom = zoom
         buttonRow?.spacing = pickerGap
+        buttonRow?.setCustomSpacing(effortButton.isHidden ? 0 : pickerGap, after: modelButton)
         buttonRow?.setCustomSpacing(0, after: effortButton)
         for constraint in buttonHeightConstraints {
             constraint.constant = rowHeight
@@ -218,14 +238,12 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         // it never draws.
         let snapshot = AgentModelCatalog.shared.snapshot(for: selectedHarness)
         let overrides = triggerOverrides(for: tier)
-        let harnessTitle = overrides.harness ?? selectedHarness.rawValue
         let modelTitle = overrides.model ?? (snapshot.displayNames[settings.model] ?? settings.model)
         let effortTitle = overrides.effort ?? settings.thinking.capitalized
         let gap = pickerGap
-        let providerAndModel = ChoiceButton.insideFittingWidth(forTitle: harnessTitle, zoom: pageZoom)
-            + ComposerInside.markWidth(zoom: pageZoom, hasTitle: !harnessTitle.isEmpty)
-            + gap + ChoiceButton.insideFittingWidth(forTitle: modelTitle, zoom: pageZoom)
-        return tier >= .hiddenEffort || !Self.hasEffortPicker(selectedHarness)
+        let providerAndModel = ChoiceButton.insideFittingWidth(forTitle: modelTitle, zoom: pageZoom)
+            + ComposerInside.markWidth(zoom: pageZoom, hasTitle: !modelTitle.isEmpty)
+        return tier >= .hiddenEffort || !Self.hasEffortPicker(selectedHarness, model: settings.model)
             ? providerAndModel
             : providerAndModel + gap + ChoiceButton.insideFittingWidth(forTitle: effortTitle, zoom: pageZoom)
     }
@@ -289,10 +307,17 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         applyTokens()
     }
 
-    /// agy names the effort in the model id (`gemini-4-hydrogen-low`), so the
-    /// model picker IS the effort picker; a second control could only show a
-    /// stored `thinking` the agent never runs with.
-    static func hasEffortPicker(_ harness: AgentHarness) -> Bool { harness != .gemini }
+    /// Whether the effort dropdown should appear for `harness` (and `model`,
+    /// when known). Gemini models with effort variants (`gemini-4-neon`,
+    /// `gemini-4-carbon`, `gemini-4-hydrogen`) share the same effort picker as
+    /// Claude Code and Codex; standalone Gemini models without variants
+    /// (`Orchestrator`) hide it.
+    static func hasEffortPicker(_ harness: AgentHarness, model: String? = nil) -> Bool {
+        if harness == .gemini, let model, !model.isEmpty {
+            return !AgentModelConfig.thinkingOptions(for: model, harness: .gemini).isEmpty
+        }
+        return true
+    }
 
     private static func providerIconKey(for harness: AgentHarness) -> String {
         switch harness {
@@ -319,15 +344,18 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
             ChoiceItem(id: model, title: snapshot.displayNames[model] ?? model, icon: .provider(model))
         }
         modelButton.selectedTitleOverride = overrides.model
-        effortButton.isHidden = fitTier >= .hiddenEffort || !Self.hasEffortPicker(selectedHarness)
         let efforts = AgentModelConfig.thinkingOptions(for: settings.model, harness: selectedHarness)
+        effortButton.isHidden = fitTier >= .hiddenEffort || !Self.hasEffortPicker(selectedHarness, model: settings.model)
+        buttonRow?.setCustomSpacing(effortButton.isHidden ? 0 : pickerGap, after: modelButton)
         // Each level wears rising bars, filled to its place in the CLI's own order.
         effortButton.items = efforts.enumerated().map { index, effort in
             ChoiceItem(id: effort, title: effort.capitalized, icon: .level(index + 1, of: efforts.count))
         }
         effortButton.selectedTitleOverride = overrides.effort ?? (efforts.contains(settings.thinking) ? nil : settings.thinking.capitalized)
-        // One provider mark, on the harness; the model reads as a name.
-        modelButton.selectedIcon = nil
+        // One provider mark on the unified model trigger; its popover rail
+        // lists every harness by logo + tooltip on the left and models on the right.
+        modelButton.selectedIcon = .provider(Self.providerIconKey(for: selectedHarness))
+        modelButton.toolTip = "\(selectedHarness.rawValue) · Model for the next turn"
         modelButton.selectedID = selectedHarness == recordHarness ? settings.model : nil
         effortButton.selectedID = settings.thinking
         // Installing titles changes what the row NEEDS, so the fit decision owes
@@ -342,11 +370,47 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         }
     }
 
+    /// Builds the left-rail harness groups for the unified two-pane picker:
+    /// each harness appears as its provider logo (with its name as tooltip) on
+    /// the left rail, and its models appear in the right pane.
+    private func providerGroupsForPicker() -> [ProviderModelGrouping.Group] {
+        var groups: [ProviderModelGrouping.Group] = []
+        for harness in AgentHarness.allCases {
+            let snapshot = AgentModelCatalog.shared.snapshot(for: harness)
+            var modelIDs = snapshot.models
+            if harness == recordHarness, !settings.model.isEmpty, !modelIDs.contains(settings.model) {
+                modelIDs.append(settings.model)
+            }
+            guard !modelIDs.isEmpty else { continue }
+            let rows = modelIDs.map { id -> ChoiceItem in
+                let tail = id.contains("/")
+                    ? id.split(separator: "/", maxSplits: 1).last.map(String.init) ?? id
+                    : id
+                let nice = snapshot.displayNames[id]
+                return ChoiceItem(
+                    id: id,
+                    title: nice ?? tail,
+                    detail: nice != nil ? tail : nil,
+                    icon: .provider(id))
+            }
+            groups.append(ProviderModelGrouping.Group(
+                id: harness.rawValue,
+                title: harness.rawValue,
+                iconKey: Self.providerIconKey(for: harness),
+                models: rows))
+        }
+        return groups
+    }
+
     private func pick(harness: AgentHarness? = nil, model: String? = nil, thinking: String? = nil) {
         if let harness {
-            guard harness != recordHarness else {
+            if harness == recordHarness {
                 selectedHarness = recordHarness
-                rebuildChoices()
+                if let model {
+                    pick(model: model, thinking: thinking)
+                } else {
+                    rebuildChoices()
+                }
                 return
             }
 
@@ -364,14 +428,28 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
             let compatibleModels = snapshot.models.filter {
                 AgentHarnessConfig.isProviderCompatible(model: $0, harness: harness)
             }
-            guard let nextModel = compatibleModels.contains(settings.model)
-                    ? settings.model
-                    : compatibleModels.first else {
+            let nextModel: String
+            if let explicitModel = model, compatibleModels.contains(explicitModel) {
+                nextModel = explicitModel
+            } else if compatibleModels.contains(settings.model) {
+                nextModel = settings.model
+            } else if let first = compatibleModels.first {
+                nextModel = first
+            } else {
                 selectedHarness = previousHarness
                 rebuildChoices()
                 return
             }
-            let next = AgentModelConfig.Resolution(model: nextModel, thinking: settings.thinking)
+            let nextEfforts = AgentModelConfig.thinkingOptions(for: nextModel, harness: harness)
+            let nextThinking: String
+            if !nextEfforts.isEmpty, !nextEfforts.contains(settings.thinking) {
+                nextThinking = nextEfforts.contains(AgentModelConfig.defaultThinking)
+                    ? AgentModelConfig.defaultThinking
+                    : nextEfforts[0]
+            } else {
+                nextThinking = settings.thinking
+            }
+            let next = AgentModelConfig.Resolution(model: nextModel, thinking: nextThinking)
             let accepted = onLaunchSelectionWrite?(harness, next.model, next.thinking) ?? true
             guard accepted else {
                 recordHarness = previousHarness
@@ -386,7 +464,16 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
             rebuildChoices()
             return
         }
-        let next = AgentModelConfig.Resolution(model: model ?? settings.model, thinking: thinking ?? settings.thinking)
+        var effectiveThinking = thinking
+        if let model, thinking == nil {
+            let nextEfforts = AgentModelConfig.thinkingOptions(for: model, harness: selectedHarness)
+            if !nextEfforts.isEmpty, !nextEfforts.contains(settings.thinking) {
+                effectiveThinking = nextEfforts.contains(AgentModelConfig.defaultThinking)
+                    ? AgentModelConfig.defaultThinking
+                    : nextEfforts[0]
+            }
+        }
+        let next = AgentModelConfig.Resolution(model: model ?? settings.model, thinking: effectiveThinking ?? settings.thinking)
         let priorHarness = recordHarness
         let previous = settings
         let accepted: Bool
@@ -397,7 +484,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
             // Same-harness picks carry only the field that moved. Re-submitting
             // the full launch selection would make an effort-only change fail
             // for a restored agent whose model has left the live catalogue.
-            accepted = writer(model, thinking)
+            accepted = writer(model, effectiveThinking)
         } else if let writer = onLaunchSelectionWrite {
             accepted = writer(recordHarness, next.model, next.thinking)
         } else {
@@ -475,7 +562,7 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
 
     var qaFitsCurrentTitles: Bool {
         let gap = pickerGap
-        let needed = harnessButton.intrinsicContentSize.width + gap
+        let needed = (harnessButton.isHidden ? 0 : harnessButton.intrinsicContentSize.width + gap)
             + modelButton.intrinsicContentSize.width
             + (effortButton.isHidden ? 0 : gap + effortButton.intrinsicContentSize.width)
         return bounds.width > 0 && needed <= bounds.width + 0.5

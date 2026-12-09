@@ -37,6 +37,9 @@ public enum AgentAccountUsageProbe {
     /// The model probe's flags (no tools, no MCP, no settings, no hooks) plus no
     /// session file: asking for usage must not leave a conversation behind.
     public static let claudeUsageArguments = ClaudeCLIBackend.modelProbeArguments + ["--no-session-persistence"]
+    /// `agy usage --json`: returns structured 5h and weekly quota buckets with
+    /// no model turn.
+    public static let geminiUsageArguments = ["usage", "--json"]
 
     /// One stdout line → the `get_usage` answer. The outer optional is "is this
     /// the answer at all"; the inner is "did the answer carry windows" (nil for
@@ -148,6 +151,32 @@ public enum AgentAccountUsageProbe {
         } catch {
             return Reading(identity: nil, quota: nil)
         }
+    }
+
+    public static func readGemini(
+        command: PiAgentRunner.ResolvedCommand,
+        timeout: TimeInterval,
+        now: @escaping () -> Date = Date.init
+    ) -> Reading {
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = PiAgentRunner.augmentedPath(
+            basePath: environment["PATH"] ?? "", extraDirs: PiAgentRunner.liveExtraDirs())
+        let output = run(
+            command: command, arguments: geminiUsageArguments,
+            environment: environment, input: nil, timeout: timeout
+        ) { _, whole in whole }
+        guard let output, !output.isEmpty else {
+            return Reading(identity: nil, quota: nil)
+        }
+        let observed = now()
+        if let quota = AgentAccountQuota.geminiUsageSnapshot(usageJSON: output, observedAt: observed) {
+            return Reading(identity: AgentAccountIdentity.gemini(observedAt: observed), quota: quota)
+        }
+        let text = String(decoding: output, as: UTF8.self)
+        if GeminiCLIBackend.isSignedOutAnswer(text) {
+            return Reading(identity: nil, quota: nil, signedOut: true)
+        }
+        return Reading(identity: nil, quota: nil)
     }
 
     /// One bounded child. `parse` sees each complete stdout line as it arrives

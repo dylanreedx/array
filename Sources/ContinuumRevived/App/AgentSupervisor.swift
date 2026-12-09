@@ -3335,17 +3335,46 @@ final class AgentSupervisor {
 
     nonisolated static func geminiRunner(
         for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil,
-        hostInstructions: HostLaunchInstructions = .shared
+        hostInstructions: HostLaunchInstructions = .shared,
+        catalog: AgentHarnessCatalogSnapshot = AgentModelCatalog.shared.snapshot(for: .gemini)
     ) -> AgentRunning {
-        var config = geminiRunnerConfig(for: record, workspaceMCP: workspaceMCP)
-        // Resolved per process launch, off the main thread (see codexRunnerConfig).
-        config.hostInstructions = { hostInstructions.geminiText() }
-        return GeminiAgentRunner(config: config)
+        switch GeminiCLIBackend.resolveModelArgument(
+            forCatalogId: record.model,
+            thinking: record.thinking,
+            catalog: catalog
+        ) {
+        case .resolved(let modelId, _):
+            var config = GeminiAgentRunner.Config(
+                model: modelId,
+                catalogModel: record.model,
+                cwd: URL(fileURLWithPath: record.lastObservedWhere, isDirectory: true),
+                sessionId: record.providerSessionId,
+                workspaceMCP: workspaceMCP,
+                processOwner: AgentProcessAttribution.ownerTag(for: record.id)
+            )
+            // Resolved per process launch, off the main thread (see codexRunnerConfig).
+            config.hostInstructions = { hostInstructions.geminiText() }
+            return GeminiAgentRunner(config: config)
+        case .catalogNotLoaded(let reason):
+            return RefusingAgentRunner(reason: reason)
+        }
     }
 
-    nonisolated static func geminiRunnerConfig(for record: AgentRecord, workspaceMCP: WorkspaceMCPConfiguration? = nil) -> GeminiAgentRunner.Config {
-        GeminiAgentRunner.Config(
-            model: GeminiCLIBackend.modelArgument(forCatalogId: record.model),
+    nonisolated static func geminiRunnerConfig(
+        for record: AgentRecord,
+        workspaceMCP: WorkspaceMCPConfiguration? = nil,
+        catalog: AgentHarnessCatalogSnapshot = AgentModelCatalog.shared.snapshot(for: .gemini)
+    ) -> GeminiAgentRunner.Config? {
+        guard case .resolved(let modelId, _) = GeminiCLIBackend.resolveModelArgument(
+            forCatalogId: record.model,
+            thinking: record.thinking,
+            catalog: catalog
+        ) else {
+            return nil
+        }
+        return GeminiAgentRunner.Config(
+            model: modelId,
+            catalogModel: record.model,
             cwd: URL(fileURLWithPath: record.lastObservedWhere, isDirectory: true),
             sessionId: record.providerSessionId,
             workspaceMCP: workspaceMCP,
@@ -3683,6 +3712,15 @@ final class AgentSupervisor {
         // ladder decides whether to adopt it. In memory: agy re-sends it.
         if case let .providerTitle(title) = observation {
             providerTitles[id] = title
+            // Adopt agy's session title immediately instead of waiting for
+            // `turnCompleted`, so long turns name themselves live and titles
+            // emitted after `turnCompleted` are never dropped.
+            if let record = records[id],
+               !record.displayNameSource.isManual,
+               record.capabilities != .observedReadOnly,
+               record.helperNaming == nil || record.harness == .gemini {
+                finishHarnessTitle(title, for: id)
+            }
             return
         }
         if case let .advertisedCommands(names) = observation {
@@ -3881,8 +3919,12 @@ final class AgentSupervisor {
             guard command.prefixArgs.isEmpty else { return nil }
             return AgentAccountUsageProbe.readCodex(
                 command: command, codexHome: account.configDirectory, timeout: 8)
-        case .gemini, .pi:
-            // Neither reports an identity or limits; there is nothing to ask.
+        case .gemini:
+            let command = GeminiAgentRunner.liveResolvedCommand()
+            guard command.prefixArgs.isEmpty else { return nil }
+            return AgentAccountUsageProbe.readGemini(command: command, timeout: 8)
+        case .pi:
+            // Pi reports neither an identity nor limits; there is nothing to ask.
             return nil
         }
     }
@@ -4336,8 +4378,12 @@ final class AgentSupervisor {
         }
         signedOutAccounts.remove(accountId)
         let previous = accountIdentities[accountId]
-        accountIdentities[accountId] = identity
-        let identityChanged = previous.map { $0.organizationId != identity.organizationId || $0.email != identity.email } ?? false
+        var resolvedIdentity = identity
+        if resolvedIdentity.harness == .gemini, resolvedIdentity.plan == nil, let priorPlan = previous?.plan {
+            resolvedIdentity.plan = priorPlan
+        }
+        accountIdentities[accountId] = resolvedIdentity
+        let identityChanged = previous.map { $0.organizationId != resolvedIdentity.organizationId || $0.email != resolvedIdentity.email } ?? false
         if identityChanged { accountUsageStops[accountId] = nil }
         if let quota = reading.quota {
             accountQuotas[accountId] = quota
@@ -5951,6 +5997,19 @@ final class AgentSupervisor {
         // does not survive it. Before the runner starts, because this write is the
         // same one `persist` below carries — the clear must not wait for the first
         // event to come back.
+        // Sync effective Gemini effort onto the record before launch so an
+        // unsupported effort (e.g. xhigh on Carbon) is never silently swapped
+        // behind the composer's back.
+        if record.harness == .gemini,
+           case .resolved(_, let effectiveThinking) = GeminiCLIBackend.resolveModelArgument(
+               forCatalogId: record.model,
+               thinking: record.thinking,
+               catalog: AgentModelCatalog.shared.snapshot(for: .gemini)
+           ),
+           let effectiveThinking,
+           effectiveThinking != record.thinking {
+            record.thinking = effectiveThinking
+        }
         clearSettleOnActivity(&record)
         setRecord(record, for: id)
         persist(record)
@@ -11612,6 +11671,10 @@ final class AgentSupervisor {
         // A person has decided. Nothing automatic runs again, ever.
         guard !record.displayNameSource.isManual else { return }
         if record.helperNaming != nil {
+            if record.harness == .gemini, let title = providerTitles[id] {
+                finishHarnessTitle(title, for: id)
+                return
+            }
             guard record.helperNaming?.brief != nil else { return }
             // The actual delegation is the helper's naming source, including
             // Claude children whose session title describes later turns.
@@ -19077,7 +19140,12 @@ final class AgentSupervisor {
             releaseUsageQueueHold(id)
             usagePausesChanged(id)
         }
-        if case .turnCompleted(_, _, .completed, _) = event { usageWindowProvedOpen(by: id, now: now) }
+        if case .turnCompleted(_, _, .completed, _) = event {
+            usageWindowProvedOpen(by: id, now: now)
+            if let account = account(forAgent: id), account.harness == .gemini {
+                refreshAccountUsage(account: account, minimumInterval: 15, now: now)
+            }
+        }
         if case .turnCompleted(_, _, .failed, let error) = event,
            reserveHelperProviderRetry(id, error: error) { return }
         if Self.isRealActivity(event) { helperFoldEligibleSince[id] = nil }

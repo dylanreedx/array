@@ -327,8 +327,8 @@ enum ChoiceGeometryChecks {
         footer.apply(AgentLaunchSelection(harness: .claudeCode, model: model, thinking: "medium"))
         // The footer's own measure of the full titles, one point short of it.
         let hostWidth = floor(footer.qaRequiredWidth(for: .full)) - 1
-        try expect(footer.qaRequiredWidth(for: .shortHarness) <= hostWidth,
-                   "fixture is inert: shortening the harness alone does not fit \(hostWidth)pt; \(footer.qaFitTiersDescription)")
+        try expect(footer.qaRequiredWidth(for: .shortEffort) <= hostWidth,
+                   "fixture is inert: shortening the effort alone does not fit \(hostWidth)pt; \(footer.qaFitTiersDescription)")
         let fullModelTitle = footer.modelButton.items.first(where: { $0.id == model })?.title ?? ""
         footer.frame = NSRect(x: 0, y: 40, width: hostWidth, height: AgentComposerFooterView.height)
         for _ in 0..<2 {
@@ -336,29 +336,25 @@ enum ChoiceGeometryChecks {
             footer.layoutSubtreeIfNeeded()
         }
 
-        let rendered = [footer.harnessButton, footer.modelButton, footer.effortButton].map(\.qaRenderedTitle)
-        try expect(rendered == ["Claude", fullModelTitle, "Medium"],
-                   "[footer @\(hostWidth)pt, 1pt under the full fit] expected only the harness to shorten "
-                   + "(Claude / \(fullModelTitle) / Medium), got \(rendered); \(footer.qaFitTiersDescription)")
-        for (label, button) in [("harness", footer.harnessButton), ("model", footer.modelButton),
-                                ("effort", footer.effortButton)] {
+        let rendered = [footer.modelButton, footer.effortButton].map(\.qaRenderedTitle)
+        try expect(footer.harnessButton.isHidden && rendered == [fullModelTitle, "Med"],
+                   "[footer @\(hostWidth)pt, 1pt under the full fit] expected only the effort to shorten "
+                   + "(\(fullModelTitle) / Med) with the separate harness trigger unified into the model picker, got \(rendered); \(footer.qaFitTiersDescription)")
+        for (label, button) in [("model", footer.modelButton), ("effort", footer.effortButton)] {
             try expect(button.qaTitleDrawsWithoutTruncation,
                        "[footer @\(hostWidth)pt] the \(label) trigger ellipsizes \"\(button.qaRenderedTitle)\"")
         }
-        try expect(footer.harnessButton.items.map(\.title) == AgentHarness.allCases.map(\.rawValue)
-                       && fullModelTitle == model
+        try expect(fullModelTitle == model
                        && footer.modelButton.items.allSatisfy {
                            !$0.id.contains("/") || $0.title != AgentComposerFooterView.abbreviatedModel($0.id)
                        }
                        && footer.qaEffortTitles == fixtureEfforts.map(\.capitalized),
-                   "a shortened trigger shortened its menu rows too: harness \(footer.harnessButton.items.map(\.title)), "
+                   "a shortened trigger shortened its menu rows too: "
                    + "model \(footer.qaModelTitles), effort \(footer.qaEffortTitles)")
-        for (label, button) in [("harness", footer.harnessButton), ("effort", footer.effortButton)] {
-            button.presentPopover()
-            defer { button.dismissPopoverForQA() }
-            try expect(button.qaTruncatedPresentedRowTitles == [],
-                       "the \(label) menu ellipsizes \(button.qaTruncatedPresentedRowTitles ?? ["<not presented>"])")
-        }
+        footer.effortButton.presentPopover()
+        defer { footer.effortButton.dismissPopoverForQA() }
+        try expect(footer.effortButton.qaTruncatedPresentedRowTitles == [],
+                   "the effort menu ellipsizes \(footer.effortButton.qaTruncatedPresentedRowTitles ?? ["<not presented>"])")
     }
 
     // MARK: - 7. Sub-point layout rounding never ellipsizes a title
@@ -411,11 +407,38 @@ enum ChoiceGeometryChecks {
             try expect(row.icon?.image()?.tiffRepresentation == mark,
                        "model row \(row.id) does not draw the Gemini mark")
         }
-        // agy's ids carry the effort, so the model row names it and no second
-        // control can show a stored effort the agent never runs with.
+        // Effort-suffixed agy models decompose into base models + a real
+        // effort picker, matching Claude Code and Codex. Standalone models
+        // without effort variants (Orchestrator) hide the effort button.
         let names = AgentModelCatalog.shared.snapshot(for: .gemini).displayNames
-        try expect(rows.allSatisfy { names[$0.id] == $0.title }, "Gemini model rows must show agy's own names: \(rows.map(\.title))")
-        try expect(footer.effortButton.isHidden, "the effort picker must be hidden on the Gemini harness")
+        try expect(rows.allSatisfy { names[$0.id] == $0.title }, "Gemini model rows must show clean base names: \(rows.map(\.title))")
+        try expect(!footer.effortButton.isHidden, "the effort picker must be visible on Gemini effort-capable models")
+        try expect(footer.qaEffortTitles == ["Low", "Medium", "High", "Xhigh"],
+                   "Gemini 4 Neon must offer its sorted effort levels (got \(footer.qaEffortTitles))")
+        _ = footer.qaPickModel("google/gemini-4-carbon")
+        try expect(!footer.effortButton.isHidden && footer.qaEffortTitles == ["Low", "Medium", "High"],
+                   "Gemini 4 Carbon must offer Low/Medium/High (got \(footer.qaEffortTitles))")
+        // Switching from xhigh on Neon to Carbon (which does not offer xhigh)
+        // must auto-adjust to a supported effort rather than leaving xhigh stale.
+        _ = footer.qaPickModel("google/gemini-4-neon")
+        _ = footer.qaPickThinking("xhigh")
+        try expect(footer.qaSettings.thinking == "xhigh", "Neon must accept xhigh")
+        _ = footer.qaPickModel("google/gemini-4-carbon")
+        try expect(footer.qaSettings.thinking == "medium",
+                   "switching Neon(xhigh) -> Carbon must auto-adjust to medium, got \(footer.qaSettings.thinking)")
+        _ = footer.qaPickModel("google/gemini-pro-orchestrator-neon")
+        try expect(footer.effortButton.isHidden, "standalone Orchestrator models must hide the effort picker")
+        // Legacy suffixed records (persisted before effort decomposition) stay
+        // visible as an off-catalog model with the effort picker hidden, and
+        // switching to a decomposed base model restores the effort picker.
+        footer.apply(AgentLaunchSelection(harness: .gemini, model: "google/gemini-4-neon-high", thinking: "medium"))
+        try expect(footer.qaModelItems.contains(where: { $0.id == "google/gemini-4-neon-high" }),
+                   "legacy suffixed Gemini record must stay visible in the model picker")
+        try expect(footer.effortButton.isHidden,
+                   "legacy suffixed Gemini record must hide the separate effort picker")
+        _ = footer.qaPickModel("google/gemini-4-neon")
+        try expect(!footer.effortButton.isHidden && footer.qaEffortTitles == ["Low", "Medium", "High", "Xhigh"],
+                   "switching off a legacy suffixed Gemini model must restore the effort picker")
         _ = footer.qaPickHarness(.codex)
         try expect(!footer.effortButton.isHidden, "the effort picker must come back on Codex")
     }
