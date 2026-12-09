@@ -143,33 +143,37 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
     override func layout() {
         super.layout()
         let iconSize = insideShape != nil ? insideGlyphSide : scaledIconSide
+        let scale = ChoiceLabelMetrics.scale(of: self)
+        let iconY = ChoiceLabelMetrics.centredOrigin(container: bounds.height, length: iconSize, scale: scale)
+        let titleY = ChoiceLabelMetrics.labelOriginY(
+            containerHeight: bounds.height, font: .token(.label, zoom: pageZoom), scale: scale)
         if insideShape != nil {
             layer?.applyCapsule()
             if insideIconOnly {
-                iconView.frame = NSRect(x: floor((bounds.width - iconSize) / 2), y: floor((bounds.height - iconSize) / 2),
+                iconView.frame = NSRect(x: floor((bounds.width - iconSize) / 2), y: iconY,
                                         width: iconSize, height: iconSize)
                 return
             }
             let titleWidth = measuredTitleWidth
             let gap = insideTitleGap
             let start = floor((bounds.width - insideTrailingReserve - iconSize - gap - titleWidth) / 2)
-            iconView.frame = NSRect(x: start, y: floor((bounds.height - iconSize) / 2), width: iconSize, height: iconSize)
+            iconView.frame = NSRect(x: start, y: iconY, width: iconSize, height: iconSize)
             let titleHeight = scaledTitleHeight
-            titleLabel.frame = NSRect(x: iconView.frame.maxX + gap, y: floor((bounds.height - titleHeight) / 2), width: titleWidth, height: titleHeight)
+            titleLabel.frame = NSRect(x: iconView.frame.maxX + gap, y: titleY, width: titleWidth, height: titleHeight)
             return
         }
         if isCompact {
             iconView.frame = NSRect(
-                x: floor((bounds.width - iconSize) / 2), y: floor((bounds.height - iconSize) / 2),
+                x: floor((bounds.width - iconSize) / 2), y: iconY,
                 width: iconSize, height: iconSize)
             return
         }
         let titleWidth = measuredTitleWidth
         let contentWidth = iconSize + scaledItemSpacing + titleWidth
         let start = floor((bounds.width - contentWidth) / 2)
-        iconView.frame = NSRect(x: start, y: floor((bounds.height - iconSize) / 2), width: iconSize, height: iconSize)
+        iconView.frame = NSRect(x: start, y: iconY, width: iconSize, height: iconSize)
         let titleHeight = scaledTitleHeight
-        titleLabel.frame = NSRect(x: iconView.frame.maxX + scaledItemSpacing, y: floor((bounds.height - titleHeight) / 2), width: titleWidth, height: titleHeight)
+        titleLabel.frame = NSRect(x: iconView.frame.maxX + scaledItemSpacing, y: titleY, width: titleWidth, height: titleHeight)
     }
 
     override func becomeFirstResponder() -> Bool {

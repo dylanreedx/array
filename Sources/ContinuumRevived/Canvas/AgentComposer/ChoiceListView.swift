@@ -561,6 +561,7 @@ final class ChoiceListView: NSView, TokenThemed, AgentPageZoomScalable {
     var qaRowTitleColors: [(id: String, color: NSColor?)] {
         rows.map { ($0.item.id, $0.qaTitleColor) }
     }
+    var qaRowViews: [NSView] { rows }
     var qaRowTextFrames: [(title: NSRect, detail: NSRect?)] {
         rows.map { ($0.qaTitleFrame, $0.qaDetailFrame) }
     }
@@ -1100,8 +1101,10 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
         }
         let glyphSide = CGFloat(pageZoom.scaled(14))
         let leadingX = CGFloat(pageZoom.scaled(presentation == .menu ? 26 : 8))
+        let scale = ChoiceLabelMetrics.scale(of: self)
         leadingImageView.frame = NSRect(
-            x: leadingX, y: floor((bounds.height - glyphSide) / 2), width: glyphSide, height: glyphSide)
+            x: leadingX, y: ChoiceLabelMetrics.centredOrigin(container: bounds.height, length: glyphSide, scale: scale),
+            width: glyphSide, height: glyphSide)
         var textX = Self.textInset(reservesLeadingSlot: reservesLeadingSlot, zoom: pageZoom, menu: presentation == .menu)
         if let artSize, let artView {
             let width = CGFloat(pageZoom.scaled(Double(artSize.width)))
@@ -1125,8 +1128,12 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
         let reserve = presentation == .menu || presentation == .slashCommands ? menuTrailingReserve : 0
         let textWidth = max(0, bounds.width - textX - trailingInset - reserve)
         if detailLabel.isHidden {
-            let singleHeight = CGFloat(pageZoom.scaled(20))
-            titleLabel.frame = NSRect(x: textX, y: floor((bounds.height - singleHeight) / 2), width: textWidth, height: singleHeight)
+            let singleHeight = ChoiceLabelMetrics.lineHeight(for: .token(.body, zoom: pageZoom))
+            titleLabel.frame = NSRect(
+                x: textX,
+                y: ChoiceLabelMetrics.labelOriginY(
+                    containerHeight: bounds.height, font: .token(.body, zoom: pageZoom), scale: scale),
+                width: textWidth, height: singleHeight)
         } else {
             // Title over subtitle as ONE block, centred in the row. The old
             // layout pinned the title 20pt below the top and the subtitle 2pt
@@ -1136,11 +1143,16 @@ private final class ChoiceRowView: NSControl, TokenThemed, AgentPageZoomScalable
             let titleHeight = CGFloat(pageZoom.scaled(17))
             let detailHeight = CGFloat(pageZoom.scaled(14))
             let gap = CGFloat(pageZoom.scaled(Space.xs))
-            let block = titleHeight + gap + detailHeight
-            let bottom = max(0, floor((bounds.height - block) / 2))
-            detailLabel.frame = NSRect(x: textX, y: bottom, width: textWidth, height: detailHeight)
-            titleLabel.frame = NSRect(
-                x: textX, y: bottom + detailHeight + gap, width: textWidth, height: titleHeight)
+            // Centre the INK of the pair — the title's cap line down to the
+            // detail's baseline — not the frames, which reserve descender room.
+            let titleInsets = ChoiceLabelMetrics.capInsets(for: .token(.body, zoom: pageZoom))
+            let detailBaseline = ChoiceLabelMetrics.capInsets(for: .token(.caption, zoom: pageZoom)).baseline
+            let inkSpan = (titleHeight - titleInsets.capTop) + gap + detailBaseline
+            let titleTopFromTop = (bounds.height - inkSpan) / 2 - titleInsets.capTop
+            let titleY = ChoiceLabelMetrics.pixelRounded(bounds.height - titleTopFromTop - titleHeight, scale: scale)
+            titleLabel.frame = NSRect(x: textX, y: titleY, width: textWidth, height: titleHeight)
+            detailLabel.frame = NSRect(
+                x: textX, y: titleY - gap - detailHeight, width: textWidth, height: detailHeight)
         }
         if presentation == .slashCommands, !trailingLabel.isHidden {
             // The source caption sits on the title's line, right-aligned.

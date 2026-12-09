@@ -198,7 +198,7 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         return hasTitle ? ComposerInside.chevronGap(zoom: pageZoom) : 0
     }
     private var scaledTitleHeight: CGFloat {
-        ChoiceLabelMetrics.lineHeight(for: .token(.label, zoom: pageZoom))
+        ChoiceLabelMetrics.lineHeight(for: effectiveTitleFont)
     }
 
     /// The raw string width plus the label cell's own horizontal padding, which
@@ -242,14 +242,15 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
     override func layout() {
         super.layout()
         let chevronSize = scaledChevronSize
+        let scale = ChoiceLabelMetrics.scale(of: self)
         chevronView.frame = NSRect(
             x: bounds.width - scaledHorizontalPadding - chevronSize,
-            y: floor((bounds.height - chevronSize) / 2) + (insideComposer ? 1 : 0),
+            y: ChoiceLabelMetrics.centredOrigin(container: bounds.height, length: chevronSize, scale: scale),
             width: chevronSize,
             height: chevronSize
         )
         let leadingSide = CGFloat(pageZoom.scaled(14))
-        leadingIcon.frame = NSRect(x: scaledHorizontalPadding, y: floor((bounds.height - leadingSide) / 2), width: leadingSide, height: leadingSide)
+        leadingIcon.frame = NSRect(x: scaledHorizontalPadding, y: ChoiceLabelMetrics.centredOrigin(container: bounds.height, length: leadingSide, scale: scale), width: leadingSide, height: leadingSide)
         let dotsHeight = ChoiceDotStackView.height(zoom: pageZoom)
         swatchStack.frame = NSRect(
             x: scaledHorizontalPadding, y: floor((bounds.height - dotsHeight) / 2),
@@ -266,7 +267,7 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         let needed = measuredTitleWidth
         titleLabel.frame = NSRect(
             x: scaledHorizontalPadding + iconWidth,
-            y: floor((bounds.height - titleHeight) / 2),
+            y: ChoiceLabelMetrics.labelOriginY(containerHeight: bounds.height, font: effectiveTitleFont, scale: scale),
             width: needed > available && needed - available <= 1 ? needed : available,
             height: titleHeight
         )

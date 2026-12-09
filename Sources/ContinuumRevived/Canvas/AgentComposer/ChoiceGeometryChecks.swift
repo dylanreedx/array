@@ -83,7 +83,6 @@ enum ChoiceGeometryChecks {
         try ChoiceFeelChecks.run()
         try checkGeminiModelRowsCarryTheirMark()
         try checkIconAndLabelVerticalCentering()
-        try checkIconAndLabelVerticalCentering()
         let touched = standardGuard.finish()
         guard touched.isEmpty else {
             throw CheckError.message("the leg wrote the owner's agent keys in the standard defaults domain: \(touched)")
@@ -423,131 +422,96 @@ enum ChoiceGeometryChecks {
 
     // MARK: - 9. Icons and labels share the control's vertical centre
 
-    /// Measures a subview's rendered ink vertical centre in its parent's
-    /// top-down coordinate space (`0` = top edge, `parent.bounds.height` = bottom).
-    private static func renderedInkMidY(of subview: NSView, in parent: NSView) -> CGFloat? {
+    /// A subview's rendered ink extent in its parent's top-down space.
+    private static func renderedInk(of subview: NSView, in parent: NSView) -> (minY: CGFloat, maxY: CGFloat)? {
         guard !subview.isHidden, subview.bounds.width > 0, subview.bounds.height > 0,
-              let rep = subview.bitmapImageRepForCachingDisplay(in: subview.bounds) else {
-            return nil
-        }
+              let rep = subview.bitmapImageRepForCachingDisplay(in: subview.bounds) else { return nil }
         subview.cacheDisplay(in: subview.bounds, to: rep)
         guard let data = rep.bitmapData else { return nil }
-        let pw = rep.pixelsWide
-        let ph = rep.pixelsHigh
-        let bytesPerRow = rep.bytesPerRow
-        var minY = ph
+        var minY = rep.pixelsHigh
         var maxY = -1
-        for y in 0..<ph {
-            let rowOffset = y * bytesPerRow
-            for x in 0..<pw {
-                if data[rowOffset + x * 4 + 3] > 12 {
-                    if y < minY { minY = y }
-                    if y > maxY { maxY = y }
-                }
+        for y in 0..<rep.pixelsHigh {
+            for x in 0..<rep.pixelsWide where data[y * rep.bytesPerRow + x * 4 + 3] > 12 {
+                minY = min(minY, y)
+                maxY = max(maxY, y)
             }
         }
         guard maxY >= minY else { return nil }
-        let scale = CGFloat(ph) / subview.bounds.height
-        let subviewTopInParent = parent.isFlipped
-            ? subview.frame.minY
-            : (parent.bounds.height - subview.frame.maxY)
-        let inkTop = subviewTopInParent + CGFloat(minY) / scale
-        let inkBottom = subviewTopInParent + CGFloat(maxY + 1) / scale
-        return (inkTop + inkBottom) / 2
+        let scale = CGFloat(rep.pixelsHigh) / subview.bounds.height
+        let top = parent.isFlipped ? subview.frame.minY : parent.bounds.height - subview.frame.maxY
+        return (top + CGFloat(minY) / scale, top + CGFloat(maxY + 1) / scale)
     }
 
-    private static func assertVerticallyCentered(
-        _ control: NSView,
-        name: String,
-        tolerance: CGFloat = 1.0
-    ) throws {
+    private static func fmt(_ value: CGFloat) -> String { String(format: "%.2f", value) }
+
+    /// Every icon's and the label block's ink centre against the control's
+    /// centre; each is held to `tolerance`, so icon and label are within twice
+    /// that of each other. Offenders are appended, never thrown, so one red run
+    /// lists them all.
+    private static func measureCentering(
+        _ control: NSView, name: String, labelsSpanBlock: Bool = false,
+        tolerance: CGFloat = 0.5, into offenders: inout [String]
+    ) {
         control.layoutSubtreeIfNeeded()
-        let boxMidY = control.bounds.height / 2
-        var iconMidYs: [CGFloat] = []
-        var labelMidYs: [CGFloat] = []
+        let boxMid = control.bounds.height / 2
+        var labelInks: [(minY: CGFloat, maxY: CGFloat)] = []
         for sub in control.subviews where !sub.isHidden {
-            if sub is NSImageView, let midY = renderedInkMidY(of: sub, in: control) {
-                iconMidYs.append(midY)
-                try expect(abs(midY - boxMidY) <= tolerance,
-                           "[\(name)] icon ink midY=\(String(format: "%.2f", midY)) differs from "
-                           + "control midY=\(String(format: "%.2f", boxMidY)) by "
-                           + "\(String(format: "%.2f", midY - boxMidY))pt (limit \(tolerance)pt)")
-            } else if sub is NSTextField, let midY = renderedInkMidY(of: sub, in: control) {
-                labelMidYs.append(midY)
-                try expect(abs(midY - boxMidY) <= tolerance,
-                           "[\(name)] label ink midY=\(String(format: "%.2f", midY)) differs from "
-                           + "control midY=\(String(format: "%.2f", boxMidY)) by "
-                           + "\(String(format: "%.2f", midY - boxMidY))pt (limit \(tolerance)pt)")
+            if sub is NSImageView, let ink = renderedInk(of: sub, in: control) {
+                let mid = (ink.minY + ink.maxY) / 2
+                if abs(mid - boxMid) > tolerance {
+                    offenders.append("[\(name)] icon ink midY \(fmt(mid)) vs control midY \(fmt(boxMid)): "
+                                     + "\(fmt(mid - boxMid))pt")
+                }
+            } else if let field = sub as? NSTextField {
+                // Measured on a capital: a descender ("Stop") or an ascender
+                // would bias the ink centre of the real string.
+                let shown = field.stringValue
+                field.stringValue = "H"
+                if let ink = renderedInk(of: field, in: control) { labelInks.append(ink) }
+                field.stringValue = shown
             }
         }
-        try expect(!iconMidYs.isEmpty, "[\(name)] expected at least one visible icon")
-        for iconMidY in iconMidYs {
-            for labelMidY in labelMidYs {
-                try expect(abs(iconMidY - labelMidY) <= tolerance,
-                           "[\(name)] icon ink midY=\(String(format: "%.2f", iconMidY)) and "
-                           + "label ink midY=\(String(format: "%.2f", labelMidY)) are offset by "
-                           + "\(String(format: "%.2f", iconMidY - labelMidY))pt (limit \(tolerance)pt)")
-            }
+        guard !labelInks.isEmpty else { return }
+        let top = labelInks.map(\.minY).min() ?? 0
+        let bottom = labelInks.map(\.maxY).max() ?? 0
+        let labelMid = (top + bottom) / 2
+        if abs(labelMid - boxMid) > tolerance {
+            offenders.append("[\(name)] label ink midY \(fmt(labelMid)) vs control midY \(fmt(boxMid)): "
+                             + "\(fmt(labelMid - boxMid))pt")
         }
     }
 
     private static func checkIconAndLabelVerticalCentering() throws {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 240),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
             styleMask: [.borderless], backing: .buffered, defer: false)
         defer { window.orderOut(nil) }
         window.orderFrontOffscreenForChecks()
+        var offenders: [String] = []
+        func host(_ view: NSView) -> NSView {
+            window.contentView?.addSubview(view)
+            return view
+        }
 
         for zoom in zooms {
-            // Send, Stop (full and compact), and Steer (+ menu chevron).
-            let send = ComposerActionButton(presentation: .resolve(
-                state: .ready,
-                capabilities: AgentComposerPresentedCapabilities(canSend: true, canStop: false, canSteer: false, canQueue: false),
-                hasDraft: true))
-            send.applyPageZoom(zoom)
-            send.frame = NSRect(origin: .zero, size: send.intrinsicContentSize)
-            window.contentView?.addSubview(send)
-            defer { send.removeFromSuperview() }
-            try assertVerticallyCentered(send, name: "Send @\(zoom.percent)%")
-
-            let stop = ComposerActionButton(presentation: .resolve(
-                state: .working,
-                capabilities: AgentComposerPresentedCapabilities(canSend: false, canStop: true, canSteer: false, canQueue: false),
-                hasDraft: false))
-            stop.applyPageZoom(zoom)
-            stop.frame = NSRect(origin: .zero, size: stop.intrinsicContentSize)
-            window.contentView?.addSubview(stop)
-            defer { stop.removeFromSuperview() }
-            // "Stop" has a descender ('p'), which pulls its raw ink bottom down
-            // below the baseline; verify the icon's rendered ink centre and the
-            // label's frame centre directly (Send and Steer witness full label ink).
-            stop.layoutSubtreeIfNeeded()
-            let stopBoxMidY = stop.bounds.height / 2
-            var stopCheckedIcon = false
-            var stopCheckedLabel = false
-            for sub in stop.subviews where !sub.isHidden {
-                if sub is NSImageView, let midY = renderedInkMidY(of: sub, in: stop) {
-                    stopCheckedIcon = true
-                    try expect(abs(midY - stopBoxMidY) <= 1.0,
-                               "[Stop @\(zoom.percent)%] icon ink midY=\(String(format: "%.2f", midY)) differs from "
-                               + "control midY=\(String(format: "%.2f", stopBoxMidY))")
-                } else if sub is NSTextField {
-                    stopCheckedLabel = true
-                    let labelMidY = stop.bounds.height - sub.frame.midY
-                    try expect(abs(labelMidY - stopBoxMidY) <= 0.5,
-                               "[Stop @\(zoom.percent)%] label frame midY=\(String(format: "%.2f", labelMidY)) differs from "
-                               + "control midY=\(String(format: "%.2f", stopBoxMidY))")
-                    let expectedHeight = ChoiceLabelMetrics.lineHeight(for: .token(.label, zoom: zoom))
-                    try expect(abs(sub.frame.height - expectedHeight) <= 0.5,
-                               "[Stop @\(zoom.percent)%] label height=\(sub.frame.height) differs from "
-                               + "cell line height \(expectedHeight)")
-                }
+            let tag = "@\(zoom.percent)%"
+            func action(_ state: AgentComposerTurnPresentationState, _ caps: AgentComposerPresentedCapabilities,
+                        draft: Bool) -> ComposerActionButton {
+                let button = ComposerActionButton(presentation: .resolve(state: state, capabilities: caps, hasDraft: draft))
+                button.applyPageZoom(zoom)
+                button.frame = NSRect(origin: .zero, size: button.intrinsicContentSize)
+                _ = host(button)
+                return button
             }
-            try expect(stopCheckedIcon && stopCheckedLabel, "[Stop @\(zoom.percent)%] missing icon or label")
-
+            let send = action(.ready, AgentComposerPresentedCapabilities(canSend: true, canStop: false, canSteer: false, canQueue: false), draft: true)
+            measureCentering(send, name: "Send \(tag)", into: &offenders)
+            send.removeFromSuperview()
+            let stop = action(.working, AgentComposerPresentedCapabilities(canSend: false, canStop: true, canSteer: false, canQueue: false), draft: false)
+            measureCentering(stop, name: "Stop \(tag)", into: &offenders)
             stop.isCompact = true
             stop.frame = NSRect(origin: .zero, size: stop.intrinsicContentSize)
-            try assertVerticallyCentered(stop, name: "Stop compact @\(zoom.percent)%")
+            measureCentering(stop, name: "Stop compact \(tag)", into: &offenders)
+            stop.removeFromSuperview()
 
             let sendChoice = ComposerSendChoiceView(frame: .zero)
             sendChoice.setChoices(ComposerSendChoiceView.choices(for: AgentTurnCapabilities(
@@ -556,20 +520,66 @@ enum ChoiceGeometryChecks {
             sendChoice.primaryButton.applyPageZoom(zoom)
             sendChoice.menuButton.applyPageZoom(zoom)
             sendChoice.frame = NSRect(origin: .zero, size: sendChoice.intrinsicContentSize)
-            window.contentView?.addSubview(sendChoice)
-            defer { sendChoice.removeFromSuperview() }
+            _ = host(sendChoice)
             sendChoice.layoutSubtreeIfNeeded()
-            try assertVerticallyCentered(sendChoice.primaryButton, name: "Steer @\(zoom.percent)%")
-            try assertVerticallyCentered(sendChoice.menuButton, name: "Steer chevron @\(zoom.percent)%")
+            measureCentering(sendChoice.primaryButton, name: "Steer \(tag)", into: &offenders)
+            measureCentering(sendChoice.menuButton, name: "Steer chevron \(tag)", into: &offenders)
+            sendChoice.removeFromSuperview()
 
-            // Composer footer ChoiceButton (leading icon + label + chevron).
+            // The mic: icon only, so its ink centre against its own bounds.
+            let mic = ComposerDictationButton(frame: .zero)
+            mic.applyPageZoom(zoom)
+            mic.frame = NSRect(origin: .zero, size: mic.intrinsicContentSize)
+            _ = host(mic)
+            measureCentering(mic, name: "Dictation mic \(tag)", into: &offenders)
+            mic.removeFromSuperview()
+
+            // A bare trigger with a leading icon, then the footer's three real
+            // triggers inside the composer.
             let choice = ChoiceButton(title: "Claude Code")
             choice.selectedIcon = .provider("anthropic/")
             choice.applyPageZoom(zoom)
             choice.frame = NSRect(origin: .zero, size: choice.intrinsicContentSize)
-            window.contentView?.addSubview(choice)
-            defer { choice.removeFromSuperview() }
-            try assertVerticallyCentered(choice, name: "ChoiceButton @\(zoom.percent)%")
+            _ = host(choice)
+            measureCentering(choice, name: "ChoiceButton \(tag)", into: &offenders)
+            choice.removeFromSuperview()
+
+            let footer = AgentComposerFooterView(frame: NSRect(x: 0, y: 0, width: 640, height: 40))
+            _ = footer.qaPickHarness(.claudeCode)
+            footer.applyPageZoom(zoom)
+            _ = host(footer)
+            footer.layoutSubtreeIfNeeded()
+            for (button, label) in [(footer.harnessButton, "Footer harness"), (footer.modelButton, "Footer model"),
+                                    (footer.effortButton, "Footer effort")] where !button.isHidden {
+                measureCentering(button, name: "\(label) \(tag)", into: &offenders)
+            }
+            footer.removeFromSuperview()
+
+            // Rows with an icon: one line, then title over detail.
+            for (presentation, pname) in [(ChoiceListPresentation.choices, "choices"), (.commands, "commands"),
+                                          (.menu, "menu"), (.slashCommands, "slashCommands")] {
+                for detail in [false, true] {
+                    let items = (0..<2).map { index in
+                        ChoiceItem(id: "r\(index)", title: "Hello Home",
+                                   detail: detail ? "Hello Home" : nil, icon: .system("gearshape"))
+                    }
+                    let list = ChoiceListView(items: items, selectedID: nil, presentation: presentation)
+                    list.applyPageZoom(zoom)
+                    list.frame = NSRect(origin: .zero, size: list.intrinsicContentSize)
+                    _ = host(list)
+                    list.layoutSubtreeIfNeeded()
+                    if let row = list.qaRowViews.first {
+                        // A detail row centres its title+detail block, so only
+                        // the icon is held to the row centre there.
+                        measureCentering(row, name: "Row \(pname)\(detail ? "+detail" : "") \(tag)",
+                                         tolerance: 0.5, into: &offenders)
+                    }
+                    list.removeFromSuperview()
+                }
+            }
         }
+        try expect(offenders.isEmpty,
+                   "\(offenders.count) off-centre icon/label measurements (limit 0.5pt):\n  "
+                   + offenders.joined(separator: "\n  "))
     }
 }
