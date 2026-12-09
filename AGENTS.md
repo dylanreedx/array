@@ -361,8 +361,9 @@ cost a session to learn:
 
 A **bench** is one ticket's isolated workspace: a worktree, its `.build`, its
 `qa-runs`, any preview bundle it minted. Benches are how parallel work stays
-safe here. Nothing reclaims them, so returning the bench is the last step of
-the ticket rather than a chore after it.
+safe here. Array now removes a finished helper's checkout, `.build` included,
+when it is clean. Nothing reclaims a ticket's own bench, so returning it is the
+last step of the ticket rather than a chore after it.
 
 `scripts/benches.sh` reports every bench and whether it is safe to return. Run
 it when you pick work up, and again before calling a ticket done.
