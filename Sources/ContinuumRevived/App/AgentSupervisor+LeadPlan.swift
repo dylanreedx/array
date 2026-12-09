@@ -308,7 +308,8 @@ extension AgentSupervisor {
         }
         let decision = leadLevelQuestion(lead)
         let asks = leadAskLines(for: id, now: now)
-        guard !steps.isEmpty || decision != nil || !asks.isEmpty else { return nil }
+        let earlierWork = earlierWorkHelpers(of: id, now: now).count
+        guard !steps.isEmpty || decision != nil || !asks.isEmpty || earlierWork > 0 else { return nil }
         var title: String?
         if plan.isEmpty || !roster.isEmpty {
             var parts = ["Helpers"]
@@ -320,7 +321,7 @@ extension AgentSupervisor {
         }
         var out = LeadPlanPresentation(steps: steps, collapsed: lead.leadPlanCollapsed, decision: decision,
                                        options: decision == nil ? [] : (declared?.options ?? []), title: title)
-        out.entries = entries; out.tail = tail; out.counts = counts; out.asks = asks; out.earlierWork = earlierWorkHelpers(of: id, now: now).count
+        out.entries = entries; out.tail = tail; out.counts = counts; out.asks = asks; out.earlierWork = earlierWork
         return out
     }
 

@@ -49,6 +49,10 @@ struct LeadAsk: Codable, Equatable {
     /// The companion tasks its lead's turns ran in (S6). Each stays unfinished
     /// on the phone until this ask closes.
     var tasks: [UUID]?
+    /// When the lead last completed a turn that was about this ask.
+    var workedAt: Date?
+    /// The lead's scheduled wakeups made while it worked on this ask.
+    var wakeups: [UUID]?
 }
 
 struct LeadAskIntent: Codable, Equatable {
@@ -264,8 +268,32 @@ extension AgentSupervisor {
         let asks = leadAskFile(for: lead).asks
         // A queued helper result has a queue id too, and no ask.
         if let ask, asks.contains(where: { $0.id == ask }) { leadWorksOn[lead] = [ask]; return }
-        let handed = asks.filter { leadHasResults(of: $0, lead: lead) }.map(\.id)
+        // A helper that ended without a report starts the lead's turn too, and
+        // so does a wakeup the lead scheduled for an ask.
+        let senders = ask.map(helperWakeHelpers) ?? []
+        let woke = ask.flatMap { wakeup(delivering: $0) }
+        let handed = asks.filter { a in
+            leadHasResults(of: a, lead: lead)
+                || (a.closed == nil && a.assignments.contains { senders.contains($0.helperId) && $0.superseded != true && $0.endedAt == nil })
+                || woke.map { a.wakeups?.contains($0) == true } == true
+        }.map(\.id)
         if !handed.isEmpty { leadWorksOn[lead] = Set(handed) }
+    }
+
+    /// The lead scheduled its own wakeup: the ask it is for is not over before it.
+    func noteLeadWakeup(_ schedule: UUID, for lead: AgentID) {
+        guard isAskLead(lead) else { return }
+        let open = leadAskFile(for: lead).asks.filter { $0.closed == nil }.map(\.id)
+        let about = currentLeadAsk(lead).map { [$0] } ?? leadWorksOn[lead].map(Array.init) ?? (open.count == 1 ? open : [])
+        updateLeadAsks(lead) { f in
+            for i in f.asks.indices where about.contains(f.asks[i].id) { f.asks[i].wakeups = (f.asks[i].wakeups ?? []) + [schedule] }
+        }
+    }
+
+    /// A wakeup the lead scheduled for this ask is still to come, or its turn is.
+    private func pendingWakeup(for ask: LeadAsk, lead: AgentID) -> AgentWakeupSchedule? {
+        guard let made = ask.wakeups else { return nil }
+        return pendingWakeups(of: lead).first { made.contains($0.id) }
     }
 
     /// When the lead last completed a turn. Quitting stops the lead and its
@@ -293,6 +321,9 @@ extension AgentSupervisor {
             return lead.declaredStatus.flatMap { $0.declaredAt >= ask.openedAt ? $0.now : nil } ?? "lead is on it"
         }
         if leadHasResults(of: ask, lead: lead.id, now: now) { return running ? "lead is on the results" : "results are in" }
+        if !running, ask.closed == nil, let wake = pendingWakeup(for: ask, lead: lead.id) {
+            return wake.nextFireAt.map { $0 > now ? "lead checks back " + Self.clockTime($0, now: now) : "lead checks back now" } ?? "lead checks back now"
+        }
         guard leadWorksOn[lead.id]?.contains(ask.id) == true else { return nil }
         if running { return "lead is on the results" }
         return leadHasOwnBackgroundWork(lead.id, now: now) ? "lead is " + processWait(lead.id) : nil
@@ -321,11 +352,16 @@ extension AgentSupervisor {
             }
         }
         if completed {
-            updateLeadAsks(lead) { f in if !f.asks.isEmpty || !f.unfiled.isEmpty { f.leadCompletedAt = Date() } }
+            let about = leadWorksOn[lead] ?? []
+            updateLeadAsks(lead) { f in
+                let now = Date()
+                if !f.asks.isEmpty || !f.unfiled.isEmpty { f.leadCompletedAt = now }
+                for i in f.asks.indices where about.contains(f.asks[i].id) { f.asks[i].workedAt = now }
+            }
         }
         leadsOnAskTurn.remove(lead)
         // The record learns of the ended turn later in this same delivery.
-        DispatchQueue.main.async { [weak self] in self?.sweepLeadAsks() }
+        DispatchQueue.main.async { [weak self] in self?.sweepLeadAsks(of: lead) }
     }
 
     private func currentLeadAsk(_ lead: AgentID) -> UUID? {
@@ -375,7 +411,7 @@ extension AgentSupervisor {
         return asks.contains { ask in
             let newest = ask.assignments.map(\.startedAt).max()
             return ask.assignments.contains { a in
-                guard let job = leadAskJob(a, lead: record, newest: newest, now: now) else { return false }
+                guard let job = leadAskJob(a, lead: record, newest: newest, worked: ask.workedAt, now: now) else { return false }
                 return job.phase == .working || job.phase == .needsYou || isQueueHydrating(job.helper)
             }
         }
@@ -736,19 +772,23 @@ extension AgentSupervisor {
         let who = "\(pause.harness.rawValue) out of usage"
         guard pause.resumesAutomatically else { return who + ", waiting for you to resume it" }
         guard let at = pause.resetsAt, at > now else { return who }
+        return who + " until " + Self.clockTime(at, now: now)
+    }
+
+    private static func clockTime(_ at: Date, now: Date) -> String {
         let f = DateFormatter()
         f.setLocalizedDateFormatFromTemplate(Calendar.current.isDate(at, inSameDayAs: now) ? "jmm" : "MMMdjmm")
-        return who + " until " + f.string(from: at)
+        return f.string(from: at)
     }
 
     // MARK: Deriving
 
-    private func leadAskJob(_ a: LeadAssignment, lead: AgentRecord, newest: Date?, now: Date) -> LeadAskLine.Job? {
+    private func leadAskJob(_ a: LeadAssignment, lead: AgentRecord, newest: Date?, worked: Date?, now: Date) -> LeadAskLine.Job? {
         guard let helper = records[AgentID(rawValue: a.helperId)], a.superseded != true else { return nil }
         if let moved = Self.movedOnJob(a, helper: helper) { return moved }
-        var job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, newest: newest, now: now)
+        var job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, newest: newest, worked: worked, now: now)
         // In History, and still a click away from its ask.
-        if helper.archivedAt != nil {
+        if helper.archivedAt != nil, job.phase != .working {
             let reported = helper.lastReport.map { $0.filedAt >= a.startedAt } == true
             job.now = reported ? nil : (job.phase == .ended ? job.now : nil) ?? "no report"
             job.phase = reported ? .done : .ended
@@ -767,7 +807,8 @@ extension AgentSupervisor {
     /// `newest`: when the ask last got a job. A failure is the lead's to handle
     /// first. It is Dylan's once the lead has completed a turn and started
     /// nothing since, for a day.
-    private func leadAskJob(_ helper: AgentRecord, title: String, since: Date, lead: AgentRecord, newest: Date?, now: Date) -> LeadAskLine.Job {
+    /// `worked`: when the lead last completed a turn about its ask.
+    private func leadAskJob(_ helper: AgentRecord, title: String, since: Date, lead: AgentRecord, newest: Date?, worked: Date?, now: Date) -> LeadAskLine.Job {
         let state = liveLeadPlanState(of: helper)
         let reported = helper.lastReport.flatMap { $0.filedAt >= since ? $0.filedAt : nil }
         let phase: PlanGlance.Phase
@@ -784,7 +825,7 @@ extension AgentSupervisor {
             // A report ends the job. A later turn that ends without one (an
             // acknowledgement) does not reopen it.
             if let reported { phase = .done; endedAt = reported }
-            else if let ended = endedWithoutReport(helper, since: since, lead: lead, now: now) {
+            else if let ended = endedWithoutReport(helper, since: since, lead: lead, worked: worked, now: now) {
                 let unhandled = turnFailed && now.timeIntervalSince(ended) < Self.leadAskRecentWindow && (newest ?? .distantFuture) <= ended
                 phase = unhandled ? .failed : .ended; endedAt = ended
                 why = switch helper.latestTerminalEvent?.outcome {
@@ -807,11 +848,14 @@ extension AgentSupervisor {
 
     /// When a job with no report ended, once nothing will continue it and the
     /// lead has completed a turn since (its chance to retry), or a day has passed.
+    /// For a turn that was cut off or stopped, only a turn about its ask counts.
     /// Nil while it is still open. The job is over, not done.
-    private func endedWithoutReport(_ helper: AgentRecord, since: Date, lead: AgentRecord, now: Date) -> Date? {
+    private func endedWithoutReport(_ helper: AgentRecord, since: Date, lead: AgentRecord, worked: Date?, now: Date) -> Date? {
         // A turn cut off by a quit has a start and no end.
         let ended = [helper.runCompletedAt, helper.failedAt, helper.latestTurnAt].compactMap { $0 }.max().flatMap { $0 >= since ? $0 : nil }
-        let leadSince = ended.flatMap { e in leadCompletedAt(lead).map { $0 > e } } ?? false
+        let failed = [.failed, .runtimeError].contains(helper.latestTerminalEvent?.outcome)
+        let chance = !failed && unfinishedTurn(of: helper) != nil ? worked : leadCompletedAt(lead)
+        let leadSince = helper.supersededBy != nil || ended.flatMap { e in chance.map { $0 > e } } ?? false
         guard leadSince || now.timeIntervalSince(ended ?? since) > Self.leadAskRecentWindow,
               !helperMayContinue(helper.id, now: now) else { return nil }
         return ended ?? since
@@ -845,7 +889,7 @@ extension AgentSupervisor {
             // A closed ask leaves a day after its close (below), unless its work still runs.
             if ask.closed?.how == .merged { return nil }
             let newest = ask.assignments.map(\.startedAt).max()
-            let jobs = ask.assignments.compactMap { leadAskJob($0, lead: lead, newest: newest, now: now) }
+            let jobs = ask.assignments.compactMap { leadAskJob($0, lead: lead, newest: newest, worked: ask.workedAt, now: now) }
             var line = Self.leadAskLine(id: ask.id.uuidString, title: Self.askExcerpt(ask.intent?.understood ?? ask.words, limit: 60),
                                         jobs: jobs, leadLine: leadLine(for: ask, lead: lead, current: current, now: now))
             line.intent = ask.intent
@@ -883,17 +927,24 @@ extension AgentSupervisor {
             .sorted { ($0.createdAt, $0.id.rawValue.uuidString) < ($1.createdAt, $1.id.rawValue.uuidString) }
             .map { helper -> LeadAskLine.Job in
                 let a = file.unfiled.last { $0.helperId == helper.id.rawValue }
-                var job = leadAskJob(helper, title: a?.title ?? helper.humanDisplayName, since: a?.startedAt ?? helper.createdAt, lead: lead,
-                                     newest: a == nil ? nil : file.unfiled.map(\.startedAt).max(), now: now)
-                // One from before asks keeps the plan's rule, as the plan popover shows it.
                 let state = liveLeadPlanState(of: helper)
+                // One from before asks has no job to date from: a report made
+                // before a turn that was cut off is not that turn's.
+                let cut = state == .needsYou ? nil : unfinishedTurn(of: helper)
+                var job = leadAskJob(helper, title: a?.title ?? helper.humanDisplayName, since: a?.startedAt ?? cut ?? helper.createdAt, lead: lead,
+                                     newest: a == nil ? nil : file.unfiled.map(\.startedAt).max(), worked: nil, now: now)
+                // It also keeps the plan's rule for a failure, as the plan popover shows it.
                 if a == nil, state == .failed, leadPlanBucket(of: helper, state: state, lead: lead, now: now) == .needsYou {
                     job.phase = .failed
                     job.now = nil
                 }
                 return job
             }
-            .filter { $0.phase == .working || PlanGlance.isAttention($0.phase) }
+            // An idle helper is no status, unless its turn was cut off: that work waits to be continued.
+            .filter { job in
+                job.phase == .working || PlanGlance.isAttention(job.phase)
+                    || (job.phase == .idle && records[job.helper].flatMap(unfinishedTurn) != nil)
+            }
         if !loose.isEmpty { lines.append(Self.leadAskLine(id: "unfiled", title: "Unfiled", jobs: loose, leadLine: nil, unfiled: true)) }
         lines = lines.enumerated().sorted { ($0.element.phase.rawValue, $0.offset) < ($1.element.phase.rawValue, $1.offset) }.map(\.element)
         // Settled asks fill what room the open ones leave.
@@ -934,8 +985,9 @@ extension AgentSupervisor {
     /// one that never did makes it Ended, which claims nothing.
     private func leadAskRuleClose(_ ask: LeadAsk, lead: AgentRecord, now: Date) -> LeadAskClose.How? {
         guard ask.closed == nil, !isRunning(lead.id), !leadHasOwnBackgroundWork(lead.id, now: now),
-              ask.decision == nil, leadLevelQuestion(lead) == nil,
-              !queuedMessages(for: lead.id).contains(where: { $0.id == ask.id }) else { return nil }
+              ask.decision == nil, leadLevelQuestion(lead) == nil, !isQueueHydrating(lead.id),
+              !queuedMessages(for: lead.id).contains(where: { $0.id == ask.id }),
+              pendingWakeup(for: ask, lead: lead.id) == nil else { return nil }
         let ended = leadCompletedAt(lead) ?? .distantPast
         let jobs = ask.assignments.filter { $0.superseded != true }
         if jobs.isEmpty { return ask.answeredAt == nil ? nil : .done }
@@ -950,7 +1002,7 @@ extension AgentSupervisor {
                 if moved.phase == .ended { how = .ended }
                 continue
             }
-            let job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, newest: newest, now: now)
+            let job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, newest: newest, worked: ask.workedAt, now: now)
             switch job.phase {
             case .done:
                 guard let reported = job.endedAt, ended > reported, !helperMayContinue(helper.id, now: now) else { return nil }
@@ -961,10 +1013,11 @@ extension AgentSupervisor {
         return how
     }
 
-    /// With the helper watchdog, and when a lead's turn ends. Closes the asks
-    /// the rule finishes, then puts finished helpers in History.
-    func sweepLeadAsks(now: Date = Date()) {
-        for lead in Array(records.values) where isAskLead(lead.id) && lead.archivedAt == nil {
+    /// With the helper watchdog, and for one lead when its turn ends. Closes the
+    /// asks the rule finishes, then puts finished helpers in History.
+    func sweepLeadAsks(of only: AgentID? = nil, now: Date = Date()) {
+        let swept = only.map { [records[$0]].compactMap { $0 } } ?? Array(records.values)
+        for lead in swept where isAskLead(lead.id) && lead.archivedAt == nil {
             let over = leadAskFile(for: lead.id).asks.reduce(into: [UUID: LeadAskClose.How]()) { $0[$1.id] = leadAskRuleClose($1, lead: lead, now: now) }
             if !over.isEmpty {
                 updateLeadAsks(lead.id) { f in
@@ -1000,7 +1053,7 @@ extension AgentSupervisor {
         for a in file.unfiled {
             // No ask to close: the job is over, and the lead has ended a turn since.
             guard a.superseded != true, let helper = records[AgentID(rawValue: a.helperId)] else { continue }
-            let job = Self.movedOnJob(a, helper: helper) ?? leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, newest: newest, now: now)
+            let job = Self.movedOnJob(a, helper: helper) ?? leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, newest: newest, worked: nil, now: now)
             if [.done, .ended].contains(job.phase), let over = job.endedAt, job.phase == .ended || leadCompleted > over {
                 endedAt[a.helperId] = max(endedAt[a.helperId] ?? .distantPast, over, leadCompleted)
             } else { open.insert(a.helperId) }
@@ -1009,13 +1062,13 @@ extension AgentSupervisor {
         var moved = false
         for (raw, ended) in endedAt where !open.contains(raw) {
             let id = AgentID(rawValue: raw)
-            guard let helper = records[id], helper.archivedAt == nil, isSettledHelper(id, now: now) else { continue }
+            guard let helper = records[id], helper.archivedAt == nil else { continue }
             // Dylan brought it back from History: it stays until it gets a new job.
             if file.kept?.contains(raw) == true { continue }
             let since = max(ended, helper.latestTurnAt ?? .distantPast)
             let looked = [seen, helper.lastVisitedAt].compactMap { $0 }.max().map { $0 >= since } ?? false
             guard looked || now.timeIntervalSince(since) >= Self.finishedHelperArchiveAfter else { continue }
-            if close(agentID: id, now: now) { moved = true }
+            if archiveLeadHelper(id, now: now) { moved = true }
         }
         if moved { noteLeadPlanActivity(lead.id); onLeadHelpersMoved?() }
     }
@@ -1026,25 +1079,46 @@ extension AgentSupervisor {
         updateLeadAsks(lead) { f in if f.kept?.contains(id.rawValue) != true { f.kept = (f.kept ?? []) + [id.rawValue] } }
     }
 
-    /// Nothing of it is alive. One with a tile on the canvas stays with it.
-    private func isSettledHelper(_ id: AgentID, now: Date) -> Bool {
-        records[id]?.tileId == nil && !helperMayContinue(id, now: now) && !blocksSettlement(id, now: now)
+    /// The one way a lead's helper goes to History without Dylan picking it:
+    /// the sweep and the Archive button both come here.
+    private func archiveLeadHelper(_ id: AgentID, now: Date) -> Bool {
+        isSettledHelper(id, now: now) && close(agentID: id, now: now)
     }
 
-    /// Helpers from before asks: on no ask, and nothing of theirs alive. They
-    /// wait for Dylan's one click.
+    /// Nothing of it is alive, unfinished or waiting on Dylan: no turn, question,
+    /// queued message, scheduled wakeup or process of its own (or of a subagent
+    /// its CLI runs), and its last turn completed or reported. One with a tile on
+    /// the canvas stays with it. A helper a retry replaced has no work left.
+    private func isSettledHelper(_ id: AgentID, now: Date) -> Bool {
+        guard let helper = records[id], helper.tileId == nil, ![.running, .needsYou].contains(liveLeadPlanState(of: helper)) else { return false }
+        return (helper.supersededBy != nil || unfinishedTurn(of: helper) == nil)
+            && !isQueueHydrating(id) && !helperMayContinue(id, now: now) && !blocksSettlement(id, now: now)
+    }
+
+    /// When a helper's latest turn or prompt began, if it never completed (a quit
+    /// or a stop cut it off, or it failed) and no report came in since.
+    private func unfinishedTurn(of helper: AgentRecord) -> Date? {
+        guard !isRunning(helper.id), let began = [helper.latestTurnAt, helper.latestPromptAt].compactMap({ $0 }).max(),
+              (helper.lastReport?.filedAt ?? .distantPast) < began else { return nil }
+        if let end = helper.latestTerminalEvent, end.outcome == .succeeded, end.endedAt >= began { return nil }
+        return began
+    }
+
+    /// Finished helpers from before asks: on no ask, and settled. They wait for
+    /// Dylan's one click. A subagent the CLI runs is the CLI's, not these.
     func earlierWorkHelpers(of lead: AgentID, now: Date = Date()) -> [AgentID] {
         guard isAskLead(lead) else { return [] }
         let file = leadAskFile(for: lead)
         let filed = Set((file.asks.flatMap(\.assignments) + file.unfiled).map(\.helperId))
         return records.values.filter {
-            $0.parentAgentID == lead && $0.archivedAt == nil && !filed.contains($0.id.rawValue) && isSettledHelper($0.id, now: now)
+            $0.parentAgentID == lead && $0.archivedAt == nil && $0.capabilities.locallyManaged
+                && !filed.contains($0.id.rawValue) && isSettledHelper($0.id, now: now)
         }.map(\.id)
     }
 
-    /// The click.
+    /// The click. Each is asked again here, whatever the list showed when drawn.
     func archiveEarlierWork(of lead: AgentID, now: Date = Date()) {
-        for id in earlierWorkHelpers(of: lead, now: now) { close(agentID: id, now: now) }
+        for id in earlierWorkHelpers(of: lead, now: now) { _ = archiveLeadHelper(id, now: now) }
         noteLeadPlanActivity(lead)
         onLeadHelpersMoved?()
     }

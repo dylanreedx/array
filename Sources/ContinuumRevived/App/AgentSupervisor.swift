@@ -2411,9 +2411,21 @@ final class AgentSupervisor {
             let job = AgentWakeupSchedule(id: UUID(), agent: id, key: key, prompt: prompt, startsAt: starts,
                 nextFireAt: starts ?? Date().addingTimeInterval(interval!), intervalSeconds: interval)
             try scheduler.store.replace(scheduler.store.entries + [job])
+            noteLeadWakeup(job.id, for: id)
         default: throw WorkspaceAPIError(code: .invalidRequest, message: "op must be create, list or delete.")
         }
         return scheduler.store.entries.filter { $0.agent == id }
+    }
+
+    /// This agent's schedules that will still start a turn, or whose turn is queued.
+    func pendingWakeups(of id: AgentID) -> [AgentWakeupSchedule] {
+        (wakeupScheduler?.store.entries ?? []).filter { entry in
+            entry.agent == id && (entry.nextFireAt != nil || entry.pendingDelivery != nil
+                || entry.lastEnqueued.map { last in queuedWorkItemsCache[id]?.contains { $0.id == last } == true } == true)
+        }
+    }
+    func wakeup(delivering item: UUID) -> UUID? {
+        wakeupScheduler?.store.entries.first { $0.pendingDelivery == item || $0.lastEnqueued == item }?.id
     }
 
     func canDeliverScheduledWakeup(to id: AgentID) -> Bool {
@@ -12128,12 +12140,15 @@ final class AgentSupervisor {
     static let helperBackgroundRunningStatus = "ended its turn with background work still running"
 
     /// `.plans/119`: something will start this helper's next turn, or it is in
-    /// one: a turn, a pause for usage, a queued or held message, a process or
-    /// helper of its own.
+    /// one: a turn, a pause for usage, a queued or held message, a scheduled
+    /// wakeup, a process or helper of its own.
     func helperMayContinue(_ id: AgentID, now: Date) -> Bool {
         isRunning(id) || usagePauses[id] != nil || queuedWorkItemsCache[id]?.isEmpty == false || heldForReadiness[id] != nil
-            || heldHelperCompletions[id] != nil || idleWaitingFact(for: id, now: now) != nil || helperHasBackgroundWork(id)
+            || heldHelperCompletions[id] != nil || !pendingWakeups(of: id).isEmpty
+            || idleWaitingFact(for: id, now: now) != nil || helperHasBackgroundWork(id)
     }
+    /// The helpers whose results this queued message carries to their lead.
+    func helperWakeHelpers(_ item: UUID) -> [UUID] { helperWakeSenders[item] ?? [] }
 
     /// `.plans/119`: a command or subagent of the lead's own still runs, or its
     /// session began a turn Array has not adopted yet. Not its Array helpers.
@@ -12179,11 +12194,14 @@ final class AgentSupervisor {
             if case .prompt(let message) = item { return message.helperCompletion && !message.helperNote }
             return false
         }) { return true }
-        return records.values.contains { child in
-            child.id != id && child.capabilities.locallyManaged
-                && (child.parentAgentID == id || (helperMessageSubscriptions[child.id] ?? []).contains { $0.parent == id })
-                && (isRunning(child.id) || heldHelperCompletions[child.id] != nil)
+        // Only the live ones: the strip asks this for each idle helper, several
+        // times a second, and the records grow to thousands.
+        func isPending(_ child: AgentID) -> Bool {
+            child != id && records[child]?.capabilities.locallyManaged == true
+                && (records[child]?.parentAgentID == id || (helperMessageSubscriptions[child] ?? []).contains { $0.parent == id })
         }
+        return runners.keys.contains(where: isPending) || helperProviderRetryErrors.keys.contains(where: isPending)
+            || heldHelperCompletions.keys.contains(where: isPending)
     }
 
     /// A helper that says it is blocked or needs someone: action, never progress.

@@ -145,7 +145,19 @@ enum LeadAskChecks {
         // 5. Array quits with the lead and its helper mid-turn, the lead last. A
         // relaunch reads the asks back: the same line, before anything runs.
         try await running(b, retry, "the new helper")
-        for id in supervisor.records.values.filter({ $0.parentAgentID == lead }).map(\.id) { supervisor.stop(id) }
+        // A stop is recorded when the killed turn reports its end, later; wait
+        // for each, so the lead's is recorded after its helper's.
+        let stoppedAt = Date()
+        let helperIDs = supervisor.records.values.filter { $0.parentAgentID == lead }.map(\.id)
+        for id in helperIDs { supervisor.stop(id) }
+        try await AgentPresenceChecks.eventually("lead-ask: the helper's stop was not recorded", timeout: 15) {
+            helperIDs.allSatisfy { !supervisor.isRunning($0) } && (supervisor.records[retry]?.runCompletedAt ?? .distantPast) >= stoppedAt
+        }
+        supervisor.stop(lead)
+        try await AgentPresenceChecks.eventually("lead-ask: the lead's stop was not recorded after its helper's", timeout: 15) {
+            !supervisor.isRunning(lead)
+                && (supervisor.records[lead]?.runCompletedAt ?? .distantPast) > (supervisor.records[retry]?.runCompletedAt ?? .distantFuture)
+        }
         supervisor.stopAll()
         let restored = AgentSupervisor(store: AgentStore(smokeTest: false))
         restored.configureManagedMode(defaults: b.settings); restored.restore()
@@ -154,6 +166,13 @@ enum LeadAskChecks {
         defer { tile.detach() }
         try expect(line.qaLineText.contains("Clean up the sidebar") || line.qaLineText.contains("Fix the zoom lag"),
                    "the asks did not survive a relaunch: \(line.qaLineText)")
+        // The quit cut the job off: it is still open on its ask, not over, once
+        // the relaunch has settled and nothing will continue it.
+        try await AgentPresenceChecks.eventually("lead-ask: the relaunched helper never settled", timeout: 15) {
+            !restored.helperMayContinue(retry, now: Date())
+        }
+        let job = restored.leadAskLines(for: lead).flatMap(\.jobs).first { $0.helper == retry }
+        try expect(job != nil && job?.phase != .ended, "quitting ended unfinished work: \(String(describing: job)), line \(line.qaLineText)")
         restored.sweepLeadAsks()
         let cut = restored.leadAskFile(for: lead).asks[0]
         try expect(cut.closed == nil && restored.records[retry]?.archivedAt == nil, "quitting closed unfinished work: \(String(describing: cut.closed))")
@@ -280,6 +299,10 @@ extension LeadAskChecks {
     /// ask on the line for good, however its turn ended; one that will go on by
     /// itself (paused for usage, or waiting on a process) must.
     static func runEnded() async throws {
+        try await scenarios([("jobs", runEndedJobs), ("unrelated turn", endedUnrelated)])
+    }
+
+    private static func runEndedJobs() async throws {
         let b = try bench("lead-ask-ended")
         defer { b.tearDown() }
         let supervisor = b.supervisor, lead = b.f.agentId
@@ -660,6 +683,10 @@ extension LeadAskChecks {
     /// lead has had its say; done after; an acknowledgement does not reopen it;
     /// the strip says Done once and then goes.
     static func runState() async throws {
+        try await scenarios([("rule", runStateRule)])
+    }
+
+    private static func runStateRule() async throws {
         let b = try bench("lead-ask-state")
         defer { b.tearDown() }
         let supervisor = b.supervisor, lead = b.f.agentId
@@ -739,6 +766,10 @@ extension LeadAskChecks {
     /// working for two asks. Sends go through the composer's entry point, every
     /// tool call through the production MCP binary.
     static func runReplay() async throws {
+        try await scenarios([("night", runReplayNight)])
+    }
+
+    private static func runReplayNight() async throws {
         let b = try bench("lead-ask-replay")
         defer { b.tearDown() }
         let supervisor = b.supervisor, lead = b.f.agentId
@@ -903,12 +934,7 @@ extension LeadAskChecks {
     /// finished once when the rule closes the ask. The relay's policy (T-02
     /// quiet, T-06 one completion) is its own witness's.
     static func runPhone() async throws {
-        // Each on its own bench, so one failure does not hide the next.
-        var failures: [String] = []
-        for (name, run) in [("close", phoneClose), ("earlier turn", phoneEarlierTurn), ("relaunch", phoneRelaunch)] as [(String, @MainActor () async throws -> Void)] {
-            do { try await run() } catch { failures.append("[\(name)] \(error)") }
-        }
-        guard failures.isEmpty else { throw Failure(description: failures.joined(separator: "\nFAIL: ")) }
+        try await scenarios([("close", phoneClose), ("earlier turn", phoneEarlierTurn), ("relaunch", phoneRelaunch)])
     }
 
     private static func phoneTask(_ supervisor: AgentSupervisor, _ id: UUID?) throws -> CompanionTaskSnapshot? {
@@ -1118,6 +1144,10 @@ extension LeadAskChecks {
     /// and go to History once its Done was seen or an hour on. What is read is
     /// the drawn sidebar. Helpers from before asks go only with the click.
     static func runArchive() async throws {
+        try await scenarios([("finished", runArchiveFinished), ("cut off", archiveCutOff), ("refuses", archiveRefuses), ("lead wakeup", archiveLeadWakeup), ("old leftovers", archiveOldLeftovers)])
+    }
+
+    private static func runArchiveFinished() async throws {
         let b = try bench("lead-ask-archive")
         defer { b.tearDown() }
         let supervisor = b.supervisor, lead = b.f.agentId
@@ -1219,8 +1249,8 @@ extension LeadAskChecks {
         try expect(!archived(third), "a helper left before its Done was seen")
         line.open()
         try expect(line.isOpen, "the asks did not open")
-        supervisor.sweepLeadAsks()
-        try expect(archived(third), "a helper whose Done was seen is still there")
+        // Nothing here asks for it: the app's own 30 s timer does.
+        try await AgentPresenceChecks.eventually("lead-ask: a helper whose Done was seen is still there", timeout: 45) { archived(third) }
 
         // 4b. One that never reports: its ask ends without claiming Done, and
         // it leaves the sidebar the same way.
@@ -1261,6 +1291,10 @@ extension LeadAskChecks {
     /// settles it. A failure is the lead's first, and Dylan's once the lead
     /// completed a turn without replacing it.
     static func runNeedsYou() async throws {
+        try await scenarios([("questions", runNeedsYouQuestions)])
+    }
+
+    private static func runNeedsYouQuestions() async throws {
         let b = try bench("lead-ask-needs-you")
         defer { b.tearDown() }
         let supervisor = b.supervisor, lead = b.f.agentId
