@@ -82,6 +82,7 @@ enum ChoiceGeometryChecks {
         try checkSubPointRoundingKeepsTheTitle()
         try ChoiceFeelChecks.run()
         try checkGeminiModelRowsCarryTheirMark()
+        try checkIconAndLabelVerticalCentering()
         let touched = standardGuard.finish()
         guard touched.isEmpty else {
             throw CheckError.message("the leg wrote the owner's agent keys in the standard defaults domain: \(touched)")
@@ -417,5 +418,168 @@ enum ChoiceGeometryChecks {
         try expect(footer.effortButton.isHidden, "the effort picker must be hidden on the Gemini harness")
         _ = footer.qaPickHarness(.codex)
         try expect(!footer.effortButton.isHidden, "the effort picker must come back on Codex")
+    }
+
+    // MARK: - 9. Icons and labels share the control's vertical centre
+
+    /// A subview's rendered ink extent in its parent's top-down space.
+    private static func renderedInk(of subview: NSView, in parent: NSView) -> (minY: CGFloat, maxY: CGFloat)? {
+        guard !subview.isHidden, subview.bounds.width > 0, subview.bounds.height > 0,
+              let rep = subview.bitmapImageRepForCachingDisplay(in: subview.bounds) else { return nil }
+        subview.cacheDisplay(in: subview.bounds, to: rep)
+        guard let data = rep.bitmapData else { return nil }
+        var minY = rep.pixelsHigh
+        var maxY = -1
+        for y in 0..<rep.pixelsHigh {
+            for x in 0..<rep.pixelsWide where data[y * rep.bytesPerRow + x * 4 + 3] > 12 {
+                minY = min(minY, y)
+                maxY = max(maxY, y)
+            }
+        }
+        guard maxY >= minY else { return nil }
+        let scale = CGFloat(rep.pixelsHigh) / subview.bounds.height
+        let top = parent.isFlipped ? subview.frame.minY : parent.bounds.height - subview.frame.maxY
+        return (top + CGFloat(minY) / scale, top + CGFloat(maxY + 1) / scale)
+    }
+
+    private static func fmt(_ value: CGFloat) -> String { String(format: "%.2f", value) }
+
+    /// Every icon's and the label block's ink centre against the control's
+    /// centre; each is held to `tolerance`, so icon and label are within twice
+    /// that of each other. Offenders are appended, never thrown, so one red run
+    /// lists them all.
+    private static func measureCentering(
+        _ control: NSView, name: String, labelsSpanBlock: Bool = false,
+        tolerance: CGFloat = 0.5, into offenders: inout [String]
+    ) {
+        control.layoutSubtreeIfNeeded()
+        let boxMid = control.bounds.height / 2
+        var labelInks: [(minY: CGFloat, maxY: CGFloat)] = []
+        for sub in control.subviews where !sub.isHidden {
+            if sub is NSImageView, let ink = renderedInk(of: sub, in: control) {
+                let mid = (ink.minY + ink.maxY) / 2
+                if abs(mid - boxMid) > tolerance {
+                    offenders.append("[\(name)] icon ink midY \(fmt(mid)) vs control midY \(fmt(boxMid)): "
+                                     + "\(fmt(mid - boxMid))pt")
+                }
+            } else if let field = sub as? NSTextField {
+                // Measured on a capital: a descender ("Stop") or an ascender
+                // would bias the ink centre of the real string.
+                let shown = field.stringValue
+                field.stringValue = "H"
+                if let ink = renderedInk(of: field, in: control) { labelInks.append(ink) }
+                field.stringValue = shown
+            }
+        }
+        guard !labelInks.isEmpty else { return }
+        let top = labelInks.map(\.minY).min() ?? 0
+        let bottom = labelInks.map(\.maxY).max() ?? 0
+        let labelMid = (top + bottom) / 2
+        if abs(labelMid - boxMid) > tolerance {
+            offenders.append("[\(name)] label ink midY \(fmt(labelMid)) vs control midY \(fmt(boxMid)): "
+                             + "\(fmt(labelMid - boxMid))pt")
+        }
+    }
+
+    private static func checkIconAndLabelVerticalCentering() throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        window.orderFrontOffscreenForChecks()
+        var offenders: [String] = []
+        func host(_ view: NSView) -> NSView {
+            window.contentView?.addSubview(view)
+            return view
+        }
+
+        for zoom in zooms {
+            let tag = "@\(zoom.percent)%"
+            func action(_ state: AgentComposerTurnPresentationState, _ caps: AgentComposerPresentedCapabilities,
+                        draft: Bool) -> ComposerActionButton {
+                let button = ComposerActionButton(presentation: .resolve(state: state, capabilities: caps, hasDraft: draft))
+                button.applyPageZoom(zoom)
+                button.frame = NSRect(origin: .zero, size: button.intrinsicContentSize)
+                _ = host(button)
+                return button
+            }
+            let send = action(.ready, AgentComposerPresentedCapabilities(canSend: true, canStop: false, canSteer: false, canQueue: false), draft: true)
+            measureCentering(send, name: "Send \(tag)", into: &offenders)
+            send.removeFromSuperview()
+            let stop = action(.working, AgentComposerPresentedCapabilities(canSend: false, canStop: true, canSteer: false, canQueue: false), draft: false)
+            measureCentering(stop, name: "Stop \(tag)", into: &offenders)
+            stop.isCompact = true
+            stop.frame = NSRect(origin: .zero, size: stop.intrinsicContentSize)
+            measureCentering(stop, name: "Stop compact \(tag)", into: &offenders)
+            stop.removeFromSuperview()
+
+            let sendChoice = ComposerSendChoiceView(frame: .zero)
+            sendChoice.setChoices(ComposerSendChoiceView.choices(for: AgentTurnCapabilities(
+                canSend: true, canStop: true, canSteer: true, canQueue: true)))
+            sendChoice.applyPageZoom(zoom)
+            sendChoice.primaryButton.applyPageZoom(zoom)
+            sendChoice.menuButton.applyPageZoom(zoom)
+            sendChoice.frame = NSRect(origin: .zero, size: sendChoice.intrinsicContentSize)
+            _ = host(sendChoice)
+            sendChoice.layoutSubtreeIfNeeded()
+            measureCentering(sendChoice.primaryButton, name: "Steer \(tag)", into: &offenders)
+            measureCentering(sendChoice.menuButton, name: "Steer chevron \(tag)", into: &offenders)
+            sendChoice.removeFromSuperview()
+
+            // The mic: icon only, so its ink centre against its own bounds.
+            let mic = ComposerDictationButton(frame: .zero)
+            mic.applyPageZoom(zoom)
+            mic.frame = NSRect(origin: .zero, size: mic.intrinsicContentSize)
+            _ = host(mic)
+            measureCentering(mic, name: "Dictation mic \(tag)", into: &offenders)
+            mic.removeFromSuperview()
+
+            // A bare trigger with a leading icon, then the footer's three real
+            // triggers inside the composer.
+            let choice = ChoiceButton(title: "Claude Code")
+            choice.selectedIcon = .provider("anthropic/")
+            choice.applyPageZoom(zoom)
+            choice.frame = NSRect(origin: .zero, size: choice.intrinsicContentSize)
+            _ = host(choice)
+            measureCentering(choice, name: "ChoiceButton \(tag)", into: &offenders)
+            choice.removeFromSuperview()
+
+            let footer = AgentComposerFooterView(frame: NSRect(x: 0, y: 0, width: 640, height: 40))
+            _ = footer.qaPickHarness(.claudeCode)
+            footer.applyPageZoom(zoom)
+            _ = host(footer)
+            footer.layoutSubtreeIfNeeded()
+            for (button, label) in [(footer.harnessButton, "Footer harness"), (footer.modelButton, "Footer model"),
+                                    (footer.effortButton, "Footer effort")] where !button.isHidden {
+                measureCentering(button, name: "\(label) \(tag)", into: &offenders)
+            }
+            footer.removeFromSuperview()
+
+            // Rows with an icon: one line, then title over detail.
+            for (presentation, pname) in [(ChoiceListPresentation.choices, "choices"), (.commands, "commands"),
+                                          (.menu, "menu"), (.slashCommands, "slashCommands")] {
+                for detail in [false, true] {
+                    let items = (0..<2).map { index in
+                        ChoiceItem(id: "r\(index)", title: "Hello Home",
+                                   detail: detail ? "Hello Home" : nil, icon: .system("gearshape"))
+                    }
+                    let list = ChoiceListView(items: items, selectedID: nil, presentation: presentation)
+                    list.applyPageZoom(zoom)
+                    list.frame = NSRect(origin: .zero, size: list.intrinsicContentSize)
+                    _ = host(list)
+                    list.layoutSubtreeIfNeeded()
+                    if let row = list.qaRowViews.first {
+                        // A detail row centres its title+detail block, so only
+                        // the icon is held to the row centre there.
+                        measureCentering(row, name: "Row \(pname)\(detail ? "+detail" : "") \(tag)",
+                                         tolerance: 0.5, into: &offenders)
+                    }
+                    list.removeFromSuperview()
+                }
+            }
+        }
+        try expect(offenders.isEmpty,
+                   "\(offenders.count) off-centre icon/label measurements (limit 0.5pt):\n  "
+                   + offenders.joined(separator: "\n  "))
     }
 }
