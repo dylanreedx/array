@@ -254,6 +254,49 @@ extension LeadAskChecks {
         print("Lead ask archive, old leftovers passed: the Archive button is there when they are all that is left")
     }
 
+    /// A helper reported and its ask closed, and a helper of its own has a
+    /// question or unfinished work. History would hide that one too.
+    static func archiveNested() async throws {
+        let b = try bench("lead-ask-archive-nested")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        try await turn(b, "Check the release", hold: "lead")
+        let parent = try await delegate(b, "Parent", task: "HOLD-parent check")
+        try await running(b, parent, "the parent helper")
+        let nested = helper(b, "Nested", on: supervisor, parent: parent)
+        func works(_ text: String, _ outcome: AgentTerminalOutcome) async throws {
+            let before = Date()
+            try expect(supervisor.send(text, to: nested), "setup: the nested helper refused a message")
+            try await AgentPresenceChecks.eventually("lead-ask: the nested turn did not end", timeout: 15) {
+                !supervisor.isRunning(nested) && supervisor.records[nested]?.latestTerminalEvent.map { $0.endedAt >= before && $0.outcome == outcome } == true
+            }
+        }
+        try await works("look", .succeeded)
+        try expect(supervisor.declareStatus(.init(now: "Waiting", needsYou: "Delete it?", declaredAt: Date()), for: nested), "setup: the question was refused")
+        try await reports(b, parent, release: "parent")
+        _ = try await tool(b, lead, "array_status", ["now": "Closing", "ask": ["close": "done"]])
+        try await leadEnds(b, "lead")
+        var wrong: [String] = []
+        func sweep() -> Bool {
+            supervisor.noteLeadAsksSeen(lead, now: Date().addingTimeInterval(60))
+            supervisor.sweepLeadAsks(now: Date().addingTimeInterval(3700))
+            return supervisor.records[parent]?.archivedAt != nil
+        }
+        if sweep() { wrong.append("History took a helper whose own helper has a question for Dylan") }
+        if wrong.isEmpty {
+            _ = supervisor.declareStatus(.init(now: "Never mind", declaredAt: Date()), for: nested)
+            try await works("FAIL-turn look again", .failed)
+            if sweep() { wrong.append("History took a helper whose own helper is unfinished") }
+        }
+        if wrong.isEmpty {
+            try await works("and once more", .succeeded)
+            if !sweep() { wrong.append("nothing below it is open, and the helper stayed") }
+        }
+        try expect(wrong.isEmpty, wrong.joined(separator: "; "))
+        print("Lead ask archive, nested passed: a helper stays while one below it has a question or is unfinished, and goes after")
+    }
+
     // MARK: --lead-ask-needs-you-check
 
     /// Dylan presses a chip while the lead is busy, then takes it back. The ask
@@ -324,8 +367,8 @@ extension LeadAskChecks {
     // MARK: --lead-ask-phone-check
 
     /// Tasks the phone would call finished, or failed, that this lead started.
-    private static func told(_ b: Bench) throws -> (finished: Set<UUID>, failed: Set<UUID>) {
-        let mine = try b.supervisor.companionTaskSnapshot().tasks.filter { t in
+    private static func told(_ b: Bench, on app: AgentSupervisor? = nil) throws -> (finished: Set<UUID>, failed: Set<UUID>) {
+        let mine = try (app ?? b.supervisor).companionTaskSnapshot().tasks.filter { t in
             t.membershipComplete && t.members.first { $0.runID == t.rootRunID }?.agentID == b.f.agentId.rawValue && t.members.allSatisfy { $0.state.terminal }
         }
         return (Set(mine.filter { $0.members.allSatisfy { $0.state == .succeeded } }.map(\.taskID)),
@@ -439,6 +482,152 @@ extension LeadAskChecks {
         try expect(try told(b).failed == failed.failed, "the phone hears \"failed\" while the ask's helper still works")
         try release(b, "pan"); try release(b, "slowpan")
         print("Lead ask phone, failed turn passed: a lead's turn that fails before delegating says failed once, its retry finishes once, and a failure with a helper at work stays quiet")
+    }
+
+    /// The lead's turn that Array starts with a helper's result.
+    private static func woken(_ s: AgentSupervisor, _ lead: AgentID, after: Date, _ what: String) async throws {
+        try await AgentPresenceChecks.eventually("lead-ask: \(what) did not wake the lead", timeout: 60) { (s.records[lead]?.latestTurnAt ?? .distantPast) > after }
+    }
+    private static func askClosesDone(_ s: AgentSupervisor, _ lead: AgentID) async throws {
+        try await AgentPresenceChecks.eventually("lead-ask: the ask did not close as done", timeout: 60) {
+            s.sweepLeadAsks()
+            return s.leadAskFile(for: lead).asks.first?.closed?.how == .done
+        }
+    }
+
+    /// A helper fails, the lead retries, and the retry reports: one "finished", no "failed".
+    static func phoneRetry() async throws {
+        let b = try bench("lead-ask-phone-retry")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        supervisor.helperCompletionEnabled = { _ in true }
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        try await turn(b, "Measure startup", hold: "one")
+        let first = Date()
+        let failing = try await delegate(b, "Startup HOLD-wakea", task: "FAIL-turn measure")
+        try await AgentPresenceChecks.eventually("lead-ask: the helper did not fail", timeout: 15) {
+            supervisor.records[failing]?.latestTerminalEvent?.outcome == .failed && !supervisor.isRunning(failing)
+        }
+        try release(b, "one")
+        try await woken(supervisor, lead, after: first, "the failure")
+        try await running(b, lead, "the turn on the failure")
+        let retry = try await delegate(b, "Startup again", task: "HOLD-again measure", retryOf: failing)
+        try await running(b, retry, "the retry")
+        let second = Date()
+        try await leadEnds(b, "wakea")
+        try await reports(b, retry, release: "again")
+        try await woken(supervisor, lead, after: second, "the retry's report")
+        try await askClosesDone(supervisor, lead)
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { (try? told(b).finished.count) == 1 }
+        try await Task.sleep(for: .seconds(1))
+        let heard = try told(b)
+        try expect(heard.finished.count == 1 && heard.failed.isEmpty, "the retry worked and its ask is Done: the phone hears finished \(heard.finished.count) times, failed \(heard.failed.count)")
+        print("Lead ask phone, retry passed: a failed helper whose retry worked says \"finished\" once and never \"failed\"")
+    }
+
+    /// Array quits while a helper works; the work goes on after the relaunch and
+    /// finishes: one "finished", and no more after another relaunch.
+    static func phoneCutOff() async throws {
+        let b = try bench("lead-ask-phone-cut-off")
+        defer { b.tearDown() }
+        let lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        try await turn(b, "Measure startup", hold: "one")
+        let worker = try await delegate(b, "Startup", task: "HOLD-work measure")
+        try await running(b, worker, "the helper")
+        try await leadEnds(b, "one")
+        b.supervisor.stopAll()
+        func launch() -> AgentSupervisor {
+            let s = AgentSupervisor(store: AgentStore(smokeTest: false))
+            s.helperCompletionEnabled = { _ in true }
+            s.configureManagedMode(defaults: b.settings); s.restore()
+            return s
+        }
+        var app = launch()
+        defer { app.stopAll() }
+        try expect(try told(b, on: app).finished.isEmpty, "the relaunch said finished with the work cut off")
+        let resumed = Date()
+        try expect(app.sendAgentMessage("HOLD-more go on", from: lead, to: worker), "the helper refused to go on")
+        try await AgentPresenceChecks.eventually("lead-ask: the helper did not go on", timeout: 15) { app.derivedStreamStatus(for: worker) == .working }
+        try expect(app.fileReport(AgentReport(summary: "Finished"), for: worker, at: Date()), "the report was refused")
+        try release(b, "more")
+        try await woken(app, lead, after: resumed, "the report")
+        try await askClosesDone(app, lead)
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { (try? told(b, on: app).finished.count) == 1 }
+        let heard = try told(b, on: app)
+        try expect(heard.finished.count == 1 && heard.failed.isEmpty, "work finished after a quit: the phone hears finished \(heard.finished.count) times, failed \(heard.failed.count)")
+        app.stopAll()
+        app = launch()
+        try await Task.sleep(for: .seconds(1))
+        let again = try told(b, on: app)
+        try expect(again == heard, "another relaunch changed what the phone hears: \(heard), then \(again)")
+        print("Lead ask phone, cut off passed: work a quit cut off says \"finished\" once when it is done, and nothing more after another relaunch")
+    }
+
+    /// A failed helper's result starts the lead's turn, and that turn fails too:
+    /// one "failed", and no second one when the ask ends by itself.
+    static func phoneFailedResult() async throws {
+        let b = try bench("lead-ask-phone-failed-result")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        supervisor.helperCompletionEnabled = { _ in true }
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        try await turn(b, "Measure startup", hold: "one")
+        let first = Date()
+        _ = try await delegate(b, "Startup FAIL-turn", task: "FAIL-turn measure")
+        try release(b, "one")
+        try await woken(supervisor, lead, after: first, "the failure")
+        try await AgentPresenceChecks.eventually("lead-ask: the turn on the failure did not fail", timeout: 15) {
+            !supervisor.isRunning(lead) && supervisor.records[lead]?.latestTerminalEvent?.outcome == .failed
+        }
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { (try? told(b).failed.count) == 1 }
+        let heard = try told(b)
+        try expect(heard.failed.count == 1 && heard.finished.isEmpty, "the helper and then the lead failed: the phone hears failed \(heard.failed.count) times, finished \(heard.finished.count)")
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(2 * 86_400))
+        try await Task.sleep(for: .seconds(1))
+        try expect(supervisor.leadAskFile(for: lead).asks.first?.closed?.how == .ended, "nonvacuity: the ask did not end by itself")
+        try expect(try told(b) == heard, "the ask ended by itself and the phone hears more: \(try told(b))")
+        print("Lead ask phone, failed result passed: a lead's turn on a failed helper's result that fails too says \"failed\" once")
+    }
+
+    /// A helper reports, and a follow-up sent without `assign` fails, or a quit
+    /// cuts it off. The old report does not make the ask Done.
+    static func phoneFollowUp() async throws {
+        for quits in [false, true] {
+            let b = try bench("lead-ask-phone-follow-up")
+            defer { b.tearDown() }
+            let lead = b.f.agentId
+            _ = try ManagedLeadPlanChecks.mountLead(b)
+            try await turn(b, "Review the export", hold: "one")
+            let reviewer = try await delegate(b, "Review", task: "HOLD-review read it")
+            try await running(b, reviewer, "the reviewer")
+            try await reports(b, reviewer, release: "review")
+            _ = try await tool(b, lead, "array_message_agent", ["agentId": reviewer.rawValue.uuidString, "idempotencyKey": UUID().uuidString,
+                                                                "text": quits ? "HOLD-fix fix these two as well" : "FAIL-turn fix these two as well"])
+            var app = b.supervisor
+            if quits {
+                try await running(b, reviewer, "the follow-up")
+                try await leadEnds(b, "one")
+                app.stopAll()
+                app = AgentSupervisor(store: AgentStore(smokeTest: false))
+                app.helperCompletionEnabled = { _ in false }
+                app.configureManagedMode(defaults: b.settings); app.restore()
+                try await AgentPresenceChecks.eventually("lead-ask: the relaunched helper never settled", timeout: 15) { !app.helperMayContinue(reviewer, now: Date()) }
+            } else {
+                try await AgentPresenceChecks.eventually("lead-ask: the follow-up did not fail", timeout: 15) {
+                    app.records[reviewer]?.latestTerminalEvent?.outcome == .failed && !app.isRunning(reviewer)
+                }
+                try await leadEnds(b, "one")
+            }
+            defer { if quits { app.stopAll() } }
+            app.sweepLeadAsks()
+            try await Task.sleep(for: .seconds(1))
+            let what = quits ? "cut off by a quit" : "failed"
+            let ask = app.leadAskFile(for: lead).asks.first, phase = app.leadAskLines(for: lead).flatMap(\.jobs).first { $0.helper == reviewer }?.phase
+            try expect(ask != nil && ask?.closed == nil && phase != .done, "the follow-up was \(what) and its ask reads \(String(describing: ask?.closed?.how)), its job \(String(describing: phase))")
+            try expect(try told(b, on: app).finished.isEmpty, "the follow-up was \(what) and the phone hears \"finished\"")
+        }
+        print("Lead ask phone, follow-up passed: a follow-up that failed or was cut off keeps its ask open and the phone quiet, whatever was reported before it")
     }
 
     // MARK: --lead-ask-state-check

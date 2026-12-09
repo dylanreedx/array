@@ -64,7 +64,7 @@ struct LeadAsk: Codable, Equatable {
 
 extension LeadAsk {
     /// Newest last.
-    mutating func serve(_ task: UUID) { tasks = (tasks ?? []).filter { $0 != task } + [task] }
+    mutating func serve(_ task: UUID) { tasks = Array(((tasks ?? []).filter { $0 != task } + [task]).suffix(32)) }
 }
 
 struct LeadAskFollowUp: Codable, Equatable {
@@ -473,14 +473,16 @@ extension AgentSupervisor {
     // MARK: Phone (S6)
 
     /// A lead's turn began in a companion task. Its ask holds the task: the
-    /// phone hears once, when the ask closes. A turn that started a task and
-    /// answers no ask (a helper's result, an alert) stays quiet: what it does
-    /// reaches Dylan through the ask it works for.
+    /// phone hears once, when the ask closes. A turn a helper's result, an alert
+    /// or a wakeup started works for the open asks it is about: the work often
+    /// ends there, after an earlier task failed or was cut off. One about no open
+    /// ask stays quiet.
     func noteLeadTaskRun(_ lead: AgentID, task: UUID, isRoot: Bool) {
         guard isAskLead(lead) else { return }
-        if let ask = currentLeadAsk(lead) {
+        let about: Set<UUID> = currentLeadAsk(lead).map { [$0] } ?? (leadWorksOn[lead] ?? []).filter { isOpenLeadAsk($0, of: lead) }
+        if !about.isEmpty {
             updateLeadAsks(lead, recheck: [task]) { f in
-                if let i = f.asks.firstIndex(where: { $0.id == ask }) { f.asks[i].serve(task) }
+                for i in f.asks.indices where about.contains(f.asks[i].id) { f.asks[i].serve(task) }
             }
         } else if isRoot { holdCompanionTask(task, true) }
     }
@@ -489,7 +491,9 @@ extension AgentSupervisor {
     /// nothing else would reach the phone: that task says "failed" now. The ask
     /// stays open, and what Dylan does about it can still finish, once.
     func noteLeadTurnFailed(_ lead: AgentID) {
-        guard isAskLead(lead), let record = records[lead], let task = companionTask(of: lead) else { return }
+        // A message or a result waiting for the lead goes on with it.
+        guard isAskLead(lead), let record = records[lead], let task = companionTask(of: lead),
+              queuedMessages(for: lead).isEmpty, !helperResultsWaiting(lead) else { return }
         let now = Date()
         let serving = leadAskFile(for: lead).asks.filter { $0.closed == nil && $0.tasks?.contains(task) == true }
         guard !serving.isEmpty, serving.allSatisfy({ ask in
@@ -507,12 +511,24 @@ extension AgentSupervisor {
         holdCompanionTask(task, false)
     }
 
-    /// The task that speaks for an ask: the newest the phone can hear. One whose
-    /// turn was stopped or cut off never says anything, so an older one does.
-    private func leadPhoneTask(of ask: LeadAsk) -> UUID? {
+    /// The one task that speaks for a closed ask. Newest first, and one that no
+    /// other open ask also waits on before one that is shared. A Done ask speaks
+    /// through a task without a failure in it, if it has one: a retry that worked
+    /// is not "failed". A task whose run was stopped or cut off can say nothing.
+    private func leadPhoneTask(of ask: LeadAsk, in file: LeadAskFile) -> UUID? {
         if let told = ask.phoneTask { return told }
-        let open = (ask.tasks ?? []).filter { ask.failedTasks?.contains($0) != true }
-        return open.last { !companionTaskPhase($0).mute } ?? open.last
+        let tasks = (ask.tasks ?? []).filter { ask.failedTasks?.contains($0) != true }
+        // The phone already heard "failed": only Done is news.
+        let toldFailed = ask.failedTasks?.isEmpty == false
+        guard ask.closed?.how == .done || !toldFailed else { return nil }
+        let phases = Dictionary(uniqueKeysWithValues: tasks.map { ($0, companionTaskPhase($0)) })
+        func free(_ task: UUID) -> Bool { !file.asks.contains { $0.closed == nil && $0.tasks?.contains(task) == true } }
+        func newest(_ fits: (UUID) -> Bool) -> UUID? { tasks.last { free($0) && fits($0) } ?? tasks.last(where: fits) }
+        if ask.closed?.how == .done {
+            if let clean = newest({ phases[$0]?.mute == false && phases[$0]?.failed == false }) { return clean }
+            if toldFailed { return nil }
+        }
+        return newest { phases[$0]?.mute == false } ?? tasks.last
     }
 
     /// Held while an ask it served is open, and then while those asks' work or
@@ -522,13 +538,17 @@ extension AgentSupervisor {
         guard !touched.isEmpty else { return }
         // Which task speaks can change for the others of the same ask.
         let asks = file.asks.filter { $0.tasks?.contains(where: touched.contains) == true }
+        var speakers: [UUID: UUID] = [:]
+        for ask in file.asks where ask.closed != nil && ask.tasks?.isEmpty == false && asks.contains(where: { !Set($0.tasks ?? []).isDisjoint(with: ask.tasks ?? []) }) {
+            speakers[ask.id] = leadPhoneTask(of: ask, in: file)
+        }
         for task in touched.union(asks.flatMap { $0.tasks ?? [] }) {
             let serving = file.asks.indices.filter { file.asks[$0].tasks?.contains(task) == true }
             if serving.contains(where: { file.asks[$0].phoneTask == task || file.asks[$0].failedTasks?.contains(task) == true }) { continue }
             var speaksFor: [Int] = []
             // A dropped ask never alerts.
             if serving.allSatisfy({ file.asks[$0].closed != nil }) {
-                speaksFor = serving.filter { file.asks[$0].closed?.how != .dropped && leadPhoneTask(of: file.asks[$0]) == task }
+                speaksFor = serving.filter { file.asks[$0].closed?.how != .dropped && speakers[file.asks[$0].id] == task }
             }
             let settling = !speaksFor.isEmpty
                 && (companionTaskPhase(task).active || leadAsksHaveLiveWork(serving.map { file.asks[$0] }, lead: lead))
@@ -930,11 +950,17 @@ extension AgentSupervisor {
         var job = leadAskJob(helper, title: a.title, since: a.startedAt, lead: lead, newest: newest, worked: worked, now: now)
         // In History, and still a click away from its ask.
         if helper.archivedAt != nil, job.phase != .working {
-            let reported = helper.lastReport.map { $0.filedAt >= a.startedAt } == true
+            let reported = jobReport(of: helper, since: a.startedAt) != nil
             job.now = reported ? nil : (job.phase == .ended ? job.now : nil) ?? "no report"
             job.phase = reported ? .done : .ended
         }
         return job
+    }
+
+    /// The report that finished a job. Work sent after it that failed, was stopped
+    /// or was cut off is not what it reported.
+    private func jobReport(of helper: AgentRecord, since: Date) -> Date? {
+        unfinishedTurn(of: helper) == nil ? helper.lastReport.flatMap { $0.filedAt >= since ? $0.filedAt : nil } : nil
     }
 
     /// A job its helper left for other work: over, whatever the helper does now.
@@ -951,7 +977,7 @@ extension AgentSupervisor {
     /// `worked`: when the lead last completed a turn about its ask.
     private func leadAskJob(_ helper: AgentRecord, title: String, since: Date, lead: AgentRecord, newest: Date?, worked: Date?, now: Date) -> LeadAskLine.Job {
         let state = liveLeadPlanState(of: helper)
-        let reported = helper.lastReport.flatMap { $0.filedAt >= since ? $0.filedAt : nil }
+        let reported = jobReport(of: helper, since: since)
         let phase: PlanGlance.Phase
         var why: String?, endedAt: Date?
         let turnFailed = [.failed, .runtimeError].contains(helper.latestTerminalEvent?.outcome)
@@ -963,8 +989,8 @@ extension AgentSupervisor {
             // Array resumes it by itself, so it counts as working, as in the sidebar.
             why = usage
         case .waiting, .failed, .done:
-            // A report ends the job. A later turn that ends without one (an
-            // acknowledgement) does not reopen it.
+            // A report ends the job. A later turn that completes without one (an
+            // acknowledgement) does not reopen it; one that failed or was cut off does.
             if let reported { phase = .done; endedAt = reported }
             else if let ended = endedWithoutReport(helper, since: since, lead: lead, worked: worked, now: now) {
                 let unhandled = turnFailed && now.timeIntervalSince(ended) < Self.leadAskRecentWindow && (newest ?? .distantFuture) <= ended
@@ -1128,7 +1154,8 @@ extension AgentSupervisor {
         guard ask.closed == nil, !isRunning(lead.id), !leadHasOwnBackgroundWork(lead.id, now: now),
               ask.decision == nil, leadLevelQuestion(lead) == nil, !isQueueHydrating(lead.id),
               !queuedMessages(for: lead.id).contains(where: { $0.id == ask.id }),
-              pendingWakeup(for: ask, lead: lead.id) == nil else { return nil }
+              // A helper's result the lead has not read yet may say it failed.
+              pendingWakeup(for: ask, lead: lead.id) == nil, !helperResultsWaiting(lead.id) else { return nil }
         let ended = leadCompletedAt(lead) ?? .distantPast
         let jobs = ask.assignments.filter { $0.superseded != true }
         if jobs.isEmpty {
@@ -1235,10 +1262,25 @@ extension AgentSupervisor {
     /// queued message, scheduled wakeup or process of its own (or of a subagent
     /// its CLI runs), and its last turn completed or reported. One with a tile on
     /// the canvas stays with it. A helper a retry replaced has no work left.
-    private func isSettledHelper(_ id: AgentID, now: Date) -> Bool {
+    private func isSettledHelper(_ id: AgentID, now: Date, nested: Set<AgentID>? = nil) -> Bool {
         guard let helper = records[id], helper.tileId == nil, ![.running, .needsYou].contains(liveLeadPlanState(of: helper)) else { return false }
         return (helper.supersededBy != nil || unfinishedTurn(of: helper) == nil)
             && !isQueueHydrating(id) && !helperMayContinue(id, now: now) && !blocksSettlement(id, now: now)
+            && !(nested ?? helpersWithOpenNestedWork()).contains(id)
+    }
+
+    /// Helpers with a helper anywhere below them that needs Dylan or is
+    /// unfinished. History would take that one's row along. One pass over the
+    /// records, whatever the number of helpers asked about.
+    private func helpersWithOpenNestedWork() -> Set<AgentID> {
+        var found: Set<AgentID> = []
+        for record in records.values {
+            guard let parent = record.parentAgentID, records[parent]?.parentAgentID != nil, record.archivedAt == nil, record.supersededBy == nil,
+                  liveLeadPlanState(of: record) == .needsYou || (record.capabilities.locallyManaged && unfinishedTurn(of: record) != nil) else { continue }
+            var above: AgentID? = parent
+            while let id = above, found.insert(id).inserted { above = records[id]?.parentAgentID }
+        }
+        return found
     }
 
     /// When a helper's latest turn or prompt began, if it never completed (a quit
@@ -1256,10 +1298,12 @@ extension AgentSupervisor {
         guard isAskLead(lead) else { return [] }
         let file = leadAskFile(for: lead)
         let filed = Set((file.asks.flatMap(\.assignments) + file.unfiled).map(\.helperId))
-        return records.values.filter {
-            $0.parentAgentID == lead && $0.archivedAt == nil && $0.capabilities.locallyManaged
-                && !filed.contains($0.id.rawValue) && isSettledHelper($0.id, now: now)
-        }.map(\.id)
+        let left = records.values.filter {
+            $0.parentAgentID == lead && $0.archivedAt == nil && $0.capabilities.locallyManaged && !filed.contains($0.id.rawValue)
+        }
+        guard !left.isEmpty else { return [] }
+        let nested = helpersWithOpenNestedWork()
+        return left.map(\.id).filter { isSettledHelper($0, now: now, nested: nested) }
     }
 
     /// The click. Each is asked again here, whatever the list showed when drawn.

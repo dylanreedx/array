@@ -935,7 +935,8 @@ extension LeadAskChecks {
     /// quiet, T-06 one completion) is its own witness's.
     static func runPhone() async throws {
         try await scenarios([("close", phoneClose), ("earlier turn", phoneEarlierTurn), ("relaunch", phoneRelaunch),
-                             ("one alert", phoneOneAlert), ("failed turn", phoneFailedTurn)])
+                             ("one alert", phoneOneAlert), ("failed turn", phoneFailedTurn),
+                             ("retry", phoneRetry), ("cut off", phoneCutOff), ("failed result", phoneFailedResult), ("follow-up", phoneFollowUp)])
     }
 
     private static func phoneTask(_ supervisor: AgentSupervisor, _ id: UUID?) throws -> CompanionTaskSnapshot? {
@@ -1145,7 +1146,7 @@ extension LeadAskChecks {
     /// and go to History once its Done was seen or an hour on. What is read is
     /// the drawn sidebar. Helpers from before asks go only with the click.
     static func runArchive() async throws {
-        try await scenarios([("finished", runArchiveFinished), ("cut off", archiveCutOff), ("refuses", archiveRefuses), ("lead wakeup", archiveLeadWakeup), ("old leftovers", archiveOldLeftovers)])
+        try await scenarios([("finished", runArchiveFinished), ("cut off", archiveCutOff), ("refuses", archiveRefuses), ("lead wakeup", archiveLeadWakeup), ("old leftovers", archiveOldLeftovers), ("nested", archiveNested)])
     }
 
     private static func runArchiveFinished() async throws {
@@ -1264,7 +1265,9 @@ extension LeadAskChecks {
         try await ManagedModeChecks.settled(b, silent)
         try release(b, "three")
         try await leadEnds()
-        try expect((try rawAsks(b).last?["closed"] as? [String: Any])?["how"] as? String == "ended", "an ask whose helper never reported is not Ended")
+        // On disk Ended is a Not met with a mark, which 0.7.68 can read.
+        let over = try rawAsks(b).last?["closed"] as? [String: Any]
+        try expect(over?["how"] as? String == "notMet" && over?["endedByRule"] as? Bool == true, "an ask whose helper never reported is not Ended: \(String(describing: over))")
         supervisor.sweepLeadAsks(now: Date().addingTimeInterval(3700))
         try expect(archived(silent) && !(try sidebar()).contains(silent.rawValue), "a helper that never reported stays in the sidebar")
         line.open()

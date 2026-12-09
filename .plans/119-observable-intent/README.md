@@ -478,6 +478,15 @@ Code: `CompanionTaskLedger.holdOpen`, the S6 part of `AgentSupervisor+LeadAsks.s
 - **Declined:** an archived helper with a question is not forced back onto the strip (it cannot
   be archived now); per-helper saves are not batched; the "Seen" nit.
 
+### S3 to S6 review, part 2
+
+- **An old report does not cover later work.** A follow-up sent without `assign` that failed or was
+  cut off reopens the job, so the ask cannot close as Done on the earlier report. The rule also
+  waits while a helper's result has not reached the lead.
+- **Lead turns that results start count for the phone.** Their tasks join the open asks they are
+  about. A Done ask speaks through a task without a failure in it when there is one.
+- **A helper stays while one below it needs Dylan or is unfinished.**
+
 ### Left over from the S1 review
 
 - **Slash and skill commands open no ask**, so what they delegate is Unfiled.

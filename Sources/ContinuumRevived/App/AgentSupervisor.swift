@@ -9434,7 +9434,7 @@ final class AgentSupervisor {
         updateCompanionTasks { try $0.holdOpen(taskID: taskID, held, settlingFor: lead?.rawValue) }
     }
     func companionTask(of id: AgentID) -> UUID? { companionRunBindings[id]?.taskID }
-    func companionTaskPhase(_ task: UUID) -> (active: Bool, mute: Bool) { companionTaskLedger?.phase(taskID: task) ?? (false, false) }
+    func companionTaskPhase(_ task: UUID) -> (active: Bool, mute: Bool, failed: Bool) { companionTaskLedger?.phase(taskID: task) ?? (false, false, false) }
     /// Its queue from the last launch is still being read.
     func isQueueHydrating(_ id: AgentID) -> Bool { companionQueueHydrationPending.contains(id) }
 
@@ -12178,7 +12178,7 @@ final class AgentSupervisor {
     /// A helper result batched, being staged or queued for `id`, or held: the
     /// turn that reads it is still to come. Items already handed to a turn are
     /// that turn's. Run-ledger closure only (`.plans/116` gap 8).
-    private func helperResultsWaiting(_ id: AgentID) -> Bool {
+    func helperResultsWaiting(_ id: AgentID) -> Bool {
         if helperCompletionBatches[id]?.updates.isEmpty == false || helperWakesStaging.contains(id) { return true }
         if (queuedWorkItemsCache[id] ?? []).contains(where: { item in
             if case .prompt(let message) = item { return message.helperCompletion && !message.helperNote }
