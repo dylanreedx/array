@@ -286,6 +286,10 @@ enum HelperCheckoutReclaimChecks {
         let strandedSid = AgentSupervisor.claudeRunnerConfig(for: b.supervisor.records[stranded.id]!).sessionId
         check(!fm.fileExists(atPath: b.binDir.appendingPathComponent("capture-\(strandedSid).json").path),
               "recreate-failure", "a CLI launched for a helper whose checkout could not be recreated")
+        let strandedText = (b.supervisor.transcriptDocument(for: stranded.id)?.entries ?? [])
+            .map { AgentTranscriptCopyController.plainText(for: $0.blocks) }.joined(separator: "\n")
+        check(strandedText.contains("could not recreate it, so nothing ran"),
+              "recreate-failure", "the turn's failure does not say the checkout could not be recreated")
 
         try expect(failures.isEmpty, failures.joined(separator: "; "))
         print("PASS helper checkout reclaim: a closed clean helper loses checkout and branch; one with commits loses the checkout and keeps the branch; a dirty one keeps its tree, loses .build and says so; a live agent's launch checkout is untouched; a low-space delegation sweeps first, then refuses plainly or goes ahead; a settled helper is swept past the age; a message recreates a returned checkout from its branch or recorded commit and runs the turn there, as it does for one removed by hand, without dropping another worktree's record; ignored files and a process in the folder keep a tree; a message mid-sweep waits and runs in a valid checkout; no removal runs on main; a starting-commit fallback is said; a failed recreate fails the turn plainly")
