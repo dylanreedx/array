@@ -145,6 +145,10 @@ private func writeFakeAgy(in binDir: URL, log: URL) throws {
                 log("stdin closed")
                 time.sleep(0.5)
                 os._exit(1)
+            if text == "CANCELEXIT":
+                # agy takes the cancel and closes at once, without answering the prompt.
+                sys.stdin.readline()
+                os._exit(0)
             if text == "NOREAD":
                 # agy stops reading its stdin but still answers the prompt.
                 threading.Timer(1.0, lambda: send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})).start()
@@ -632,6 +636,29 @@ private func runGeminiReviewWitnesses() throws {
         if case GeminiAgentRunner.RunError.exitedMidTurn? = ended.value { exited = true }
         witness("F1 a cancel agy never got is not an interrupt", cancel != nil && cancelFailed && done && exited,
                 "cancel taken=\(cancel != nil), its write failed=\(cancelFailed), turn ended=\(done) with \(String(describing: ended.value))")
+    }
+
+    // F1b. agy gets the cancel and closes at once: a clean interrupt, not an exit.
+    do {
+        var bad: [String] = []
+        for _ in 0..<20 {
+            let closing = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+            let ended = ErrorBox()
+            let finished = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                do { try closing.run(prompt: AgentPrompt("CANCELEXIT")) { _ in } } catch { ended.set(error) }
+                finished.signal()
+            }
+            var cancel: (() throws -> Void)?
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline, cancel == nil { usleep(1_000); cancel = closing.liveTurnInterrupt() }
+            let sent = cancel.map { (try? $0()) != nil } ?? false
+            let done = finished.wait(timeout: .now() + 10) == .success
+            closing.stop()
+            if !sent || !done || ended.value != nil { bad.append("sent=\(sent) ended=\(done) \(String(describing: ended.value))") }
+        }
+        _ = takeLog()
+        witness("F1b a cancel agy closes on is an interrupt", bad.isEmpty, "\(bad.count) of 20 wrong: \(bad.first ?? "")")
     }
 
     // F2. agy stops reading its stdin, so a cancel write blocks. The turn must

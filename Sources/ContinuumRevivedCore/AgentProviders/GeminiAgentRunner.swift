@@ -262,7 +262,6 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
     private var activeEventSink: (@Sendable (AgentRuntimeEvent) -> Void)?
     private var inFlightTurn = false
     private var stopRequested = false
-    private var interruptRequested = false
     /// Set when agy no longer had the stored session and a fresh one replaced
     /// it; the next turn tells the user once.
     private var replacedLostSession = false
@@ -278,6 +277,8 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
         let id: UUID
         let sessionId: String
         let transport: GeminiACPTransport
+        /// A cancel was sent, so this turn's end is an interrupt, not an exit.
+        var cancelSent = false
     }
     private let interruptLock = NSLock()
     private var interruptibleTurn: InterruptibleTurn?
@@ -406,7 +407,6 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             guard let id = activeSessionId else {
                 throw RunError.launchFailed("ACP session did not establish a sessionId")
             }
-            interruptRequested = false
             inFlightTurn = true
             activeEventSink = onEvent
             for event in translator.beginTurn() {
@@ -455,9 +455,8 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
         } catch let stopped as AgentRunStopped {
             throw stopped
         } catch let closed as GeminiACPTransport.TransportClosedError {
-            let (wasStopped, wasInterrupted, stderr) = queue.sync {
-                (stopRequested, interruptRequested, stderrTail?.string() ?? "")
-            }
+            let wasInterrupted = interruptLock.withLock { interruptibleTurn?.cancelSent == true }
+            let (wasStopped, stderr) = queue.sync { (stopRequested, stderrTail?.string() ?? "") }
             if wasStopped {
                 throw AgentRunStopped(detail: AgentFailureText.stderrTail(stderr) ?? closed.detail)
             }
@@ -471,9 +470,8 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             }
             throw RunError.exitedMidTurn(stderr: stderr)
         } catch let rpc as GeminiACPTransport.RPCError {
-            let (wasStopped, wasInterrupted, stderr) = queue.sync {
-                (stopRequested, interruptRequested, stderrTail?.string() ?? "")
-            }
+            let wasInterrupted = interruptLock.withLock { interruptibleTurn?.cancelSent == true }
+            let (wasStopped, stderr) = queue.sync { (stopRequested, stderrTail?.string() ?? "") }
             if wasStopped {
                 throw AgentRunStopped(detail: rpc.message)
             }
@@ -511,14 +509,26 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
     public func liveTurnInterrupt() -> (() throws -> Void)? {
         guard let turn = interruptLock.withLock({ interruptibleTurn }) else { return nil }
         return { [self] in
-            let written = try turn.transport.sendNotification(
-                method: "session/cancel", params: ["sessionId": turn.sessionId],
-                if: { interruptLock.withLock { interruptibleTurn?.id == turn.id } })
-            // Only a cancel agy was sent makes the turn's end an interrupt. A
-            // write that failed because agy died leaves it reading as an exit.
-            guard written else { return }
-            interruptLock.withLock {
-                if interruptibleTurn?.id == turn.id { queue.sync { interruptRequested = true } }
+            // Marked just before the write, so an agy that closes on the cancel
+            // reads as interrupted. A failed write takes its own mark back: agy
+            // died without it, and the turn reads as an exit.
+            var marked = false
+            do {
+                _ = try turn.transport.sendNotification(
+                    method: "session/cancel", params: ["sessionId": turn.sessionId],
+                    if: {
+                        interruptLock.withLock {
+                            guard let current = interruptibleTurn, current.id == turn.id else { return false }
+                            marked = !current.cancelSent
+                            interruptibleTurn?.cancelSent = true
+                            return true
+                        }
+                    })
+            } catch {
+                interruptLock.withLock {
+                    if marked, interruptibleTurn?.id == turn.id { interruptibleTurn?.cancelSent = false }
+                }
+                throw error
             }
         }
     }
@@ -558,10 +568,15 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             child = nil
             return (t, c)
         }
-        existingTransport?.shutdown()
+        // The kill comes before `shutdown()`, which waits for the write lock: a
+        // write to an agy that stopped reading holds it until agy is gone.
         if let existingChild {
+            existingChild.standardOutput.readabilityHandler = nil
             existingChild.standardError.readabilityHandler = nil
             existingChild.terminateGroup(graceSeconds: ProcessGroupChild.Grace.harness)
+        }
+        existingTransport?.shutdown()
+        if let existingChild {
             _ = ProcessGroupChild.drainRemainder(of: existingChild.standardOutput)
             _ = ProcessGroupChild.drainRemainder(of: existingChild.standardError)
         }
