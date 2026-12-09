@@ -67,7 +67,10 @@ extension WorkspaceAPIService {
                   let recorded = supervisor.records[agentId]?.declaredStatus, var object = Self.jsonObject(recorded) else {
                 return .error(WorkspaceAPIError(code: .unsupported, message: "The status could not be recorded."))
             }
-            supervisor.noteLeadDecision(recorded, askId: about ?? askId, for: agentId)
+            // A merge without a question settles none: the joined ask keeps its own.
+            if recorded.needsYou != nil || about != nil || statement?.mergeInto == nil {
+                supervisor.noteLeadDecision(recorded, askId: about ?? askId, for: agentId)
+            }
             if let askId { object["askId"] = AnyHashableJSON(any: askId.uuidString) }
             if statement != nil || status.plan != nil || supervisor.hasLeadDecisions(agentId), supervisor.effectiveMode(for: agentId) == .managed, supervisor.records[agentId]?.parentAgentID == nil {
                 object["openAsks"] = AnyHashableJSON(any: supervisor.openLeadAskSummary(for: agentId))
