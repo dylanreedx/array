@@ -204,4 +204,64 @@ enum TileChromeReturnChecks {
         try expect(failures.isEmpty, "\n" + failures.joined(separator: "\n"))
         print("tile chrome return: headers match a never-parked tile after a dark-to-dark and a light-to-light theme change; corner style, stacking order and top corner brackets come back")
     }
+
+    /// `--zoom-chrome-sync-check`
+    static func runZoomSync() throws {
+        var failures: [String] = []
+        func check(_ condition: Bool, _ message: String) { if !condition { failures.append(message) } }
+
+        // The pinch, as `magnify(with:)` delivers it: a `.began` with no step, then `.changed`.
+        try withScenes(parks: [false]) { scenes in
+            let scene = scenes[0]
+            try expect(!scene.file.qaAccessoryIsSurfaced && scene.file.qaTitleAccessory != nil, "fixture: the file tile needs a native title accessory")
+            scene.pinch(0, .began)
+            var steps = 0, surfaced = 0
+            for _ in 0..<8 {
+                scene.pinch(-0.04, .changed)
+                scene.canvas.cameraDriver.qaFlushPending()
+                steps += 1
+                if scene.file.qaAccessoryIsSurfaced { surfaced += 1 }
+            }
+            try expect(scene.canvas.viewport.zoom < 0.9, "positive control: the pinch did not zoom (\(scene.canvas.viewport.zoom))")
+            check(surfaced == steps, "pinch: the title accessory was a picture in \(surfaced) of \(steps) steps")
+            scene.pinch(0, .ended)
+            scene.settle()
+            check(!scene.file.qaAccessoryIsSurfaced && scene.file.qaTitleAccessory?.window != nil, "pinch: the native accessory did not return at the settle")
+        }
+
+        // The row and the body, at every step out to 25% and back, then at the settle.
+        try withScenes(parks: [false]) { scenes in
+            let scene = scenes[0], agent = scene.agent
+            for factor in [0.975, 1 / 0.975] {
+                scene.pinch(0, .began)
+                // The row's bottom padding rests over the body's top edge by the bar's
+                // natural screen growth (28 - 24 pt), at 100% too. More is the bug.
+                let reserve = Double(TileNSView.minScreenGrabPx - TileNSView.titleBarHeight)
+                var worstLag = 0.0, worstCover = 0.0, rows = Set<Int>()
+                for _ in 0..<55 {
+                    scene.pinch(factor - 1, .changed)
+                    scene.canvas.cameraDriver.qaFlushPending()
+                    let zoom = scene.canvas.viewport.zoom
+                    guard let row = agent.qaUnderBarFrame, let body = agent.qaContentViewFrame else {
+                        throw Failure(description: "fixture: the agent has no row or body")
+                    }
+                    rows.insert(Int(row.maxY))
+                    worstLag = max(worstLag, abs(Double(body.minY - agent.contentTopInsetWorldHeight)) * zoom)
+                    worstCover = max(worstCover, (Double(row.maxY - body.minY) - reserve) * zoom)
+                }
+                let zoom = scene.canvas.viewport.zoom
+                let before = Double(agent.qaContentViewFrame?.minY ?? 0)
+                scene.settle()
+                let jump = abs(Double(agent.qaContentViewFrame?.minY ?? 0) - before) * zoom
+                let way = factor < 1 ? "out" : "in"
+                print(String(format: "[zoom-chrome-sync] zoom %@ to %.2f: row took %d positions; body behind its place by up to %.1f pt, row over body past its resting overlap by up to %.1f pt, body jump at settle %.1f pt (screen points)",
+                             way, zoom, rows.count, worstLag, worstCover, jump))
+                try expect(rows.count > 4, "positive control: the row did not resize during the zoom \(way)")
+                check(worstLag < 0.5 && worstCover < 0.5 && jump < 0.5,
+                      String(format: "zoom %@: body behind by %.1f pt, covered by %.1f pt, jumped %.1f pt at the settle", way, worstLag, worstCover, jump))
+            }
+        }
+        try expect(failures.isEmpty, "\n" + failures.joined(separator: "\n"))
+        print("zoom chrome sync: a pinch pictures title accessories from its first step and restores them at the settle; an under-bar and its body move in the same step")
+    }
 }

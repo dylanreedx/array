@@ -1295,10 +1295,7 @@ class TileNSView: NSView, TokenThemed {
     /// QA: the installed body's frame (a parked tile's is its empty stand-in).
     var qaContentViewFrame: CGRect? { isFarParked ? nil : contentView?.frame }
 
-    private var hasDeferredUnderBarContentLayout = false
-
     private func layoutContentView() {
-        hasDeferredUnderBarContentLayout = false
         // An under-bar reserves its readable chrome growth. Plain tiles retain
         // the stable body origin; no-op assignments still leave layout alone.
         let barHeight = contentTopInsetWorldHeight
@@ -2399,22 +2396,10 @@ class TileNSView: NSView, TokenThemed {
         let state = currentZoomChromeState()
         if appliedZoomChromeState == state { return }
         layoutChrome()
-        if state.underBarHeight > 0 {
-            if let canvas, canvas.defersPixelGridRetile {
-                hasDeferredUnderBarContentLayout = true
-                canvas.noteDeferredUnderBarContentLayout(self)
-            } else {
-                layoutContentView()
-            }
-        }
+        // In the same step as the row: held for the settle, the row covered the
+        // body while zooming and the body then jumped.
+        if state.underBarHeight > 0 { layoutContentView() }
         recordAppliedZoomChromeState()
-    }
-
-    func flushDeferredUnderBarContentLayout() {
-        guard hasDeferredUnderBarContentLayout else { return }
-        hasDeferredUnderBarContentLayout = false
-        guard !isFarParked else { return }
-        layoutContentView()
     }
 
     /// World edge length for the close button, floored so its on-screen size

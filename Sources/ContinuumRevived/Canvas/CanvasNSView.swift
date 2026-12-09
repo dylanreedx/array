@@ -7814,6 +7814,8 @@ final class CanvasNSView: NSView, TokenThemed {
         guard !agentChromeRestedForMotion else { return }
         agentChromeRestedForMotion = true
         restAgentChromeForCameraMotion()
+        // The first camera step sees the flag above and skips its own copy of this.
+        restTitleAccessoriesForCameraMotion()
         // Draw the resting picture now, in this turn, not in the first frame's display.
         for case let agent as ManagedAgentTileNSView in Array(tileViews.values) + tileLayers.flatMap({ Array($0.tileViews.values) }) {
             agent.qaChromeCanvas?.displayIfNeeded()
@@ -7846,16 +7848,12 @@ final class CanvasNSView: NSView, TokenThemed {
         weak var view: CanvasZoomDeferredSplitView?
     }
     private var deferredSplitViewBackingChanges: [ObjectIdentifier: WeakSplitView] = [:]
-    private var deferredUnderBarContentLayoutTiles: [ObjectIdentifier: WeakTileView] = [:]
 
     func deferPixelGridRetile(_ view: NSView) { pixelGridRetiles.add(view) }
 
     func noteDeferredSplitViewBackingChange(_ splitView: CanvasZoomDeferredSplitView) {
+        qaSplitViewBackingDeferrals += 1
         deferredSplitViewBackingChanges[ObjectIdentifier(splitView)] = WeakSplitView(view: splitView)
-    }
-
-    func noteDeferredUnderBarContentLayout(_ tile: TileNSView) {
-        deferredUnderBarContentLayoutTiles[ObjectIdentifier(tile)] = WeakTileView(view: tile)
     }
 
     /// Shared guard for nested `NSScrollView`s whose `tile()` during an active
@@ -7933,13 +7931,12 @@ final class CanvasNSView: NSView, TokenThemed {
 
     /// QA: views still waiting for their settle retile.
     var qaDeferredPixelGridRetileCount: Int { pixelGridRetiles.count }
+    /// QA: split views still waiting for their settle backing change, and how
+    /// many times one was put off.
+    var qaDeferredSplitViews: [CanvasZoomDeferredSplitView] { deferredSplitViewBackingChanges.values.compactMap(\.view) }
+    private(set) var qaSplitViewBackingDeferrals = 0
 
     private func flushPixelGridRetiles() {
-        let pendingUnderBarTiles = deferredUnderBarContentLayoutTiles
-        deferredUnderBarContentLayoutTiles.removeAll(keepingCapacity: true)
-        for entry in pendingUnderBarTiles.values {
-            entry.view?.flushDeferredUnderBarContentLayout()
-        }
         let pendingSplits = deferredSplitViewBackingChanges
         deferredSplitViewBackingChanges.removeAll(keepingCapacity: true)
         for entry in pendingSplits.values {
@@ -16406,7 +16403,11 @@ class CanvasZoomDeferredSplitView: NSSplitView {
         super.viewDidChangeBackingProperties()
     }
 
+    /// QA: backing changes handed on at a settle.
+    private(set) var qaBackingFlushes = 0
+
     func flushDeferredBackingProperties() {
+        qaBackingFlushes += 1
         super.viewDidChangeBackingProperties()
     }
 }
