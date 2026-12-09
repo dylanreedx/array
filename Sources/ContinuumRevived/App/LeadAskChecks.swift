@@ -766,7 +766,7 @@ extension LeadAskChecks {
     /// working for two asks. Sends go through the composer's entry point, every
     /// tool call through the production MCP binary.
     static func runReplay() async throws {
-        try await scenarios([("night", runReplayNight)])
+        try await scenarios([("night", runReplayNight), ("filing", replayFiling)])
     }
 
     private static func runReplayNight() async throws {

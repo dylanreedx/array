@@ -145,6 +145,27 @@ struct LeadAskFile: Codable, Equatable {
     var filedQuestion: String?
 }
 
+extension LeadAskFile {
+    /// A helper can have had jobs on several asks (S5): the one it has now, or
+    /// had last, and its ask, nil when unfiled.
+    func latestJob(of helper: UUID) -> (job: LeadAssignment, ask: UUID?)? {
+        (asks.flatMap { ask in ask.assignments.map { ($0, Optional(ask.id)) } } + unfiled.map { ($0, nil) })
+            .filter { $0.0.helperId == helper }
+            .max { a, b in
+                func current(_ j: LeadAssignment) -> Int { j.endedAt == nil && j.superseded != true ? 1 : 0 }
+                return (current(a.0), a.0.startedAt) < (current(b.0), b.0.startedAt)
+            }
+            .map { (job: $0.0, ask: $0.1) }
+    }
+
+    /// The ask a merged one ended up in, however many merges later.
+    func joined(_ id: UUID) -> UUID {
+        var id = id, seen: Set<UUID> = []
+        while seen.insert(id).inserted, let into = asks.first(where: { $0.id == id })?.closed?.into { id = into }
+        return id
+    }
+}
+
 /// The strip's and the popover's view of one ask, derived on read.
 struct LeadAskLine: Equatable {
     enum Phase: Int, Equatable { case needsYou, working, waiting, quiet }
@@ -561,9 +582,8 @@ extension AgentSupervisor {
         guard isAskLead(lead) else { return nil }
         let file = leadAskFile(for: lead)
         if let retryOf {
-            if let ask = file.asks.last(where: { $0.assignments.contains { $0.helperId == retryOf.rawValue } }) { return ask.id }
             // A retry of unfiled work is the same unfiled work.
-            if file.unfiled.contains(where: { $0.helperId == retryOf.rawValue }) { return nil }
+            if let (_, ask) = file.latestJob(of: retryOf.rawValue) { return ask }
         }
         if let current = currentLeadAsk(lead) { return current }
         let open = file.asks.filter { $0.closed == nil }
@@ -583,7 +603,8 @@ extension AgentSupervisor {
               let ask = file.asks.first(where: { $0.id == id }) else {
             return .failure(WorkspaceAPIError(code: .invalidRequest, message: "askId \(raw) is not one of your asks. \(listed) Nothing was done."))
         }
-        if let into = ask.closed?.into, isOpenLeadAsk(into, of: lead) { return .success(into) }
+        let into = file.joined(id)
+        if into != id, isOpenLeadAsk(into, of: lead) { return .success(into) }
         guard ask.closed == nil else {
             return .failure(WorkspaceAPIError(code: .invalidRequest, message: "That ask is closed. Restate it with array_status ask to reopen it, or pick an open one. \(listed) Nothing was done."))
         }
@@ -601,11 +622,9 @@ extension AgentSupervisor {
     /// The helper's current job, still open: it has not reported since it
     /// began. Handing it other work now would blur whose report is whose.
     func leadHelperBusyJob(_ helper: AgentID, lead: AgentID) -> String? {
-        guard isAskLead(lead), isRunning(helper) || !queuedMessages(for: helper).isEmpty else { return nil }
-        let file = leadAskFile(for: lead)
-        guard let job = (file.asks.flatMap(\.assignments) + file.unfiled)
-            .filter({ $0.helperId == helper.rawValue && $0.superseded != true && $0.endedAt == nil })
-            .max(by: { $0.startedAt < $1.startedAt }) else { return nil }
+        // Its turn may be over while a build or a helper of its own still runs.
+        guard isAskLead(lead), helperMayContinue(helper, now: Date()) || !queuedMessages(for: helper).isEmpty || isQueueHydrating(helper),
+              let job = leadAskFile(for: lead).latestJob(of: helper.rawValue)?.job, job.superseded != true, job.endedAt == nil else { return nil }
         return records[helper]?.lastReport.map { $0.filedAt >= job.startedAt } == true ? nil : job.title
     }
 
@@ -613,15 +632,16 @@ extension AgentSupervisor {
         guard isAskLead(lead) else { return }
         // An untitled retry is the same job under the same name.
         let file = leadAskFile(for: lead)
-        let retried = retryOf.flatMap { old in (file.asks.flatMap(\.assignments) + file.unfiled).last { $0.helperId == old.rawValue }?.title }
-        let title = title ?? retried ?? Self.askExcerpt(task, limit: 60)
+        let retried = retryOf.flatMap { file.latestJob(of: $0.rawValue)?.job }
+        let title = title ?? retried?.title ?? Self.askExcerpt(task, limit: 60)
         let made = LeadAssignment(id: UUID(), helperId: helper.rawValue, title: title, requestId: requestId,
                                   startedAt: Date(), retryOf: retryOf?.rawValue)
         let report = records[helper]?.lastReport?.filedAt
         let now = made.startedAt
         updateLeadAsks(lead) { file in
             func supersede(_ list: inout [LeadAssignment]) {
-                for i in list.indices where list[i].helperId == retryOf?.rawValue { list[i].superseded = true }
+                // The one job the retry repeats, not what the helper did for other asks.
+                for i in list.indices where list[i].id == retried?.id { list[i].superseded = true }
                 // New work for a helper ends its earlier job, on any ask.
                 for i in list.indices where list[i].helperId == helper.rawValue && list[i].superseded != true && list[i].endedAt == nil {
                     list[i].endedAt = now
@@ -633,7 +653,7 @@ extension AgentSupervisor {
             file.kept?.removeAll { $0 == helper.rawValue }
             // New work on an ask that was closed reopens it; on a merged one it
             // belongs to the ask it joined.
-            let joined = file.asks.first { $0.id == askId }?.closed?.into ?? askId
+            let joined = askId.map(file.joined)
             if let i = file.asks.firstIndex(where: { $0.id == joined }) {
                 file.asks[i].assignments.append(made)
                 file.asks[i].closed = nil

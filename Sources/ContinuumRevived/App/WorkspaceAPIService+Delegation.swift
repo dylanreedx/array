@@ -874,7 +874,9 @@ extension WorkspaceAPIService {
         // after the key: a retry of a delivered hand-over replays above.
         var assignAsk: UUID?
         if let assign = request.assign {
-            guard Self.isDescendant(childId, of: agentId, in: supervisor.records) else {
+            // Its own child: a helper's helper is that helper's to direct, and
+            // its History and results follow that one.
+            guard target.parentAgentID == agentId else {
                 return failNothingDelivered(.invalidRequest, "assign hands work to a helper you created; \(target.humanDisplayName) is not one. Nothing was delivered.")
             }
             if let raw = assign.askId {

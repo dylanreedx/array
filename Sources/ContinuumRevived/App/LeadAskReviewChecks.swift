@@ -560,4 +560,78 @@ extension LeadAskChecks {
         try expect(first()?.closed?.how == .ended && app.records[bench]?.archivedAt == nil, "a turn about the cut-off work did not end it: \(String(describing: first()?.closed))")
         print("Lead ask ended, unrelated passed: work a quit cut off outlasts a turn about something else and ends after one about it")
     }
+
+    // MARK: --lead-ask-replay-check
+
+    /// Whose job a report, a retry and a hand-over belong to.
+    static func replayFiling() async throws {
+        let b = try bench("lead-ask-filing")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        let tracker = AgentProcessTracker(internalPathPrefixes: []), previous = supervisor.processTracker
+        supervisor.processTracker = tracker
+        tracker.onJobsEnded = nil
+        defer { supervisor.processTracker = previous }
+        func assign(_ id: AgentID, _ title: String, text: String, ask: String) async throws -> WorkspaceAgentReportChecks.ToolReply {
+            try await WorkspaceAgentReportChecks.call(b.configuration(for: lead), "array_message_agent",
+                ["agentId": id.rawValue.uuidString, "text": text, "idempotencyKey": UUID().uuidString, "assign": ["title": title, "askId": ask]])
+        }
+        func jobs(_ id: String) throws -> [String] {
+            (try ask(b, id)?["assignments"] as? [[String: Any]] ?? []).filter { $0["superseded"] as? Bool != true }.compactMap { $0["title"] as? String }
+        }
+        var wrong: [String] = []
+
+        try await turn(b, "Fix the export", hold: "one")
+        let older = try await state(b, "The export is broken")
+        let keeps = try await delegate(b, "Fix export", task: "HOLD-keep fix")
+        try await leadEnds(b, "one")
+        try await turn(b, "Tidy the sidebar", hold: "two")
+        let newer = try await state(b, "The sidebar is untidy")
+        let alsoKeeps = try await delegate(b, "Tidy sidebar", task: "HOLD-keeptwo tidy")
+        let reviewer = try await delegate(b, "Review sidebar", task: "HOLD-review review")
+        for id in [keeps, alsoKeeps, reviewer] { try await running(b, id, "a helper") }
+
+        // Its turn is over and its build is not: the job is still its own.
+        tracker.knownAgents = { [reviewer] }
+        tracker.publish([reviewer.rawValue.uuidString: [AgentBackgroundJob(id: "job-1", owner: reviewer.rawValue.uuidString, rootPid: 4242,
+            pids: [4242], startTimes: [:], label: "swift build", commandLine: "swift build", ports: [], startedAt: Date(), detached: true)]])
+        try release(b, "review")
+        try await ManagedModeChecks.settled(b, reviewer)
+        let early = try await assign(reviewer, "Review export", text: "FAIL-turn review the export", ask: older)
+        if !early.isError { wrong.append("new work went to a helper whose build still runs and which has not reported") }
+        tracker.publish([:])
+
+        // It finishes on the newer ask and fails on the older one. The retry is the older one's.
+        if early.isError {
+            _ = try await tool(b, reviewer, "array_report", ["summary": "Sidebar reviewed"])
+            let handed = try await assign(reviewer, "Review export", text: "FAIL-turn review the export", ask: older)
+            try expect(!handed.isError, "the hand-over was refused: \(handed.reply)")
+        }
+        try await AgentPresenceChecks.eventually("lead-ask: the export review did not fail", timeout: 15) {
+            supervisor.records[reviewer]?.latestTerminalEvent?.outcome == .failed && supervisor.mayRetry(reviewer, from: lead)
+        }
+        _ = try await delegate(b, "Review export again", task: "HOLD-again review", retryOf: reviewer)
+        if try jobs(older) != ["Fix export", "Review export again"] || jobs(newer) != ["Tidy sidebar", "Review sidebar"] {
+            wrong.append("the retry is not on the ask it repeats, or took a finished job along: older \(try jobs(older)), newer \(try jobs(newer))")
+        }
+
+        // A helper's helper is not the lead's to hand work to.
+        let nested = helper(b, "Nested", on: supervisor, parent: keeps)
+        if try await !assign(nested, "Nested work", text: "HOLD-nested x", ask: older).isError { wrong.append("a helper's own helper was given a job on the lead's ask") }
+
+        // Merged twice: the first ask's id still finds where the work is.
+        try await leadEnds(b, "two")
+        try await turn(b, "Also the footer", hold: "three")
+        let third = try await state(b, "The footer is untidy")
+        _ = try await tool(b, lead, "array_status", ["now": "Same", "ask": ["askId": newer, "mergeInto": third]])
+        _ = try await tool(b, lead, "array_status", ["now": "Waiting on you", "needsYou": "Keep the icon?", "askId": third])
+        _ = try await tool(b, lead, "array_status", ["now": "Same", "ask": ["askId": third, "mergeInto": older]])
+        if (try ask(b, older)?["decision"] as? [String: Any])?["question"] as? String != "Keep the icon?" { wrong.append("a merge dropped the open question") }
+        let named = supervisor.leadAskNamed(newer, lead: lead)
+        if case .success(let id) = named, id.uuidString == older {} else { wrong.append("an ask merged twice is no longer found by its first id: \(named)") }
+        for name in ["three", "keep", "keeptwo", "again", "nested"] { try release(b, name) }
+        try expect(wrong.isEmpty, wrong.joined(separator: "; "))
+        print("Lead ask replay, filing passed: a helper with a build running keeps its job, a retry stays on the ask it repeats, only the lead's own helpers take its jobs, merges keep the question and the id")
+    }
 }

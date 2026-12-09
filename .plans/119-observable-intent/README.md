@@ -452,6 +452,31 @@ Code: `CompanionTaskLedger.holdOpen`, the S6 part of `AgentSupervisor+LeadAsks.s
   held. The Mac shows it.
 - **Two messages on one task:** a message queued behind a running turn joins that turn's task, so
   the task waits for both asks to close.
+- **One ask, one "finished" (review S4).** A correction, a chip answer, a queued message and a
+  merged ask each add a task to the ask. Only one of them speaks: the newest the phone can hear
+  (`phoneTask`, kept once told). The others stay held, so they are quiet for good.
+- **A failed lead turn still reaches the phone (review S5).** If the asks it serves have no job
+  still going, its task is released at once and says "failed". The ask stays open; a later task
+  finishes it, once. A failure while a helper still works stays quiet: the helper's result goes on.
+
+### S3 to S6 review, part 1
+
+- **One rule for History: `isSettledHelper`.** The 30 s sweep, the "Earlier work" button and
+  the archive action all go through `archiveLeadHelper`, which refuses a helper that is running,
+  needs Dylan, failed, was stopped or cut off, has a scheduled wakeup or queued messages, or is a
+  CLI's own subagent. "Earlier work" lists only helpers Array runs itself.
+- **A lead's wakeup keeps its ask open.** `wakeupRequest` records the wakeup on the ask the lead
+  is working on; the ask shows "lead checks back <time>" and closes only after the woken turn.
+- **Cut-off and stopped work** ends after a lead turn about its ask, or after a day; an
+  unrelated turn no longer ends it.
+- **Taking back a chip answer** restores the ask's question (`followUp`); nothing deletes the ask.
+  A chip answer is the whole message or is followed by punctuation, so "Now look at pan" after
+  "No" is a new ask.
+- **Records.** The file is version 2. Ended is written as Not met plus `endedByRule`, which
+  0.7.68 reads as Not met. A 0.7.68 file loads: inline answers close their questions, and a
+  jobless stopped or failed ask ends after a day. The 100-ask cap drops only closed asks.
+- **Declined:** an archived helper with a question is not forced back onto the strip (it cannot
+  be archived now); per-helper saves are not batched; the "Seen" nit.
 
 ### Left over from the S1 review
 
