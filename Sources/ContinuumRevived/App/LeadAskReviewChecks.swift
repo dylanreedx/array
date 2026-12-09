@@ -313,7 +313,7 @@ extension LeadAskChecks {
         func press(_ chip: String, on id: String) async throws {
             try await AgentPresenceChecks.eventually("lead-ask: the question is not on the line") { line.glance?.asks.contains { $0.id == id && $0.decision != nil } == true }
             line.open()
-            try expect(line.list?.answerRails[id]?.qaPressChip(titled: chip) == true, "the answer \(chip) could not be pressed")
+            try expect(line.askMenu?.answerRails[id]?.qaPressChip(titled: chip) == true, "the answer \(chip) could not be pressed")
         }
 
         // One ask the lead never stated, and one it did.
