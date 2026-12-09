@@ -52,6 +52,7 @@ public struct AgentAccountIdentity: Equatable, Sendable, Codable {
         case "business": return "Business"
         case "free": return "Free"
         default:
+            if plan.contains(" ") { return plan }
             return plan.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
@@ -97,6 +98,19 @@ public struct AgentAccountIdentity: Equatable, Sendable, Codable {
             organizationName: nil,
             organizationId: nonEmpty((result["workspaceRouting"] as? [String: Any])?["chatgptAccountId"]),
             plan: nonEmpty(account["planType"]),
+            observedAt: observedAt)
+    }
+
+    /// Antigravity (`agy`) account identity. `agy usage --json` reports quota
+    /// without an email, and ACP `session/new` / `session/resume` carries the
+    /// subscription tier name (e.g. "Google AI Pro") in `_meta.antigravity.tier`.
+    public static func gemini(plan: String? = nil, observedAt: Date) -> AgentAccountIdentity {
+        AgentAccountIdentity(
+            harness: .gemini,
+            email: nil,
+            organizationName: nil,
+            organizationId: nil,
+            plan: plan.flatMap { $0.isEmpty ? nil : $0 },
             observedAt: observedAt)
     }
 

@@ -80,7 +80,7 @@ public enum AgentQuotaWindowKind: Equatable, Hashable, Sendable, Codable {
     /// instead, so it does not come through here.
     public init(providerName: String) {
         switch providerName {
-        case "five_hour", "fiveHour": self = .fiveHour
+        case "five_hour", "fiveHour", "5h": self = .fiveHour
         case "seven_day", "sevenDay", "weekly": self = .sevenDay
         case "spend_limit", "spendLimit": self = .spendLimit
         default: self = .unknown(providerName)
@@ -203,6 +203,8 @@ public enum AgentQuotaTelemetrySource: Equatable, Sendable, Codable {
     /// codex app-server `account/rateLimits/read`, the on-demand twin of
     /// `account/rateLimits/updated`, with the same `rateLimits` body.
     case codexRateLimitsRead
+    /// `agy usage --json`, asked on demand with no model turn.
+    case geminiUsageCommand
     case unknown(String)
 
     private var encodedValue: String {
@@ -211,6 +213,7 @@ public enum AgentQuotaTelemetrySource: Equatable, Sendable, Codable {
         case .codexAccountRateLimits: return "codexAccountRateLimits"
         case .claudeUsageRequest: return "claudeUsageRequest"
         case .codexRateLimitsRead: return "codexRateLimitsRead"
+        case .geminiUsageCommand: return "geminiUsageCommand"
         case .unknown(let raw): return raw
         }
     }
@@ -222,6 +225,7 @@ public enum AgentQuotaTelemetrySource: Equatable, Sendable, Codable {
         case "codexAccountRateLimits": self = .codexAccountRateLimits
         case "claudeUsageRequest": self = .claudeUsageRequest
         case "codexRateLimitsRead": self = .codexRateLimitsRead
+        case "geminiUsageCommand": self = .geminiUsageCommand
         default: self = .unknown(raw)
         }
     }
@@ -237,6 +241,7 @@ public enum AgentQuotaTelemetrySource: Equatable, Sendable, Codable {
         case .codexAccountRateLimits: return "Codex account rate limits"
         case .claudeUsageRequest: return "Claude usage, read on demand"
         case .codexRateLimitsRead: return "Codex rate limits, read on demand"
+        case .geminiUsageCommand: return "Gemini usage, read on demand"
         case .unknown(let raw): return "unknown (\(raw))"
         }
     }
@@ -437,6 +442,69 @@ public enum AgentAccountQuota {
     ) -> AgentAccountQuotaSnapshot? {
         guard let body = result["rateLimits"] as? [String: Any] else { return nil }
         return codexSnapshot(rateLimits: body, observedAt: observedAt, source: .codexRateLimitsRead)
+    }
+
+    /// `agy usage --json` output.
+    ///
+    /// UNITS AGAIN: agy reports `remaining_fraction` (0...1 LEFT), not used
+    /// utilization, so this boundary converts it to `1 - remaining_fraction`.
+    /// agy also lists a separate "Claude and GPT models" (`3p-*`) group; only
+    /// the Gemini group belongs to the Gemini harness.
+    public static func geminiUsageSnapshot(
+        usageJSON data: Data,
+        observedAt: Date
+    ) -> AgentAccountQuotaSnapshot? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let command = root["command"] as? [String: Any],
+              let commandData = command["data"] as? [String: Any],
+              let groups = commandData["groups"] as? [[String: Any]] else { return nil }
+
+        let geminiGroup = groups.first { group in
+            if let name = group["name"] as? String, name.localizedCaseInsensitiveContains("gemini") {
+                return true
+            }
+            if let buckets = group["buckets"] as? [[String: Any]] {
+                return buckets.contains { ($0["id"] as? String)?.hasPrefix("gemini-") == true }
+            }
+            return false
+        }
+        guard let buckets = geminiGroup?["buckets"] as? [[String: Any]] else { return nil }
+
+        var windows: [AgentQuotaWindow] = []
+        for bucket in buckets {
+            guard let windowName = bucket["window"] as? String, !windowName.isEmpty else { continue }
+            let kind = AgentQuotaWindowKind(providerName: windowName)
+            let utilization: Double?
+            if let remaining = fraction(fromFraction: bucket["remaining_fraction"]), remaining <= 1.0 {
+                utilization = max(0, min(1, 1.0 - remaining))
+            } else {
+                utilization = nil
+            }
+            windows.append(AgentQuotaWindow(
+                kind: kind,
+                utilization: utilization,
+                resetsAt: isoDate(bucket["reset_time"])))
+        }
+        // Keep 5h before 7d for deterministic snapshots.
+        windows.sort { lhs, rhs in
+            windowSortRank(lhs.kind) < windowSortRank(rhs.kind)
+        }
+        let snapshot = AgentAccountQuotaSnapshot(
+            harness: .gemini,
+            windows: windows,
+            credits: nil,
+            observedAt: observedAt,
+            source: .geminiUsageCommand)
+        return windows.isEmpty || snapshot.isVacant ? nil : snapshot
+    }
+
+    private static func windowSortRank(_ kind: AgentQuotaWindowKind) -> Int {
+        switch kind {
+        case .fiveHour: return 0
+        case .sevenDay: return 1
+        case .spendLimit: return 2
+        case .unknown: return 3
+        }
     }
 
     // MARK: - value helpers

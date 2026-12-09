@@ -66,7 +66,12 @@ public final class AgentModelCatalog: @unchecked Sendable {
         lock.withLock {
             if let levels = advertisedEfforts[harness] { return levels[model] }
             guard !liveRefreshEnabled, harness != .pi else { return nil }
-            return (harness == .claudeCode ? AgentCatalogQAFixture.claude : AgentCatalogQAFixture.codex).effortLevels[model]
+            switch harness {
+            case .claudeCode: return AgentCatalogQAFixture.claude.effortLevels[model]
+            case .codex: return AgentCatalogQAFixture.codex.effortLevels[model]
+            case .gemini: return AgentCatalogQAFixture.gemini.effortLevels[model]
+            case .pi: return nil
+            }
         }
     }
 
@@ -116,9 +121,9 @@ public final class AgentModelCatalog: @unchecked Sendable {
             case .gemini:
                 if geminiBackendModels.isEmpty, qa {
                     let fixture = AgentCatalogQAFixture.gemini
-                    return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: fixture.models, displayNames: fixture.displayNames, contextWindows: fixture.contextWindows, refreshedAt: refreshedAt, defaultModel: fixture.defaultModel)
+                    return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: fixture.models, displayNames: fixture.displayNames, contextWindows: fixture.contextWindows, effortLevels: fixture.effortLevels, refreshedAt: refreshedAt, defaultModel: fixture.defaultModel)
                 }
-                return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: geminiBackendModels, displayNames: geminiBackendDisplayNames, contextWindows: geminiBackendContextWindows, refreshedAt: refreshedAt, defaultModel: geminiBackendDefault)
+                return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: geminiBackendModels, displayNames: geminiBackendDisplayNames, contextWindows: geminiBackendContextWindows, effortLevels: advertisedEfforts[.gemini] ?? [:], refreshedAt: refreshedAt, defaultModel: geminiBackendDefault)
             case .pi:
                 return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: liveOptions ?? (qa ? AgentCatalogQAFixture.pi : []), displayNames: liveDisplayNames, contextWindows: liveContextWindows, refreshedAt: refreshedAt)
             }
@@ -390,6 +395,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
                 geminiBackendDisplayNames = [:]
                 geminiBackendContextWindows = [:]
                 geminiBackendDefault = nil
+                advertisedEfforts[.gemini] = nil
             }
             readinessByHarness[.gemini] = available ? .ready : .loggedOut
             refreshedAtByHarness[.gemini] = Date()
@@ -403,6 +409,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
             geminiBackendDisplayNames = snapshot.displayNames
             geminiBackendContextWindows = snapshot.contextWindows
             geminiBackendDefault = snapshot.defaultModel
+            advertisedEfforts[.gemini] = snapshot.effortLevels
             readinessByHarness[.gemini] = .ready
             refreshedAtByHarness[.gemini] = Date()
         }
@@ -444,6 +451,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
                 advertisedEfforts[.codex] = snapshot.effortLevels
                 codexBackendModels = snapshot.models; codexBackendDisplayNames = snapshot.displayNames; codexBackendContextWindows = snapshot.contextWindows; codexBackendDefault = snapshot.defaultModel
             case .gemini:
+                advertisedEfforts[.gemini] = snapshot.effortLevels
                 geminiBackendModels = snapshot.models; geminiBackendDisplayNames = snapshot.displayNames; geminiBackendContextWindows = snapshot.contextWindows; geminiBackendDefault = snapshot.defaultModel
             case .pi:
                 advertisedEfforts[.pi] = snapshot.effortLevels

@@ -221,9 +221,9 @@ public struct RoleRegistry: Sendable {
         }
         var thinking = fallback.thinking
         if let declared = role.reasoning {
-            // agy's effort is part of the model id; a separate level would be
-            // accepted here and then never run.
-            guard harness != .gemini, AgentModelConfig.supportedEffort(declared, model: model, harness: .pi) != nil else {
+            guard AgentModelConfig.supportedEffort(
+                declared, model: model, harness: harness == .gemini ? .gemini : .pi
+            ) != nil else {
                 throw Failure.unknownReasoning(role: roleId, reasoning: declared)
             }
             thinking = declared

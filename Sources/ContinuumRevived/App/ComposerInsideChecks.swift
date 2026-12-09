@@ -221,25 +221,21 @@ enum ComposerInsideChecks {
             try expect(contained(chip), "a stall chip must be inside the box")
         }
 
-        // 6. Narrow tiles: the harness collapses to its mark before the model
-        //    reads "Model"; the model keeps a name.
+        // 6. Narrow tiles: the unified provider+model trigger carries the
+        //    provider mark and keeps a model name down through narrow widths
+        //    while the row stays inside the composer box.
         tileView.qaApplyTurnSnapshotForChecks(working)
         composer.qaTypeForChecks("also check the iOS build")
-        var harnessMarkAt: CGFloat?
+        try expect(footer.harnessButton.isHidden && footer.modelButton.selectedIcon != nil,
+                   "the separate harness button must be unified into the provider-marked model trigger")
         var modelLostAt: CGFloat?
         var width: CGFloat = 560
         while width >= 320 {
             tileView.frame.size.width = width
             settle()
-            if harnessMarkAt == nil, footer.harnessButton.qaRenderedTitle.isEmpty { harnessMarkAt = width }
             if modelLostAt == nil, footer.modelButton.qaRenderedTitle == "Model" { modelLostAt = width }
             try expect(contained(row), "at \(width) pt the row must stay inside the box")
             width -= 10
-        }
-        try expect(harnessMarkAt != nil, "a narrow tile must collapse the harness to its mark")
-        if let modelLostAt, let harnessMarkAt {
-            try expect(harnessMarkAt > modelLostAt,
-                       "the harness must collapse before the model loses its name (harness at \(harnessMarkAt), model at \(modelLostAt))")
         }
         tileView.frame.size.width = 360
         settle()
@@ -257,7 +253,7 @@ enum ComposerInsideChecks {
         try expect(mic.isHidden && !action.isHidden && action.presentation.primaryAction == .send,
                    "with dictation off the slot must be Send (disabled until there is text)")
 
-        return "controls inside the box; no resting outline; ring on focus; neutral Stop; mic→Send→Stop slot; split Steer with the shared menu; harness collapses first (mark at \(Int(harnessMarkAt ?? 0)) pt, model kept a name to \(modelLostAt.map { "\(Int($0)) pt" } ?? "320 pt")); stall chips one step off the box"
+        return "controls inside the box; no resting outline; ring on focus; neutral Stop; mic→Send→Stop slot; split Steer with the shared menu; unified provider+model trigger (model kept a name to \(modelLostAt.map { "\(Int($0)) pt" } ?? "320 pt")); stall chips one step off the box"
     }
 
     private static func allSubviews(of view: NSView) -> [NSView] {

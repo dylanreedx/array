@@ -17,7 +17,15 @@ enum ProviderModelGrouping {
     struct Group: Equatable {
         let id: String
         let title: String
+        let iconKey: String?
         let models: [ChoiceItem]
+
+        init(id: String, title: String, iconKey: String? = nil, models: [ChoiceItem]) {
+            self.id = id
+            self.title = title
+            self.iconKey = iconKey
+            self.models = models
+        }
     }
 
     private static let displayNames: [String: String] = [
@@ -103,7 +111,7 @@ private final class ProviderRailButton: NSControl, TokenThemed, AgentPageZoomSca
         glyphLabel.font = .token(.body, zoom: pageZoom)
         glyphLabel.alignment = .center
         addSubview(glyphLabel)
-        if let mark = BrandMark96.mark(forModel: group.id + "/") {
+        if let mark = BrandMark96.mark(forModel: group.iconKey ?? (group.id + "/")) {
             let image = (mark.copy() as? NSImage) ?? mark
             image.isTemplate = true
             markView.image = image
@@ -237,15 +245,28 @@ final class ProviderModelPickerView: NSView, TokenThemed, AgentPageZoomScalable 
     }
 
     var onSelection: ((ChoiceItem) -> Void)?
+    var onGroupSelection: ((String, ChoiceItem) -> Void)?
     var onDismiss: (() -> Void)?
 
-    init(items: [ChoiceItem], selectedID: String?, zoom: AgentPageZoom = .default) {
+    convenience init(items: [ChoiceItem], selectedID: String?, zoom: AgentPageZoom = .default) {
         let groups = ProviderModelGrouping.groups(
             from: items,
             displayNames: AgentModelCatalog.shared.displayNamesSnapshot())
+        let initialGroup = selectedID.map(ProviderModelGrouping.provider(forID:)) ?? groups.first?.id ?? "other"
+        self.init(groups: groups, selectedGroupID: initialGroup, selectedModelID: selectedID, zoom: zoom)
+    }
+
+    init(
+        groups: [ProviderModelGrouping.Group],
+        selectedGroupID: String,
+        selectedModelID: String?,
+        zoom: AgentPageZoom = .default
+    ) {
         self.groups = groups
-        self.selectedModelID = selectedID
-        self.selectedGroupID = selectedID.map(ProviderModelGrouping.provider(forID:)) ?? groups.first?.id ?? "other"
+        self.selectedModelID = selectedModelID
+        self.selectedGroupID = groups.contains(where: { $0.id == selectedGroupID })
+            ? selectedGroupID
+            : (groups.first?.id ?? "other")
         self.pageZoom = zoom
         self.listPaneSize = ProviderModelPickerView.paneSize(for: groups, zoom: zoom)
         super.init(frame: .zero)
@@ -269,7 +290,7 @@ final class ProviderModelPickerView: NSView, TokenThemed, AgentPageZoomScalable 
             railButtons.append(button)
             addSubview(button)
         }
-        installList(for: selectedGroupID)
+        installList(for: self.selectedGroupID)
         applyTokens()
         setAccessibilityLabel("Model picker")
     }
@@ -357,7 +378,11 @@ final class ProviderModelPickerView: NSView, TokenThemed, AgentPageZoomScalable 
             selectedID: group.models.contains(where: { $0.id == selectedModelID }) ? selectedModelID : nil
         )
         list.applyPageZoom(pageZoom)
-        list.onSelection = { [weak self] item in self?.onSelection?(item) }
+        list.onSelection = { [weak self] item in
+            guard let self else { return }
+            self.onGroupSelection?(groupID, item)
+            self.onSelection?(item)
+        }
         list.onDismiss = { [weak self] in self?.onDismiss?() }
         addSubview(list)
         listView = list
@@ -460,9 +485,37 @@ final class ProviderModelPopoverController {
         relativeTo view: NSView,
         onSelection: @escaping (ChoiceItem) -> Void
     ) {
-        dismiss()
         guard !items.isEmpty else { return }
         let picker = ProviderModelPickerView(items: items, selectedID: selectedID, zoom: pageZoom)
+        present(picker: picker, anchor: anchor, relativeTo: view) { _, item in
+            onSelection(item)
+        }
+    }
+
+    func present(
+        groups: [ProviderModelGrouping.Group],
+        selectedGroupID: String,
+        selectedModelID: String?,
+        anchor: NSRect,
+        relativeTo view: NSView,
+        onSelection: @escaping (String, ChoiceItem) -> Void
+    ) {
+        guard !groups.isEmpty else { return }
+        let picker = ProviderModelPickerView(
+            groups: groups,
+            selectedGroupID: selectedGroupID,
+            selectedModelID: selectedModelID,
+            zoom: pageZoom)
+        present(picker: picker, anchor: anchor, relativeTo: view, onSelection: onSelection)
+    }
+
+    private func present(
+        picker: ProviderModelPickerView,
+        anchor: NSRect,
+        relativeTo view: NSView,
+        onSelection: @escaping (String, ChoiceItem) -> Void
+    ) {
+        dismiss()
         pickerView = picker
         guard let window = view.window else { return }
 
@@ -495,9 +548,9 @@ final class ProviderModelPopoverController {
         anchorView = view
         parentWindow = window
 
-        picker.onSelection = { [weak self] item in
+        picker.onGroupSelection = { [weak self] groupID, item in
             self?.dismiss()
-            onSelection(item)
+            onSelection(groupID, item)
         }
         picker.onDismiss = { [weak self] in self?.dismiss() }
 
@@ -573,6 +626,10 @@ final class ProviderModelPopoverController {
 @MainActor
 final class ProviderModelButton: ChoiceButton {
     private let providerPopover = ProviderModelPopoverController()
+    /// When set, the left rail shows these explicit provider/harness groups
+    /// (with their own logos and tooltips) rather than grouping `items` by id prefix.
+    var explicitGroupsProvider: (() -> (groups: [ProviderModelGrouping.Group], selectedGroupID: String))?
+    var onGroupModelSelection: ((String, ChoiceItem) -> Void)?
 
     override var presentedPopoverIsVisible: Bool { providerPopover.isPresented }
     override func dismissPresentedPopover() { providerPopover.dismiss() }
@@ -589,6 +646,25 @@ final class ProviderModelButton: ChoiceButton {
         // a relaunch (throttled; inert in QA, which never enables refresh).
         AgentModelCatalog.shared.requestRefresh()
         providerPopover.pageZoom = pageZoom
+        if let provider = explicitGroupsProvider {
+            let resolved = provider()
+            providerPopover.present(
+                groups: resolved.groups,
+                selectedGroupID: resolved.selectedGroupID,
+                selectedModelID: selectedID,
+                anchor: bounds,
+                relativeTo: self
+            ) { [weak self] groupID, item in
+                guard let self else { return }
+                if let onGroupModelSelection = self.onGroupModelSelection {
+                    onGroupModelSelection(groupID, item)
+                } else {
+                    self.handleSelection(item)
+                    _ = self.sendAction(self.action, to: self.target)
+                }
+            }
+            return
+        }
         providerPopover.present(
             items: items, selectedID: selectedID, anchor: bounds, relativeTo: self
         ) { [weak self] item in
@@ -718,26 +794,27 @@ extension ProviderModelButton {
         try expect(chromeLayer?.animation(forKey: ChoicePanelMotion.enterKey) == nil && chromeLayer?.filters?.isEmpty ?? true,
                    "the settled picker still carries its entrance blur")
         try expect(button.presentedPopoverIsVisible, "picker panel should be visible after present")
-        try expect(picker.qaProviderIDs == ["openai-codex", "anthropic"],
-                   "rail lists the catalogue's providers, got \(picker.qaProviderIDs)")
-        try expect(picker.qaSelectedProviderID == "openai-codex",
-                   "picker opens on the selected model's provider")
+        try expect(picker.qaProviderIDs == AgentHarness.allCases.map(\.rawValue),
+                   "rail lists every harness by logo and tooltip, got \(picker.qaProviderIDs)")
+        try expect(picker.qaSelectedProviderID == AgentHarness.pi.rawValue,
+                   "picker opens on the selected harness, got \(picker.qaSelectedProviderID)")
         // No unreachable rows: the list does not scroll, so anything taller than
         // the pane is clipped and the picker reads as frozen (the 0.4.7 regression).
         try expect(picker.qaListContentFitsPane,
                    "every model row must fit the pane — ChoiceListView does not scroll, so a taller list is unreachable")
-        try expect(picker.qaVisibleModelIDs == ["openai-codex/gpt-a", "openai-codex/gpt-b"],
-                   "right pane lists the active provider's models, got \(picker.qaVisibleModelIDs)")
+        try expect(picker.qaVisibleModelIDs == ["openai-codex/gpt-a", "openai-codex/gpt-b", "anthropic/claude-x"],
+                   "right pane lists the active harness's models, got \(picker.qaVisibleModelIDs)")
 
-        // 3. Switching providers swaps the pane without resizing the panel.
+        // 3. Switching providers on the left rail swaps the right pane without resizing the panel.
         let widthBefore = button.qaPickerView.flatMap { $0.window?.frame.width }
-        picker.selectProviderForQA("anthropic")
-        try expect(picker.qaVisibleModelIDs == ["anthropic/claude-x"],
-                   "switching the rail swaps the model pane, got \(picker.qaVisibleModelIDs)")
-        try expect(picker.qaVisibleModelTitles == ["Claude X"] && picker.qaVisibleModelDetails == ["claude-x"],
-                   "the live surface renders the display name with the id caption, got \(picker.qaVisibleModelTitles)/\(picker.qaVisibleModelDetails)")
+        picker.selectProviderForQA(AgentHarness.gemini.rawValue)
+        try expect(picker.qaVisibleModelIDs == AgentCatalogQAFixture.gemini.models,
+                   "switching the rail to Gemini shows Gemini's clean base models, got \(picker.qaVisibleModelIDs)")
+        try expect(picker.qaVisibleModelTitles.first == "Gemini 4 Neon",
+                   "Gemini rail pane renders clean base display names, got \(picker.qaVisibleModelTitles)")
         try expect(button.qaPickerView.flatMap { $0.window?.frame.width } == widthBefore,
                    "provider switch must not resize the panel")
+        picker.selectProviderForQA(AgentHarness.pi.rawValue)
 
         // 4. Render gate + artifact before the choose dismisses the panel.
         guard let rep = picker.bitmapImageRepForCachingDisplay(in: picker.bounds) else {
@@ -891,5 +968,69 @@ extension ProviderModelButton {
                    "footer did not fit its model/effort titles in the Send row (width \(fillFooter.bounds.width)) — the effort picker truncates")
         let touched = standardGuard.finish()
         try expect(touched.isEmpty, "the leg wrote the owner's agent keys in the standard defaults domain: \(touched)")
+
+        if let stillsPath = ProcessInfo.processInfo.environment["CONTINUUM_GEMINI_PICKER_STILLS_DIR"],
+           !stillsPath.isEmpty {
+            try captureGeminiMergedPickerStills(to: URL(fileURLWithPath: stillsPath, isDirectory: true))
+        }
+    }
+
+    private static func captureGeminiMergedPickerStills(to directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.claude)
+        AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.codex)
+        AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.gemini)
+        defer { AgentModelCatalog.shared.resetForQA() }
+
+        let modes: [(name: String, appearance: NSAppearance.Name, theme: TokenTheme)] = [
+            ("light", .aqua, .light),
+            ("dark", .darkAqua, .dark),
+        ]
+        for mode in modes {
+            let appearance = NSAppearance(named: mode.appearance)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 520, height: 120),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = appearance
+            window.isOpaque = true
+            let host = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 120))
+            host.wantsLayer = true
+            host.layer?.backgroundColor = AgentSurfaceRole.composer.color.cgColor(for: mode.theme)
+            let footer = AgentComposerFooterView(frame: NSRect(x: 16, y: 44, width: 488, height: AgentComposerFooterView.height))
+            host.addSubview(footer)
+            window.contentView = host
+            footer.apply(AgentLaunchSelection(harness: .gemini, model: "google/gemini-4-neon", thinking: "medium"))
+            footer.applyTokens()
+            host.layoutSubtreeIfNeeded()
+            footer.layoutSubtreeIfNeeded()
+            window.orderFrontOffscreenForChecks()
+
+            let closedRect = NSRect(x: 8, y: 36, width: 320, height: AgentComposerFooterView.height + 16)
+            if let rep = host.bitmapImageRepForCachingDisplay(in: closedRect) {
+                host.cacheDisplay(in: closedRect, to: rep)
+                try rep.representation(using: .png, properties: [:])?
+                    .write(to: directory.appendingPathComponent("composer-closed-\(mode.name).png"))
+            }
+
+            if let button = footer.modelButton as? ProviderModelButton {
+                button.presentPopover()
+                if let picker = button.qaPickerView, let panel = picker.window {
+                    panel.appearance = appearance
+                    picker.appearance = appearance
+                    picker.applyTokens()
+                    picker.layoutSubtreeIfNeeded()
+                    if let rep = picker.bitmapImageRepForCachingDisplay(in: picker.bounds) {
+                        picker.cacheDisplay(in: picker.bounds, to: rep)
+                        try rep.representation(using: .png, properties: [:])?
+                            .write(to: directory.appendingPathComponent("picker-open-\(mode.name).png"))
+                    }
+                }
+                button.dismissPresentedPopover()
+            }
+            window.orderOut(nil)
+        }
     }
 }

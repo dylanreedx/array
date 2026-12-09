@@ -444,8 +444,10 @@ struct SettingsFieldRow: View {
         case let .choice(key, _, _, _, _) where key == AgentBackendConfig.key:
             SettingsChoiceButtonRow(model: model, row: row, identifier: "settings.agentCLI")
         case let .choice(key, _, _, _, _) where key == AgentModelConfig.thinkingKey:
-            // agy's model ids carry the effort, so the Model row already chose it.
-            if AgentComposerFooterView.hasEffortPicker(model.currentHarness) {
+            if AgentComposerFooterView.hasEffortPicker(
+                model.currentHarness,
+                model: model.storedModel
+            ) {
                 SettingsChoiceButtonRow(model: model, row: row, identifier: "settings.agentEffort")
             }
         case let .choice(key, _, _, _, _) where key == AppTheme.defaultsKey:

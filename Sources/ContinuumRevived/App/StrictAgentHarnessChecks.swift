@@ -248,4 +248,52 @@ func runStrictAgentHarnessChecks() throws {
     try expect(namingSupervisor.records[geminiAgent]?.displayName == "Check the config file"
                && (try? namingStore.load(id: geminiAgent))??.displayName == "Check the config file",
                "agy's title did not reach the record and the store")
+
+    // Production Gemini launch config witness:
+    // (a) With a loaded catalogue, a base Gemini id resolves to the exact
+    //     suffixed agy model id (`gemini-4-neon-high`).
+    // (b) With an empty/unloaded catalogue, the production launch path must
+    //     NEVER send the bare base id (`gemini-4-neon`) to agy — it must refuse
+    //     the launch with a plain reason instead.
+    AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.gemini)
+    defer { AgentModelCatalog.shared.resetForQA() }
+    let loadedNeon = record(.gemini, model: "google/gemini-4-neon")
+    let loadedConfig: GeminiAgentRunner.Config? = AgentSupervisor.geminiRunnerConfig(for: loadedNeon)
+    try expect(loadedConfig?.model == "gemini-4-neon-high",
+               "loaded catalogue must resolve google/gemini-4-neon + high -> gemini-4-neon-high, got \(String(describing: loadedConfig?.model))")
+    let loadedRunner = AgentSupervisor.productionRunner(for: launch(loadedNeon))
+    try expect(loadedRunner is GeminiAgentRunner,
+               "loaded catalogue must construct GeminiAgentRunner")
+
+    let emptySnapshot = AgentHarnessCatalogSnapshot(harness: .gemini, readiness: .checking, models: [])
+    let emptyCatalogConfig: GeminiAgentRunner.Config? = AgentSupervisor.geminiRunnerConfig(for: loadedNeon, catalog: emptySnapshot)
+    let emptyCatalogRunner = AgentSupervisor.geminiRunner(for: loadedNeon, catalog: emptySnapshot)
+    try expect(emptyCatalogConfig == nil && !(emptyCatalogRunner is GeminiAgentRunner),
+               "empty Gemini catalogue must refuse launch instead of sending bare base id (got config.model=\(String(describing: emptyCatalogConfig?.model)), runner=\(type(of: emptyCatalogRunner)))")
+
+    // Legacy suffixed id still launches even before the catalogue loads.
+    let legacySuffixed = record(.gemini, model: "google/gemini-4-hydrogen-low")
+    let legacyConfig: GeminiAgentRunner.Config? = AgentSupervisor.geminiRunnerConfig(for: legacySuffixed, catalog: emptySnapshot)
+    try expect(legacyConfig?.model == "gemini-4-hydrogen-low",
+               "legacy suffixed Gemini id must still pass through verbatim, got \(String(describing: legacyConfig?.model))")
+
+    // Unsupported effort on a Gemini model (e.g. xhigh on Carbon) must sync
+    // the effective effort onto the record so the composer never hides what ran.
+    AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.gemini)
+    let effortRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("strict-harness-gemini-effort-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: effortRoot, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: effortRoot) }
+    let effortRunner = ScriptedAgentRunner(script: [
+        .turnStarted(threadId: "gemini-effort", turnId: "gemini-effort#1"),
+        .turnCompleted(threadId: "gemini-effort", turnId: "gemini-effort#1", outcome: .completed, errorMessage: nil),
+    ])
+    let effortStore = AgentStore(applicationSupportDirectory: effortRoot)
+    let effortSupervisor = AgentSupervisor(store: effortStore, makeRunner: { _ in effortRunner })
+    let carbonAgent = effortSupervisor.spawn(
+        role: nil, prompt: nil, cwd: effortRoot, harness: .gemini,
+        model: "google/gemini-4-carbon", thinking: "xhigh")
+    try expect(effortSupervisor.send("Check effort sync", to: carbonAgent), "Carbon agent refused prompt")
+    try expect(effortSupervisor.records[carbonAgent]?.thinking == "medium",
+               "unsupported xhigh on Carbon must sync effective effort (medium) onto record, got \(String(describing: effortSupervisor.records[carbonAgent]?.thinking))")
 }

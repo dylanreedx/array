@@ -20,20 +20,89 @@ private func runGeminiBackendPolicyChecks() {
            "GeminiCLIBackend strips the google/ prefix")
     expect(GeminiCLIBackend.modelArgument(forCatalogId: "gemini-4-neon-high") == "gemini-4-neon-high",
            "GeminiCLIBackend passes bare ids through")
+    expect(GeminiCLIBackend.modelArgument(
+        forCatalogId: "google/gemini-4-neon",
+        thinking: "high",
+        supportedEfforts: ["low", "medium", "high", "xhigh"]) == "gemini-4-neon-high",
+           "GeminiCLIBackend reconstructs exact agy modelId from base model + thinking")
+    expect(GeminiCLIBackend.modelArgument(
+        forCatalogId: "google/gemini-4-carbon",
+        thinking: "xhigh",
+        supportedEfforts: ["low", "medium", "high"]) == "gemini-4-carbon-medium",
+           "unsupported thinking falls back to medium when available")
+    expect(GeminiCLIBackend.modelArgument(
+        forCatalogId: "google/gemini-pro-orchestrator-neon",
+        thinking: "high",
+        supportedEfforts: []) == "gemini-pro-orchestrator-neon",
+           "standalone Gemini models pass through without an effort suffix")
 
-    // The recorded `agy models` listing, verbatim. Effort is part of each id;
-    // the Claude rows agy also serves stay on Claude Code.
+    // The recorded `agy models` listing: effort-suffixed families collapse to
+    // base models with canonical effortLevels; standalone Orchestrator models
+    // stay standalone; Claude rows stay on Claude Code.
     let catalog = AgentCatalogQAFixture.gemini
     expect(catalog.harness == .gemini && catalog.readiness == .ready, "the agy listing parses as a ready Gemini catalogue")
-    expect(catalog.models.first == "google/gemini-4-neon-high", "agy's own order is kept: \(catalog.models.prefix(3))")
-    expect(catalog.models.count == 14, "every gemini-* row and nothing else: \(catalog.models)")
-    expect(catalog.models.contains("google/gemini-4-hydrogen-low"), "Hydrogen (Low) is offered by its exact id")
+    expect(catalog.models == [
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-pro-orchestrator-neon",
+        "google/gemini-pro-orchestrator",
+        "google/gemini-pro-orchestrator-argon",
+    ], "effort variants collapse into base models in agy's order: \(catalog.models)")
     expect(!catalog.models.contains { $0.contains("claude") }, "agy's Claude models must not be offered on the Gemini harness")
-    expect(catalog.displayNames["google/gemini-4-hydrogen-xhigh"] == "Gemini 4 Hydrogen (XHigh)", "agy's names are kept verbatim")
-    expect(catalog.effortLevels.isEmpty, "the Gemini harness publishes no separate effort list; the id carries it")
+    expect(catalog.displayNames["google/gemini-4-neon"] == "Gemini 4 Neon", "base display name strips trailing effort tag")
+    expect(catalog.displayNames["google/gemini-4-hydrogen"] == "Gemini 4 Hydrogen", "Hydrogen display name strips trailing effort tag")
+    expect(catalog.displayNames["google/gemini-pro-orchestrator-neon"] == "Orchestrator (Neon)", "non-effort tags stay intact")
+    expect(catalog.effortLevels["google/gemini-4-neon"] == ["low", "medium", "high", "xhigh"],
+           "Neon efforts are sorted canonically: \(String(describing: catalog.effortLevels["google/gemini-4-neon"]))")
+    expect(catalog.effortLevels["google/gemini-4-carbon"] == ["low", "medium", "high"],
+           "Carbon efforts are sorted canonically: \(String(describing: catalog.effortLevels["google/gemini-4-carbon"]))")
+    expect(catalog.effortLevels["google/gemini-4-hydrogen"] == ["low", "medium", "high", "xhigh"],
+           "Hydrogen efforts are sorted canonically: \(String(describing: catalog.effortLevels["google/gemini-4-hydrogen"]))")
+    expect(catalog.effortLevels["google/gemini-pro-orchestrator-neon"] == nil,
+           "standalone Orchestrator models advertise no effort list")
     expect(GeminiCLIBackend.parseModelsListing("Fetching available models...\n") == nil, "a listing with no model is not a catalogue")
     expect(GeminiCLIBackend.parseModelsListing("claude-opus-5-5-high\tClaude Opus 5.5 (High)\n") == nil,
            "an account with only Claude models has no Gemini catalogue")
+
+    // `agy usage --json` parsing: converts remaining_fraction -> used fraction,
+    // reads 5h + weekly reset times, and ignores the 3p Claude/GPT group.
+    let usageJSON = Data("""
+    {
+      "status": "SUCCESS",
+      "command": {
+        "name": "usage",
+        "data": {
+          "groups": [
+            {
+              "name": "Gemini Models",
+              "buckets": [
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.39, "reset_time": "2026-12-14T15:04:11Z"},
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.89, "reset_time": "2026-12-09T22:37:33Z"}
+              ]
+            },
+            {
+              "name": "Claude and GPT models",
+              "buckets": [
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-14T16:36:54Z"},
+                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0}
+              ]
+            }
+          ]
+        }
+      }
+    }
+    """.utf8)
+    let observedAt = Date(timeIntervalSince1970: 1_796_840_000)
+    let quota = AgentAccountQuota.geminiUsageSnapshot(usageJSON: usageJSON, observedAt: observedAt)
+    expect(quota?.harness == .gemini && quota?.source == .geminiUsageCommand, "agy usage parses as a Gemini quota snapshot")
+    expect(quota?.windows.count == 2, "only Gemini 5h and weekly windows are kept: \(String(describing: quota?.windows))")
+    let fiveH = quota?.window(.fiveHour)
+    let sevenD = quota?.window(.sevenDay)
+    expect(fiveH?.utilization.map { abs($0 - 0.11) < 0.0001 } == true && fiveH?.resetsAt != nil,
+           "5h converts remaining_fraction 0.89 -> 0.11 used with reset time: \(String(describing: fiveH))")
+    expect(sevenD?.utilization.map { abs($0 - 0.61) < 0.0001 } == true && sevenD?.resetsAt != nil,
+           "weekly converts remaining_fraction 0.39 -> 0.61 used with reset time: \(String(describing: sevenD))")
 
     expect(AgentHarnessConfig.isProviderCompatible(model: "google/gemini-4-hydrogen-low", harness: .gemini),
            "the Gemini harness owns google/* models")
@@ -77,6 +146,27 @@ private func writeFakeAgy(in binDir: URL, log: URL) throws {
             sys.stderr.write("Error: failed to fetch models: dial tcp: network is unreachable\\n")
             sys.exit(1)
         sys.stdout.write(\(String(reflecting: listing)))
+        sys.exit(0)
+    if args[:1] == ["usage"]:
+        if signed_out:
+            sys.stdout.write("Error: Please sign in to view usage.\\n")
+            sys.exit(1)
+        payload = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.4, "reset_time": "2026-12-14T15:04:11Z"},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.85, "reset_time": "2026-12-09T22:37:33Z"},
+                        ]
+                    }]
+                }
+            }
+        }
+        sys.stdout.write(json.dumps(payload) + "\\n")
         sys.exit(0)
     if args[:1] != ["acp"]:
         sys.exit(2)
@@ -199,17 +289,31 @@ private func runGeminiReadinessChecks() throws {
     signedIn.probeGeminiBackend(command: command, timeout: 10)
     let ready = signedIn.snapshot(for: .gemini)
     expect(ready.readiness == .ready, "a listing from agy means ready: \(ready.readiness)")
-    expect(ready.models == ["google/gemini-4-hydrogen-low", "google/gemini-4-neon-high"],
-           "the live probe offers agy's gemini rows verbatim, in its order: \(ready.models)")
+    expect(ready.models == ["google/gemini-4-hydrogen", "google/gemini-4-neon"],
+           "the live probe decomposes agy's effort-suffixed gemini rows into base models: \(ready.models)")
+    expect(ready.effortLevels["google/gemini-4-hydrogen"] == ["low"]
+           && ready.effortLevels["google/gemini-4-neon"] == ["high"],
+           "the live probe preserves exact effort levels per base model: \(ready.effortLevels)")
+
+    let usageReading = AgentAccountUsageProbe.readGemini(command: command, timeout: 10)
+    expect(usageReading.identity?.harness == .gemini && !usageReading.signedOut,
+           "readGemini returns a Gemini account identity when signed in")
+    expect(usageReading.quota?.window(.fiveHour)?.utilization.map { abs($0 - 0.15) < 0.0001 } == true
+           && usageReading.quota?.window(.sevenDay)?.utilization.map { abs($0 - 0.60) < 0.0001 } == true,
+           "readGemini parses 5h and weekly windows from `agy usage --json`: \(String(describing: usageReading.quota))")
 
     try "".write(to: signedOutFile, atomically: true, encoding: .utf8)
     let signedOut = AgentModelCatalog()
     signedOut.probeGeminiBackend(command: command, timeout: 10)
     let out = signedOut.snapshot(for: .gemini)
     expect(out.readiness == .loggedOut, "agy's signed-out refusal means signed out: \(out.readiness)")
+    let signedOutUsage = AgentAccountUsageProbe.readGemini(command: command, timeout: 10)
+    expect(signedOutUsage.identity == nil && signedOutUsage.quota == nil && signedOutUsage.signedOut,
+           "readGemini reports signedOut when agy asks to sign in")
     let probes = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
-    expect(probes.components(separatedBy: "\n").filter { $0.hasPrefix("argv") }.allSatisfy { $0 == "argv models" },
-           "readiness runs only `agy models`: \(probes)")
+    expect(probes.components(separatedBy: "\n").filter { $0.hasPrefix("argv") }.allSatisfy {
+        $0 == "argv models" || $0 == "argv usage --json"
+    }, "readiness and usage run only `agy models` and `agy usage --json`: \(probes)")
 }
 #endif
 

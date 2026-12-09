@@ -59,33 +59,190 @@ public enum GeminiCLIBackend {
         return "agy models failed: " + SecretRedactor.redactLocalDiagnostics(String(line.prefix(200)))
     }
 
+    /// Canonical effort order matching `agy --effort` and Codex/Claude pickers.
+    public static let canonicalEffortOrder = ["none", "low", "medium", "high", "xhigh", "max"]
+
     /// `google/<id>` catalogue id -> the exact `agy` model id.
     public static func modelArgument(forCatalogId id: String) -> String {
         guard let slash = id.firstIndex(of: "/") else { return id }
         return String(id[id.index(after: slash)...])
     }
 
+    /// Outcome of resolving a Gemini catalogue id + thinking level against the
+    /// loaded catalogue. Never invents or forwards a bare base id (`gemini-4-neon`)
+    /// when the catalogue has not loaded yet.
+    public enum ResolvedModelArgument: Equatable, Sendable {
+        /// Exact verbatim `agy` model id to send to `session/set_model`, plus
+        /// the effective effort level (nil for standalone/legacy models).
+        case resolved(modelId: String, effectiveThinking: String?)
+        /// Catalogue has not loaded Gemini models yet (or does not list this
+        /// bare id); callers must refuse launch with `reason` instead of
+        /// sending an unverified bare id to `agy`.
+        case catalogNotLoaded(reason: String)
+    }
+
+    /// Resolves a Gemini catalogue id + selected effort against the loaded
+    /// `AgentHarnessCatalogSnapshot`.
+    /// - Legacy suffixed ids (`google/gemini-4-hydrogen-low`) are already exact
+    ///   and resolve immediately even before the catalogue loads.
+    /// - When the catalogue is empty/unloaded, bare base ids return
+    ///   `.catalogNotLoaded` so the supervisor refuses launch cleanly instead
+    ///   of sending an invalid bare id to `agy`.
+    /// - When the model has `effortLevels`, returns the exact suffixed `agy` id
+    ///   along with `effectiveThinking` so the supervisor can persist any
+    ///   clamped effort back onto the record.
+    public static func resolveModelArgument(
+        forCatalogId id: String,
+        thinking: String?,
+        catalog: AgentHarnessCatalogSnapshot
+    ) -> ResolvedModelArgument {
+        let bare = modelArgument(forCatalogId: id)
+        if splitEffortVariant(rawId: bare) != nil {
+            return .resolved(modelId: bare, effectiveThinking: nil)
+        }
+        guard !catalog.models.isEmpty else {
+            return .catalogNotLoaded(
+                reason: "Gemini model list has not loaded yet. Wait for Antigravity (agy) to finish checking models and try again.")
+        }
+        if let efforts = catalog.effortLevels[id], !efforts.isEmpty {
+            let chosen: String
+            if let thinking, efforts.contains(thinking) {
+                chosen = thinking
+            } else if efforts.contains(AgentModelConfig.defaultThinking) {
+                chosen = AgentModelConfig.defaultThinking
+            } else {
+                chosen = efforts[0]
+            }
+            return .resolved(modelId: "\(bare)-\(chosen)", effectiveThinking: chosen)
+        }
+        if catalog.models.contains(id) {
+            return .resolved(modelId: bare, effectiveThinking: nil)
+        }
+        return .catalogNotLoaded(
+            reason: "Gemini model \"\(bare)\" is not in the loaded Antigravity (agy) model list. Choose an available Gemini model in the composer.")
+    }
+
+    /// Resolves a Gemini catalogue id + selected effort into the exact `agy`
+    /// `modelId` that `session/set_model` expects (e.g. `google/gemini-4-neon`
+    /// + `high` -> `gemini-4-neon-high`). Standalone models without effort
+    /// variants (like `gemini-pro-orchestrator-neon`) and already-suffixed
+    /// legacy ids pass through verbatim.
+    public static func modelArgument(
+        forCatalogId id: String,
+        thinking: String?,
+        supportedEfforts: [String]?
+    ) -> String {
+        let bare = modelArgument(forCatalogId: id)
+        guard let efforts = supportedEfforts, !efforts.isEmpty else { return bare }
+        if let thinking, efforts.contains(thinking) {
+            return "\(bare)-\(thinking)"
+        }
+        if efforts.contains(AgentModelConfig.defaultThinking) {
+            return "\(bare)-\(AgentModelConfig.defaultThinking)"
+        }
+        return "\(bare)-\(efforts[0])"
+    }
+
+    /// Splits an effort-suffixed `agy` id (`gemini-4-neon-high` or
+    /// `google/gemini-4-neon-high`) into its base stem (`gemini-4-neon`) and
+    /// effort token (`high`). Returns nil for standalone models such as
+    /// `gemini-pro-orchestrator-neon`.
+    public static func splitEffortVariant(rawId: String) -> (base: String, effort: String)? {
+        let bare = modelArgument(forCatalogId: rawId)
+        guard bare.hasPrefix("gemini-") else { return nil }
+        for effort in canonicalEffortOrder {
+            let suffix = "-\(effort)"
+            if bare.hasSuffix(suffix) {
+                let stem = String(bare.dropLast(suffix.count))
+                if stem.count > "gemini-".count {
+                    return (stem, effort)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Strips a matching trailing `(High)` / `(XHigh)` tag from an `agy models`
+    /// display name when decomposing effort variants into a base model + effort
+    /// picker.
+    private static func stripEffortTag(fromDisplayName name: String, effort: String) -> String? {
+        guard name.hasSuffix(")"), let open = name.lastIndex(of: "(") else { return nil }
+        let tag = name[name.index(after: open)..<name.index(before: name.endIndex)]
+            .trimmingCharacters(in: .whitespaces)
+        guard tag.lowercased() == effort.lowercased() else { return nil }
+        let base = name[..<open].trimmingCharacters(in: .whitespaces)
+        return base.isEmpty ? nil : base
+    }
+
     /// Parses `agy models` output. `agy` also lists models served by other
     /// vendors (Claude); those stay on their own harness, so only `gemini-*`
-    /// ids are offered here, verbatim and in the CLI's order. The CLI's first
-    /// Gemini row is the seed for a new agent. Effort is part of each id
-    /// (`gemini-4-hydrogen-low`), so no separate effort list is published.
+    /// ids are offered here. Effort-suffixed families (`gemini-4-neon-{low,
+    /// medium,high,xhigh}`) are grouped into one base model (`google/gemini-4-neon`)
+    /// with sorted `effortLevels` so Gemini shares the same model + effort
+    /// composer UI as Claude Code and Codex, while `modelArgument(forCatalogId:
+    /// thinking:supportedEfforts:)` reconstructs the exact verbatim `agy` id
+    /// for `session/set_model`.
     public static func parseModelsListing(_ text: String) -> AgentHarnessCatalogSnapshot? {
-        var models: [String] = []
-        var displayNames: [String: String] = [:]
+        var rawRows: [(id: String, displayName: String?)] = []
+        var seenRawIds: Set<String> = []
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let columns = rawLine.split(separator: "\t", maxSplits: 1).map {
                 $0.trimmingCharacters(in: .whitespaces)
             }
             guard let id = columns.first, id.hasPrefix("gemini-"), !id.contains(" ") else { continue }
-            let qualified = "\(catalogueProvider)/\(id)"
-            guard !models.contains(qualified) else { continue }
-            models.append(qualified)
-            if columns.count == 2, !columns[1].isEmpty { displayNames[qualified] = columns[1] }
+            guard seenRawIds.insert(id).inserted else { continue }
+            let name = columns.count == 2 && !columns[1].isEmpty ? columns[1] : nil
+            rawRows.append((id: id, displayName: name))
         }
-        guard !models.isEmpty else { return nil }
+        guard !rawRows.isEmpty else { return nil }
+
+        var variantCountByBase: [String: Int] = [:]
+        for row in rawRows {
+            if let split = splitEffortVariant(rawId: row.id) {
+                variantCountByBase[split.base, default: 0] += 1
+            }
+        }
+
+        var models: [String] = []
+        var displayNames: [String: String] = [:]
+        var effortSets: [String: Set<String>] = [:]
+
+        for row in rawRows {
+            if let split = splitEffortVariant(rawId: row.id),
+               (variantCountByBase[split.base, default: 0] >= 2
+                || row.displayName.flatMap({ stripEffortTag(fromDisplayName: $0, effort: split.effort) }) != nil) {
+                let qualifiedBase = "\(catalogueProvider)/\(split.base)"
+                if !models.contains(qualifiedBase) {
+                    models.append(qualifiedBase)
+                }
+                if displayNames[qualifiedBase] == nil,
+                   let rawName = row.displayName,
+                   let baseName = stripEffortTag(fromDisplayName: rawName, effort: split.effort) {
+                    displayNames[qualifiedBase] = baseName
+                }
+                effortSets[qualifiedBase, default: []].insert(split.effort)
+            } else {
+                let qualified = "\(catalogueProvider)/\(row.id)"
+                if !models.contains(qualified) {
+                    models.append(qualified)
+                }
+                if let rawName = row.displayName {
+                    displayNames[qualified] = rawName
+                }
+            }
+        }
+
+        var effortLevels: [String: [String]] = [:]
+        for (modelId, set) in effortSets {
+            effortLevels[modelId] = canonicalEffortOrder.filter { set.contains($0) }
+        }
+
         return AgentHarnessCatalogSnapshot(
-            harness: .gemini, readiness: .ready, models: models, displayNames: displayNames)
+            harness: .gemini,
+            readiness: .ready,
+            models: models,
+            displayNames: displayNames,
+            effortLevels: effortLevels)
     }
 
     /// CLI arguments for launching `agy acp`. Permissions are skipped for parity
@@ -167,6 +324,10 @@ private final class GeminiStderrTail: @unchecked Sendable {
 public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendable {
     public struct Config: Sendable {
         public var model: String
+        /// Optional catalogue id (e.g. `google/gemini-4-neon`) used for
+        /// transcript/context-meter metadata lookups when `model` is an
+        /// effort-suffixed `agy` wire id (`gemini-4-neon-high`).
+        public var catalogModel: String?
         public var cwd: URL
         public var sessionId: String?
         public var extraArgs: [String]
@@ -181,6 +342,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
 
         public init(
             model: String,
+            catalogModel: String? = nil,
             cwd: URL,
             sessionId: String? = nil,
             extraArgs: [String] = [],
@@ -190,6 +352,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
             promptTimeout: TimeInterval = 86_400
         ) {
             self.model = model
+            self.catalogModel = catalogModel
             self.cwd = cwd
             self.sessionId = sessionId
             self.extraArgs = extraArgs
@@ -291,7 +454,7 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
 
     public init(config: Config) {
         self.config = config
-        let qualified = config.model.contains("/") ? config.model : "google/\(config.model)"
+        let qualified = config.catalogModel ?? (config.model.contains("/") ? config.model : "google/\(config.model)")
         self.translator = GeminiEventTranslator(workingDirectory: config.cwd, activeModel: qualified)
     }
 
