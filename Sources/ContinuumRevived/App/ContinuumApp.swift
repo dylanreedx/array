@@ -5412,6 +5412,20 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--helper-checkout-reclaim-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    try await HelperCheckoutReclaimChecks.run()
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--helper-worktree-check") {
             _ = NSApplication.shared
             Task { @MainActor in
@@ -28477,6 +28491,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         LaunchTimeline.shared.mark("restoreBegin")
         let agentRestore = agentSupervisor.restore()
         LaunchTimeline.shared.mark("restoreEnd")
+        // Finished helpers' checkouts go back at launch and once a day. A check
+        // run owns its own fixtures and sweeps them itself.
+        if !CheckFocusGuard.isQARun() { agentSupervisor.startHelperCheckoutSweeps() }
         if !agentRestore.restored.isEmpty || !agentRestore.stale.isEmpty {
             fputs("AgentSupervisor: restored \(agentRestore.restored.count) agent(s) idle from the previous launch, skipped \(agentRestore.stale.count) whose project root is gone\n", stderr)
         }

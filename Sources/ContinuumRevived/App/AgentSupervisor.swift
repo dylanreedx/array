@@ -73,6 +73,24 @@ private final class AgentCommandCatalogueObservation {
 /// a real `PiAgentRunner` — `AgentSupervisor.piRunner(for:)` is the only place in
 /// the app that constructs one, and `runAgentSupervisorChecks` asserts that by
 /// reading the source.
+/// A helper's turn whose checkout is gone and could not be recreated: it
+/// fails with the plain reason instead of launching a CLI in a missing folder.
+final class CheckoutUnavailableRunner: AgentRunning, @unchecked Sendable {
+    struct Failure: AgentRunFailureDescribing {
+        let userFacingDescription: String
+        var isProcessLoss: Bool { false }
+    }
+    let message: String
+    init(message: String) { self.message = message }
+    func run(prompt: AgentPrompt, onEvent: @escaping @Sendable (AgentRuntimeEvent) -> Void) throws {
+        throw Failure(userFacingDescription: message)
+    }
+    func stop() {}
+    func observeSpawnRequests(_ handler: @escaping @Sendable (SpawnRequest) -> Void) {}
+    func observeRuntimeObservations(_ handler: @escaping @Sendable (AgentRuntimeObservation) -> Void) {}
+    var commandCapabilities: AgentSessionCommandCapabilities { .init(interpretsLeadingSlash: false, canDelegateCommands: false) }
+}
+
 protocol AgentRunning: AnyObject, Sendable {
     /// Blocking: runs one prompt to completion, streaming events to `onEvent` as
     /// they arrive. Called off the main thread by `send`.
@@ -1626,6 +1644,7 @@ final class AgentSupervisor {
     /// main thread after the last turn or when the agent was made; the
     /// launch only checks it still holds (`ProjectStandardsPresence`).
     func runnerLaunch(for id: AgentID, record: AgentRecord) -> AgentRunnerLaunch {
+        _ = awaitCheckout(for: id)
         let standards = ProjectStandardsPresence.shared.isPresent(checkoutRoot: URL(fileURLWithPath: record.checkoutRoot, isDirectory: true))
         standardsOfferedAtLaunch[id] = standards
         var workspaceMCP = workspaceMCPConfigurationProvider?(id, record.harness ?? .pi, standards)
@@ -4715,7 +4734,8 @@ final class AgentSupervisor {
                 persistBeforeAdoption(record)
             }
             var isDirectory: ObjCBool = false
-            guard fileManager.fileExists(atPath: record.cwd, isDirectory: &isDirectory), isDirectory.boolValue else {
+            guard (fileManager.fileExists(atPath: record.cwd, isDirectory: &isDirectory) && isDirectory.boolValue)
+                    || Self.awaitsReturnedCheckout(record) else {
                 staleIDs.insert(record.id)
                 if let tileId = record.tileId { staleAgentsByTile[tileId] = record.id }
                 report.stale.append(record.id)
@@ -4938,6 +4958,8 @@ final class AgentSupervisor {
         archiveMayHoldRecords = true
         scheduleCharacterPacks()
         onRecordsArchived?(moved)
+        // Archived helpers return their checkouts.
+        sweepHelperCheckouts(only: Set(moved), closedAge: 0)
     }
 
     /// Turning the gate off reverts it: what an earlier launch archived is
@@ -5033,7 +5055,8 @@ final class AgentSupervisor {
         // not adopt. `adoptingArchivedIDs` ends a malformed cycle.
         if let parent = record.parentAgentID { adoptArchivedAgent(parent, fileManager: fileManager) }
         var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: record.cwd, isDirectory: &isDirectory), isDirectory.boolValue else {
+        guard (fileManager.fileExists(atPath: record.cwd, isDirectory: &isDirectory) && isDirectory.boolValue)
+                || Self.awaitsReturnedCheckout(record) else {
             // Back in the live store, unavailable exactly as restore marks it.
             staleIDs.insert(record.id)
             return false
@@ -5956,7 +5979,13 @@ final class AgentSupervisor {
         // `depth(of:)` walks the parent chain, which the caps bound at 3 links,
         // once per turn — not on any per-delta path.
         let runner: AgentRunning
-        if let idle = idleSessionRunners.removeValue(forKey: id) {
+        // Read before the recreate: a pooled process started in the removed
+        // folder keeps its deleted cwd even once the folder is back.
+        let checkoutWasMissing = Self.checkoutIsMissing(record)
+        if let unavailable = awaitCheckout(for: id) {
+            idleSessionRunners.removeValue(forKey: id)?.stop()
+            runner = CheckoutUnavailableRunner(message: unavailable)
+        } else if let idle = idleSessionRunners.removeValue(forKey: id) {
             let accountMatches = record.harness.map {
                 $0 == .pi || runnerAccounts[id]?.id == activeAccount(for: $0).id
             } ?? true
@@ -5964,7 +5993,10 @@ final class AgentSupervisor {
             // the switch applies at the next turn, never "at some later launch".
             if idle.canAcceptAnotherTurn && accountMatches && !pendingModeRestarts.contains(id)
                 && chooserAtLaunch.contains(id) == chooserEnabled(for: id)
-                && launchedStrict[id, default: false] == strictDecision(for: record) {
+                && launchedStrict[id, default: false] == strictDecision(for: record)
+                // A pooled process whose checkout was removed cannot run a turn;
+                // a fresh launch recreates the checkout first.
+                && !checkoutWasMissing {
                 runner = idle
             } else {
                 idle.stop()
@@ -7749,6 +7781,9 @@ final class AgentSupervisor {
         /// (`AgentCapabilities.observedReadOnly`): read-only transcript, not
         /// locally managed, no runner. There is nothing for a spawn to go through.
         case observedParentCannotSpawn
+        /// The disk stayed under `helperCheckoutFreeSpaceFloor` after finished
+        /// helpers returned their checkouts.
+        case diskSpaceLow(freeGB: Int)
         /// What the parent's transcript says. `worktreeFailed` deliberately does not
         /// name the git error: `WorktreeManager`'s failures quote paths. `roleUnresolved`
         /// deliberately does not name the role id either — not because an id is unsafe
@@ -7775,6 +7810,8 @@ final class AgentSupervisor {
                 return "the requested role is not defined in this project"
             case .observedParentCannotSpawn:
                 return "this agent is mirrored, not run, and has no runner to spawn through"
+            case let .diskSpaceLow(freeGB):
+                return "the disk has only \(freeGB) GB free, under the 30 GB a new helper checkout needs, and returning finished helpers' checkouts did not free enough. Free some disk space, then delegate again"
             }
         }
     }
@@ -8572,8 +8609,21 @@ final class AgentSupervisor {
                     role: request.role, prompt: overlapping ? isolationTitle : childPrompt, id: childID))
         }
         let worktrees = self.worktrees
+        var spaceChecked = false
 
         func resolveThenCommit(_ plan: SpawnCheckoutPlan) {
+            // A new checkout on a nearly full disk: finished helpers return
+            // theirs first, and the lead hears plainly when that was not enough.
+            if !spaceChecked, plan.requestIsolated || plan.overlapping {
+                spaceChecked = true
+                return ensureHelperCheckoutSpace(near: plan.worktreeRepo, answersNow: !checkoutOffMain) { [weak self] short in
+                    guard let self else { return }
+                    guard let short else { return resolveThenCommit(plan) }
+                    answer(self.refuseSpawn(
+                        .diskSpaceLow(freeGB: Int(short / (1024 * 1024 * 1024))), for: parentId,
+                        handle: request.sourceItemID, requestedRole: request.role))
+                }
+            }
             guard checkoutOffMain else {
                 return commit(plan, Result { try plan.resolve(with: worktrees) })
             }
@@ -10264,8 +10314,18 @@ final class AgentSupervisor {
     private func cleanUpWorktree(of record: AgentRecord, into report: inout ArchiveReport) {
         guard let branch = record.worktreeBranch else { return }
         if record.delegationContext?.createdWorktree == true {
-            report.worktreeRetained = (URL(fileURLWithPath: record.checkoutRoot), "helper worktree: explicit cleanup required")
-            report.branchRetained = (branch, "helper worktree retained")
+            // A helper's own checkout: the same rule as closing one.
+            let path = URL(fileURLWithPath: record.checkoutRoot, isDirectory: true)
+            guard let helper = Self.helperCheckout(of: record) else {
+                report.worktreeRetained = (path, "not a checkout Array made for this helper")
+                report.branchRetained = (branch, "its worktree is still on disk")
+                return
+            }
+            // On the serial queue like every removal, never here on main;
+            // its record is already gone, so nothing waits on its outcome.
+            report.worktreeRetained = (path, "Array returns it in the background once nothing works in it")
+            report.branchRetained = (branch, "deleted with the checkout only if every commit is on another branch")
+            returnHelperCheckouts(rule: nil, deletingEmptyBranches: [record.id], completion: nil) { [helper] in [helper] }
             return
         }
         let worktree = URL(fileURLWithPath: record.checkoutRoot, isDirectory: true)
@@ -10326,6 +10386,310 @@ final class AgentSupervisor {
     /// Reports the orphans, removes the ones that hold no work, and prunes.
     func repairWorktrees(repo: URL) throws -> WorktreeManager.RepairReport {
         try worktrees.repair(repo: repo, knownAgents: knownAgentDirectories())
+    }
+
+    // MARK: - Finished helpers' checkouts
+
+    // 2026-12-08: 241 helper worktrees, 196 GB of them `.build`, filled the
+    // disk and the Mac restarted. Array made those checkouts, so Array returns
+    // them: when a helper is closed and its turn is over, at launch and once a
+    // day for helpers finished over a day, and before a new helper checkout on
+    // a nearly full disk. `WorktreeManager.reclaimFinishedCheckout` owns what
+    // is kept; this part owns which checkouts are Array's and which are live.
+
+    nonisolated static let helperCheckoutSweepAge: TimeInterval = 24 * 60 * 60
+    /// Below this, a new helper checkout waits for a sweep, and is refused if
+    /// the sweep cannot free enough.
+    nonisolated static let helperCheckoutFreeSpaceFloor: Int64 = 30 * 1024 * 1024 * 1024
+
+    /// Free bytes on the volume holding a path (`df`'s Avail). The low-space
+    /// witness replaces it.
+    var freeDiskBytes: (URL) -> Int64? = { url in
+        var info = statfs()
+        guard statfs(url.path, &info) == 0 else { return nil }
+        return Int64(info.f_bavail) * Int64(info.f_bsize)
+    }
+    /// Serial, so two sweeps never race one `git worktree remove`.
+    private let helperCheckoutQueue = DispatchQueue(label: "dev.arrayapp.helper-checkout-reclaim", qos: .utility)
+    private var helperCheckoutSweepTimer: Timer?
+    private var pendingHelperCheckoutSweeps: [UUID: ([(AgentID, WorktreeManager.FinishedCheckoutOutcome)]) -> Void] = [:]
+    /// Removals claimed and not finished; a launch for one of these helpers waits.
+    private var returningCheckouts: [AgentID: DispatchGroup] = [:]
+
+    private struct HelperCheckout: Sendable {
+        let id: AgentID
+        let repo: URL
+        let path: URL
+        let branch: String
+    }
+
+    /// The checkout Array made for this helper, or nil. Only `WorktreeManager.add`'s
+    /// own layout counts: `<repo>/.worktrees/<slug>` on `agent/<slug>`. A bench
+    /// made by hand has no helper record naming it.
+    nonisolated private static func helperCheckout(of record: AgentRecord) -> HelperCheckout? {
+        guard record.parentAgentID != nil, let branch = record.worktreeBranch,
+              branch.hasPrefix(WorktreeManager.branchPrefix) else { return nil }
+        let path = URL(fileURLWithPath: record.checkoutRoot, isDirectory: true).standardizedFileURL
+        let container = path.deletingLastPathComponent()
+        guard container.lastPathComponent == WorktreeManager.containerDirectoryName,
+              WorktreeManager.branchName(slug: path.lastPathComponent) == branch else { return nil }
+        return HelperCheckout(id: record.id, repo: container.deletingLastPathComponent(), path: path, branch: branch)
+    }
+
+    /// When this agent was closed with no turn holding it, or nil. Closed means
+    /// what the lifecycle says: stamped, or a close intent nothing blocks any more.
+    private func finishedAt(_ record: AgentRecord, now: Date) -> Date? {
+        guard !isRunning(record.id) else { return nil }
+        if let archivedAt = record.archivedAt { return archivedAt }
+        let facts = currentLifecycleFacts(for: record.id, now: now)
+        return facts.blocksSettlement(now: now) ? nil : record.closeIntentAt(facts: facts)
+    }
+
+    /// When an agent nobody closed last ended a turn, or nil while anything is
+    /// running, queued, held or scheduled for it. Most finished helpers are
+    /// never closed; they settle and sit.
+    private func settledAt(_ record: AgentRecord, now: Date) -> Date? {
+        let id = record.id
+        guard !isRunning(id), queuedMessages(for: id).isEmpty, !isQueuePaused(for: id),
+              heldHelperCompletions[id] == nil, helperCompletionBatches[id] == nil,
+              wakeupScheduler?.store.entries.contains(where: { $0.agent == id }) != true,
+              !currentLifecycleFacts(for: id, now: now).blocksSettlement(now: now) else { return nil }
+        return record.latestTerminalEvent?.endedAt ?? record.runCompletedAt
+    }
+
+    /// Where each agent that is not closed launches. A checkout holding another
+    /// agent's launch directory is never returned: that agent's next turn would
+    /// start in a missing directory.
+    private func liveLaunchDirectories(now: Date) -> [(owner: AgentID, path: String)] {
+        records.values.filter { finishedAt($0, now: now) == nil }
+            .flatMap { record in [record.cwd, record.checkoutRoot].map {
+                (record.id, WorktreeManager.resolved(URL(fileURLWithPath: $0, isDirectory: true)))
+            } }
+    }
+
+    nonisolated private static func holdsLiveLaunch(_ checkout: HelperCheckout, _ live: [(owner: AgentID, path: String)]) -> Bool {
+        let root = WorktreeManager.resolved(checkout.path)
+        return live.contains { $0.owner != checkout.id && ($0.path == root || $0.path.hasPrefix(root + "/")) }
+    }
+
+    private struct SweepRule: Sendable {
+        let closedAge: TimeInterval
+        let settledAge: TimeInterval?
+    }
+
+    private func isFinished(_ record: AgentRecord, _ rule: SweepRule, now: Date) -> Bool {
+        if let closed = finishedAt(record, now: now) { return now.timeIntervalSince(closed) >= rule.closedAge }
+        guard let settledAge = rule.settledAge, let settled = settledAt(record, now: now) else { return false }
+        return now.timeIntervalSince(settled) >= settledAge
+    }
+
+    /// Returns finished helpers' checkouts: closed ones closed at least
+    /// `closedAge` ago, including those moved to the record archive unless
+    /// `only` names in-memory agents alone; and, when `settledAge` is set,
+    /// helpers nobody closed whose last turn ended that long ago. Never on
+    /// the main thread. `completion` runs on main once done.
+    func sweepHelperCheckouts(only: Set<AgentID>? = nil, closedAge: TimeInterval, settledAge: TimeInterval? = nil,
+                              completion: (() -> Void)? = nil) {
+        let rule = SweepRule(closedAge: closedAge, settledAge: settledAge)
+        let now = Date()
+        let inMemory = records.values.compactMap { record -> HelperCheckout? in
+            guard only?.contains(record.id) ?? true, isFinished(record, rule, now: now) else { return nil }
+            return Self.helperCheckout(of: record)
+        }
+        let known = Set(records.keys)
+        let readsArchive = only.map { !$0.isSubset(of: known) } ?? true
+        let store = self.store
+        returnHelperCheckouts(rule: rule, deletingEmptyBranches: Set(inMemory.map(\.id)), completion: completion) {
+            // Archived records hold no runner; their age is when they were closed.
+            // Their file is not rewritten, so it cannot keep the tip: their
+            // branch stays for the recreate.
+            let archived = (readsArchive ? (try? store.loadArchived()) ?? [] : []).compactMap { record -> HelperCheckout? in
+                let finished = record.archivedAt ?? record.closeRequestedAt ?? record.lastActivityAt
+                guard !known.contains(record.id), only?.contains(record.id) ?? true,
+                      now.timeIntervalSince(finished) >= closedAge else { return nil }
+                return Self.helperCheckout(of: record)
+            }
+            return inMemory + archived
+        }
+    }
+
+    /// The one path to a removal, on `helperCheckoutQueue`. The decision above
+    /// is a snapshot; each checkout is judged again on main right before its
+    /// removal (`claimReturn`), and its helper's launches wait while it runs.
+    /// `rule` nil: the record is gone (a permanent delete), so only liveness
+    /// is judged again.
+    private func returnHelperCheckouts(rule: SweepRule?, deletingEmptyBranches: Set<AgentID>,
+                                       completion: (() -> Void)?,
+                                       candidates: @escaping @Sendable () -> [HelperCheckout]) {
+        let worktrees = self.worktrees
+        let claim: @Sendable (HelperCheckout, DispatchGroup) -> Bool = { [weak self] checkout, group in
+            DispatchQueue.main.sync { MainActor.assumeIsolated { self?.claimReturn(checkout, rule: rule, group: group) ?? false } }
+        }
+        let work: @Sendable () -> [(AgentID, WorktreeManager.FinishedCheckoutOutcome)] = { [weak self] in
+            var outcomes: [(AgentID, WorktreeManager.FinishedCheckoutOutcome)] = []
+            for checkout in candidates() {
+                let group = DispatchGroup()
+                group.enter()
+                guard claim(checkout, group) else { group.leave(); continue }
+                let outcome = worktrees.reclaimFinishedCheckout(
+                    repo: checkout.repo, path: checkout.path, branch: checkout.branch,
+                    deletesEmptyBranch: deletingEmptyBranches.contains(checkout.id))
+                group.leave()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        if self?.returningCheckouts[checkout.id] === group { self?.returningCheckouts[checkout.id] = nil }
+                    }
+                }
+                if outcome != .untouched { outcomes.append((checkout.id, outcome)) }
+            }
+            return outcomes
+        }
+        let token = UUID()
+        pendingHelperCheckoutSweeps[token] = { [weak self] outcomes in
+            for (id, outcome) in outcomes { self?.noteHelperCheckout(id, outcome) }
+            completion?()
+        }
+        helperCheckoutQueue.async { [weak self] in
+            let outcomes = work()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.pendingHelperCheckoutSweeps.removeValue(forKey: token)?(outcomes) }
+            }
+        }
+    }
+
+    /// On main, right before one removal: the helper must still be finished,
+    /// with nothing running, pooled into a turn or prepared, and its checkout
+    /// must be no live agent's launch directory. A yes holds its launches
+    /// (`awaitCheckout`) until the removal ends.
+    private func claimReturn(_ checkout: HelperCheckout, rule: SweepRule?, group: DispatchGroup) -> Bool {
+        let now = Date()
+        if let record = records[checkout.id] {
+            guard let rule, Self.helperCheckout(of: record)?.path == checkout.path,
+                  preparedCommandRunners[checkout.id] == nil,
+                  isFinished(record, rule, now: now) else { return false }
+            // A pooled process would start its next turn in the checkout about
+            // to go; it ends first, as an idle reap would end it.
+            if let idle = idleSessionRunners[checkout.id] { closeIdleSession(checkout.id, idle) }
+        }
+        guard !Self.holdsLiveLaunch(checkout, liveLaunchDirectories(now: now)) else { return false }
+        returningCheckouts[checkout.id] = group
+        return true
+    }
+
+    /// Before a turn: waits out a removal in flight, then recreates a missing
+    /// checkout. Returns why the turn cannot run, nil when it can.
+    private func awaitCheckout(for id: AgentID) -> String? {
+        if let group = returningCheckouts[id] { group.wait() }
+        return recreateReturnedCheckout(of: id)
+    }
+
+    /// Says on the helper's record what became of its checkout (`agent.inspect`
+    /// shows it) and keeps the tip a recreate needs. An archived record keeps
+    /// its file as it was.
+    private func noteHelperCheckout(_ id: AgentID, _ outcome: WorktreeManager.FinishedCheckoutOutcome) {
+        let note: String
+        var tip: String?
+        switch outcome {
+        case .untouched: return
+        case let .removed(branchDeleted, removedTip):
+            tip = removedTip
+            note = branchDeleted
+                ? "Array removed this helper's checkout and its branch; every commit is on another branch. Its next turn recreates both."
+                : "Array removed this helper's checkout. Its branch keeps the commits, and its next turn recreates the checkout."
+        case let .kept(reason, buildRemoved):
+            note = "Array kept this helper's checkout: \(reason)."
+                + (buildRemoved ? " It removed the checkout's .build to free disk space." : "")
+            warn("AgentSupervisor: kept helper checkout of \(id.rawValue.uuidString): \(reason)")
+        }
+        guard var record = records[id], var context = record.delegationContext,
+              context.checkoutNotice != note || context.returnedCheckoutTip != tip else { return }
+        context.checkoutNotice = note
+        if tip != nil { context.returnedCheckoutTip = tip }
+        record.delegationContext = context
+        setRecord(record, for: id)
+        persist(record)
+    }
+
+    /// True when `record`'s directory is missing only because Array returned
+    /// its checkout: restore still adopts it, and its next turn recreates it.
+    nonisolated static func awaitsReturnedCheckout(_ record: AgentRecord) -> Bool {
+        guard let checkout = helperCheckout(of: record),
+              FileManager.default.fileExists(atPath: checkout.repo.path) else { return false }
+        let cwd = URL(fileURLWithPath: record.cwd, isDirectory: true).standardizedFileURL.path
+        return cwd == checkout.path.path || cwd.hasPrefix(checkout.path.path + "/")
+    }
+
+    nonisolated static func checkoutIsMissing(_ record: AgentRecord) -> Bool {
+        guard let checkout = helperCheckout(of: record) else { return false }
+        return !FileManager.default.fileExists(atPath: checkout.path.path)
+    }
+
+    /// Before any turn: a helper whose checkout is missing, whoever removed it,
+    /// gets it back at the same path on the same branch. Returns the plain
+    /// reason when it cannot, so the turn fails rather than launching nowhere.
+    @discardableResult
+    private func recreateReturnedCheckout(of id: AgentID) -> String? {
+        guard var record = records[id], let checkout = Self.helperCheckout(of: record),
+              !FileManager.default.fileExists(atPath: checkout.path.path) else { return nil }
+        let recorded = record.delegationContext?.returnedCheckoutTip
+        let base = record.delegationContext?.baseHead
+        let branchExists = (try? worktrees.branchExists(repo: checkout.repo, branch: checkout.branch)) == true
+        do {
+            try worktrees.recreateCheckout(repo: checkout.repo, path: checkout.path, branch: checkout.branch, tip: recorded ?? base)
+        } catch {
+            warn("AgentSupervisor: could not recreate the checkout of helper \(id.rawValue.uuidString): \(error)")
+            return "This helper's checkout \(checkout.path.lastPathComponent) is gone and Array could not recreate it, so nothing ran: \(error)"
+        }
+        if var context = record.delegationContext {
+            context.returnedCheckoutTip = nil
+            if branchExists {
+                context.checkoutNotice = "Array recreated this helper's checkout on its branch for its next turn."
+            } else if let recorded {
+                context.checkoutNotice = "Array recreated this helper's checkout and branch at \(recorded.prefix(9)), where the branch was when Array removed it."
+            } else {
+                // Nothing recorded where the branch was: the work after the
+                // starting commit may be missing from this checkout.
+                context.checkoutNotice = "Array recreated this helper's checkout and branch at its starting commit \((base ?? "").prefix(9)); its branch was gone and its later commits may not be in it."
+            }
+            record.delegationContext = context
+        }
+        staleIDs.remove(id)
+        setRecord(record, for: id)
+        persist(record)
+        return nil
+    }
+
+    /// A closed helper whose turn is over returns its checkout now.
+    private func reclaimClosedHelperCheckout(_ id: AgentID) {
+        guard let record = records[id], Self.helperCheckout(of: record) != nil else { return }
+        sweepHelperCheckouts(only: [id], closedAge: 0)
+    }
+
+    /// At launch, then once a day.
+    func startHelperCheckoutSweeps() {
+        let age = Self.helperCheckoutSweepAge
+        sweepHelperCheckouts(closedAge: age, settledAge: age)
+        helperCheckoutSweepTimer?.invalidate()
+        helperCheckoutSweepTimer = Timer.scheduledTimer(withTimeInterval: age, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sweepHelperCheckouts(closedAge: age, settledAge: age) }
+        }
+    }
+
+    /// Before a new helper checkout: on a disk under the floor, return every
+    /// finished helper's checkout first. Answers the free bytes when that was
+    /// not enough, nil when the checkout may go ahead.
+    private func ensureHelperCheckoutSpace(near repo: URL, answersNow: Bool, completion: @escaping (Int64?) -> Void) {
+        guard let free = freeDiskBytes(repo), free < Self.helperCheckoutFreeSpaceFloor else { return completion(nil) }
+        // A caller that answers before returning cannot wait for git, and the
+        // sweep never runs on main: it goes on, and this checkout is refused.
+        guard !answersNow else {
+            sweepHelperCheckouts(closedAge: 0, settledAge: Self.helperCheckoutSweepAge)
+            return completion(free)
+        }
+        sweepHelperCheckouts(closedAge: 0, settledAge: Self.helperCheckoutSweepAge) { [weak self] in
+            let after = self?.freeDiskBytes(repo) ?? free
+            completion(after < Self.helperCheckoutFreeSpaceFloor ? after : nil)
+        }
     }
 
     enum CleanupRefusal: Error, CustomStringConvertible {
@@ -14886,6 +15250,7 @@ final class AgentSupervisor {
         setRecord(record, for: id)
         persist(record)
         runLedger.retired(agent: id.rawValue)
+        reclaimClosedHelperCheckout(id)
         return true
     }
 
@@ -14917,6 +15282,7 @@ final class AgentSupervisor {
         }
         setRecord(record, for: id)
         persist(record)
+        if record.archivedAt != nil { reclaimClosedHelperCheckout(id) }
         return record.archivedAt != nil
     }
 
@@ -18418,6 +18784,9 @@ final class AgentSupervisor {
               runners[id] == nil, idleSessionRunners[id] == nil,
               !pendingModeRestarts.contains(id), !contextRecoveryInFlight.contains(id),
               helperProviderRetryErrors[id] == nil,
+              // Typing must not wait on main for its checkout's removal; the
+              // send that follows waits, then recreates it.
+              returningCheckouts[id] == nil,
               sharedAgentControlGates[id]?.isEmpty != false else { return false }
         let runner = takePreparedCommandRunner(for: id, launch: accountLaunch(runnerLaunch(for: id, record: record)))
         guard let warming = runner as? AgentSessionPrewarming, runner.keepsSessionAliveBetweenTurns else { return false }
@@ -19361,6 +19730,10 @@ final class AgentSupervisor {
         if runnerGenerationTokens[id] == generation, runners[id] === runner {
             runners[id] = nil
             if helperProviderRetryErrors[id] == nil { returnUnacceptedSend(for: id) }
+            // A helper closed mid-turn returns its checkout once the turn is over.
+            if records[id].map({ $0.archivedAt != nil || $0.closeRequestedAt != nil }) == true {
+                DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.reclaimClosedHelperCheckout(id) } }
+            }
             settleHelperReceipts(lead: id, run: generation)
             scheduleTranscriptRelease(for: id)
             markOwnClaudeTurn(for: id)

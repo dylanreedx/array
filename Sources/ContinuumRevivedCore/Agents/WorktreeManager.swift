@@ -361,6 +361,158 @@ public struct WorktreeManager: Sendable {
         return report
     }
 
+    // MARK: - A finished helper's checkout
+
+    /// What `reclaimFinishedCheckout` did with one helper checkout.
+    public enum FinishedCheckoutOutcome: Equatable, Sendable {
+        /// The worktree is gone. `branchDeleted` is false when the branch holds
+        /// commits no other branch has, or the caller kept it; those stay in the
+        /// shared object store. `tip` is where the branch pointed, so
+        /// `recreateCheckout` can bring the checkout back.
+        case removed(branchDeleted: Bool, tip: String)
+        /// Still on disk, and why. Its `.build` went when it had one.
+        case kept(reason: String, buildRemoved: Bool)
+        /// Nothing to do: the directory is gone, or git does not list it.
+        case untouched
+    }
+
+    /// Returns a finished helper's checkout to the repository, keeping all work.
+    ///
+    /// The caller has already decided the helper is finished and that no live
+    /// agent launches in or under `path`. Here: git must list `path` as a worktree
+    /// on `branch`. Its `.build` goes first, since it is ignored output and is
+    /// most of a checkout's size. Then a clean tree with no other worktree inside
+    /// is removed with `git worktree remove` (never `--force`), and the branch is
+    /// deleted only when every commit on it is on another branch. Anything else
+    /// is kept, with the reason. `deletesEmptyBranch: false` keeps the branch
+    /// for a caller that cannot record `tip`.
+    public func reclaimFinishedCheckout(repo: URL, path: URL, branch: String, deletesEmptyBranch: Bool = true) -> FinishedCheckoutOutcome {
+        guard FileManager.default.fileExists(atPath: path.path),
+              let listed = try? list(repo: repo) else { return .untouched }
+        let target = Self.resolved(path)
+        guard listed.contains(where: { !$0.isMain && Self.resolved($0.path) == target && $0.branch == branch }) else {
+            return .untouched
+        }
+        // A terminal, dev server or build working there would lose its folder.
+        // A just-stopped session gets a moment to exit.
+        var working = Self.processesWorking(in: path)
+        for _ in 0..<15 where !working.isEmpty {
+            Thread.sleep(forTimeInterval: 0.2)
+            working = Self.processesWorking(in: path)
+        }
+        if let pid = working.first { return .kept(reason: "process \(pid) is working in it", buildRemoved: false) }
+        let build = path.appendingPathComponent(".build", isDirectory: true)
+        var buildRemoved = false
+        if (try? build.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+           FileManager.default.fileExists(atPath: build.path) {
+            buildRemoved = (try? FileManager.default.removeItem(at: build)) != nil
+        }
+        func kept(_ reason: String) -> FinishedCheckoutOutcome { .kept(reason: reason, buildRemoved: buildRemoved) }
+        // `worktree remove` deletes ignored files, and `.worktrees/` is ignored:
+        // a helper's own helpers would go with it.
+        if listed.contains(where: { Self.resolved($0.path).hasPrefix(target + "/") }) {
+            return kept("another worktree lives inside it")
+        }
+        do {
+            // `--ignored` too: `worktree remove` deletes ignored files, and those
+            // are a `.env`, `qa-runs/`, `.array/` or a nested clone's commits.
+            let status = try runGit(["status", "--porcelain", "--ignored", "--untracked-files=normal"], repo: path)
+            let lines = status.split(separator: "\n").map(String.init)
+            if lines.contains(where: { !$0.hasPrefix("!! ") }) {
+                return kept("it has uncommitted changes")
+            }
+            let ignored = lines.map { String($0.dropFirst(3)) }.filter { !Self.isRebuildable($0, in: path) }
+            if !ignored.isEmpty {
+                return kept("it has ignored files: " + ignored.prefix(3).joined(separator: ", ")
+                            + (ignored.count > 3 ? ", and \(ignored.count - 3) more" : ""))
+            }
+            let tip = try runGit(["rev-parse", "--verify", "refs/heads/\(branch)"], repo: repo)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Commits on this branch that no other local or remote branch has.
+            let unique = try runGit(["rev-list", "--count", "refs/heads/\(branch)", "--not",
+                                     "--exclude=\(branch)", "--branches", "--remotes"], repo: repo)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            Self.beforeRemoveForQA?(path)
+            try remove(repo: repo, path: path, force: false)
+            guard unique == "0", deletesEmptyBranch else { return .removed(branchDeleted: false, tip: tip) }
+            // Deleted only if it still points where it was counted.
+            let deleted = (try? runGit(["update-ref", "-d", "refs/heads/\(branch)", tip], repo: repo)) != nil
+            return .removed(branchDeleted: deleted, tip: tip)
+        } catch {
+            return kept("git refused: \(error)")
+        }
+    }
+
+    /// Brings back a helper checkout that is gone, whoever removed it: the same path,
+    /// on the same branch, or on that branch cut again at `tip` when it was
+    /// deleted for having nothing of its own.
+    public func recreateCheckout(repo: URL, path: URL, branch: String, tip: String?) throws {
+        try requireRepository(repo)
+        if FileManager.default.fileExists(atPath: path.path) { throw WorktreeError.worktreeExists(path.path) }
+        // Deleted by hand rather than by `worktree remove`: git still holds this
+        // path's record, and with it the branch. `add -f` replaces exactly that
+        // record; every other worktree's record, missing or not, stays.
+        let target = Self.resolved(path)
+        let listed = try list(repo: repo)
+        let stale = listed.contains { Self.resolved($0.path) == target }
+        if listed.contains(where: { $0.branch == branch && Self.resolved($0.path) != target }) {
+            throw WorktreeError.gitFailed(arguments: ["worktree", "add", path.path], exitCode: 128,
+                                          stderr: "branch \(branch) is checked out in another worktree")
+        }
+        let force = stale ? ["-f"] : []
+        if try branchExists(repo: repo, branch: branch) {
+            _ = try runGit(["worktree", "add"] + force + [path.path, branch], repo: repo)
+        } else if let tip {
+            _ = try runGit(["worktree", "add"] + force + ["-b", branch, path.path, tip], repo: repo)
+        } else {
+            throw WorktreeError.gitFailed(arguments: ["worktree", "add", path.path], exitCode: 128,
+                                          stderr: "branch \(branch) is gone and no commit was recorded for it")
+        }
+    }
+
+    /// Runs just before a finished checkout's `git worktree remove`, after every
+    /// check that keeps it. Checks only.
+    nonisolated(unsafe) public static var beforeRemoveForQA: (@Sendable (URL) -> Void)?
+
+    /// Ignored output that comes back by itself, so it does not keep a finished
+    /// checkout: build products, and anything that is only symlinks (the
+    /// GhosttyKit link `scripts/prepare-ghosttykit.sh` makes in nearly every
+    /// checkout). `.env`, `qa-runs/`, `.array/`, `.worktrees/` and the like stay
+    /// work. `entry` is one `git status --ignored` path, relative to `checkout`.
+    static let rebuildableIgnoredNames: Set<String> = [".build", ".build-film", ".swiftpm", ".DS_Store"]
+    static func isRebuildable(_ entry: String, in checkout: URL) -> Bool {
+        let relative = entry.hasSuffix("/") ? String(entry.dropLast()) : entry
+        if rebuildableIgnoredNames.contains((relative as NSString).lastPathComponent) { return true }
+        let url = checkout.appendingPathComponent(relative)
+        if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { return true }
+        // A folder passes only when it holds symlinks and nothing else; the
+        // enumerator does not follow them.
+        guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+              let items = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey]) else { return false }
+        var links = 0
+        for case let item as URL in items {
+            let values = try? item.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+            if values?.isSymbolicLink == true { links += 1 } else if values?.isDirectory != true { return false }
+        }
+        return links > 0
+    }
+
+    /// Processes whose current directory is `path` or inside it.
+    public static func processesWorking(in path: URL) -> [Int32] {
+        #if os(macOS)
+        // The kernel reports `/private/var/...`; `resolved` gives `/var/...`.
+        guard let real = realpath(path.path, nil) else { return [] }
+        let root = String(cString: real)
+        free(real)
+        return ProcessTableReader.allPids().filter { pid in
+            guard let cwd = ProcessFileProbe.currentDirectory(pid) else { return false }
+            return cwd == root || cwd.hasPrefix(root + "/")
+        }
+        #else
+        return []
+        #endif
+    }
+
     /// A comparable form of a worktree path.
     ///
     /// macOS temp roots live under a `/var` -> `/private/var` symlink, and git reports

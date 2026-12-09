@@ -61,6 +61,7 @@ public enum WorkspaceAPIExposure {
         "agent.delegationContext.baseHead": .internal,
         "agent.delegationContext.retryOf": .internal,
         "agent.delegationContext.createdWorktree": .internal,
+        "agent.delegationContext.returnedCheckoutTip": .internal,
         "agent.delegationContext.checkoutNotice": .internal,
         "agent.delegationContext.contract": .internal,
         "agent.delegationContext.chooserWriteRequest": .internal,
