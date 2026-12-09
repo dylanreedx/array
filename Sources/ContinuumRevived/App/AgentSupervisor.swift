@@ -15683,6 +15683,17 @@ final class AgentSupervisor {
         return true
     }
 
+    /// Before an ordinary save: parse the deferred stream on a copy and keep it
+    /// only if every mutation applied. A rejected parse is left for the closing
+    /// or dormant flush, which blocks persistence; an ordinary save never does,
+    /// so it still writes what has parsed so far, as it did before deferral.
+    private func flushCanonicalStreamingMarkupForSave(for id: AgentID) {
+        guard var copy = canonicalTranscriptProjections[id] else { return }
+        let rejected = copy.rejectedMutationCount
+        _ = copy.flushPendingStreamingMarkup()
+        if copy.rejectedMutationCount == rejected { canonicalTranscriptProjections[id] = copy }
+    }
+
     private func scheduleTranscriptPersist(for id: AgentID, final: Bool) {
         guard transcriptStore != nil else { return }
         // A reload installs an internal model before draining its FIFO. Never
@@ -15772,12 +15783,9 @@ final class AgentSupervisor {
             while let self, !Task.isCancelled, self.transcriptSaveWanted.remove(id) != nil,
                   self.transcriptProjections[id] != nil {
                 let preparationStart = self.qaSaveTimingStart()
-                // Flush deferred canonical open-stream markdown right before snapshotting.
-                if self.canonicalTranscriptSeparate.contains(id),
-                   !self.flushCanonicalStreamingMarkupIfPresent(for: id) {
-                    self.transcriptSaveWanted.remove(id)
-                    self.qaSaveTimingEnd(preparationStart, phase: .savePreparation, id: id)
-                    break
+                // Parse deferred canonical open-stream markdown right before snapshotting.
+                if self.canonicalTranscriptSeparate.contains(id) {
+                    self.flushCanonicalStreamingMarkupForSave(for: id)
                 }
                 // The detached task owns the copy and frees it, off the main thread.
                 let document = self.canonicalTranscriptSeparate.contains(id)
