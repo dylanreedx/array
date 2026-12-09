@@ -212,7 +212,6 @@ final class ProviderModelPickerView: NSView, TokenThemed, AgentPageZoomScalable 
     private let groups: [ProviderModelGrouping.Group]
     private let selectedModelID: String?
     private var railButtons: [ProviderRailButton] = []
-    private let indicator = NSView()
     private let railDivider = NSView()
     private var listView: ChoiceListView?
     private var listPaneSize: NSSize
@@ -276,14 +275,8 @@ final class ProviderModelPickerView: NSView, TokenThemed, AgentPageZoomScalable 
         layer?.masksToBounds = true
         layer?.borderWidth = CGFloat(LineWidth.hairline)
 
-        indicator.wantsLayer = true
-        // NOT scaled: `AgentPageZoom.scaled` quantizes to a half point and 1.25
-        // does not survive that even at 100% (it lands on 1.5). The indicator is
-        // a 2.5pt-wide pill, so this is its half-width by construction.
-        indicator.layer?.cornerRadius = 1.25
         railDivider.wantsLayer = true
         addSubview(railDivider)
-        addSubview(indicator)
         for group in groups {
             let button = ProviderRailButton(group: group, zoom: pageZoom)
             button.onPick = { [weak self] id in self?.selectGroup(id: id) }
@@ -313,10 +306,6 @@ final class ProviderModelPickerView: NSView, TokenThemed, AgentPageZoomScalable 
     func applyPageZoom(_ zoom: AgentPageZoom) {
         pageZoom = zoom
         layer?.applyCorner(.popover, zoom: pageZoom)
-        // NOT scaled: `AgentPageZoom.scaled` quantizes to a half point and 1.25
-        // does not survive that even at 100% (it lands on 1.5). The indicator is
-        // a 2.5pt-wide pill, so this is its half-width by construction.
-        indicator.layer?.cornerRadius = 1.25
         listPaneSize = Self.paneSize(for: groups, zoom: pageZoom)
         for button in railButtons { button.applyPageZoom(pageZoom) }
         listView?.applyPageZoom(pageZoom)
@@ -338,26 +327,9 @@ final class ProviderModelPickerView: NSView, TokenThemed, AgentPageZoomScalable 
             )
             y -= side + scaledRailGap
         }
-        positionIndicator()
         railDivider.frame = NSRect(x: railWidth - 1, y: 0, width: 1, height: bounds.height)
         listView?.frame = NSRect(x: railWidth, y: 0, width: bounds.width - railWidth, height: bounds.height)
         neutralizeInnerCard()
-    }
-
-    private func positionIndicator() {
-        guard let selected = railButtons.first(where: { $0.groupID == selectedGroupID }) else {
-            indicator.isHidden = true
-            return
-        }
-        indicator.isHidden = railButtons.count < 2
-        let indicatorWidth = CGFloat(pageZoom.scaled(2.5))
-        let indicatorHeight = CGFloat(pageZoom.scaled(20))
-        indicator.frame = NSRect(
-            x: scaledRailWidth - indicatorWidth,
-            y: selected.frame.midY - indicatorHeight / 2,
-            width: indicatorWidth,
-            height: indicatorHeight
-        )
     }
 
     private func selectGroup(id: String) {
@@ -400,14 +372,11 @@ final class ProviderModelPickerView: NSView, TokenThemed, AgentPageZoomScalable 
     }
 
     func applyTokens() {
-        // The selected-provider bar is a capsule; square at Sharp.
-        indicator.layer?.cornerRadius = CornerStyle.current == .sharp ? 0 : CGFloat(pageZoom.scaled(1.25))
         layer?.applyCorner(.popover, zoom: pageZoom)
         let theme = effectiveTokenTheme
         layer?.backgroundColor = AgentSurfaceRole.composer.color.cgColor(for: theme)
         layer?.borderColor = AgentLineRole.decorativeHairline.color.cgColor(for: theme)
         railDivider.layer?.backgroundColor = AgentLineRole.decorativeHairline.color.cgColor(for: theme)
-        indicator.layer?.backgroundColor = AgentLineRole.focusRing.color.cgColor(for: theme)
         for button in railButtons { button.applyTokens() }
         neutralizeInnerCard()
     }
