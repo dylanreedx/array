@@ -2624,7 +2624,8 @@ final class AgentSupervisor {
     /// hours behind siblings writing it, while message said "queued", inspect
     /// "finished" and stop "alreadyIdle". `adding` counts a message not yet queued.
     func queueHold(for id: AgentID, adding: Int = 0) -> AgentQueueHold? {
-        guard runners[id] == nil, let record = records[id] else { return nil }
+        // A paused queue holds its work even while a turn is still running.
+        guard let record = records[id], runners[id] == nil || pausedQueues.contains(id) else { return nil }
         let queued = adding + (queuedWorkItemsCache[id] ?? []).filter { item in
             if case .prompt(let m) = item { return !m.helperNote }
             return true
@@ -2689,9 +2690,13 @@ final class AgentSupervisor {
     /// rechecks `canDrainQueue` after each hop and finds the queue paused, so it
     /// cannot start a turn on a message stop has answered for.
     func stopHelperWork(_ id: AgentID) -> (wasRunning: Bool, withdrawn: Int, endedUsagePause: Bool, resultsLeft: Int) {
+        // A pause someone set before this Stop is theirs to lift, not ours. A
+        // usage pause is the exception: this Stop ends it, so its pause goes too.
         let token = UUID()
-        pauseQueue(id, .afterStop)
-        apiStopHolds[id] = token
+        if !pausedQueues.contains(id) || queuePauseReasons[id] == .usage {
+            pauseQueue(id, .afterStop)
+            apiStopHolds[id] = token
+        }
         func withdrawable(_ m: AgentComposerQueuedMessage) -> Bool { !m.helperNote && !m.helperCompletion }
         let reason = "Withdrawn by array_stop_agent before its turn started; it will not run."
         var withdrawn = 0
