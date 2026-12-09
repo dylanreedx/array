@@ -412,7 +412,8 @@ enum ChoiceGeometryChecks {
         }
         // agy's ids carry the effort, so the model row names it and no second
         // control can show a stored effort the agent never runs with.
-        try expect(rows.allSatisfy { $0.title.hasSuffix(")") }, "Gemini model rows must name their effort: \(rows.map(\.title))")
+        let names = AgentModelCatalog.shared.snapshot(for: .gemini).displayNames
+        try expect(rows.allSatisfy { names[$0.id] == $0.title }, "Gemini model rows must show agy's own names: \(rows.map(\.title))")
         try expect(footer.effortButton.isHidden, "the effort picker must be hidden on the Gemini harness")
         _ = footer.qaPickHarness(.codex)
         try expect(!footer.effortButton.isHidden, "the effort picker must come back on Codex")

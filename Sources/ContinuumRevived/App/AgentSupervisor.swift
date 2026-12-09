@@ -1769,15 +1769,18 @@ final class AgentSupervisor {
         if presented, transcriptPersistDeadline[id] != nil { scheduleTranscriptPersist(for: id, final: true) }
     }
 
-    /// Writes every transcript still waiting out a debounce (app quit).
+    /// Writes every transcript still waiting out a debounce (app quit). Events
+    /// held for a gesture, or applied by its catch-up, are not yet in that set:
+    /// they are applied and saved here too, or a quit mid-pan loses them.
     func flushPendingTranscriptSaves() {
+        drainGestureDeferredIngest()
         for id in Array(transcriptPersistDeadline.keys) { scheduleTranscriptPersist(for: id, final: true) }
     }
 
     /// Whether quitting now could lose transcript text: a save waiting out its
     /// debounce, or one started and not yet on disk.
     var hasTranscriptSavesPending: Bool {
-        !transcriptPersistDeadline.isEmpty || !transcriptPersistenceTasks.isEmpty || !canonicalTranscriptPreflights.isEmpty
+        !transcriptPersistDeadline.isEmpty || !gestureDeferredIngest.isEmpty || !transcriptPersistenceTasks.isEmpty || !canonicalTranscriptPreflights.isEmpty
             || !transcriptQuarantines.isEmpty
     }
 

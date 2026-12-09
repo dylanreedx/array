@@ -112,6 +112,8 @@ private func writeFakeAgy(in binDir: URL, log: URL) throws {
                 send({"jsonrpc": "2.0", "id": mid, "result": {}})
             else:
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Failed to read session; retry, or load it with session/load"}})
+        elif method == "session/load" and params.get("sessionId") == "slow-load-session":
+            pass
         elif method == "session/load":
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "Session not found"}})
         elif method == "session/set_model":
@@ -136,6 +138,29 @@ private func writeFakeAgy(in binDir: URL, log: URL) throws {
                 continue
             if text == "MAXTOKENS":
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "max_tokens"}})
+                continue
+            if text == "CLOSESTDIN":
+                # agy dies mid-turn: its stdin goes first, so a cancel cannot be written.
+                os.close(0)
+                log("stdin closed")
+                time.sleep(0.5)
+                os._exit(1)
+            if text == "CANCELEXIT":
+                # agy takes the cancel and closes at once, without answering the prompt.
+                sys.stdin.readline()
+                os._exit(0)
+            if text == "NOREAD":
+                # agy stops reading its stdin but still answers the prompt.
+                threading.Timer(1.0, lambda: send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})).start()
+                time.sleep(4)
+                os._exit(0)
+            if text == "CRASH":
+                os._exit(1)
+            if text == "ASKBARE":
+                send({"jsonrpc": "2.0", "id": "bare-1", "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"toolCallId": "t-bare", "kind": "execute"}, "options": []}})
+                answer = json.loads(sys.stdin.readline())
+                log("answer " + json.dumps(answer.get("result")))
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
                 continue
             if text == "PAUSE":
                 time.sleep(0.5)
@@ -516,7 +541,7 @@ private func runGeminiReviewWitnesses() throws {
 
     // S2. A resume that times out, or fails for another reason, fails the turn
     //     and keeps the session: no load, no new session, no new id.
-    for (label, sessionId) in [("timeout", "slow-session"), ("other error", "busy-session")] {
+    for (label, sessionId) in [("timeout", "slow-session"), ("other error", "busy-session"), ("then load timeout", "slow-load-session")] {
         let runner = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp, sessionId: sessionId,
                                                      handshakeTimeout: 2))
         let observed = ObservationBox()
@@ -528,7 +553,7 @@ private func runGeminiReviewWitnesses() throws {
         let newIds = observed.all().filter { if case .providerSessionId = $0 { return true }; return false }
         witness("S2 resume \(label) keeps the session",
                 failure != nil && !(failure is AgentRunStopped) && newIds.isEmpty
-                    && !methods.contains { $0.hasPrefix("method session/new") || $0.hasPrefix("method session/load") },
+                    && !methods.contains { $0.hasPrefix("method session/new") || ($0.hasPrefix("method session/load") && sessionId != "slow-load-session") },
                 "error=\(String(describing: failure)), new ids=\(newIds), agy saw \(methods)")
     }
 
@@ -587,6 +612,127 @@ private func runGeminiReviewWitnesses() throws {
     _ = takeLog()
     witness("a cancel stays with its turn", lateUsed && late == 0 && own == 1,
             "late cancel used=\(lateUsed), written into the next turn=\(late), a turn's own cancel written=\(own)")
+
+    // F1. agy dies with a cancel on its way: the write fails, so the turn ends
+    //     as agy exiting, never as the user's interrupt.
+    do {
+        let dying = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+        let ended = ErrorBox()
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            do { try dying.run(prompt: AgentPrompt("CLOSESTDIN")) { _ in } } catch { ended.set(error) }
+            finished.signal()
+        }
+        var cancel: (() throws -> Void)?
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline, cancel == nil || !((try? String(contentsOf: log, encoding: .utf8)) ?? "").contains("stdin closed") {
+            usleep(5_000); cancel = cancel ?? dying.liveTurnInterrupt()
+        }
+        let cancelFailed = (try? cancel?()) == nil
+        let done = finished.wait(timeout: .now() + 10) == .success
+        dying.stop()
+        _ = takeLog()
+        var exited = false
+        if case GeminiAgentRunner.RunError.exitedMidTurn? = ended.value { exited = true }
+        witness("F1 a cancel agy never got is not an interrupt", cancel != nil && cancelFailed && done && exited,
+                "cancel taken=\(cancel != nil), its write failed=\(cancelFailed), turn ended=\(done) with \(String(describing: ended.value))")
+    }
+
+    // F1b. agy gets the cancel and closes at once: a clean interrupt, not an exit.
+    do {
+        var bad: [String] = []
+        for _ in 0..<20 {
+            let closing = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+            let ended = ErrorBox()
+            let finished = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                do { try closing.run(prompt: AgentPrompt("CANCELEXIT")) { _ in } } catch { ended.set(error) }
+                finished.signal()
+            }
+            var cancel: (() throws -> Void)?
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline, cancel == nil { usleep(1_000); cancel = closing.liveTurnInterrupt() }
+            let sent = cancel.map { (try? $0()) != nil } ?? false
+            let done = finished.wait(timeout: .now() + 10) == .success
+            closing.stop()
+            if !sent || !done || ended.value != nil { bad.append("sent=\(sent) ended=\(done) \(String(describing: ended.value))") }
+        }
+        _ = takeLog()
+        witness("F1b a cancel agy closes on is an interrupt", bad.isEmpty, "\(bad.count) of 20 wrong: \(bad.first ?? "")")
+    }
+
+    // F2. agy stops reading its stdin, so a cancel write blocks. The turn must
+    //     still end when agy answers, not when the write gives up.
+    do {
+        let stuck = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+        let finished = DispatchSemaphore(value: 0)
+        let started = Date()
+        DispatchQueue.global().async {
+            try? stuck.run(prompt: AgentPrompt("NOREAD")) { _ in }
+            finished.signal()
+        }
+        var cancel: (() throws -> Void)?
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline, cancel == nil { usleep(5_000); cancel = stuck.liveTurnInterrupt() }
+        if let cancel {
+            // Enough cancels to fill the pipe; the last one blocks.
+            Thread { for _ in 0..<5_000 { if (try? cancel()) == nil { break } } }.start()
+        }
+        let done = finished.wait(timeout: .now() + 10) == .success
+        let took = Date().timeIntervalSince(started)
+        stuck.stop()
+        _ = takeLog()
+        witness("F2 a blocked cancel does not hold up the turn's end", cancel != nil && done && took < 2.5,
+                "cancel taken=\(cancel != nil), turn ended=\(done) after \(String(format: "%.1f", took))s (agy answers at 1s, stops at 4s)")
+    }
+
+    // N3. A permission request with no options is cancelled, never answered
+    //     with an option id agy did not offer.
+    do {
+        let asking = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+        try asking.run(prompt: AgentPrompt("ASKBARE")) { event in
+            if case let .requestOpened(_, id, _) = event {
+                DispatchQueue.global().async { try? asking.respond(requestID: id, decision: .accept) }
+            }
+        }
+        asking.stop()
+        let answers = takeLog().filter { $0.hasPrefix("answer ") }
+        witness("N3 no offered option cancels", answers == [#"answer {"outcome": {"outcome": "cancelled"}}"#],
+                "agy got \(answers)")
+    }
+
+    // N6. agy exits mid-turn: the turn fails as an exit, and the dead process
+    //     is reaped rather than left a zombie.
+    do {
+        let crashing = GeminiAgentRunner(config: .init(model: "gemini-4-hydrogen-low", cwd: tmp))
+        var failure: Error?
+        do { try crashing.run(prompt: AgentPrompt("CRASH")) { _ in } } catch { failure = error }
+        let pid = takeLog().first { $0.hasPrefix("pid ") }.flatMap { pid_t($0.dropFirst(4)) }
+        var reaped = false
+        if let pid {
+            let deadline = Date().addingTimeInterval(5)
+            repeat { reaped = kill(pid, 0) != 0 && errno == ESRCH; if !reaped { usleep(50_000) } } while !reaped && Date() < deadline
+        }
+        crashing.stop()
+        var exited = false
+        if case GeminiAgentRunner.RunError.exitedMidTurn? = failure { exited = true }
+        witness("N6 a mid-turn exit is reaped", exited && reaped,
+                "error=\(String(describing: failure)), agy pid=\(String(describing: pid)) reaped=\(reaped)")
+    }
+
+    // N1. A Gemini role is found where Array's spawn path looks for roles.
+    do {
+        let project = tmp.appendingPathComponent("roles", isDirectory: true)
+        let directory = project.appendingPathComponent(RoleRegistry.directoryName(for: .gemini), isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try "---\nname: gemini-scout\nmodel: google/gemini-4-hydrogen-low\n---\nBody.\n"
+            .write(to: directory.appendingPathComponent("gemini-scout.md"), atomically: true, encoding: .utf8)
+        // `RoleRegistry(projectRoot:)` is the spawn path's own construction.
+        witness("N1 Gemini roles are where spawns read them",
+                RoleRegistry(projectRoot: project).role(id: "gemini-scout") != nil
+                    && RoleRegistry(projectRoot: project, harness: .gemini).role(id: "gemini-scout") != nil,
+                "\(RoleRegistry.directoryName(for: .gemini)) is not read by the spawn path")
+    }
 
     // S5. A failed `agy models` that is not the signed-out answer reads as agy
     //     unavailable with its own words, never as signed out.

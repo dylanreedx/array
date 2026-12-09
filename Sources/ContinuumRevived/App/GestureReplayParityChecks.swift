@@ -131,6 +131,75 @@ enum GestureReplayParityChecks {
         return (state, replay)
     }
 
+    /// Quit while the camera is still moving. The agent's last save has landed;
+    /// then it streams while hidden, its events held (`catchUp` false) or applied
+    /// by the catch-up without a save (`catchUp` true). Quit takes the steps
+    /// `applicationShouldTerminate` takes: wait only if saves are pending, then
+    /// `finishTranscriptSavesForQuit`. The disk is read at once, as an exiting
+    /// process would leave it.
+    private static func quitMidGesture(catchUp: Bool) async throws -> String {
+        let arm = catchUp ? "quit after the catch-up" : "quit with events held"
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gesture-quit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transcripts = AgentTranscriptStore(root: root.appendingPathComponent("transcripts"))
+        let supervisor = AgentSupervisor(store: AgentStore(applicationSupportDirectory: root),
+                                         makeRunner: { _ in ScriptedAgentRunner(script: [], holdUntilStopped: true) },
+                                         transcriptStore: transcripts)
+        defer { supervisor.stopAll() }
+        supervisor.gestureCatchUpEnabled = catchUp
+        let governor = FrameGovernor.shared
+        governor.qaReset()
+        let canvas = CanvasNSView(canvasState: CanvasState(
+            viewport: CanvasViewport(x: 0, y: 0, zoom: 1), tiles: [], groups: [], lastActiveTileId: nil))
+        governor.adopt(canvas: canvas)
+        governor.isEnabled = true
+        let panning = PanFlag()
+        governor.qaSetInteraction { panning.on }
+        defer { governor.qaSetInteraction(nil); governor.qaReset(); governor.isEnabled = true }
+
+        let config = AgentModelConfig.resolvedFromDefaults()
+        let id = supervisor.spawn(role: nil, prompt: nil, cwd: root, model: config.model, thinking: config.thinking)
+        let thread = AgentSupervisor.threadId(for: id)
+        supervisor.qaDeliver(.turnStarted(threadId: thread, turnId: "turn-1"), to: id)
+        supervisor.qaDeliver(.contentDelta(threadId: thread, turnId: "turn-1", streamKind: .assistant, delta: "before the pan. "), to: id)
+        let saved = Date().addingTimeInterval(6)
+        while Date() < saved, !(await supervisor.qaSavedTranscriptContains("before the pan", for: id)) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard await supervisor.qaSavedTranscriptContains("before the pan", for: id) else {
+            throw Failure(description: "\(arm): the text before the pan never saved")
+        }
+        await supervisor.qaWaitForTranscriptPersistence(for: id)
+        panning.on = true
+        for step in 0..<40 {
+            supervisor.qaDeliver(.contentDelta(threadId: thread, turnId: "turn-1", streamKind: .assistant, delta: "during the pan \(step). "), to: id)
+        }
+        let held = supervisor.qaGestureBacklog(for: id)
+        if catchUp {
+            let drained = Date().addingTimeInterval(5)
+            while Date() < drained, supervisor.qaGestureBacklog(for: id) > 0 { try await Task.sleep(for: .milliseconds(20)) }
+        }
+        guard held > 0, supervisor.qaGestureBacklog(for: id) == (catchUp ? 0 : held) else {
+            throw Failure(description: "\(arm): positive control: \(held) held, \(supervisor.qaGestureBacklog(for: id)) left")
+        }
+        // Still panning when quit lands.
+        if supervisor.hasTranscriptSavesPending { _ = await supervisor.finishTranscriptSavesForQuit() }
+        guard await supervisor.qaSavedTranscriptContains("during the pan 39", for: id) else {
+            throw Failure(description: "\(arm): text streamed during the pan was not on disk when quit returned")
+        }
+        return "\(arm): all \(held) events on disk at quit"
+    }
+
+    private final class PanFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var on: Bool {
+            get { lock.withLock { value } }
+            set { lock.withLock { value = newValue } }
+        }
+    }
+
     private static func firstDifference(_ a: [String: String], _ b: [String: String]) -> String? {
         for key in Set(a.keys).union(b.keys).sorted() where a[key] != b[key] {
             let x = (a[key] ?? "missing").components(separatedBy: "\n"), y = (b[key] ?? "missing").components(separatedBy: "\n")
@@ -173,6 +242,7 @@ enum GestureReplayParityChecks {
         guard firstDifference(reference.state, swapped.state) != nil else {
             throw Failure(description: "anti-teeth: two swapped chunks compared equal")
         }
+        for catchUp in [false, true] { print("[gesture-replay-parity] \(try await quitMidGesture(catchUp: catchUp))") }
         print("[gesture-replay-parity] PASS")
     }
 }

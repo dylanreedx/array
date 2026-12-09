@@ -136,6 +136,58 @@ enum GeminiStopChecks {
                     "session/cancel \(seconds(delay)) after the prompt, outcomes \(outcomes(seen))")
         }
 
+        // 3b. agy hangs: it never reads again and never exits, so the first Stop's
+        //     cancel blocks in a full pipe. The second Stop still kills it.
+        do {
+            try? fm.removeItem(at: log)
+            let made = MadeRunner()
+            let store = root.appendingPathComponent("hung", isDirectory: true)
+            let supervisor = AgentSupervisor(store: AgentStore(applicationSupportDirectory: store), makeRunner: {
+                let runner = AgentSupervisor.productionRunner(for: $0, hostInstructions: HostLaunchInstructions(sources: []))
+                made.set(runner as? AgentSteeringRunning)
+                return runner
+            })
+            let id = supervisor.spawn(role: nil, prompt: nil, cwd: work, harness: .gemini,
+                                      model: "google/gemini-4-hydrogen-low", thinking: "")
+            guard supervisor.send("HANG", to: id) else { throw Failure(description: "gemini stop: send refused") }
+            var cancel: (() throws -> Void)?
+            try await eventually("agy hung with a live turn") {
+                cancel = cancel ?? made.runner?.liveTurnInterrupt()
+                return cancel != nil && entries().contains { $0.kind == "hang" }
+            }
+            guard let cancel, let pid = entries().first(where: { $0.kind == "hang" })?.turn.flatMap({ pid_t($0) }), pid > 1
+            else { throw Failure(description: "gemini stop: the hung agy gave no pid") }
+            let fill = PipeFill(cancel)
+            var last = -1
+            var still = 0
+            try await eventually("the pipe filled") {
+                let now = fill.written
+                still = now == last && now > 0 ? still + 1 : 0
+                last = now
+                return still >= 50
+            }
+            guard await supervisor.accept(.stop, for: id) == .accepted else { throw Failure(description: "gemini stop: Stop refused") }
+            try await Task.sleep(for: .milliseconds(200))
+            let aliveBetween = kill(pid, 0) == 0
+            // Off the main thread, which a stuck Stop blocks. Gives up at 6 s and
+            // kills the fake itself, so a red run still ends.
+            let pressed = Date()
+            let gone = Task.detached { () -> Double? in
+                while Date().timeIntervalSince(pressed) < 6 {
+                    if kill(pid, 0) != 0 { return Date().timeIntervalSince(pressed) }
+                    usleep(5_000)
+                }
+                kill(pid, SIGKILL)
+                return nil
+            }
+            let second = await supervisor.accept(.stop, for: id)
+            let returned = Date().timeIntervalSince(pressed)
+            let died = await gone.value
+            supervisor.stopAll()
+            witness("second stop kills a hung agy", aliveBetween && second == .accepted && (died ?? 99) < 1 && returned < 1,
+                    "\(last) cancels filled the pipe, alive after the first Stop \(aliveBetween), gone \(seconds(died)) after the second, which held the main thread \(seconds(returned))")
+        }
+
         // 4. agy no longer has the stored session: the fresh one says so in the
         //    transcript, once, and the turn still runs.
         do {
@@ -157,10 +209,39 @@ enum GeminiStopChecks {
                     return false
                 }.count
             }
-            for turn in 1...2 {
-                guard restored.send("QUICK", to: id) else { throw Failure(description: "gemini stop: restored send refused") }
+            // The tile the user watches: its status line while the notice's turn runs.
+            let tile = ManagedAgentTileNSView(tile: Tile(
+                id: UUID(), kind: .managedAgent, title: "lost-session",
+                frame: TileFrame(x: 0, y: 0, width: 540, height: 520),
+                zPosition: .fromLegacyRank(1), runtimeRef: nil,
+                metadata: TileMetadata(launchProfileId: "managed")))
+            tile.frame = NSRect(x: 0, y: 0, width: 540, height: 520)
+            let window = NSWindow(contentRect: tile.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = tile
+            window.orderFrontOffscreenForChecks()
+            defer { window.orderOut(nil) }
+            tile.bindV2ComposerState(draftStore: AgentComposerDraftStore(applicationSupportDirectory: store, debounceInterval: 0),
+                                     promptHistory: AgentPromptHistory())
+            tile.attach(agentID: id, supervisor: restored)
+            var statuses: [String] = []
+            for (turn, prompt) in [(1, "SHORT"), (2, "QUICK")] {
+                guard restored.send(prompt, to: id) else { throw Failure(description: "gemini stop: restored send refused") }
+                if turn == 1 {
+                    try await eventually("the notice's turn showed its notice") { notices(again) == 1 }
+                    while restored.isRunning(id) {
+                        tile.qaRefreshThinkingIndicatorForChecks()
+                        statuses.append("\(tile.qaTailStatusText) | \(String(describing: restored.turnSnapshot(for: id)?.state))")
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                }
                 try await eventually("restored turn \(turn) ended") { !restored.isRunning(id) && outcomes(again).count == turn }
             }
+            let failedShown = statuses.filter { $0.localizedCaseInsensitiveContains("fail") }
+            witness("lost-session notice does not read as failed", statuses.count >= 5 && failedShown.isEmpty,
+                    "\(statuses.count) readings while the turn ran, failed in \(Set(failedShown).sorted())")
+            let models = entries().filter { $0.kind == "model" }.compactMap(\.turn)
+            witness("agy gets the catalogue id without google/", !models.isEmpty && models.allSatisfy { $0 == "gemini-4-hydrogen-low" },
+                    "set_model sent \(models)")
             let replaced = restored.records[id]?.providerSessionId
             witness("missing session notice",
                     stored != nil && replaced != nil && stored != replaced && notices(seen) == 0 && notices(again) == 1
@@ -168,6 +249,27 @@ enum GeminiStopChecks {
                     "session \(stored ?? "nil") then \(replaced ?? "nil"), notices \(notices(seen)) then \(notices(again)), outcomes \(outcomes(again))")
         }
         if !red.isEmpty { throw Failure(description: "gemini stop: red: \(red.joined(separator: ", "))") }
+    }
+
+    private final class MadeRunner: @unchecked Sendable {
+        private let lock = NSLock()
+        private var made: AgentSteeringRunning?
+        var runner: AgentSteeringRunning? { lock.withLock { made } }
+        func set(_ runner: AgentSteeringRunning?) { lock.withLock { made = runner } }
+    }
+
+    /// Writes cancels on its own thread until one fails; the count stands still
+    /// once the pipe is full and a write blocks.
+    private final class PipeFill: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var written: Int { lock.withLock { count } }
+        init(_ cancel: @escaping () throws -> Void) {
+            let thread = Thread { [self] in
+                while (try? cancel()) != nil, written < 20_000 { lock.withLock { count += 1 } }
+            }
+            thread.start()
+        }
     }
 
     /// One session for both runs. The first never becomes interruptible and ends
@@ -200,7 +302,8 @@ enum GeminiStopChecks {
     }
 
     /// LONG streams for 8 seconds or until cancelled. SHORT ends by itself after
-    /// a second, whatever it is told. QUICK ends at once. No session survives
+    /// a second, whatever it is told. QUICK ends at once. HANG never reads again
+    /// and never exits. No session survives
     /// the process, and resume and load answer as agy does for a missing one.
     private static func installFake(in bin: URL, log: URL) throws {
         let script = """
@@ -248,11 +351,18 @@ enum GeminiStopChecks {
                 active["cancel"].set()
             elif method == "session/prompt":
                 text = "".join(b.get("text", "") for b in params.get("prompt", []))
-                text = next((t for t in ("LONG", "SHORT", "QUICK") if t in text), "QUICK")
+                text = next((t for t in ("LONG", "SHORT", "QUICK", "HANG") if t in text), "QUICK")
+                if text == "HANG":
+                    note("hang", str(os.getpid()))
+                    while True:
+                        time.sleep(60)
                 active["text"] = text
                 active["cancel"] = threading.Event()
                 note("prompt", text)
                 threading.Thread(target=run, args=(mid, params.get("sessionId"), text), daemon=True).start()
+            elif method == "session/set_model":
+                note("model", params.get("modelId"))
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
             elif mid is not None:
                 send({"jsonrpc": "2.0", "id": mid, "result": {}})
         """
