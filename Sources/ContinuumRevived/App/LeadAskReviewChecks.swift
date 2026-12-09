@@ -512,7 +512,8 @@ extension LeadAskChecks {
         _ = try ManagedLeadPlanChecks.mountLead(b)
         try await turn(b, "Measure startup", hold: "one")
         let first = Date()
-        let failing = try await delegate(b, "Startup HOLD-wakea", task: "FAIL-once measure")
+        // The result names the helper by its task, so the lead's turn on it holds too.
+        let failing = try await delegate(b, "Startup", task: "FAIL-once HOLD-wakea measure")
         try await AgentPresenceChecks.eventually("lead-ask: the helper did not fail", timeout: 15) {
             supervisor.records[failing]?.latestTerminalEvent?.outcome == .failed && !supervisor.isRunning(failing)
         }
@@ -545,6 +546,8 @@ extension LeadAskChecks {
         try await running(b, worker, "the helper")
         try await leadEnds(b, "one")
         b.supervisor.stopAll()
+        // The helper is named by this task, and the lead's turn on its result holds on that name.
+        try release(b, "work")
         func launch() -> AgentSupervisor {
             let store = AgentStore(smokeTest: false)
             // A result reaches the lead through its saved queue.

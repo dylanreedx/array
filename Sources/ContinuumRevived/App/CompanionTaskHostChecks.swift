@@ -47,7 +47,8 @@ func runCompanionTaskHostChecks() async throws -> String {
     try require(drained.members.contains { $0.runID == childRun.runID && $0.state == .running }, "parent completion must preserve running delegated child")
     try require(runners[2].emit(.turnCompleted(threadId: "private/provider", turnId: "turn-2", outcome: .completed, errorMessage: nil)), "queued result emitted")
     runners[2].releaseRunAfterStop()
-    try await wait { !supervisor.isRunning(parent) }
+    // A Managed lead's answered ask closes between turns. One still open holds its task through the next turn.
+    try await wait { !supervisor.isRunning(parent) && supervisor.leadAskFile(for: parent).asks.allSatisfy { $0.closed != nil } }
     try require(supervisor.send("private new user task", to: parent), "new user task on reused agent")
     try await wait { runners.count == 4 && runners[3].runCount == 1 }
     let next = try supervisor.companionTaskSnapshot()
