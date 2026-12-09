@@ -258,7 +258,7 @@ enum LeadAskChecks {
             }
             window.setContentSize(NSSize(width: 960, height: 620)); tile.layoutSubtreeIfNeeded()
             line.open()
-            let listed = line.list?.glance.steps.map(\.title) ?? []
+            let listed = line.askMenu?.qaRows ?? []
             try expect(questions.allSatisfy(listed.contains), "\(name): the list misses a question: \(listed)")
             try still(name + "-open")
             line.close()
@@ -315,7 +315,7 @@ enum LeadAskChecks {
         try still("needs-you-narrow", width: 460)
         line.open()
         try expect(line.isOpen, "the asks did not open")
-        let rows = line.list?.glance.steps.map(\.title) ?? []
+        let rows = line.askMenu?.qaRows ?? []
         try expect(rows.contains("Clean up the sidebar") && rows.contains("Tidy sidebar") && rows.contains { $0.hasPrefix("Benchmark zoom") }
                    && !rows.contains("Old step"), "the open list is not the asks and their jobs: \(rows)")
         try still("popover")
@@ -502,7 +502,7 @@ extension LeadAskChecks {
             let o = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
             return o["asks"] as? [[String: Any]] ?? []
         }
-        func rows() -> [String] { line.list?.glance.steps.map(\.title) ?? [] }
+        func rows() -> [String] { line.askMenu?.qaRows ?? [] }
 
         // 1. One message, two things: the lead states the first and splits off the second.
         try await send(b, .sendPrompt(AgentPrompt("Fix the zoom lag and also tidy the sidebar HOLD-one")))
@@ -546,12 +546,11 @@ extension LeadAskChecks {
         // sent, it corrects that ask and opens none.
         line.open()
         try expect(line.isOpen, "the asks did not open")
-        guard let list = line.list, let panel = line.popover.panel,
+        guard let list = line.askMenu, let panel = line.popover.panel,
               let chip = sidebarAsk.flatMap({ list.correctChips[$0] }) else {
             throw Failure(description: "lead-ask: no Correct on the stated ask: \(rows())")
         }
-        try expect(rows().contains("Doing: Tidy the sidebar rows") && rows().contains("Done when: Finished helpers leave the sidebar"),
-                   "the popover does not show what the lead understood: \(rows())")
+        try expect(rows().contains("Sidebar rows are untidy"), "the popover does not name what the lead understood: \(rows())")
         try still("intent", tile: tile, line: line, window: window)
         try expect(!panel.contentView!.bounds.isEmpty && chip.frame.width > 0 && list.bounds.contains(chip.frame), "Correct is not laid out: \(chip.frame)")
         chip.performClick(nil)
@@ -568,7 +567,8 @@ extension LeadAskChecks {
                    "the correction is not on its ask: \(String(describing: corrected))")
         try await running(b, lead, "the corrected turn")
         line.open()
-        try expect(rows().contains("You corrected: only the lead's own helpers HOLD-fix"), "the popover does not show the correction: \(rows())")
+        // The menu prints no correction; the corrected ask keeps its Correct.
+        try expect(sidebarAsk.flatMap { line.askMenu?.correctChips[$0] } != nil, "the corrected ask lost its Correct: \(rows())")
         try still("corrected", tile: tile, line: line, window: window)
         line.close()
 
@@ -599,8 +599,8 @@ extension LeadAskChecks {
                 && line.detail.contains("Only the lead's own helpers")
         }
         line.open()
-        try expect(line.list?.glance.steps.contains { $0.title == "Zoom lags on big canvases" && $0.closed == "Not met" } == true,
-                   "the closed ask does not say how it ended: \(rows())")
+        try expect(rows().contains("Zoom lags on big canvases") && line.askMenu?.qaTimes.contains { $0.hasPrefix("Not met") } == true,
+                   "the closed ask does not say how it ended: \(rows()) \(line.askMenu?.qaTimes ?? [])")
         try still("closed", tile: tile, line: line, window: window)
         line.close()
         try release(b, "tidy")
@@ -1314,11 +1314,12 @@ extension LeadAskChecks {
         supervisor.sweepLeadAsks(now: Date().addingTimeInterval(3700))
         try expect(archived(silent) && !(try sidebar()).contains(silent.rawValue), "a helper that never reported stays in the sidebar")
         line.open()
-        try expect(line.list?.glance.steps.contains { $0.title.hasPrefix("Idea job") && PlanGlance.word($0.phase) == "Ended" } == true,
-                   "the archived helper that never reported does not read Ended: \(line.list?.glance.steps.map { "\($0.title) \($0.phase)" } ?? [])")
+        // Earlier is one line per ask: one whose helper never reported reads Ended, never Done.
+        try expect(line.askMenu?.qaTimes.contains { $0.hasPrefix("Ended ") } == true,
+                   "the ask whose helper never reported does not read Ended: \(line.askMenu?.qaRows ?? []) \(line.askMenu?.qaTimes ?? [])")
 
         // 5. Earlier work: Dylan's one click.
-        guard let list = line.list, let chip = list.archiveChip else { throw Failure(description: "lead-ask: no Archive for earlier work") }
+        guard let list = line.askMenu, let chip = list.archiveChip else { throw Failure(description: "lead-ask: no Archive for earlier work") }
         list.layoutSubtreeIfNeeded()
         try expect(list.bounds.contains(chip.frame) && chip.frame.width > 0, "Archive is not laid out: \(chip.frame) in \(list.bounds)")
         try still("earlier-work", tile: tile, line: line, window: window)
@@ -1413,13 +1414,14 @@ extension LeadAskChecks {
         try expect(bad.isError && (try asks()).map(\.question) == both.map(\.question), "a question on no ask of the lead's was recorded")
         try await AgentPresenceChecks.eventually("lead-ask: the second question is not on the line's asks") { line.glance?.asks.filter { $0.decision != nil }.count == 2 }
         line.open()
-        let rows = line.list?.glance.steps ?? []
+        let rows = line.askMenu?.qaRows ?? []
         for ask in both {
-            let at = rows.firstIndex { $0.askID == ask.id }
-            try expect(at.map { rows.indices.contains($0 + 1) && rows[$0 + 1].title == ask.question && rows[$0 + 1].options.count == 2 } == true,
-                       "the question is not under its ask: \(rows.map(\.title))")
+            let title = line.glance?.asks.first { $0.id == ask.id }?.title
+            let at = rows.firstIndex { $0 == title }
+            try expect(at.map { rows.indices.contains($0 + 1) && rows[$0 + 1] == ask.question } == true && line.askMenu?.answerRails[ask.id]?.qaOptions.count == 2,
+                       "the question is not under its ask: \(rows)")
         }
-        try expect(line.list?.glance.decision == nil, "a question filed on an ask is shown twice")
+        try expect(line.askMenu?.answerRails[""] == nil && rows.filter { $0 == both[0].question }.count == 1, "a question filed on an ask is shown twice")
         try still("questions")
         line.close()
 
@@ -1446,7 +1448,7 @@ extension LeadAskChecks {
 
         // 5. A chip answers its own ask: no new ask, the question goes, the failure stays.
         line.open()
-        try expect(line.list?.answerRails[both[0].id]?.qaPressChip(titled: "Ship Stable") == true, "the answer could not be pressed")
+        try expect(line.askMenu?.answerRails[both[0].id]?.qaPressChip(titled: "Ship Stable") == true, "the answer could not be pressed")
         try expect(tile.qaComposerDraftText == "Ship Stable" && !line.isOpen, "the chip did not answer into the composer: \(tile.qaComposerDraftText)")
         try await send(b, .sendPrompt(AgentPrompt("Ship Stable HOLD-answer")))
         try await running(b, lead, "the answer's turn")

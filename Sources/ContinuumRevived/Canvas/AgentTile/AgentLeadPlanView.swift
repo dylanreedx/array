@@ -204,6 +204,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         orbs.forEach { $0.show(now: now) }
         list?.orbs.forEach { $0?.show(now: now) }
         list?.alsoOrbs.forEach { $0.show(now: now) }
+        askMenu?.refreshOrbs()
         if !orbs.isEmpty { onCharacterArtChange?() }
     }
 
@@ -258,6 +259,10 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         if let glance, let list, isOpen {
             list.apply(glance)
             popover.resizeContent(to: list.preferredSize(maxWidth: popoverMaxWidth))
+        }
+        if let glance, let askMenu, isOpen {
+            askMenu.apply(glance)
+            popover.resizeContent(to: askMenuSize(askMenu))
         }
     }
 
@@ -596,8 +601,44 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         return max(PlanMetrics.s(320, zoom), frame.width - 2 * PlanMetrics.s(Space.xl, zoom))
     }
 
+    private(set) var askMenu: AskMenuView?
+
+    /// The asks menu, at the strip's scale.
+    private var askMenuScale: CGFloat = 1
+    /// Its size at `askMenuScale`, never taller than the room above the strip.
+    private func askMenuSize(_ menu: AskMenuView) -> NSSize {
+        let natural = menu.preferredSize(maxWidth: popoverMaxWidth / askMenuScale)
+        let room = (placementFrame?() ?? window?.frame ?? .zero).height - 2 * PlanMetrics.s(Space.xxl, zoom)
+        return NSSize(width: ceil(natural.width * askMenuScale), height: ceil(min(natural.height * askMenuScale, max(room, PlanMetrics.s(160, zoom)))))
+    }
+    private func openAskMenu(_ glance: PlanGlance) {
+        let menu = AskMenuView(glance, zoom: zoom)
+        menu.onReveal = { [weak self] id in self?.close(); self?.onRevealOwner?(id) }
+        menu.onChoose = { [weak self] answer in self?.close(); self?.onChoose?(answer) }
+        menu.onAnswer = { [weak self] ask, answer in self?.close(); self?.onAnswer?(ask, answer) }
+        menu.onArchiveEarlier = { [weak self] in self?.close(); self?.onArchiveEarlier?() }
+        menu.onCorrect = { [weak self] ask, title in self?.close(); self?.onCorrect?(ask, title) }
+        tip.dismiss(animated: false)
+        // Never smaller than the canvas's readable band, so it stays legible zoomed out.
+        askMenuScale = max(0.7, canvasScale)
+        shownScale = canvasScale
+        let surface = AskMenuSurfaceView(menu, scale: askMenuScale)
+        surface.onCancel = { [weak self] in self?.close() }
+        let size = askMenuSize(menu)
+        let host = anchorHost ?? self
+        let anchor = host === self ? bounds : convert(bounds, to: host)
+        askMenu = menu
+        onOpen?()
+        popover.pageZoom = zoom
+        popover.presentContent(surface, size: size, anchor: anchor, relativeTo: host, placementFrame: placementFrame?(),
+                               takesFocus: true, initialFirstResponder: surface, accessibilityLabel: "Asks",
+                               onClose: { [weak self] in self?.didClose() })
+        refit()
+    }
+
     func open() {
         guard let glance, window != nil else { return }
+        if glance.showsAsks { openAskMenu(glance); return }
         let list = PlanListView(glance, zoom: zoom)
         list.onReveal = { [weak self] id in self?.close(); self?.onRevealOwner?(id) }
         list.onChoose = { [weak self] answer in self?.close(); self?.onChoose?(answer) }
@@ -626,6 +667,7 @@ final class AgentLeadPlanView: NSView, NativeVectorDrawnContent {
         closedThisTurn = true
         DispatchQueue.main.async { [weak self] in self?.closedThisTurn = false }
         list = nil
+        askMenu = nil
         refit()
     }
 }

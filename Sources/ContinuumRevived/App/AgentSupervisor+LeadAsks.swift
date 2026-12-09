@@ -179,6 +179,11 @@ struct LeadAskLine: Equatable {
         var now: String?
         /// When a job that is over ended.
         var endedAt: Date?
+        /// When it was handed over, and when its live line was said.
+        var startedAt: Date? = nil
+        var nowAt: Date? = nil
+        /// What its report said, once it reported.
+        var report: String? = nil
 
         var text: String {
             switch phase {
@@ -206,6 +211,10 @@ struct LeadAskLine: Equatable {
     var decision: LeadAskDecision? = nil
     /// Closed a moment ago and not seen since: the strip says so.
     var freshlyClosed = false
+    /// What Dylan typed, and when; when the lead stated it, asked, and closed it.
+    var words: String? = nil
+    var openedAt: Date? = nil
+    var closedAt: Date? = nil
 }
 
 extension AgentSupervisor {
@@ -978,7 +987,7 @@ extension AgentSupervisor {
         guard let ended = a.endedAt else { return nil }
         let model = helper.harness.flatMap { AgentModelCatalog.shared.displayName(for: helper.model, harness: $0) } ?? helper.model
         return .init(helper: helper.id, title: a.title, model: model, phase: a.reportedAt == nil ? .ended : .done,
-                     now: a.reportedAt == nil ? "moved to other work, no report" : nil, endedAt: a.reportedAt ?? ended)
+                     now: a.reportedAt == nil ? "moved to other work, no report" : nil, endedAt: a.reportedAt ?? ended, startedAt: a.startedAt)
     }
 
     /// `newest`: when the ask last got a job. A failure is the lead's to handle
@@ -1019,8 +1028,10 @@ extension AgentSupervisor {
         }
         let status = helper.declaredStatus.flatMap { $0.declaredAt >= since ? $0 : nil }
         let model = helper.harness.flatMap { AgentModelCatalog.shared.displayName(for: helper.model, harness: $0) } ?? helper.model
-        return .init(helper: helper.id, title: title, model: model, phase: phase,
-                     now: phase == .needsYou ? status?.needsYou : why ?? (phase == .working ? status?.now : nil), endedAt: endedAt)
+        let said = phase == .needsYou ? status?.needsYou : why ?? (phase == .working ? status?.now : nil)
+        return .init(helper: helper.id, title: title, model: model, phase: phase, now: said, endedAt: endedAt, startedAt: since,
+                     nowAt: said != nil && said == status.flatMap({ phase == .needsYou ? $0.needsYou : $0.now }) ? status?.declaredAt : nil,
+                     report: reported == nil ? nil : helper.lastReport?.report.summary)
     }
 
     /// When a job with no report ended, once nothing will continue it and the
@@ -1064,6 +1075,9 @@ extension AgentSupervisor {
                                         jobs: jobs, leadLine: leadLine(for: ask, lead: lead, current: current, now: now))
             line.intent = ask.intent
             line.correction = ask.correction?.words
+            line.words = ask.words
+            line.openedAt = ask.openedAt
+            line.closedAt = ask.closed?.at
             if ask.closed == nil, let asked = ask.decision {
                 line.decision = asked
                 line.phase = .needsYou
