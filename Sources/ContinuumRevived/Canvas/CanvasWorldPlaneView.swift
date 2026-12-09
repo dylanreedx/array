@@ -55,7 +55,7 @@ import AppKit
 ///   left to the window. Clipping bounds drawing only: it does not bound layout,
 ///   timers or semantic work, so it is not culling.
 final class CanvasWorldPlaneView: NSView {
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
 
     /// QA: the exact write that triggers AppKit's backing-properties cascade.
     /// Kept separate from `applyCamera`'s aggregate return so a probe cannot
@@ -67,6 +67,7 @@ final class CanvasWorldPlaneView: NSView {
         super.init(frame: .zero)
         clipsToBounds = true
         autoresizesSubviews = false
+        layerContentsRedrawPolicy = .never
     }
 
     @available(*, unavailable)

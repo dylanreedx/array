@@ -28,8 +28,48 @@ import Foundation
 /// family of legal tile-body tints has the numbers it has to beat.
 @MainActor
 final class DescriptorTileNSView: TileNSView {
+    private final class BodyContainerView: NSView {
+        nonisolated override var isFlipped: Bool { true }
+        weak var bodyLabel: NSTextField?
+        weak var detailLabel: NSTextField?
+        weak var retryButton: NSButton?
+
+        override func layout() {
+            super.layout()
+            guard let bodyLabel else { return }
+            let bodySize = bodyLabel.fittingSize
+            let maxLabelW = max(0, bounds.width - 16)
+            let w = min(bodySize.width, maxLabelW)
+            let h = bodySize.height
+            if let detailLabel, detailLabel.superview === self,
+               let retryButton, retryButton.superview === self {
+                let maxDetailW = max(0, bounds.width - 32)
+                detailLabel.preferredMaxLayoutWidth = maxDetailW
+                let dSize = detailLabel.fittingSize
+                let bSize = retryButton.fittingSize
+                let btnW = max(80, bSize.width)
+                let btnH: CGFloat = 28
+                let totalH = h + 8 + dSize.height + 12 + btnH
+                var y = floor((bounds.height - totalH) * 0.5)
+                bodyLabel.frame = NSRect(x: floor((bounds.width - w) * 0.5), y: y, width: w, height: h)
+                y += h + 8
+                let dw = min(dSize.width, maxDetailW)
+                detailLabel.frame = NSRect(x: floor((bounds.width - dw) * 0.5), y: y, width: dw, height: dSize.height)
+                y += dSize.height + 12
+                retryButton.frame = NSRect(x: floor((bounds.width - btnW) * 0.5), y: y, width: btnW, height: btnH)
+            } else {
+                bodyLabel.frame = NSRect(
+                    x: floor((bounds.width - w) * 0.5),
+                    y: floor((bounds.height - h) * 0.5),
+                    width: w,
+                    height: h
+                )
+            }
+        }
+    }
+
     private let bodyLabel: NSTextField
-    private let body: NSView
+    private let body: BodyContainerView
     private var loadingEpoch: UInt64?
     private var startedLoading = false
     private(set) var waitsForLiveZone = false
@@ -42,6 +82,7 @@ final class DescriptorTileNSView: TileNSView {
         startedLoading = false
         waitsForLiveZone = false
         bodyLabel.stringValue = "Loading…"
+        body.needsLayout = true
         return true
     }
 
@@ -61,6 +102,7 @@ final class DescriptorTileNSView: TileNSView {
         loadingEpoch = nil
         waitsForLiveZone = false
         bodyLabel.stringValue = tile.title
+        body.needsLayout = true
     }
 
     private var detailLabel: NSTextField?
@@ -68,23 +110,20 @@ final class DescriptorTileNSView: TileNSView {
     private var onRetry: (() -> Void)?
 
     override init(tile: Tile) {
-        let container = NSView(frame: .zero)
+        let container = BodyContainerView(frame: .zero)
         container.wantsLayer = true
+        container.layerContentsRedrawPolicy = .never
         self.body = container
 
         let label = NSTextField(labelWithString: tile.title)
         label.font = NSFont.token(.body)
-        label.translatesAutoresizingMaskIntoConstraints = false
+        label.translatesAutoresizingMaskIntoConstraints = true
+        container.bodyLabel = label
         self.bodyLabel = label
 
         super.init(tile: tile)
 
         container.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: container.centerYAnchor)
-        ])
-
         setContentView(container)
     }
 
@@ -96,6 +135,9 @@ final class DescriptorTileNSView: TileNSView {
         bodyLabel.stringValue = "\(tile.title) \u{00B7} \(status)"
         detailLabel?.removeFromSuperview()
         retryButton?.removeFromSuperview()
+        body.detailLabel = nil
+        body.retryButton = nil
+        body.needsLayout = true
         (detailLabel, retryButton, onRetry) = (nil, nil, nil)
     }
 
@@ -145,18 +187,12 @@ final class DescriptorTileNSView: TileNSView {
         button.target = self
         button.action = #selector(retryRestore)
         for view in [detail, button] as [NSView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
+            view.translatesAutoresizingMaskIntoConstraints = true
             body.addSubview(view)
         }
-        NSLayoutConstraint.activate([
-            detail.topAnchor.constraint(equalTo: bodyLabel.bottomAnchor, constant: 8),
-            detail.centerXAnchor.constraint(equalTo: body.centerXAnchor),
-            detail.widthAnchor.constraint(lessThanOrEqualTo: body.widthAnchor, constant: -32),
-            button.topAnchor.constraint(equalTo: detail.bottomAnchor, constant: 12),
-            button.centerXAnchor.constraint(equalTo: body.centerXAnchor),
-            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 80),
-            button.heightAnchor.constraint(equalToConstant: 28),
-        ])
+        body.detailLabel = detail
+        body.retryButton = button
+        body.needsLayout = true
         (detailLabel, retryButton, onRetry) = (detail, button, retry)
         applyTokens()
     }

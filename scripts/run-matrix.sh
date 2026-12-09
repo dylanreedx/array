@@ -3434,6 +3434,8 @@ run_app_check .build/debug/Array --hitch-log-check
 run_app_check .build/debug/Array --idle-frames-check
 run_app_check .build/debug/Array --transcript-dormancy-check
 run_app_check .build/debug/Array --far-park-backing-check
+run_app_check .build/debug/Array --tile-chrome-return-check
+run_app_check .build/debug/Array --zoom-chrome-sync-check
 # Agent runtime: ledger, scans, outbox, spawn limit, compaction, images, lead plan.
 run_app_check .build/debug/Array --ledger-batch-check
 run_app_check .build/debug/Array --ledger-recover-check

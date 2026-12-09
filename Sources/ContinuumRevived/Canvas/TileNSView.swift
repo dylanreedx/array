@@ -84,6 +84,7 @@ class TileNSView: NSView, TokenThemed {
             promoteBodyToNative()
         }
         super.setFrameSize(newSize)
+        invalidateAppliedZoomChromeState()
         invalidateWorldPlaneVisibilityIndex()
         placeAgentBubble()
     }
@@ -429,6 +430,21 @@ class TileNSView: NSView, TokenThemed {
     var qaBandShowsStatusPill: Bool { qaStatusPillRectInBar() != nil }
 
     var surfacesTitleAccessory: Bool { false }
+
+    /// Surfacing the native title-bar accessory during active zoom gestures removes
+    /// AppKit constraints and segmented/popup control redraws from visible native
+    /// tiles while keeping the bar visually intact.
+    @discardableResult
+    func surfaceTitleAccessoryForMotion() -> Bool {
+        guard surfacesTitleAccessory, !isFarParked, surfaceResidency == .native,
+              let titleBar, !titleBar.isAccessorySurfaced else { return false }
+        return titleBar.surfaceAccessory()
+    }
+
+    func restoreTitleAccessoryAfterMotion() {
+        guard surfaceResidency == .native else { return }
+        titleBar?.restoreAccessory()
+    }
 
 
     var qaAccessoryIsSurfaced: Bool { titleBar?.accessoryIsSurfaced ?? false }
@@ -816,6 +832,46 @@ class TileNSView: NSView, TokenThemed {
         return true
     }
 
+    /// The chrome a far park takes off the tile, beside the body. Subclasses add
+    /// what they mount directly on `self`. Out of the world plane, none of it is
+    /// in AppKit's zoom backing cascade.
+    var farParkedChrome: [NSView] {
+        ([titleBar, cornerOverlay, underBar, ownershipOutline, affordanceOverlay, stickyHead] as [NSView?]).compactMap { $0 }
+    }
+    /// The tile's subviews, back to front, when its chrome was taken off.
+    private var farParkedOrder: [NSView] = []
+    /// A theme or corner-style change walked the window while the chrome was out of it.
+    private var farParkedChromeIsStale = false
+
+    private func detachFarParkedChrome() {
+        farParkedOrder = subviews
+        farParkedChromeIsStale = false
+        for view in farParkedChrome { view.removeFromSuperview() }
+    }
+
+    /// Put the chrome back in the order it was taken off, before the body goes in:
+    /// `installContentView` then places the body as it does on any tile. Chrome
+    /// made while parked (a new outline) goes on top, as it does on any tile.
+    private func restoreFarParkedChrome() {
+        let chrome = farParkedChrome
+        let order = farParkedOrder.filter { view in view.superview === self || chrome.contains { $0 === view } }
+        farParkedOrder = []
+        var below: NSView?
+        for view in order {
+            if view.superview !== self { addSubview(view, positioned: below == nil ? .below : .above, relativeTo: below) }
+            below = view
+        }
+        for view in chrome where view.superview !== self { addSubview(view) }
+    }
+
+    /// The walks that apply a theme or a corner style cover the views in a window.
+    /// Between two themes of one appearance AppKit sends the returned views nothing.
+    private func refreshReturnedChromeStyle() {
+        guard farParkedChromeIsStale else { return }
+        farParkedChromeIsStale = false
+        for view in farParkedChrome { CornerStyleController.refresh(view) }
+    }
+
     /// Park the body while the tile is far off screen, with nothing in its place.
     ///
     /// Zooming resizes the world plane, and AppKit then walks every view inside it
@@ -829,7 +885,9 @@ class TileNSView: NSView, TokenThemed {
               body === contentView else { return false }
         let bodySize = body.bounds.size
         if surfacesTitleAccessory { titleBar?.surfaceAccessory() }
-        installContentView(NSView(frame: .zero))
+        detachFarParkedChrome()
+        body.removeFromSuperview()
+        contentView = nil
         body.frame = CGRect(origin: .zero, size: bodySize)
         park.addSubview(body)
         parkedBody = body
@@ -862,9 +920,11 @@ class TileNSView: NSView, TokenThemed {
         guard surfaceResidency == .surfaced, let body = parkedBody else { return }
         let start = ProcessInfo.processInfo.systemUptime
         // Not parked from here on: the install below lays the real body out.
+        let wasFarParked = isFarParked
         isFarParked = false
         farParkStateDidChange()
         body.removeFromSuperview()
+        if wasFarParked { restoreFarParkedChrome() }
         installContentView(body)
         Self.qaPromoteMs += (ProcessInfo.processInfo.systemUptime - start) * 1_000
         parkedBody = nil
@@ -878,6 +938,15 @@ class TileNSView: NSView, TokenThemed {
         surfaceHost = nil
         surfaceResidency = .native
         titleBar?.restoreAccessory()
+        if wasFarParked {
+            refreshReturnedChromeStyle()
+            invalidateAppliedZoomChromeState()
+            if let cornerOverlay, cornerOverlay.frame != bounds { cornerOverlay.frame = bounds }
+            if let affordanceOverlay, affordanceOverlay.frame != bounds { affordanceOverlay.frame = bounds }
+            layoutChrome()
+            layoutContentView()
+            layoutOwnershipMark()
+        }
         bodyDidPromoteToNative()
     }
 
@@ -954,13 +1023,17 @@ class TileNSView: NSView, TokenThemed {
     private var magneticTarget: MagneticPlacement.Target?
     private var dragSnapTarget: TileFrame?
 
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
     init(tile: Tile) {
         self.tile = tile
         self.agentStatus = nil
         super.init(frame: .zero)
         WorkspaceSwitchCounters.tileViewsBuilt += 1
         wantsLayer = true
+        if class_getMethodImplementation(type(of: self), #selector(NSView.draw(_:)))
+            == class_getMethodImplementation(TileNSView.self, #selector(NSView.draw(_:))) {
+            layerContentsRedrawPolicy = .never
+        }
         applyTokens()
         layer?.borderWidth = CGFloat(LineWidth.hairline)
         // P1.11: `Radius.container`, per Metrics' own mapping table (6 → 10). The
@@ -1024,6 +1097,9 @@ class TileNSView: NSView, TokenThemed {
         layer?.applyCorner(.tile)
         layer?.backgroundColor = SurfaceToken.tileBody.color.cgColor(in: self)
         layer?.borderColor = LineToken.borderStrong.color.cgColor(in: self)
+        // The tile stays in the window while its chrome is out of it, so a theme
+        // or corner-style walk still reaches this.
+        if isFarParked { farParkedChromeIsStale = true }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -1061,29 +1137,21 @@ class TileNSView: NSView, TokenThemed {
     }
 
     private func installCornerOverlay() {
-        let overlay = CornerOverlayView(frame: .zero)
-        overlay.translatesAutoresizingMaskIntoConstraints = false
+        let overlay = CornerOverlayView(frame: bounds)
+        overlay.translatesAutoresizingMaskIntoConstraints = true
+        overlay.autoresizingMask = [.width, .height]
         addSubview(overlay)
-        NSLayoutConstraint.activate([
-            overlay.leadingAnchor.constraint(equalTo: leadingAnchor),
-            overlay.trailingAnchor.constraint(equalTo: trailingAnchor),
-            overlay.topAnchor.constraint(equalTo: topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
         self.cornerOverlay = overlay
     }
 
     private func installAffordanceOverlay() {
         guard affordanceOverlay == nil else { return }
         let overlay = AffordanceOverlayView(frame: bounds)
-        overlay.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(overlay)  // topmost — installed after chrome/content/corner
-        NSLayoutConstraint.activate([
-            overlay.leadingAnchor.constraint(equalTo: leadingAnchor),
-            overlay.trailingAnchor.constraint(equalTo: trailingAnchor),
-            overlay.topAnchor.constraint(equalTo: topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
+        overlay.translatesAutoresizingMaskIntoConstraints = true
+        overlay.autoresizingMask = [.width, .height]
+        if !isFarParked {
+            addSubview(overlay)  // topmost — installed after chrome/content/corner
+        }
         affordanceOverlay = overlay
         updateAffordanceOverlay()
     }
@@ -1164,10 +1232,13 @@ class TileNSView: NSView, TokenThemed {
     override func layout() {
         qaLayoutPassCount += 1
         super.layout()
+        if let cornerOverlay, cornerOverlay.frame != bounds { cornerOverlay.frame = bounds }
+        if let affordanceOverlay, affordanceOverlay.frame != bounds { affordanceOverlay.frame = bounds }
         layoutChrome()
         layoutContentView()
         layoutOwnershipMark()
         updateAffordanceOverlay()
+        recordAppliedZoomChromeState()
     }
 
     /// Drive the title-bar height + close-button size from the current zoom so
@@ -1253,6 +1324,11 @@ class TileNSView: NSView, TokenThemed {
     /// `top` is the tile-local y of the top of the tile's visible part; nil hides
     /// the head. Writes nothing when nothing moved.
     func setStickyHeadTop(_ top: CGFloat?) {
+        if isFarParked {
+            stickyHeadTop = nil
+            stickyHead?.isHidden = true
+            return
+        }
         // The plane's bounds origin round-trips through its zoom scale. Treat
         // subpixel float noise as the same offset, just like the camera writer:
         // an unchanged world Y must not reframe heads on every zoom tick.
@@ -1266,6 +1342,7 @@ class TileNSView: NSView, TokenThemed {
             titleBar.stickyMirror = head
             stickyHead = head
         }
+        invalidateAppliedZoomChromeState()
         layoutStickyHead()
     }
 
@@ -2036,6 +2113,16 @@ class TileNSView: NSView, TokenThemed {
         return bucketed.isFinite && bucketed > 0 ? min(zoom, bucketed) : zoom
     }
 
+    /// Ceiling companion to `chromeScaleBucket(for:)`: rounds UP to the next
+    /// geometric step so dividing a screen-size cap by this bucket never
+    /// overshoots the natural screen height while staying quantized during zoom.
+    static func chromeScaleCapBucket(for zoom: Double) -> Double {
+        guard zoom.isFinite, zoom > 0 else { return 1 }
+        let steps = max(1, chromeScaleStepsPerOctave)
+        let bucketed = pow(2, ((log2(zoom) * steps).rounded(.up)) / steps)
+        return bucketed.isFinite && bucketed > 0 ? max(zoom, bucketed) : zoom
+    }
+
     /// World height the drawn title bar is laid out to. Aliased to the move-grab
     /// floor so the visible bar and the grabbable strip are exactly the same
     /// region — no second divergent floor to drift out of sync.
@@ -2061,10 +2148,12 @@ class TileNSView: NSView, TokenThemed {
 
     private var underBarScale: CGFloat {
         guard let underBar else { return 1 }
-        let zoom = CGFloat(canvas?.viewport.zoom ?? 1)
+        let rawZoom = canvas?.viewport.zoom ?? 1
+        let safeZoom = rawZoom.isFinite && rawZoom > 0 ? rawZoom : 1
+        let capBucket = CGFloat(Self.chromeScaleCapBucket(for: safeZoom))
         let naturalScale = max(1, min(Self.underBarMaximumScale, bounds.width / max(1, underBar.minimumContentWidth)))
-        let screenCap = naturalScale / max(0.01, min(1, zoom))
-        let width = zoom < 1 ? max(1, underBar.minimumReadableContentWidth) : underBar.minimumContentWidth
+        let screenCap = naturalScale / max(0.01, min(1, capBucket))
+        let width = safeZoom < 1 ? max(1, underBar.minimumReadableContentWidth) : underBar.minimumContentWidth
         return max(1, min(zoomChromeScale, screenCap, bounds.width / width))
     }
 
@@ -2113,7 +2202,7 @@ class TileNSView: NSView, TokenThemed {
     private func ensureUnderBar() -> TileUnderBarView {
         if let underBar { return underBar }
         let bar = TileUnderBarView(frame: .zero)
-        addSubview(bar)
+        if !isFarParked { addSubview(bar) }
         underBar = bar
         return bar
     }
@@ -2151,9 +2240,9 @@ class TileNSView: NSView, TokenThemed {
 
     /// The resting accessory's content changed: lay it out and draw it again.
     func invalidateUnderBarPicture() {
+        invalidateAppliedZoomChromeState()
         guard let underBar, underBar.accessoryIsResting else { return }
-        underBar.needsLayout = true
-        underBar.needsDisplay = true
+        underBar.invalidateRestingPicture()
     }
 
     var liveBadge: SharedTerminalLiveBadge? { underBar?.trailing as? SharedTerminalLiveBadge }
@@ -2167,6 +2256,7 @@ class TileNSView: NSView, TokenThemed {
 
     /// What the row shows changed: its height may move the body.
     func underBarDidChange() {
+        invalidateAppliedZoomChromeState()
         needsLayout = true
         underBar?.needsLayout = true
         underBar?.needsDisplay = true
@@ -2220,7 +2310,7 @@ class TileNSView: NSView, TokenThemed {
             ensureUnderBar().setIndicator(text: mark.text, colour: mark.colour)
             if mark.outlined {
                 let outline = ownershipOutline ?? TileOwnershipOutlineView(frame: bounds)
-                if outline.superview == nil { addSubview(outline) }
+                if !isFarParked, outline.superview == nil { addSubview(outline) }
                 ownershipOutline = outline
                 outline.apply(colour: mark.colour, dashed: mark.dashed)
             } else {
@@ -2238,13 +2328,16 @@ class TileNSView: NSView, TokenThemed {
     private func layoutOwnershipMark() {
         layoutUnderBar()
         if let outline = ownershipOutline, outline.frame != bounds { outline.frame = bounds }
+        guard !isFarParked else { return }
         // Directly above the body, so everything a kind stacks over the body (an
         // agent's awareness border) and the outline stay above the row too.
         if let underBar, let contentView, let index = subviews.firstIndex(of: underBar),
            let body = subviews.firstIndex(of: contentView), index != body + 1 {
             addSubview(underBar, positioned: .above, relativeTo: contentView)
         }
-        if let outline = ownershipOutline, subviews.last !== outline, subviews.last !== affordanceOverlay {
+        // The pinned head, once there is one, stays over the outline.
+        if let outline = ownershipOutline, subviews.last !== outline, subviews.last !== affordanceOverlay,
+           stickyHead == nil || subviews.last !== stickyHead {
             addSubview(outline, positioned: affordanceOverlay == nil ? .above : .below, relativeTo: affordanceOverlay)
         }
     }
@@ -2268,9 +2361,45 @@ class TileNSView: NSView, TokenThemed {
     /// that also marks the tile for display and refreshes the affordance overlay,
     /// which on a 12-tile canvas costs 14,490 prose re-measurements per zoom
     /// sweep — the exact cost the plane exists to remove.
+    private struct AppliedZoomChromeState: Equatable {
+        var bucket: Double
+        var capBucket: Double
+        var zoomedOut: Bool
+        var size: CGSize
+        var underBarHeight: CGFloat
+    }
+    private var appliedZoomChromeState: AppliedZoomChromeState?
+
+    private func currentZoomChromeState() -> AppliedZoomChromeState {
+        let rawZoom = canvas?.viewport.zoom ?? 1
+        let zoom = rawZoom.isFinite && rawZoom > 0 ? rawZoom : 1
+        return AppliedZoomChromeState(
+            bucket: Self.chromeScaleBucket(for: zoom),
+            capBucket: Self.chromeScaleCapBucket(for: zoom),
+            zoomedOut: zoom < 1,
+            size: bounds.size,
+            underBarHeight: underBarWorldHeight
+        )
+    }
+
+    private func invalidateAppliedZoomChromeState() {
+        appliedZoomChromeState = nil
+    }
+
+    private func recordAppliedZoomChromeState() {
+        guard titleBar != nil else { return }
+        appliedZoomChromeState = currentZoomChromeState()
+    }
+
     func refreshZoomDependentChrome() {
+        guard !isFarParked else { return }
+        let state = currentZoomChromeState()
+        if appliedZoomChromeState == state { return }
         layoutChrome()
-        if underBarWorldHeight > 0 { layoutContentView() }
+        // In the same step as the row: held for the settle, the row covered the
+        // body while zooming and the body then jumped.
+        if state.underBarHeight > 0 { layoutContentView() }
+        recordAppliedZoomChromeState()
     }
 
     /// World edge length for the close button, floored so its on-screen size
@@ -2308,6 +2437,9 @@ class TileNSView: NSView, TokenThemed {
     /// QA: laid-out title-bar frame (world units). On-screen height is
     /// `height * zoom`. Drives `--tile-chrome-scale-check`.
     var qaTitleBarFrame: CGRect { titleBar?.frame ?? .zero }
+    var qaTitleBarWindow: NSWindow? { titleBar?.window }
+    /// The state a hover leaves the resize brackets in, all four at once.
+    func qaShowCornerBrackets() { cornerOverlay?.qaShowBrackets() }
     /// Redraws the title bar has asked for. A camera move must not raise this.
     var qaTitleBarRedrawCount: Int { titleBar?.qaRedrawInvalidationCount ?? 0 }
     /// Draws the title bar actually EXECUTED — the rasterization side of the
@@ -2512,7 +2644,7 @@ private final class FaceToggleControl: NSControl {
         needsDisplay = true
     }
 
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -2630,7 +2762,7 @@ private final class BandActionControl: NSControl {
         return max(minimum, ceil(glyph + CGFloat(Space.s) * scale + text + 2 * pad))
     }
 
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -2791,6 +2923,7 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
     private var accessoryView: NSView?
     private var retainedNativeAccessory: NSView?
     var accessoryIsSurfaced: Bool { retainedNativeAccessory != nil }
+    var isAccessorySurfaced: Bool { retainedNativeAccessory != nil }
     var nativeAccessory: NSView? { retainedNativeAccessory ?? accessoryView }
     var displayedAccessory: NSView? { accessoryView }
     var surfaceAccessoryBytes: Int {
@@ -3539,6 +3672,7 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
 
         super.init(frame: .zero)
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         characterLayer.isHidden = true
         characterLayer.hostIsFlipped = isFlipped
         NotificationCenter.default.addObserver(
@@ -3682,6 +3816,7 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
         layoutShare(theme: effectiveTokenTheme)
         // A control added while drawn (⋯, the face switch) joins the drawn set.
         if drawsControlsInline { detachInlineControls() }
+        if retainedNativeAccessory != nil { layoutSurfacedAccessory() }
     }
 
     /// QA: the close button's laid-out frame (world units) so the parent's
@@ -3728,28 +3863,44 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
     /// Quiet previews retain the toolbar's pixels as well as the document.
     /// Native title controls otherwise relayout on every backing-scale change,
     /// even with the body surfaced (128 file tiles cost ~108 ms per zoom step).
-    func surfaceAccessory() {
-        guard retainedNativeAccessory == nil, let native = accessoryView,
-              native.window != nil, native.bounds.width >= 1, native.bounds.height >= 1 else { return }
+    @discardableResult
+    func surfaceAccessory() -> Bool {
+        if retainedNativeAccessory != nil { return true }
+        guard let native = accessoryView,
+              native.window != nil, native.bounds.width >= 1, native.bounds.height >= 1 else { return false }
         if let responder = window?.firstResponder as? NSView,
-           responder === native || responder.isDescendant(of: native) { return }
+           responder === native || responder.isDescendant(of: native) { return false }
         func isTracking(_ view: NSView) -> Bool {
             if let control = view as? NSControl, control.cell?.isHighlighted == true { return true }
             return view.subviews.contains(where: isTracking)
         }
-        guard !isTracking(native) else { return }
+        guard !isTracking(native) else { return false }
         native.layoutSubtreeIfNeeded()
-        guard let rep = native.bitmapImageRepForCachingDisplay(in: native.bounds) else { return }
+        guard let rep = native.bitmapImageRepForCachingDisplay(in: native.bounds) else { return false }
         native.cacheDisplay(in: native.bounds, to: rep)
-        guard let image = rep.cgImage, !TileSurfaceStore.isUniform(rep) else { return }
+        guard let image = rep.cgImage, !TileSurfaceStore.isUniform(rep) else { return false }
         let host = TileSurfaceHostView(surface: image,
             bakedScale: CGFloat(rep.pixelsWide) / native.bounds.width,
             backingScale: window?.backingScaleFactor ?? 2)
-        let size = native.frame.size
-        host.frame = native.frame
-        host.widthAnchor.constraint(equalToConstant: size.width).isActive = true
-        setAccessory(host)
+        host.frame = NSRect(origin: native.frame.origin, size: native.frame.size)
+        setAccessory(host, useConstraints: false)
         retainedNativeAccessory = native
+        layoutSurfacedAccessory()
+        return true
+    }
+
+    private func layoutSurfacedAccessory() {
+        guard retainedNativeAccessory != nil, let host = accessoryView else { return }
+        let width = host.frame.width
+        let height = host.frame.height > 0 ? host.frame.height : 18
+        let trailingEdge = bounds.width - (Self.closeButtonTrailingInset + TileNSView.closeButtonSize + 34)
+        let nextFrame = NSRect(
+            x: trailingEdge - width,
+            y: ((bounds.height - height) / 2).rounded(),
+            width: width,
+            height: height
+        )
+        if host.frame != nextFrame { host.frame = nextFrame }
     }
 
     func restoreAccessory() {
@@ -3760,11 +3911,16 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
         layoutSubtreeIfNeeded()
     }
 
-    func setAccessory(_ accessory: NSView?) {
+    func setAccessory(_ accessory: NSView?, useConstraints: Bool = true) {
         retainedNativeAccessory = nil
         accessoryView?.removeFromSuperview()
         accessoryView = accessory
         guard let accessory else { return }
+        if !useConstraints {
+            accessory.translatesAutoresizingMaskIntoConstraints = true
+            addSubview(accessory)
+            return
+        }
         accessory.translatesAutoresizingMaskIntoConstraints = false
         addSubview(accessory)
         // Anchor to the bar's trailing edge (not the now-manually-framed close
@@ -3781,7 +3937,7 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
         fatalError("init(coder:) is not supported")
     }
 
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
 
     /// Claim every title-bar click for ourselves except hits on the close
     /// button. Returning self (rather than nil) means mouseDown fires here;
@@ -3814,6 +3970,8 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
             return shareControl
         }
         if let accessoryView, accessoryView.frame.contains(point) {
+            if retainedNativeAccessory != nil { restoreAccessory() }
+            let targetAccessory = self.accessoryView ?? accessoryView
             // NSStackView reports itself for this hierarchy. Return its native
             // leaf control so tracking/action is not swallowed by title-bar drag.
             func deepestAccessoryHit(in view: NSView) -> NSView? {
@@ -3826,7 +3984,7 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
                 }
                 return nil
             }
-            return deepestAccessoryHit(in: accessoryView) ?? accessoryView
+            return deepestAccessoryHit(in: targetAccessory) ?? targetAccessory
         }
         return self
     }
@@ -4286,10 +4444,13 @@ private final class TitleBarView: NSView, TokenThemed, AgentCharacterRevisiting 
 private final class CornerOverlayView: NSView, TokenThemed {
     private var cornerLayers: [ResizeEdge: CAShapeLayer] = [:]
     private var cornerAreas: [NSTrackingArea] = []
+    private var lastBracketBounds: CGSize = .zero
+    private var lastTrackingBounds: CGSize = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layerContentsRedrawPolicy = .never
         let corners: [ResizeEdge] = [.topLeft, .topRight, .bottomLeft, .bottomRight]
         for corner in corners {
             let shape = CAShapeLayer()
@@ -4325,7 +4486,7 @@ private final class CornerOverlayView: NSView, TokenThemed {
         applyTokens()
     }
 
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
 
     /// Pass clicks through. The overlay exists only to draw indicators and
     /// own tracking areas — it must not consume mouse events.
@@ -4342,6 +4503,8 @@ private final class CornerOverlayView: NSView, TokenThemed {
         let w = bounds.width
         let h = bounds.height
         guard w > 2 * (inset + len), h > 2 * (inset + len) else { return }
+        guard bounds.size != lastBracketBounds else { return }
+        lastBracketBounds = bounds.size
 
         for (corner, shape) in cornerLayers {
             let path = CGMutablePath()
@@ -4374,6 +4537,8 @@ private final class CornerOverlayView: NSView, TokenThemed {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
+        guard bounds.size != lastTrackingBounds || cornerAreas.isEmpty else { return }
+        lastTrackingBounds = bounds.size
         for area in cornerAreas { removeTrackingArea(area) }
         cornerAreas.removeAll()
         let s = TileNSView.cornerHoverSize
@@ -4414,6 +4579,13 @@ private final class CornerOverlayView: NSView, TokenThemed {
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.12)
         layer.opacity = opacity
+        CATransaction.commit()
+    }
+
+    func qaShowBrackets() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for shape in cornerLayers.values { shape.opacity = 0.6 }
         CATransaction.commit()
     }
 
@@ -4464,7 +4636,7 @@ struct TileAffordanceMetrics: Equatable {
 private final class AffordanceOverlayView: NSView {
     var metrics: TileAffordanceMetrics? { didSet { needsDisplay = true } }
 
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -4569,9 +4741,19 @@ final class TileUnderBarView: NSView {
     /// Room kept clear at the row's trailing end (bounds units) for the agent's
     /// bubble, which hangs over the tile's corner.
     private(set) var trailingReserve: CGFloat = 0
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
 
     private(set) var accessoryIsResting = false
+    private var restingDirty = false
+    private var lastDrawnFingerprint: Int?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     /// The resting host outlives every tile: a tile closed while its accessory
     /// rested left the accessory there for the life of the app.
@@ -4584,6 +4766,7 @@ final class TileUnderBarView: NSView {
         accessoryIsResting = true
         accessory.appearance = effectiveAppearance
         host.addSubview(accessory)
+        lastDrawnFingerprint = nil
         needsLayout = true; needsDisplay = true
     }
 
@@ -4687,6 +4870,24 @@ final class TileUnderBarView: NSView {
 
     static let indicatorPillHeight: CGFloat = 16
 
+    func invalidateRestingPicture() {
+        restingDirty = true
+        needsLayout = true
+    }
+
+    private func currentRestingFingerprint() -> Int {
+        var hasher = Hasher()
+        hasher.combine(effectiveAppearance.name.rawValue)
+        hasher.combine(bounds.width)
+        hasher.combine(bounds.height)
+        hasher.combine(indicatorText)
+        hasher.combine(trailingReserve)
+        if let accessory {
+            hasher.combine(NativeViewVectorRenderer.fingerprint(accessory))
+        }
+        return hasher.finalize()
+    }
+
     override func layout() {
         super.layout()
         var right = bounds.width - trailingReserve
@@ -4703,6 +4904,14 @@ final class TileUnderBarView: NSView {
             // Out of the window while resting: nothing else lays it out.
             if accessoryIsResting { accessory.layoutSubtreeIfNeeded() }
         }
+        if restingDirty {
+            restingDirty = false
+            let fingerprint = currentRestingFingerprint()
+            if fingerprint != lastDrawnFingerprint
+                || (accessory.map { NativeViewVectorRenderer.selfDrawnNeedsDisplay($0) } ?? false) {
+                needsDisplay = true
+            }
+        }
     }
 
     /// The row's own background never takes a click; its controls do.
@@ -4718,6 +4927,9 @@ final class TileUnderBarView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if accessoryIsResting {
+            lastDrawnFingerprint = currentRestingFingerprint()
+        }
         let theme = effectiveTokenTheme
         SurfaceToken.tileBody.color.nsColor(for: theme).setFill()
         bounds.fill()
@@ -4750,7 +4962,7 @@ final class TileUnderBarView: NSView {
 final class TileOwnershipOutlineView: NSView {
     private var colour: NSColor = .systemOrange
     private(set) var dashed = false
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
     func apply(colour: NSColor, dashed: Bool) {
         guard colour != self.colour || dashed != self.dashed else { return }
         self.colour = colour; self.dashed = dashed
@@ -4799,7 +5011,7 @@ private final class TileStickyHeadView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    override var isFlipped: Bool { true }
+    nonisolated override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
 
     override func layout() {
