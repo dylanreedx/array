@@ -934,7 +934,8 @@ extension LeadAskChecks {
     /// finished once when the rule closes the ask. The relay's policy (T-02
     /// quiet, T-06 one completion) is its own witness's.
     static func runPhone() async throws {
-        try await scenarios([("close", phoneClose), ("earlier turn", phoneEarlierTurn), ("relaunch", phoneRelaunch)])
+        try await scenarios([("close", phoneClose), ("earlier turn", phoneEarlierTurn), ("relaunch", phoneRelaunch),
+                             ("one alert", phoneOneAlert), ("failed turn", phoneFailedTurn)])
     }
 
     private static func phoneTask(_ supervisor: AgentSupervisor, _ id: UUID?) throws -> CompanionTaskSnapshot? {

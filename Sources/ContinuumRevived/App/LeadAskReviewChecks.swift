@@ -321,6 +321,126 @@ extension LeadAskChecks {
         print("Lead ask needs-you, taken back passed: a cancelled or cleared answer leaves the ask and its question, and a chip swallows no other message")
     }
 
+    // MARK: --lead-ask-phone-check
+
+    /// Tasks the phone would call finished, or failed, that this lead started.
+    private static func told(_ b: Bench) throws -> (finished: Set<UUID>, failed: Set<UUID>) {
+        let mine = try b.supervisor.companionTaskSnapshot().tasks.filter { t in
+            t.membershipComplete && t.members.first { $0.runID == t.rootRunID }?.agentID == b.f.agentId.rawValue && t.members.allSatisfy { $0.state.terminal }
+        }
+        return (Set(mine.filter { $0.members.allSatisfy { $0.state == .succeeded } }.map(\.taskID)),
+                Set(mine.filter { $0.members.contains { $0.state == .failed } }.map(\.taskID)))
+    }
+
+    /// However many of Dylan's messages an ask took, the phone hears one "finished".
+    static func phoneOneAlert() async throws {
+        let b = try bench("lead-ask-phone-one")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        var wrong: [String] = []
+        var before = try told(b).finished
+        func hears(_ count: Int, _ when: String) async throws {
+            try? await AgentPresenceChecks.eventually("", timeout: 4) { (try? told(b).finished.subtracting(before).count) == count }
+            try await Task.sleep(for: .seconds(1))
+            let now = try told(b).finished
+            if now.subtracting(before).count != count { wrong.append("\(when): the phone hears \"finished\" \(now.subtracting(before).count) times, not \(count)") }
+            before = now
+        }
+
+        // A correction, after the first turn has ended.
+        try await turn(b, "Fix the export", hold: "corra")
+        let export = try await state(b, "The export is slow")
+        try await leadSaysNeeds(b, "Which format?")
+        try await leadEnds(b, "corra")
+        _ = try await tool(b, lead, "array_status", ["now": "Going on", "askId": export])
+        let prefix = AgentSupervisor.correctionPrefix(for: "The export is slow")
+        supervisor.armLeadAskCorrection(UUID(uuidString: export)!, prefix: prefix, for: lead)
+        try await turn(b, prefix + " it is wrong, not slow", hold: "corrb")
+        try expect(try rawAsks(b).count == 1, "nonvacuity: the correction opened an ask")
+        _ = try await tool(b, lead, "array_status", ["now": "Done", "ask": ["askId": export, "close": "done"]])
+        try await leadEnds(b, "corrb")
+        try await hears(1, "a corrected ask")
+
+        // An answer chip.
+        try await turn(b, "Get the release out", hold: "answera")
+        let release = try rawAsks(b).last?["id"] as? String ?? ""
+        try await leadSaysNeeds(b, "Stable or Tip?", options: ["Ship Stable", "Stay on Tip"])
+        try await leadEnds(b, "answera")
+        supervisor.armLeadAskAnswer(UUID(uuidString: release)!, answer: "Ship Stable", for: lead)
+        try await turn(b, "Ship Stable", hold: "answerb")
+        try await leadEnds(b, "answerb")
+        try await AgentPresenceChecks.eventually("lead-ask: the answered ask did not close") { (try? how(ask(b, release))) == "done" }
+        try await hears(1, "an ask answered with a chip")
+
+        // A second message the lead merges, then a third merge on top of it.
+        try await turn(b, "Measure startup", hold: "mergea")
+        let startup = try rawAsks(b).last?["id"] as? String ?? ""
+        let slow = try await delegate(b, "Measure startup", task: "HOLD-slow measure")
+        try await running(b, slow, "the slow helper")
+        try await leadEnds(b, "mergea")
+        for (words, hold) in [("And on battery", "mergeb"), ("And cold", "mergec")] {
+            try await turn(b, words, hold: hold)
+            _ = try await tool(b, lead, "array_status", ["now": "Same work", "ask": ["mergeInto": startup]])
+            try await leadEnds(b, hold)
+        }
+        try await reports(b, slow, release: "slow")
+        try await hears(0, "a merged ask that is still open")
+        _ = try await tool(b, lead, "array_status", ["now": "Done", "ask": ["askId": startup, "close": "done"]])
+        try await hears(1, "an ask with two merged messages")
+
+        // One message, two asks: the phone waits for both.
+        try await turn(b, "Fix zoom and tidy the sidebar", hold: "split")
+        let zoom = try await state(b, "Zoom lags"), sidebar = try await state(b, "The sidebar is untidy")
+        _ = try await tool(b, lead, "array_status", ["now": "Zoom done", "ask": ["askId": zoom, "close": "done"]])
+        let tidy = try await delegate(b, "Tidy sidebar", task: "HOLD-tidy tidy")
+        try await running(b, tidy, "the sidebar helper")
+        try await leadEnds(b, "split")
+        try await reports(b, tidy, release: "tidy")
+        try await hears(0, "one of a message's two asks is done")
+        _ = try await tool(b, lead, "array_status", ["now": "Sidebar done", "ask": ["askId": sidebar, "close": "done"]])
+        try await hears(1, "both of a message's asks are done")
+        try expect(wrong.isEmpty, wrong.joined(separator: "; "))
+        print("Lead ask phone, one alert passed: a corrected, answered, merged or split ask says \"finished\" once")
+    }
+    private static func leadSaysNeeds(_ b: Bench, _ question: String, options: [String] = []) async throws {
+        _ = try await tool(b, b.f.agentId, "array_status", ["now": "Waiting on you", "needsYou": question].merging(options.isEmpty ? [:] : ["options": options]) { a, _ in a })
+    }
+
+    /// The lead's turn fails before it delegates anything: the phone says
+    /// failed. What Dylan does about it then finishes once.
+    static func phoneFailedTurn() async throws {
+        let b = try bench("lead-ask-phone-failed")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        try await send(b, .sendPrompt(AgentPrompt("FAIL-turn measure startup")))
+        try await AgentPresenceChecks.eventually("lead-ask: the lead's turn did not fail", timeout: 15) {
+            !supervisor.isRunning(lead) && supervisor.records[lead]?.latestTerminalEvent?.outcome == .failed
+        }
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { (try? told(b).failed.count) == 1 }
+        let failed = try told(b)
+        try expect(failed.failed.count == 1 && failed.finished.isEmpty, "the lead's turn failed with nothing delegated and the phone hears nothing: \(failed)")
+        guard let ask = try rawAsks(b).first, ask["closed"] == nil, let id = ask["id"] as? String else { throw Failure(description: "lead-ask: the failed turn closed its ask") }
+        try await turn(b, "Try again", hold: "again")
+        _ = try await tool(b, lead, "array_status", ["now": "Again", "ask": ["mergeInto": id]])
+        _ = try await tool(b, lead, "array_status", ["now": "Done", "ask": ["askId": id, "close": "done"]])
+        try await leadEnds(b, "again")
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { (try? told(b).finished.count) == 1 }
+        let after = try told(b)
+        try expect(after.finished.count == 1 && after.failed == failed.failed, "after the retry the phone hears finished \(after.finished.count) times, failed \(after.failed.count)")
+
+        // With a helper at work the failure is not the end of it: quiet.
+        try await turn(b, "Measure pan FAIL-later", hold: "pan")
+        let pan = try await delegate(b, "Measure pan", task: "HOLD-slowpan measure")
+        try await running(b, pan, "the pan helper")
+        supervisor.qaDeliver(.turnCompleted(threadId: AgentSupervisor.threadId(for: lead), turnId: "failed:pan", outcome: .failed, errorMessage: "the turn failed"), to: lead)
+        try await Task.sleep(for: .seconds(1))
+        try expect(try told(b).failed == failed.failed, "the phone hears \"failed\" while the ask's helper still works")
+        try release(b, "pan"); try release(b, "slowpan")
+        print("Lead ask phone, failed turn passed: a lead's turn that fails before delegating says failed once, its retry finishes once, and a failure with a helper at work stays quiet")
+    }
+
     // MARK: --lead-ask-ended-check
 
     /// A quit cuts a helper off. A later turn about something else does not end

@@ -653,6 +653,17 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         }
     }
 
+    /// `active`: a run of it still works, waits or is being admitted. `mute`:
+    /// released, it would say neither finished nor failed (a run of it was
+    /// stopped, cut off or lost).
+    public func phase(taskID: UUID) -> (active: Bool, mute: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard let task = file.tasks[taskID] else { return (false, true) }
+        let states = file.runs.values.lazy.filter { $0.task == taskID }.map(\.member.state)
+        return (!task.admissions.isEmpty || states.contains { [.running, .queued, .needsInput, .needsApproval].contains($0) },
+                !task.complete || states.contains { [.unknown, .cancelled, .interrupted].contains($0) })
+    }
+
     /// Tasks held only until a closed ask's work settles, by lead.
     public var settlingTasks: [UUID: Set<UUID>] {
         lock.lock(); defer { lock.unlock() }

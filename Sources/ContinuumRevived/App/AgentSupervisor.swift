@@ -9433,6 +9433,8 @@ final class AgentSupervisor {
     func holdCompanionTask(_ taskID: UUID, _ held: Bool, settlingFor lead: AgentID? = nil) {
         updateCompanionTasks { try $0.holdOpen(taskID: taskID, held, settlingFor: lead?.rawValue) }
     }
+    func companionTask(of id: AgentID) -> UUID? { companionRunBindings[id]?.taskID }
+    func companionTaskPhase(_ task: UUID) -> (active: Bool, mute: Bool) { companionTaskLedger?.phase(taskID: task) ?? (false, false) }
     /// Its queue from the last launch is still being read.
     func isQueueHydrating(_ id: AgentID) -> Bool { companionQueueHydrationPending.contains(id) }
 
@@ -18589,6 +18591,7 @@ final class AgentSupervisor {
             }
         }
         recordCompanionTaskEvent(event, for: id)
+        if case .turnCompleted(_, _, .failed, _) = event { noteLeadTurnFailed(id) }
         if case let .contextWindowUpdated(_, snapshot) = event {
             contextWindowSnapshots[id] = snapshot
         }

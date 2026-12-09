@@ -53,9 +53,18 @@ struct LeadAsk: Codable, Equatable {
     var workedAt: Date?
     /// The lead's scheduled wakeups made while it worked on this ask.
     var wakeups: [UUID]?
+    /// The one of `tasks` the phone was told about. Never another for this ask.
+    var phoneTask: UUID?
+    /// Those released because the lead's own turn failed: "failed", not finished.
+    var failedTasks: [UUID]?
     /// Dylan's correction or answer, accepted and still waiting for its turn.
     /// Cancelling it puts the ask back as it was.
     var followUp: LeadAskFollowUp?
+}
+
+extension LeadAsk {
+    /// Newest last.
+    mutating func serve(_ task: UUID) { tasks = (tasks ?? []).filter { $0 != task } + [task] }
 }
 
 struct LeadAskFollowUp: Codable, Equatable {
@@ -177,16 +186,15 @@ extension AgentSupervisor {
     }
 
     /// The one writer.
-    private func updateLeadAsks(_ lead: AgentID, _ body: (inout LeadAskFile) -> Void) {
+    private func updateLeadAsks(_ lead: AgentID, recheck: Set<UUID> = [], _ body: (inout LeadAskFile) -> Void) {
         let before = leadAskFile(for: lead)
         var file = before
         body(&file)
+        // S6: an ask that changed may release or hold its tasks, and so may one that is gone.
+        let old = Dictionary(before.asks.map { ($0.id, $0) }) { a, _ in a }, left = Dictionary(file.asks.map { ($0.id, $0) }) { a, _ in a }
+        let changed = file.asks.filter { old[$0.id] != $0 } + before.asks.filter { left[$0.id] != $0 }
+        syncLeadTasks(recheck.union(changed.flatMap { $0.tasks ?? [] }), lead: lead, in: &file)
         guard file != before else { return }
-        // S6: an ask closing (or reopening) releases (or holds) its tasks.
-        let tasks = Set(file.asks.flatMap { $0.tasks ?? [] })
-        for task in tasks where Self.leadTaskReleased(task, in: before) != Self.leadTaskReleased(task, in: file) {
-            updateLeadTaskHold(task, lead: lead, in: file)
-        }
         file.asks = file.asks.suffix(Self.leadAskFileLimit)
         file.unfiled = file.unfiled.suffix(Self.leadAskFileLimit)
         leadAskFiles[lead] = file
@@ -355,7 +363,9 @@ extension AgentSupervisor {
         noteLeadWorksOn(lead, ask: ask)
         updateLeadAsks(lead) { f in
             f.turnAsk = ask
-            for i in f.asks.indices where f.asks[i].id == ask { f.asks[i].followUp = nil }
+            guard let i = f.asks.firstIndex(where: { $0.id == ask }) else { return }
+            f.asks[i].followUp = nil
+            if let task = companionTask(of: lead) { f.asks[i].serve(task) }
         }
         leadsOnAskTurn.insert(lead)
     }
@@ -399,37 +409,73 @@ extension AgentSupervisor {
     /// reaches Dylan through the ask it works for.
     func noteLeadTaskRun(_ lead: AgentID, task: UUID, isRoot: Bool) {
         guard isAskLead(lead) else { return }
-        let ask = currentLeadAsk(lead)
-        if let ask { updateLeadAsks(lead) { f in
-            if let i = f.asks.firstIndex(where: { $0.id == ask }), f.asks[i].tasks?.contains(task) != true {
-                f.asks[i].tasks = (f.asks[i].tasks ?? []) + [task]
+        if let ask = currentLeadAsk(lead) {
+            updateLeadAsks(lead, recheck: [task]) { f in
+                if let i = f.asks.firstIndex(where: { $0.id == ask }) { f.asks[i].serve(task) }
             }
-        } }
-        guard ask != nil || isRoot else { return }
-        updateLeadTaskHold(task, lead: lead, in: leadAskFile(for: lead))
+        } else if isRoot { holdCompanionTask(task, true) }
     }
 
-    /// Held while an ask it served is open, and then while that ask's work settles.
-    private func updateLeadTaskHold(_ task: UUID, lead: AgentID, in file: LeadAskFile) {
-        let closed = Self.leadTaskReleased(task, in: file)
-        let settling = closed && leadTaskHasLiveWork(task, lead: lead, in: file)
-        settlingLeadTasks[lead, default: []].remove(task)
-        if settling { settlingLeadTasks[lead, default: []].insert(task) }
-        if settlingLeadTasks[lead]?.isEmpty == true { settlingLeadTasks[lead] = nil }
-        holdCompanionTask(task, !closed || settling, settlingFor: settling ? lead : nil)
-    }
-
-    /// A job of the asks it served, or of one they merged into, still runs or
-    /// needs Dylan: the strip's test. A queue still being read may hold work.
-    private func leadTaskHasLiveWork(_ task: UUID, lead: AgentID, in file: LeadAskFile) -> Bool {
-        guard let record = records[lead] else { return false }
-        var asks = file.asks.filter { $0.tasks?.contains(task) == true }
-        var i = 0
-        while i < asks.count {
-            if let into = asks[i].closed?.into, !asks.contains(where: { $0.id == into }),
-               let joined = file.asks.first(where: { $0.id == into }) { asks.append(joined) }
-            i += 1
+    /// The lead's own turn failed. If its asks have no job left to go on with,
+    /// nothing else would reach the phone: that task says "failed" now. The ask
+    /// stays open, and what Dylan does about it can still finish, once.
+    func noteLeadTurnFailed(_ lead: AgentID) {
+        guard isAskLead(lead), let record = records[lead], let task = companionTask(of: lead) else { return }
+        let now = Date()
+        let serving = leadAskFile(for: lead).asks.filter { $0.closed == nil && $0.tasks?.contains(task) == true }
+        guard !serving.isEmpty, serving.allSatisfy({ ask in
+            let newest = ask.assignments.map(\.startedAt).max()
+            return ask.phoneTask != task && ask.assignments.allSatisfy { a in
+                guard let job = leadAskJob(a, lead: record, newest: newest, worked: ask.workedAt, now: now) else { return true }
+                // A helper that failed or was cut off brings no result either.
+                return [.done, .ended].contains(job.phase)
+                    || (job.phase != .needsYou && !helperMayContinue(job.helper, now: now) && !isQueueHydrating(job.helper))
+            }
+        }) else { return }
+        updateLeadAsks(lead) { f in
+            for i in f.asks.indices where f.asks[i].tasks?.contains(task) == true { f.asks[i].failedTasks = (f.asks[i].failedTasks ?? []) + [task] }
         }
+        holdCompanionTask(task, false)
+    }
+
+    /// The task that speaks for an ask: the newest the phone can hear. One whose
+    /// turn was stopped or cut off never says anything, so an older one does.
+    private func leadPhoneTask(of ask: LeadAsk) -> UUID? {
+        if let told = ask.phoneTask { return told }
+        let open = (ask.tasks ?? []).filter { ask.failedTasks?.contains($0) != true }
+        return open.last { !companionTaskPhase($0).mute } ?? open.last
+    }
+
+    /// Held while an ask it served is open, and then while those asks' work or
+    /// its own runs settle. Then each ask releases one task and no other, so the
+    /// phone says "finished" once however many messages the ask took.
+    private func syncLeadTasks(_ touched: Set<UUID>, lead: AgentID, in file: inout LeadAskFile) {
+        guard !touched.isEmpty else { return }
+        // Which task speaks can change for the others of the same ask.
+        let asks = file.asks.filter { $0.tasks?.contains(where: touched.contains) == true }
+        for task in touched.union(asks.flatMap { $0.tasks ?? [] }) {
+            let serving = file.asks.indices.filter { file.asks[$0].tasks?.contains(task) == true }
+            if serving.contains(where: { file.asks[$0].phoneTask == task || file.asks[$0].failedTasks?.contains(task) == true }) { continue }
+            var speaksFor: [Int] = []
+            // A dropped ask never alerts.
+            if serving.allSatisfy({ file.asks[$0].closed != nil }) {
+                speaksFor = serving.filter { file.asks[$0].closed?.how != .dropped && leadPhoneTask(of: file.asks[$0]) == task }
+            }
+            let settling = !speaksFor.isEmpty
+                && (companionTaskPhase(task).active || leadAsksHaveLiveWork(serving.map { file.asks[$0] }, lead: lead))
+            settlingLeadTasks[lead, default: []].remove(task)
+            if settling { settlingLeadTasks[lead, default: []].insert(task) }
+            if settlingLeadTasks[lead]?.isEmpty == true { settlingLeadTasks[lead] = nil }
+            let held = speaksFor.isEmpty || settling
+            holdCompanionTask(task, held, settlingFor: settling ? lead : nil)
+            if !held { for i in speaksFor { file.asks[i].phoneTask = task } }
+        }
+    }
+
+    /// A job of these asks still runs or needs Dylan: the strip's test. A queue
+    /// still being read may hold work.
+    private func leadAsksHaveLiveWork(_ asks: [LeadAsk], lead: AgentID) -> Bool {
+        guard let record = records[lead] else { return false }
         let now = Date()
         return asks.contains { ask in
             let newest = ask.assignments.map(\.startedAt).max()
@@ -455,29 +501,8 @@ extension AgentSupervisor {
             guard let self else { return }
             let leads = self.leadTaskSyncPending
             self.leadTaskSyncPending = []
-            for lead in leads {
-                let file = self.leadAskFile(for: lead)
-                for task in self.settlingLeadTasks[lead] ?? [] { self.updateLeadTaskHold(task, lead: lead, in: file) }
-            }
+            for lead in leads { self.updateLeadAsks(lead, recheck: self.settlingLeadTasks[lead] ?? []) { _ in } }
         }
-    }
-
-    /// Every ask the task served has closed as done, not met or ended. A
-    /// merged ask follows the one it joined; a dropped one never alerts.
-    static func leadTaskReleased(_ task: UUID, in file: LeadAskFile) -> Bool {
-        let serving = file.asks.filter { $0.tasks?.contains(task) == true }
-        guard !serving.isEmpty else { return false }
-        func released(_ ask: LeadAsk, depth: Int = 0) -> Bool {
-            guard let closed = ask.closed else { return false }
-            switch closed.how {
-            case .done, .notMet, .ended: return true
-            case .dropped: return false
-            case .merged:
-                guard depth < 8, let into = file.asks.first(where: { $0.id == closed.into }) else { return false }
-                return released(into, depth: depth + 1)
-            }
-        }
-        return serving.allSatisfy { released($0) }
     }
 
     // MARK: Assignments
@@ -664,7 +689,8 @@ extension AgentSupervisor {
         }
         let intent = st.understood.map { LeadAskIntent(understood: $0, doing: st.doing, doneWhen: st.doneWhen ?? "", statedAt: now) }
         if split, let words = file.asks.first(where: { $0.id == target })?.words {
-            let fresh = LeadAsk(id: UUID(), openedAt: now, words: words, intent: intent, anchors: [target])
+            // One message, two asks: the phone hears of it once both have closed.
+            let fresh = LeadAsk(id: UUID(), openedAt: now, words: words, intent: intent, anchors: [target], tasks: companionTask(of: lead).map { [$0] })
             updateLeadAsks(lead) { f in
                 f.asks.append(fresh)
                 f.turnAsk = fresh.id
@@ -679,6 +705,12 @@ extension AgentSupervisor {
                 f.asks[j].assignments += f.asks[i].assignments
                 f.asks[j].anchors = (f.asks[j].anchors ?? []) + [target] + (f.asks[i].anchors ?? [])
                 f.asks[i].assignments = []
+                // Its question and its phone tasks go along.
+                f.asks[j].decision = f.asks[j].decision ?? f.asks[i].decision
+                for task in f.asks[i].tasks ?? [] { f.asks[j].serve(task) }
+                f.asks[j].failedTasks = (f.asks[j].failedTasks ?? []) + (f.asks[i].failedTasks ?? [])
+                f.asks[j].phoneTask = f.asks[j].phoneTask ?? f.asks[i].phoneTask
+                f.asks[i].tasks = nil
                 f.asks[i].closed = LeadAskClose(how: .merged, into: into, at: now, by: "lead")
                 if f.turnAsk == target { f.turnAsk = into }
             } else if let how = st.close {
