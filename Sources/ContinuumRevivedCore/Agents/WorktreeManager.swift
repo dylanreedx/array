@@ -393,6 +393,14 @@ public struct WorktreeManager: Sendable {
         guard listed.contains(where: { !$0.isMain && Self.resolved($0.path) == target && $0.branch == branch }) else {
             return .untouched
         }
+        // A terminal, dev server or build working there would lose its folder.
+        // A just-stopped session gets a moment to exit.
+        var working = Self.processesWorking(in: path)
+        for _ in 0..<15 where !working.isEmpty {
+            Thread.sleep(forTimeInterval: 0.2)
+            working = Self.processesWorking(in: path)
+        }
+        if let pid = working.first { return .kept(reason: "process \(pid) is working in it", buildRemoved: false) }
         let build = path.appendingPathComponent(".build", isDirectory: true)
         var buildRemoved = false
         if (try? build.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
@@ -406,9 +414,17 @@ public struct WorktreeManager: Sendable {
             return kept("another worktree lives inside it")
         }
         do {
-            let status = try runGit(["status", "--porcelain", "--untracked-files=all"], repo: path)
-            if !status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // `--ignored` too: `worktree remove` deletes ignored files, and those
+            // are a `.env`, `qa-runs/`, `.array/` or a nested clone's commits.
+            let status = try runGit(["status", "--porcelain", "--ignored", "--untracked-files=normal"], repo: path)
+            let lines = status.split(separator: "\n").map(String.init)
+            if lines.contains(where: { !$0.hasPrefix("!! ") }) {
                 return kept("it has uncommitted changes")
+            }
+            let ignored = lines.map { String($0.dropFirst(3)) }.filter { $0 != ".build/" }
+            if !ignored.isEmpty {
+                return kept("it has ignored files: " + ignored.prefix(3).joined(separator: ", ")
+                            + (ignored.count > 3 ? ", and \(ignored.count - 3) more" : ""))
             }
             let tip = try runGit(["rev-parse", "--verify", "refs/heads/\(branch)"], repo: repo)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -432,21 +448,41 @@ public struct WorktreeManager: Sendable {
     public func recreateCheckout(repo: URL, path: URL, branch: String, tip: String?) throws {
         try requireRepository(repo)
         if FileManager.default.fileExists(atPath: path.path) { throw WorktreeError.worktreeExists(path.path) }
-        // Deleted by hand rather than by `worktree remove`: git still holds the
-        // record, and with it the branch. `prune` drops only records whose
-        // directory is gone.
+        // Deleted by hand rather than by `worktree remove`: git still holds this
+        // path's record, and with it the branch. `add -f` replaces exactly that
+        // record; every other worktree's record, missing or not, stays.
         let target = Self.resolved(path)
-        if try list(repo: repo).contains(where: { Self.resolved($0.path) == target }) {
-            try prune(repo: repo)
+        let listed = try list(repo: repo)
+        let stale = listed.contains { Self.resolved($0.path) == target }
+        if listed.contains(where: { $0.branch == branch && Self.resolved($0.path) != target }) {
+            throw WorktreeError.gitFailed(arguments: ["worktree", "add", path.path], exitCode: 128,
+                                          stderr: "branch \(branch) is checked out in another worktree")
         }
+        let force = stale ? ["-f"] : []
         if try branchExists(repo: repo, branch: branch) {
-            _ = try runGit(["worktree", "add", path.path, branch], repo: repo)
+            _ = try runGit(["worktree", "add"] + force + [path.path, branch], repo: repo)
         } else if let tip {
-            _ = try runGit(["worktree", "add", "-b", branch, path.path, tip], repo: repo)
+            _ = try runGit(["worktree", "add"] + force + ["-b", branch, path.path, tip], repo: repo)
         } else {
             throw WorktreeError.gitFailed(arguments: ["worktree", "add", path.path], exitCode: 128,
                                           stderr: "branch \(branch) is gone and no commit was recorded for it")
         }
+    }
+
+    /// Processes whose current directory is `path` or inside it.
+    public static func processesWorking(in path: URL) -> [Int32] {
+        #if os(macOS)
+        // The kernel reports `/private/var/...`; `resolved` gives `/var/...`.
+        guard let real = realpath(path.path, nil) else { return [] }
+        let root = String(cString: real)
+        free(real)
+        return ProcessTableReader.allPids().filter { pid in
+            guard let cwd = ProcessFileProbe.currentDirectory(pid) else { return false }
+            return cwd == root || cwd.hasPrefix(root + "/")
+        }
+        #else
+        return []
+        #endif
     }
 
     /// A comparable form of a worktree path.
