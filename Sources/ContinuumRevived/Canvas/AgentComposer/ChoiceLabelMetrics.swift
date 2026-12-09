@@ -17,6 +17,7 @@ import ContinuumRevivedAgentUI
 @MainActor
 enum ChoiceLabelMetrics {
     private static var insetCache: [String: CGFloat] = [:]
+    private static var lineHeightCache: [String: CGFloat] = [:]
 
     /// The cell's own horizontal inset at `font`.
     ///
@@ -58,5 +59,23 @@ enum ChoiceLabelMetrics {
     /// The width a label must be given to draw `title` at `font` in full.
     static func labelWidth(for title: String, font: NSFont) -> CGFloat {
         ceil((title as NSString).size(withAttributes: [.font: font]).width) + cellInset(for: font)
+    }
+
+    /// The single-line height a label's cell actually draws at `font`.
+    /// AppKit draws a label's text top-aligned in its cell, so centring a
+    /// label in a hardcoded frame taller than this leaves the text above the
+    /// centre of an adjacent icon. Measured once per font and cached, so
+    /// `layout()` only ever reads the cache.
+    static func lineHeight(for font: NSFont) -> CGFloat {
+        let key = "\(font.fontName)|\(font.pointSize)|\(font.fontDescriptor.symbolicTraits.rawValue)"
+        if let cached = lineHeightCache[key] { return cached }
+        let field = NSTextField(labelWithString: "Hg")
+        field.font = font
+        let unbounded = NSRect(
+            x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        let height = ceil(max(field.intrinsicContentSize.height,
+                              field.cell?.cellSize(forBounds: unbounded).height ?? 0))
+        lineHeightCache[key] = height
+        return height
     }
 }

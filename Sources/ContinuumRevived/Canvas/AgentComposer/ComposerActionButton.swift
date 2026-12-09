@@ -81,7 +81,9 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
     private var scaledHorizontalPadding: CGFloat { CGFloat(pageZoom.scaled(Space.m)) }
     private var scaledItemSpacing: CGFloat { CGFloat(pageZoom.scaled(Space.s)) }
     private var scaledIconSide: CGFloat { CGFloat(pageZoom.scaled(14)) }
-    private var scaledTitleHeight: CGFloat { CGFloat(pageZoom.scaled(18)) }
+    private var scaledTitleHeight: CGFloat {
+        ChoiceLabelMetrics.lineHeight(for: .token(.label, zoom: pageZoom))
+    }
 
     init(presentation: AgentComposerPresentation, target: AnyObject? = nil, action: Selector? = nil) {
         self.presentation = presentation

@@ -197,7 +197,9 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
         guard insideComposer else { return CGFloat(pageZoom.scaled(Space.m)) }
         return hasTitle ? ComposerInside.chevronGap(zoom: pageZoom) : 0
     }
-    private var scaledTitleHeight: CGFloat { CGFloat(pageZoom.scaled(18)) }
+    private var scaledTitleHeight: CGFloat {
+        ChoiceLabelMetrics.lineHeight(for: .token(.label, zoom: pageZoom))
+    }
 
     /// The raw string width plus the label cell's own horizontal padding, which
     /// `NSString.size` does not include — without it the cell truncates the title
@@ -246,7 +248,8 @@ class ChoiceButton: NSControl, TokenThemed, AgentPageZoomScalable {
             width: chevronSize,
             height: chevronSize
         )
-        leadingIcon.frame = NSRect(x: scaledHorizontalPadding, y: (bounds.height - CGFloat(pageZoom.scaled(14))) / 2, width: CGFloat(pageZoom.scaled(14)), height: CGFloat(pageZoom.scaled(14)))
+        let leadingSide = CGFloat(pageZoom.scaled(14))
+        leadingIcon.frame = NSRect(x: scaledHorizontalPadding, y: floor((bounds.height - leadingSide) / 2), width: leadingSide, height: leadingSide)
         let dotsHeight = ChoiceDotStackView.height(zoom: pageZoom)
         swatchStack.frame = NSRect(
             x: scaledHorizontalPadding, y: floor((bounds.height - dotsHeight) / 2),
