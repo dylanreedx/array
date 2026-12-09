@@ -46,9 +46,10 @@ extension WorkspaceAPIService {
         let prepared = request.contract?.prepared(checkoutRoot: record.checkoutRoot)
         let generationAtDispatch = runtime.interactionGeneration
         // `.plans/119`: the ask this delegation serves, read at request time
-        // (approval can outlast the turn that asked): its retryOf's ask, else
-        // the ask of the user-started turn it runs in, else unfiled.
-        let askAtRequest = supervisor.leadAskForDelegation(lead: agentId, retryOf: request.retryOf)
+        // (approval can outlast the turn that asked): the askId the lead named,
+        // else its retryOf's ask, else the ask of the user-started turn it runs
+        // in, else its only open ask, else unfiled. A wrong askId creates nothing.
+        let askByTurn = request.askId == nil ? supervisor.leadAskForDelegation(lead: agentId, retryOf: request.retryOf) : nil
 
         // 2. Reserve the operation BEFORE any effect (§10.2). Same key + same
         //    payload replays; same key + different payload conflicts; an evicted
@@ -82,6 +83,16 @@ extension WorkspaceAPIService {
             }
             return .error(WorkspaceAPIError(code: code, message: message, approvalRequestId: approvalRequestId))
         }
+
+        // After the key, so a retry of a made delegation replays above.
+        var askNamed: UUID?
+        if let raw = request.askId {
+            switch supervisor.leadAskNamed(raw, lead: agentId) {
+            case let .failure(error): return completion(fail(error.code, error.message))
+            case let .success(id): askNamed = id
+            }
+        }
+        let askAtRequest = askNamed ?? askByTurn
 
         // `BoardUpkeep`: the task this delegation works on, resolved before any
         // effect, so a wrong id creates nothing. A helper may hand on only a
@@ -340,6 +351,7 @@ extension WorkspaceAPIService {
             var notes = prepared?.notes ?? []
             if continued { notes.append("retryOf continued the same agent and session on the account in use; no new helper or checkout was created") }
             if let chooserAdvice { notes.append(chooserAdvice) }
+            if askAtRequest == nil, let unfiled = supervisor.unfiledNote(lead: agentId) { notes.append(unfiled) }
             if let contract, !(contract.owns.isEmpty && contract.shared.isEmpty) {
                 let siblings = supervisor.children(of: agentId).compactMap { sibling -> (AgentID, AgentRecord, AgentDelegationContract)? in
                     guard sibling != childId, supervisor.isRunning(sibling) || supervisor.turnPresence(for: sibling)?.phase.isLive == true,
@@ -750,6 +762,11 @@ extension WorkspaceAPIService {
         payload: [String: Any], runtime: WorkspaceRuntime, canvas: CanvasNSView,
         isCancelled: () -> Bool
     ) -> Reply {
+        var payload = payload
+        switch resolveAgentIdPrefixes(payload, caller: record) {
+        case let .failure(error): return .error(error)
+        case let .success(resolved): payload = resolved
+        }
         if let fanOut = AgentMessageFanOut.recipients(in: payload) {
             switch fanOut {
             case let .failure(error): return .error(error)
@@ -850,6 +867,29 @@ extension WorkspaceAPIService {
             }
             remember(agentId: agentId, WorkspaceRecentOperation(requestId: requestId, op: .agentMessage, outcome: "error:\(code.rawValue)"))
             return .error(WorkspaceAPIError(code: code, message: message, approvalRequestId: approvalRequestId))
+        }
+
+        // `.plans/119` S5: new work for the caller's own helper, filed on an ask
+        // read now (approval can outlast the turn). Refused before any effect,
+        // after the key: a retry of a delivered hand-over replays above.
+        var assignAsk: UUID?
+        if let assign = request.assign {
+            // Its own child: a helper's helper is that helper's to direct, and
+            // its History and results follow that one.
+            guard target.parentAgentID == agentId else {
+                return failNothingDelivered(.invalidRequest, "assign hands work to a helper you created; \(target.humanDisplayName) is not one. Nothing was delivered.")
+            }
+            if let raw = assign.askId {
+                switch supervisor.leadAskNamed(raw, lead: agentId) {
+                case let .failure(error): return failNothingDelivered(error.code, error.message)
+                case let .success(id): assignAsk = id
+                }
+            } else {
+                assignAsk = supervisor.leadAskForDelegation(lead: agentId, retryOf: nil)
+            }
+            if let busy = supervisor.leadHelperBusyJob(childId, lead: agentId) {
+                return failNothingDelivered(.invalidRequest, "\(target.humanDisplayName) is still on \u{201C}\(busy)\u{201D} and has not reported, so its report would be filed under the wrong job. Send this without assign as a follow-up, or hand over the new work once it reports. Nothing was delivered.")
+            }
         }
 
         // A busy own helper can still receive coordination. Starting an idle
@@ -966,6 +1006,10 @@ extension WorkspaceAPIService {
         if let error = delivery.error {
             return failNothingDelivered(.durabilityFailed, error)
         }
+        if let assign = request.assign, delivery.delivery != .refused {
+            supervisor.recordLeadAssignment(lead: agentId, helper: childId, title: assign.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                                            task: text, requestId: requestId, retryOf: nil, askId: assignAsk)
+        }
         if delivery.delivery == .note { result.noteReason = Self.noteReason }
         if delivery.delivery != .refused {
             result.delivery = delivery.delivery
@@ -1064,6 +1108,38 @@ extension WorkspaceAPIService {
     }
 
     // MARK: - Message reach and chains
+
+    /// `.plans/119` S5: `agentId`/`agentIds` may be the short id a tile shows,
+    /// or any start of an id. It resolves among the agents this caller may
+    /// message, so neither a match nor a refusal names one out of reach.
+    func resolveAgentIdPrefixes(_ payload: [String: Any], caller: AgentRecord) -> Result<[String: Any], WorkspaceAPIError> {
+        lazy var reachable: [AgentID] = {
+            let permission = supervisor.workspaceToolsPermission()
+            return supervisor.records.values.filter { Self.mayMessage(from: caller, to: $0, permission: permission) }.map(\.id)
+        }()
+        func resolve(_ value: Any) -> Result<Any, WorkspaceAPIError> {
+            guard let text = value as? String, let prefix = AgentIDPrefix.normalized(text) else { return .success(value) }
+            return AgentIDPrefix.resolve(prefix, among: reachable).map { $0.rawValue.uuidString }
+        }
+        var out = payload
+        if let one = payload["agentId"] {
+            switch resolve(one) {
+            case let .failure(error): return .failure(error)
+            case let .success(id): out["agentId"] = id
+            }
+        }
+        if let many = payload["agentIds"] as? [Any] {
+            var ids: [Any] = []
+            for value in many {
+                switch resolve(value) {
+                case let .failure(error): return .failure(error)
+                case let .success(id): ids.append(id)
+                }
+            }
+            out["agentIds"] = ids
+        }
+        return .success(out)
+    }
 
     /// Who `agent.message` may reach. Never self, never another project (an
     /// agent with no project stamp reaches only its own checkout). Under `free`,

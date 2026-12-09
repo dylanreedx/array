@@ -324,16 +324,168 @@ Witness: `--lead-ask-intent-check`. Where it differs from sections 4–6:
   stays while a background command of the lead's own runs. A report older than a day no longer
   counts, so a lead that is stopped, fails or is quit after a report cannot hold the line. Which ask a turn Dylan did not
   start is about is only used for this line, never to place a delegation.
-- **Only a turn the lead completed counts** for "results are in" and for jobs without a report.
-  Quitting stops the lead and its helpers in any order, so a stopped lead's end time could make
-  cut-off work look dealt with after a relaunch. Witness: the relaunch step of
-  `--lead-ask-anchor-check`, which stops the lead last.
 - **A close never hides live work.** An ask the lead closes stays on the strip while any of
   its jobs is working or needs Dylan, and goes quiet when the last one settles. Its close
   shows in the popover meanwhile. Witness: `--lead-ask-intent-check`, which closes an ask
   while its benchmarks run.
 - **A saved file this build can't read is moved aside**, not written over. Witness for both:
   `--lead-ask-results-check`.
+
+### S3
+
+Code: the S3 section of `AgentSupervisor+LeadAsks.swift`, run every 30 s with the helper
+watchdog and when a lead's turn ends. Witnesses: `--lead-ask-state-check`,
+`--lead-ask-archive-check`.
+
+- **The rule's answer is stored** (`closed`, `by: rule`), so a later "Understood" turn does not
+  reopen the ask. It closes an ask when every job is over, nothing of theirs or the lead's is
+  still alive, the lead has no open question for Dylan, and the lead has ended a turn since
+  the last report. With no jobs, the lead's own turn on that message must have completed. A
+  queued message or a failed turn never counts.
+- **Only a turn the lead completed counts**, here and for jobs without a report (S1). Quitting
+  stops the lead and its helpers in any order, so a stopped lead's end time could make cut-off
+  work look dealt with. Witness: the relaunch step of `--lead-ask-anchor-check`.
+- **Done means every job reported.** If one never did, the ask closes as **Ended**, and that job
+  reads "no report". Otherwise such a helper would keep its ask open, and itself in the
+  sidebar, for good.
+- **Strip.** A closed ask says Done, Ended, Not met or Dropped until it is seen, or for 2
+  minutes. Then the strip goes. "Last: …" is gone.
+- **Seen** means, after the close: Dylan visited the lead, opened its asks, or had its tile in
+  active view for at least 10 seconds.
+- **Helpers stay while any ask they worked on is open**, because the lead may send work back.
+  After that they go to History once the close was seen, or after 1 hour. History is
+  `close(agentID:)`: the transcript, session and checkout stay.
+- **Never archived by itself:** a helper with a tile on the canvas, one that is paused, queued
+  or waiting on a process, and one Dylan brought back, until it gets a new job.
+- **An archived helper is hidden under its live lead.** The sidebar used to draw a helper
+  wherever its lead was, so archiving alone changed nothing. Search and the asks list still
+  find it, and a message to it brings it back. The lead's "N done" line counts only the
+  helpers still listed. This also hides helpers archived by hand before this change.
+- **Earlier work.** Helpers from before asks are one row in the list with an Archive button.
+  Nothing archives them without that click. The strip says "Earlier work" when there is
+  nothing else to say.
+- **A failing check inside a report does not block Done**, because reports often list RED runs
+  on purpose. Revisit in S4.
+
+### S4
+
+Code: the S4 parts of `AgentSupervisor+LeadAsks.swift`, `array_status askId`, and the question
+rows in `LeadPlanPopover.swift`. Witness: `--lead-ask-needs-you-check`.
+
+- **A question belongs to one ask**: the one named by `askId`, the one the turn answers or works
+  on, or the only open one. Otherwise it stays with the lead, as before. While it is open, the
+  rule does not close its ask.
+- **It goes** when Dylan answers with its chip, or when the lead posts a status on that ask
+  without `needsYou`, restates it, or closes it. A status about another ask leaves it alone.
+- **A typed answer opens its own ask**, because Array can't tell what it answers. The lead merges
+  it, which settles the question. Every status reply lists the questions still open, so the lead
+  sees the ones it forgot.
+- **Rule (c), failures.** A failed job is "with the lead" until the lead completes a turn. If
+  nothing on that ask started after the failure, it then needs Dylan for a day, and the rule does
+  not close the ask. This replaces S3's Ended for such a job.
+- **A failing check in a report is not a failure.** Reports list RED runs on purpose. The report
+  ends the job.
+- **Waits are named**: "Codex out of usage until …", "waiting on swift build".
+- **Not built:** a "paused" state for stopped jobs, and waits a helper declares itself.
+- **Unchanged after S6 too:** the Dock count and the sidebar still read the lead's latest status,
+  so they know of one question at a time. The phone waits for the ask (S6). Helpers from before asks keep the old failure
+  rule.
+
+### S5
+
+Code: `askId` and `assign` in the delegation contracts and `WorkspaceAPIService+Delegation.swift`,
+`AgentIDPrefix` (core), the job hand-over in `AgentSupervisor+LeadAsks.swift`. Witnesses:
+`--lead-ask-replay-check`, and the id-prefix arm of the CoreChecks agents contract.
+
+- **`array_delegate askId`** files the work on that open ask. A wrong, closed or foreign id is
+  refused before any helper exists, and the refusal lists the open asks. A merged ask files into
+  the one it joined.
+- **The default chain gains "the lead's only open ask"**, now that S3 closes asks. Work that
+  still lands nowhere is unfiled, and the delegate reply says so and lists the open asks.
+- **`array_message_agent assign: {title, askId?}`** gives the lead's own helper a new job. Only
+  for a helper the lead created, so archiving never reaches an agent Dylan started.
+- **New work ends the helper's earlier job, on every ask.** The job keeps the report it had,
+  or reads "moved to other work, no report". Its ask no longer follows the helper, so a reviewer
+  working for five asks leaves each one done as it moves on.
+- **Refused while the helper's current job has not reported** (it is running or has messages
+  queued). There is one `lastReport` per helper, so a report arriving after the hand-over would
+  be filed under the new job. The refusal says to send a follow-up, or to wait for the report.
+- **A follow-up without `assign` still shows the job working while it runs.** Review fixes are
+  real work, and Array can't tell them from a "thanks".
+- **Short ids.** `agentId` and `agentIds` accept any start of an id of 4 or more hex digits,
+  including the 8 a tile shows. It resolves only among agents the caller may message, so
+  neither a match nor a refusal names one out of reach. Several matches are refused with their
+  full ids. `array_find_agent` ranks an id prefix just below an exact id.
+- **The replay witness is cut down.** It drives the hours where filing went wrong (two asks in
+  one message, the bedtime staffing turn, a turn Dylan did not start, a reviewer across two asks,
+  the 11:53 strip) through production, not all 138 turn ends of the night. Scheduled prompts,
+  stops, the usage pause and "Paused" are not replayed; S1 to S4's own witnesses cover what was
+  built of them.
+
+### S6
+
+Code: `CompanionTaskLedger.holdOpen`, the S6 part of `AgentSupervisor+LeadAsks.swift`, and HOST-08 in
+`docs/internals/notification-paths.md`. Witnesses: `--lead-ask-phone-check`, and the hold arm of
+`--companion-task-ledger-check`.
+
+- **One phone alert per finished ask, built on the Mac alone.** The relay already keeps quiet
+  about a task whose membership is incomplete. A lead's turn records its task on the ask it
+  answers, and that task stays incomplete while the ask is open. When the ask closes as done,
+  not met or ended, the task is released and the relay decides once: "Task finished", or "Task
+  failed" if a run in it failed. No relay change, so it works with the relay already deployed.
+- **Only once the ask has settled.** A closed ask's task stays held while any of its jobs is
+  working or needs Dylan, the strip's test, and is released when the last one settles. So a lead
+  that closes an ask while a helper runs or asks Dylan something sends no early "finished".
+  A helper from an earlier turn counts, though its run is in another task. The ledger keeps which
+  lead such a task waits for (`settlingFor`), so a relaunch re-checks only those, once, and the
+  re-check only releases. Witness: the three scenarios of `--lead-ask-phone-check`.
+- **Quiet for good:** a dropped ask, and a lead turn that answers no ask (a helper's result, an
+  alert). What such a turn does reaches Dylan through the ask it works for. A merged ask follows
+  the one it joined.
+- **Unchanged:** provider approvals and questions (T-04) still alert while held. Plain agents and
+  helpers messaged directly keep today's per-task alerts.
+- **Not built, and why.** The Dock count (MAC-01), the sidebar announcement (MAC-15) and one Live
+  Activity per ask (SUR-02/03) still read the lead's latest status. None has a witness this bench
+  can drive, and a notification change ships only with one. Also not built: the alert names the
+  task ("Task finished"), not the ask; an ask's question does not reach the phone; and a failure
+  that needs Dylan (S4 rule c) no longer alerts the phone until its ask closes, because the task is
+  held. The Mac shows it.
+- **Two messages on one task:** a message queued behind a running turn joins that turn's task, so
+  the task waits for both asks to close.
+- **One ask, one "finished" (review S4).** A correction, a chip answer, a queued message and a
+  merged ask each add a task to the ask. Only one of them speaks: the newest the phone can hear
+  (`phoneTask`, kept once told). The others stay held, so they are quiet for good.
+- **A failed lead turn still reaches the phone (review S5).** If the asks it serves have no job
+  still going, its task is released at once and says "failed". The ask stays open; a later task
+  finishes it, once. A failure while a helper still works stays quiet: the helper's result goes on.
+
+### S3 to S6 review, part 1
+
+- **One rule for History: `isSettledHelper`.** The 30 s sweep, the "Earlier work" button and
+  the archive action all go through `archiveLeadHelper`, which refuses a helper that is running,
+  needs Dylan, failed, was stopped or cut off, has a scheduled wakeup or queued messages, or is a
+  CLI's own subagent. "Earlier work" lists only helpers Array runs itself.
+- **A lead's wakeup keeps its ask open.** `wakeupRequest` records the wakeup on the ask the lead
+  is working on; the ask shows "lead checks back <time>" and closes only after the woken turn.
+- **Cut-off and stopped work** ends after a lead turn about its ask, or after a day; an
+  unrelated turn no longer ends it.
+- **Taking back a chip answer** restores the ask's question (`followUp`); nothing deletes the ask.
+  A chip answer is the whole message or is followed by punctuation, so "Now look at pan" after
+  "No" is a new ask.
+- **Records.** The file is version 2. Ended is written as Not met plus `endedByRule`, which
+  0.7.68 reads as Not met. A 0.7.68 file loads: inline answers close their questions, and a
+  jobless stopped or failed ask ends after a day. The 100-ask cap drops only closed asks.
+- **Declined:** an archived helper with a question is not forced back onto the strip (it cannot
+  be archived now); per-helper saves are not batched; the "Seen" nit.
+
+### S3 to S6 review, part 2
+
+- **An old report does not cover later work.** A follow-up sent without `assign` that failed or was
+  cut off reopens the job, so the ask cannot close as Done on the earlier report. The rule also
+  waits while a helper's result has not reached the lead.
+- **Lead turns that results start count for the phone.** Their tasks join the open asks they are
+  about. A Done ask speaks through a task without a failure in it when there is one.
+- **A helper stays while one below it needs Dylan or is unfinished.**
 
 ### Left over from the S1 review
 

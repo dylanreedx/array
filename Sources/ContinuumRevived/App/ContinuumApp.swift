@@ -3097,7 +3097,10 @@ enum ContinuumApp {
         // `.plans/119`: what Dylan asked a lead for, and what is happening to it.
         if CommandLine.arguments.contains("--lead-ask-anchor-check") || CommandLine.arguments.contains("--lead-ask-strip-check")
             || CommandLine.arguments.contains("--lead-ask-ended-check") || CommandLine.arguments.contains("--lead-ask-intent-check")
-            || CommandLine.arguments.contains("--lead-ask-results-check") {
+            || CommandLine.arguments.contains("--lead-ask-results-check") || CommandLine.arguments.contains("--lead-ask-needs-you-check")
+            || CommandLine.arguments.contains("--lead-ask-state-check") || CommandLine.arguments.contains("--lead-ask-archive-check")
+            || CommandLine.arguments.contains("--lead-ask-replay-check") || CommandLine.arguments.contains("--lead-ask-phone-check") {
+            let state = CommandLine.arguments.contains("--lead-ask-state-check"), archive = CommandLine.arguments.contains("--lead-ask-archive-check")
             let results = CommandLine.arguments.contains("--lead-ask-results-check")
             let ended = CommandLine.arguments.contains("--lead-ask-ended-check")
             let strip = CommandLine.arguments.contains("--lead-ask-strip-check")
@@ -3105,9 +3108,13 @@ enum ContinuumApp {
             _ = NSApplication.shared
             Task { @MainActor in
                 do {
-                    if strip { try await LeadAskChecks.runStrip() } else if ended { try await LeadAskChecks.runEnded() }
+                    if CommandLine.arguments.contains("--lead-ask-phone-check") { try await LeadAskChecks.runPhone() }
+                    else if CommandLine.arguments.contains("--lead-ask-replay-check") { try await LeadAskChecks.runReplay() }
+                    else if CommandLine.arguments.contains("--lead-ask-needs-you-check") { try await LeadAskChecks.runNeedsYou() }
+                    else if strip { try await LeadAskChecks.runStrip() } else if ended { try await LeadAskChecks.runEnded() }
                     else if intent { try await LeadAskChecks.runIntent() }
-                    else if results { try await LeadAskChecks.runResults() } else { try await LeadAskChecks.runAnchor() }
+                    else if results { try await LeadAskChecks.runResults() } else if state { try await LeadAskChecks.runState() }
+                    else if archive { try await LeadAskChecks.runArchive() } else { try await LeadAskChecks.runAnchor() }
                     Foundation.exit(0)
                 } catch {
                     fputs("FAIL: \(error)\n", stderr)
@@ -28338,6 +28345,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
         agentSupervisor.recordArchiveDefaults = settingsDefaults
         agentSupervisor.onArchivedAgentAdopted = { [weak self] _ in
             self?.scheduleAgentSurfacePush(debounce: 0.05, fullReason: "archive-adopted")
+        }
+        agentSupervisor.onLeadHelpersMoved = { [weak self] in
+            self?.scheduleAgentSurfacePush(debounce: 0.05, fullReason: "lead-helpers-moved")
         }
         agentSupervisor.onRecordsArchived = { [weak self] _ in
             self?.scheduleAgentSurfacePush(debounce: 0.05, fullReason: "records-archived")

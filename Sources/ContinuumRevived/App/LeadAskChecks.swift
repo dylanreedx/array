@@ -26,7 +26,10 @@ enum LeadAskChecks {
         import re
             # The last one: a helper's message also names its lead, after the lead's own prompt.
             held = re.findall('HOLD-([a-z]+)', json.dumps(o))
-            if 'FAIL-turn' in json.dumps(o):
+            # FAIL-once fails one turn: the lead's turn on that result quotes the task.
+            once = os.path.join('\(b.binDir.path)', 'failed-once')
+            if 'FAIL-turn' in json.dumps(o) or ('FAIL-once' in json.dumps(o) and not os.path.exists(once)):
+                open(once, 'w').close()
                 emit({'type':'result','subtype':'error_during_execution','is_error':True,'session_id':sid,'result':'the fixture turn failed','duration_ms':1,'num_turns':1})
                 continue
             if held:
@@ -171,9 +174,11 @@ enum LeadAskChecks {
         try await AgentPresenceChecks.eventually("lead-ask: the relaunched helper never settled", timeout: 15) {
             !restored.helperMayContinue(retry, now: Date())
         }
-        let cut = restored.leadAskLines(for: lead).flatMap(\.jobs).first { $0.helper == retry }
-        try expect(cut != nil && cut?.phase != .ended && !line.qaLineText.hasPrefix("Last"),
-                   "quitting ended unfinished work: \(String(describing: cut)), line \(line.qaLineText)")
+        let job = restored.leadAskLines(for: lead).flatMap(\.jobs).first { $0.helper == retry }
+        try expect(job != nil && job?.phase != .ended, "quitting ended unfinished work: \(String(describing: job)), line \(line.qaLineText)")
+        restored.sweepLeadAsks()
+        let cut = restored.leadAskFile(for: lead).asks[0]
+        try expect(cut.closed == nil && restored.records[retry]?.archivedAt == nil, "quitting closed unfinished work: \(String(describing: cut.closed))")
         print("Lead ask anchor passed: messages open asks, turns and retries place work, a cancelled message and a helper's message open none, titles survive renames and a relaunch")
     }
 
@@ -285,7 +290,7 @@ enum LeadAskChecks {
         }
         try release(b, "two")
         try await AgentPresenceChecks.eventually("lead-ask: the lead did not settle", timeout: 15) { !supervisor.isRunning(lead) }
-        try await says(["Last: Clean up the sidebar"], "everything reported")
+        try await says(["Done: Clean up the sidebar"], "everything reported")
         try expect(line.qaPile.isEmpty, "finished helpers still sit on the line")
         try still("settled")
         print("Lead ask strip passed: names the ask and its live line, decision first, no tallies over six idle leftovers and a stale plan, finished work leaves")
@@ -297,6 +302,10 @@ extension LeadAskChecks {
     /// ask on the line for good, however its turn ended; one that will go on by
     /// itself (paused for usage, or waiting on a process) must.
     static func runEnded() async throws {
+        try await scenarios([("jobs", runEndedJobs), ("unrelated turn", endedUnrelated)])
+    }
+
+    private static func runEndedJobs() async throws {
         let b = try bench("lead-ask-ended")
         defer { b.tearDown() }
         let supervisor = b.supervisor, lead = b.f.agentId
@@ -326,9 +335,10 @@ extension LeadAskChecks {
             }
             try expect(supervisor.records[id]?.lastReport == nil, "\(what) reported")
         }
-        func gone(_ ask: String, _ when: String) async throws {
-            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == "Last: " + ask }
-            try expect(line.qaLineText == "Last: " + ask, "\(when): the line still reads \"\(line.qaLineText)\"")
+        func gone(_ ask: String, _ when: String, word: String = "Ended: ") async throws {
+            supervisor.sweepLeadAsks()
+            try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == word + ask }
+            try expect(line.qaLineText == word + ask, "\(when): the line still reads \"\(line.qaLineText)\"")
             try expect(line.qaPile.isEmpty, "\(when): its helper still sits on the line")
         }
         func stays(_ words: String, _ when: String) async throws {
@@ -353,7 +363,7 @@ extension LeadAskChecks {
         try await send(b, .sendPrompt(AgentPrompt("Check the footer\nHOLD-endb")))
         try await running(b, lead, "the next turn")
         try await leadEnds("endb")
-        await attempt { try await gone("Check the footer", "ended without a report") }
+        await attempt { try await gone("Check the footer", "ended without a report", word: "Done: ") }
 
         // Stopped.
         try await send(b, .sendPrompt(AgentPrompt("Speed up search\nHOLD-stop")))
@@ -371,8 +381,15 @@ extension LeadAskChecks {
         let failed = try await delegate(b, "Export job", task: "FAIL-turn export")
         try await over(failed, "the failing helper")
         try expect(supervisor.records[failed]?.latestTerminalEvent?.outcome == .failed, "the helper did not fail: \(String(describing: supervisor.records[failed]?.latestTerminalEvent))")
+        // The lead puts another job in its place.
+        let instead = try await delegate(b, "Export again", task: "HOLD-again export")
+        try await running(b, instead, "the second export helper")
+        let redone = try await WorkspaceAgentReportChecks.call(b.configuration(for: instead), "array_report", ["summary": "Exported"])
+        try expect(!redone.isError, "the report was refused: \(redone.reply)")
+        try release(b, "again")
+        try await ManagedModeChecks.settled(b, instead)
         try await leadEnds("fail")
-        await attempt { try await gone("Fix the export", "failed and handled") }
+        await attempt { try await gone("Fix the export", "failed and replaced") }
 
         // All three are still in the list, and none reads as finished well.
         for title in ["Palette job", "Search job", "Export job"] {
@@ -394,7 +411,7 @@ extension LeadAskChecks {
         try release(b, "long")
         try await over(waiting, "the benchmark helper")
         try await leadEnds("wait")
-        try await stays("Benchmark job, waiting on a background", "its process still runs")
+        try await stays("Benchmark job, waiting on swift build", "its process still runs")
         tracker.publish([:])
         try await gone("Run the long benchmark", "its process ended and nothing followed")
 
@@ -406,10 +423,10 @@ extension LeadAskChecks {
         guard let stop = AgentUsageLimitStop.classify(errorMessage: "You've hit your usage limit", now: Date()) else { throw Failure(description: "lead-ask: no usage stop") }
         supervisor.qaSetUsagePause(AgentUsagePause(harness: .claudeCode, accountId: nil, stop: stop, stoppedAt: Date(), resumesAutomatically: true), for: paused)
         try await leadEnds("pause")
-        try await stays("Review job: paused for usage", "the helper is paused")
+        try await stays("Review job: Claude Code out of usage", "the helper is paused")
         supervisor.qaSetUsagePause(nil, for: paused)
-        try await gone("Review the release", "the pause ended and nothing followed")
-        print("Lead ask ended passed: ended, stopped and failed jobs leave the line after the lead's turn and stay listed as Ended; waiting and paused helpers stay on it")
+        try await stays("Review job failed, nothing replaced it", "the pause ended and nothing followed")
+        print("Lead ask ended passed: ended, stopped and replaced failed jobs leave the line after the lead's turn and stay listed as Ended; waiting and paused helpers stay on it")
     }
 }
 
@@ -547,7 +564,7 @@ extension LeadAskChecks {
         try still("closed", tile: tile, line: line, window: window)
         line.close()
         try release(b, "tidy")
-        print("Lead ask intent passed: stated, split, merged, refused without doing/doneWhen or a reason, corrected from the popover without a new ask, restated without askId, closed only once its work settled")
+        print("Lead ask intent passed: stated, split, merged, refused without doing/doneWhen or a reason, corrected from the popover without a new ask, restated, closed only once its work settled")
     }
 
     static func still(_ name: String, tile: ManagedAgentTileNSView, line: AgentLeadPlanView, window: NSWindow) throws {
@@ -638,10 +655,11 @@ extension LeadAskChecks {
             pids: [4343], startTimes: [:], label: "swift build", commandLine: "swift build", ports: [], startedAt: Date(), detached: true)]])
         try release(b, "read")
         try await AgentPresenceChecks.eventually("lead-ask: the results turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
-        try await says("Ship the zoom fix: lead is waiting on a background command", "the lead's own command runs")
+        try await says("Ship the zoom fix: lead is waiting on swift build", "the lead's own command runs")
         tracker.publish([:])
-        try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == "Last: Ship the zoom fix" }
-        try expect(line.qaLineText == "Last: Ship the zoom fix", "nothing is left to do: the line reads \"\(line.qaLineText)\"")
+        supervisor.sweepLeadAsks()
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { line.qaLineText == "Done: Ship the zoom fix" }
+        try expect(line.qaLineText == "Done: Ship the zoom fix", "nothing is left to do: the line reads \"\(line.qaLineText)\"")
 
         // The same through Array's own wake: the result starts the lead's turn.
         supervisor.helperCompletionEnabled = { _ in true }
@@ -659,5 +677,755 @@ extension LeadAskChecks {
         try await says("Tidy the palette: lead is on the results", "the woken lead is working on the result")
         try release(b, "wake")
         print("Lead ask results passed: an ask stays open while the lead has its results (for a day at most) or a command of its own runs; an unreadable file is kept")
+    }
+}
+
+extension LeadAskChecks {
+    /// `--lead-ask-state-check` (S3). The done rule, through the production
+    /// supervisor, runner and MCP binary: not while a job runs or before the
+    /// lead has had its say; done after; an acknowledgement does not reopen it;
+    /// the strip says Done once and then goes.
+    static func runState() async throws {
+        try await scenarios([("rule", runStateRule), ("records", stateRecords)])
+    }
+
+    private static func runStateRule() async throws {
+        let b = try bench("lead-ask-state")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        func closed() throws -> [String: Any]? { try rawAsks(b).first?["closed"] as? [String: Any] }
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+
+        try await send(b, .sendPrompt(AgentPrompt("Fix the zoom lag HOLD-one")))
+        try await running(b, lead, "the first turn")
+        let helper = try await delegate(b, "Benchmark zoom", task: "HOLD-bench measure zoom")
+        try await running(b, helper, "the helper")
+        supervisor.sweepLeadAsks()
+        try expect(try closed() == nil, "an ask with a running job was closed")
+
+        // Reported and settled, but the lead has not had its say.
+        let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: helper), "array_report", ["summary": "Zoom holds 60 fps"])
+        try expect(!reply.isError, "the report was refused: \(reply.reply)")
+        try release(b, "bench")
+        try await ManagedModeChecks.settled(b, helper)
+        supervisor.sweepLeadAsks()
+        try expect(try closed() == nil, "the ask closed before the lead's turn ended")
+        try expect(line.qaLineText.contains("Fix the zoom lag"), "the open ask left the line: \(line.qaLineText)")
+
+        // The lead's turn ends after the report: done, by the rule.
+        try release(b, "one")
+        try await AgentPresenceChecks.eventually("lead-ask: the lead's turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        try await AgentPresenceChecks.eventually("lead-ask: the rule did not close the ask when the lead's turn ended") { (try? closed()) != nil }
+        let close = try closed()
+        try expect(close?["how"] as? String == "done" && close?["by"] as? String == "rule", "the rule did not close the ask: \(String(describing: close))")
+        try await AgentPresenceChecks.eventually("lead-ask: the line does not say Done: \(line.qaLineText)") { line.qaLineText.hasPrefix("Done: Fix the zoom lag") }
+        try expect(line.qaPile.isEmpty, "a finished helper is still on the line")
+
+        // A message still queued behind a running turn is not done with it.
+        try await send(b, .sendPrompt(AgentPrompt("Keep going HOLD-keep")))
+        try await running(b, lead, "the busy turn")
+        try await send(b, .queue(AgentPrompt("And the palette HOLD-palette")))
+        try release(b, "keep")
+        try await AgentPresenceChecks.eventually("lead-ask: the queued turn did not start", timeout: 15) {
+            supervisor.queuedMessages(for: lead).isEmpty && supervisor.derivedStreamStatus(for: lead) == .working
+        }
+        supervisor.sweepLeadAsks()
+        try expect(try rawAsks(b).last?["closed"] == nil, "a queued message was done before its own turn")
+        try release(b, "palette")
+        try await AgentPresenceChecks.eventually("lead-ask: the queued turn did not end", timeout: 15) {
+            !supervisor.isRunning(lead) && ((try? rawAsks(b))?.allSatisfy { $0["closed"] != nil } ?? false)
+        }
+
+        // An acknowledgement turn does not reopen it.
+        try expect(supervisor.sendAgentMessage("thanks, all good", from: helper, to: lead), "the acknowledgement was refused")
+        try await AgentPresenceChecks.eventually("lead-ask: the acknowledgement turn did not end", timeout: 15) {
+            supervisor.records[lead]?.latestTurnAt.map { $0 > (supervisor.records[helper]?.lastReport?.filedAt ?? .distantFuture) } == true
+                && !supervisor.isRunning(lead)
+        }
+        supervisor.sweepLeadAsks()
+        try expect(try closed()?["how"] as? String == "done" && rawAsks(b).count == 3, "the acknowledgement reopened or opened an ask")
+
+        // Two minutes on, or once seen, the strip has nothing to say.
+        try expect(supervisor.leadAskLines(for: lead, now: Date().addingTimeInterval(130)).allSatisfy { !$0.freshlyClosed },
+                   "a done ask stays on the strip past two minutes")
+        supervisor.noteLeadAsksSeen(lead)
+        try await AgentPresenceChecks.eventually("lead-ask: a seen Done stays on the line: \(line.qaLineText)") { line.isHidden }
+
+        // A question answered inline: no job, the turn ends, done.
+        try await send(b, .sendPrompt(AgentPrompt("What did we do last night?")))
+        try await AgentPresenceChecks.eventually("lead-ask: the answer turn did not end", timeout: 15) {
+            !supervisor.isRunning(lead) && (try? rawAsks(b).count) == 4
+        }
+        supervisor.sweepLeadAsks()
+        try expect((try rawAsks(b).last?["closed"] as? [String: Any])?["how"] as? String == "done", "an answered question stayed open")
+        print("Lead ask state passed: open while a job runs and until the lead has had its say, done by the rule after, an acknowledgement does not reopen it, Done shows once and goes, an inline answer is done")
+    }
+
+    /// `--lead-ask-replay-check` (S5). The night of 2026-12-06/07 (`replay.md`),
+    /// cut to the hours where filing went wrong: one message with two asks, the
+    /// "going to bed" staffing turn, a turn Dylan did not start, and a reviewer
+    /// working for two asks. Sends go through the composer's entry point, every
+    /// tool call through the production MCP binary.
+    static func runReplay() async throws {
+        try await scenarios([("night", runReplayNight), ("filing", replayFiling)])
+    }
+
+    private static func runReplayNight() async throws {
+        let b = try bench("lead-ask-replay")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+        var held: [String] = []
+        defer { for name in held { try? release(b, name) } }
+
+        func call(_ tool: String, _ args: [String: Any], as caller: AgentID? = nil) async throws -> WorkspaceAgentReportChecks.ToolReply {
+            try await WorkspaceAgentReportChecks.call(b.configuration(for: caller ?? lead), tool, args)
+        }
+        func state(_ understood: String) async throws -> String {
+            let reply = try await call("array_status", ["now": understood, "ask": ["understood": understood, "doing": [understood], "doneWhen": "Dylan has it"]])
+            guard !reply.isError, let id = (reply.reply["result"] as? [String: Any])?["askId"] as? String else {
+                throw Failure(description: "lead-ask: the ask \(understood) was not stated: \(reply.reply)")
+            }
+            return id
+        }
+        func work(_ title: String, hold: String, askId: String? = nil) async throws -> (AgentID, [String: Any]) {
+            held.append(hold)
+            var args: [String: Any] = ["task": "HOLD-\(hold) \(title)", "title": title, "harness": "Claude Code", "model": ManagedModeChecks.model,
+                                       "idempotencyKey": UUID().uuidString]
+            args["askId"] = askId
+            let reply = try await call("array_delegate", args)
+            guard !reply.isError, let result = reply.reply["result"] as? [String: Any],
+                  let raw = result["childAgentId"] as? String, let id = UUID(uuidString: raw) else {
+                throw Failure(description: "lead-ask: array_delegate \(title) failed: \(reply.reply)")
+            }
+            return (AgentID(rawValue: id), result)
+        }
+        /// Each ask's live jobs by title, keyed by its id; "unfiled" for the rest.
+        func filed() throws -> [String: [String]] {
+            let url = AgentStore(smokeTest: false).layout.applicationSupportDirectory
+                .appendingPathComponent("lead-asks/\(lead.rawValue.uuidString).json")
+            let o = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
+            func titles(_ jobs: [[String: Any]]) -> [String] { jobs.filter { $0["superseded"] as? Bool != true }.compactMap { $0["title"] as? String } }
+            var out = ["unfiled": titles(o["unfiled"] as? [[String: Any]] ?? [])]
+            for ask in o["asks"] as? [[String: Any]] ?? [] { out[ask["id"] as? String ?? "?"] = titles(ask["assignments"] as? [[String: Any]] ?? []) }
+            return out
+        }
+        func turn(_ words: String, hold: String) async throws {
+            held.append(hold)
+            try await send(b, .sendPrompt(AgentPrompt("\(words) HOLD-\(hold)")))
+            try await running(b, lead, words)
+        }
+        func leadEnds(_ hold: String) async throws {
+            try release(b, hold)
+            try await AgentPresenceChecks.eventually("lead-ask: the lead's turn \(hold) did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        }
+        func job(_ askId: String, _ title: String) -> LeadAskLine.Job? {
+            supervisor.leadAskLines(for: lead).first { $0.id == askId }?.jobs.first { $0.title == title }
+        }
+
+        // 23:46. Every delegation in Dylan's own turn files on his ask.
+        try await turn("Zoom and pan 50% better by morning", hold: "night")
+        let zoom = try await state("Zoom and pan 50% faster")
+        let (bench, _) = try await work("Benchmark zoom", hold: "bench")
+        try await leadEnds("night")
+
+        // 00:05. One message, two asks: state, delegate, state, delegate.
+        try await turn("The sidebar arrows are unclear, and compaction gets stuck", hold: "two")
+        let sidebar = try await state("Sidebar switching is obvious")
+        let (arrows, _) = try await work("Sidebar arrows", hold: "arrows")
+        let compaction = try await state("Compaction never gets stuck")
+        _ = try await work("Diagnose compaction", hold: "diag")
+        try await leadEnds("two")
+
+        // 00:26. "Going to bed": work for earlier asks names them. Work that
+        // does not stays on the bedtime ask, where Dylan would see it.
+        try await turn("Going to bed. Max 8 Claude agents", hold: "bed")
+        let helpersBefore = supervisor.children(of: lead).count
+        let wrong = try await call("array_delegate", ["task": "HOLD-never x", "title": "Wrong ask", "harness": "Claude Code",
+                                                      "model": ManagedModeChecks.model, "idempotencyKey": UUID().uuidString, "askId": UUID().uuidString])
+        try expect(wrong.isError && "\(wrong.reply)".contains(zoom) && supervisor.children(of: lead).count == helpersBefore,
+                   "a delegation to an ask that is not the lead's was not refused, with the open asks, before any helper: \(wrong.reply)")
+        _ = try await work("Compaction fix", hold: "fix", askId: compaction)
+        _ = try await work("Background CPU", hold: "cpu")
+        try await leadEnds("bed")
+        var now = try filed()
+        try expect(now[zoom] == ["Benchmark zoom"] && now[sidebar] == ["Sidebar arrows"]
+                   && now[compaction] == ["Diagnose compaction", "Compaction fix"],
+                   "the night's work is not on the asks it was for: \(now)")
+        try expect(now.filter { ![zoom, sidebar, compaction, "unfiled"].contains($0.key) }.values.contains(["Background CPU"]),
+                   "work given no ask in the bedtime turn left that turn's ask: \(now)")
+
+        // 03:00. A turn Dylan did not start: askId files the work; without one
+        // it is unfiled, and the reply says which asks it could have gone to.
+        held.append("wake")
+        try expect(supervisor.sendAgentMessage("Benchmark numbers are in HOLD-wake", from: bench, to: lead), "the helper's message was refused")
+        try await running(b, lead, "the helper-started turn")
+        _ = try await work("Brainstorm zoom", hold: "brain", askId: zoom)
+        let (_, stray) = try await work("Stray work", hold: "stray")
+        try expect((stray["contractNotes"] as? [String])?.contains { $0.hasPrefix("Filed as unfiled") && $0.contains(zoom) } == true,
+                   "unfiled work did not say which asks were open: \(stray)")
+        try await leadEnds("wake")
+        now = try filed()
+        try expect(now[zoom] == ["Benchmark zoom", "Brainstorm zoom"] && now["unfiled"] == ["Stray work"],
+                   "a turn Dylan did not start misfiled its work: \(now)")
+
+        // 04:20. A reviewer works for two asks. The tile's short id reaches it.
+        let (reviewer, _) = try await work("Review sidebar", hold: "reviewone", askId: sidebar)
+        try await running(b, reviewer, "the reviewer")
+        let short = String(reviewer.rawValue.uuidString.prefix(8))
+        let busy = try await call("array_message_agent", ["agentId": short, "text": "Review CPU too", "idempotencyKey": UUID().uuidString,
+                                                          "assign": ["title": "Review CPU", "askId": compaction]])
+        try expect(busy.isError && "\(busy.reply)".contains("has not reported"), "new work went to a helper whose job had not reported: \(busy.reply)")
+        let report = try await call("array_report", ["summary": "Sidebar arrows reviewed: clean"], as: reviewer)
+        try expect(!report.isError, "the review report was refused: \(report.reply)")
+        try release(b, "reviewone")
+        try await ManagedModeChecks.settled(b, reviewer)
+        let nobody = try await call("array_message_agent", ["agentId": "ffffffff", "text": "x", "idempotencyKey": UUID().uuidString])
+        try expect(nobody.isError && "\(nobody.reply)".contains("No agent you can message"), "a short id that names nobody was not refused plainly: \(nobody.reply)")
+        let found = try await call("array_find_agent", ["query": short])
+        let first = ((found.reply["result"] as? [String: Any])?["candidates"] as? [[String: Any]])?.first?["agent"] as? [String: Any]
+        try expect(!found.isError && (first?["agentId"] as? String)?.uppercased() == reviewer.rawValue.uuidString,
+                   "array_find_agent did not find the tile's short id: \(found.reply)")
+        held.append("reviewtwo")
+        let handOver: [String: Any] = ["agentId": short, "text": "HOLD-reviewtwo review the compaction fix",
+                                       "idempotencyKey": UUID().uuidString, "assign": ["title": "Review compaction fix", "askId": compaction]]
+        let handed = try await call("array_message_agent", handOver)
+        try expect(!handed.isError && (handed.reply["result"] as? [String: Any])?["delivery"] as? String == "delivered",
+                   "the tile's short id with assign did not deliver: \(handed.reply)")
+        try await running(b, reviewer, "the second review")
+        // A transport retry of the hand-over replays it: no second job, no "busy" refusal.
+        let again = try await call("array_message_agent", handOver)
+        try expect(!again.isError && (again.reply["result"] as? [String: Any])?["delivery"] as? String == "delivered",
+                   "a retry of the hand-over did not replay: \(again.reply)")
+        now = try filed()
+        try expect(now[sidebar] == ["Sidebar arrows", "Review sidebar"] && now[compaction] == ["Diagnose compaction", "Compaction fix", "Review compaction fix"],
+                   "the reviewer's new job is not on its own ask: \(now)")
+        try expect(job(sidebar, "Review sidebar")?.phase == .done && job(compaction, "Review compaction fix")?.phase == .working,
+                   "the reviewer's first job follows its second turn: \(String(describing: job(sidebar, "Review sidebar"))) \(String(describing: job(compaction, "Review compaction fix")))")
+
+        // The sidebar ask finishes while its reviewer works for another.
+        let arrowsReport = try await call("array_report", ["summary": "Arrows say where they go"], as: arrows)
+        try expect(!arrowsReport.isError, "the arrows report was refused: \(arrowsReport.reply)")
+        try release(b, "arrows")
+        try await ManagedModeChecks.settled(b, arrows)
+        try await send(b, .sendPrompt(AgentPrompt("What is running?")))
+        try await AgentPresenceChecks.eventually("lead-ask: the answer turn did not end", timeout: 15) { !supervisor.isRunning(lead) && supervisor.queuedMessages(for: lead).isEmpty }
+        supervisor.sweepLeadAsks()
+        let closed = try rawAsks(b).first { $0["id"] as? String == sidebar }?["closed"] as? [String: Any]
+        try expect(closed?["how"] as? String == "done", "the sidebar ask stayed open while its reviewer worked for another: \(String(describing: closed))")
+        try expect(rawAsks(b).first { $0["id"] as? String == compaction }?["closed"] == nil, "the compaction ask closed while its review runs")
+
+        // 11:53. What Dylan saw as "0 of 6 · 3 running · 29 idle" names his asks.
+        // The bedtime ask leads: its misfiled job is the one still running.
+        try await AgentPresenceChecks.eventually("lead-ask: the strip does not name an ask: \(line.qaLineText)") {
+            ["Zoom and pan 50% faster", "Compaction never gets stuck", "Going to bed"].contains(where: line.qaLineText.contains)
+        }
+        let listed = supervisor.leadAskLines(for: lead).filter { $0.phase != .quiet }.map(\.title)
+        try expect(listed.contains("Zoom and pan 50% faster") && listed.contains("Compaction never gets stuck") && listed.contains { $0.hasPrefix("Going to bed") }
+                   && !listed.contains("Sidebar switching is obvious"), "the open asks are not the ones still working: \(listed)")
+        let text = line.qaLineText
+        try expect(!text.contains("idle") && !text.contains(" of "), "the strip counts again: \(text)")
+        print("Lead ask replay passed: two asks in one message file apart, askId files the bedtime and helper-started turns' work and a wrong one creates nothing, unfiled work names the open asks, a reviewer's tile id hands it a second ask's job, its first job stays done, the first ask closes while it works on the second, the strip names asks")
+    }
+
+    /// `--lead-ask-phone-check` (S6). What the Mac publishes to the relay for a
+    /// lead's task: unfinished while the ask is open, whatever its runs say,
+    /// finished once when the rule closes the ask. The relay's policy (T-02
+    /// quiet, T-06 one completion) is its own witness's.
+    static func runPhone() async throws {
+        try await scenarios([("close", phoneClose), ("earlier turn", phoneEarlierTurn), ("relaunch", phoneRelaunch),
+                             ("one alert", phoneOneAlert), ("failed turn", phoneFailedTurn), ("failed with a helper", phoneFailedWithHelper),
+                             ("retry", phoneRetry), ("cut off", phoneCutOff), ("failed result", phoneFailedResult), ("follow-up", phoneFollowUp)])
+    }
+
+    private static func phoneTask(_ supervisor: AgentSupervisor, _ id: UUID?) throws -> CompanionTaskSnapshot? {
+        try supervisor.companionTaskSnapshot().tasks.first { $0.taskID == id }
+    }
+    private static func leadSays(_ b: Bench, _ ask: [String: Any]) async throws {
+        let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: b.f.agentId), "array_status", ["now": "Working", "ask": ask])
+        try expect(!reply.isError, "array_status refused \(ask): \(reply.reply)")
+    }
+
+    /// A helper started in one turn still runs when a later turn, in another
+    /// phone task, closes the ask: the later task waits for it too.
+    private static func phoneEarlierTurn() async throws {
+        let b = try bench("lead-ask-phone-earlier")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        func ended(_ what: String) async throws {
+            try await AgentPresenceChecks.eventually("lead-ask: \(what) did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        }
+        try await send(b, .sendPrompt(AgentPrompt("Measure startup\nHOLD-one")))
+        try await running(b, lead, "the first turn")
+        let slow = try await delegate(b, "Measure startup", task: "HOLD-slow measure startup")
+        try await running(b, slow, "the slow helper")
+        try release(b, "one")
+        try await ended("the first turn")
+        let earlier = Set(try supervisor.companionTaskSnapshot().tasks.map(\.taskID))
+        let ask = try rawAsks(b).last?["id"] as? String ?? ""
+
+        try await send(b, .sendPrompt(AgentPrompt("And on battery\nHOLD-two")))
+        try await running(b, lead, "the second turn")
+        try await leadSays(b, ["mergeInto": ask])
+        try await leadSays(b, ["askId": ask, "close": "done"])
+        try release(b, "two")
+        try await ended("the second turn")
+        try await Task.sleep(for: .seconds(1))
+        let later = try supervisor.companionTaskSnapshot().tasks.first { !earlier.contains($0.taskID) }
+        try expect(supervisor.isRunning(slow) && later?.members.map(\.agentID) == [lead.rawValue] && later?.members.first?.state == .succeeded,
+                   "nonvacuity: the later task should hold only the lead's settled run while the helper runs: \(String(describing: later))")
+        try expect(later?.membershipComplete == false, "the phone would hear 'finished' while a helper from an earlier turn runs")
+        try release(b, "slow")
+        try await ManagedModeChecks.settled(b, slow)
+        try await AgentPresenceChecks.eventually("lead-ask: the later task did not finish once the helper settled", timeout: 10) {
+            (try? phoneTask(supervisor, later?.taskID))?.membershipComplete == true
+        }
+        print("Lead ask phone, earlier turn passed: a later turn's task waits for a helper an earlier turn started")
+    }
+
+    /// Array quits while a closed ask is held. The relaunch re-checks it once,
+    /// through the production restore, and "finished" goes out exactly once.
+    private static func phoneRelaunch() async throws {
+        let b = try bench("lead-ask-phone-relaunch")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        try await send(b, .sendPrompt(AgentPrompt("Check the pan numbers\nHOLD-one")))
+        try await running(b, lead, "the lead's turn")
+        let asker = try await delegate(b, "Pan numbers", task: "HOLD-ask measure pan")
+        try await running(b, asker, "the asking helper")
+        try expect(supervisor.declareStatus(.init(now: "Waiting", needsYou: "Which fixture?", declaredAt: Date()), for: asker), "setup: the question was refused")
+        try release(b, "ask")
+        try await ManagedModeChecks.settled(b, asker)
+        try await leadSays(b, ["close": "done"])
+        try release(b, "one")
+        try await AgentPresenceChecks.eventually("lead-ask: the lead's turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        let task = try supervisor.companionTaskSnapshot().tasks.first { $0.members.contains { $0.agentID == asker.rawValue } }?.taskID
+        try expect(try phoneTask(supervisor, task)?.membershipComplete == false, "nonvacuity: the closed ask's task should be held before the quit")
+        // Leads with nothing held. A launch must not open their asks.
+        let store = AgentStore(smokeTest: false)
+        guard let model = supervisor.records[lead] else { throw Failure(description: "lead-ask: no lead record") }
+        for i in 0..<20 {
+            var other = AgentRecord(id: AgentID(rawValue: UUID()), displayName: "Other lead \(i)", harness: model.harness, model: model.model,
+                                    thinking: model.thinking, cwd: model.cwd, projectId: model.projectId, createdAt: Date(), lastActivityAt: Date())
+            other.mode = model.mode
+            try store.upsert(other)
+        }
+        supervisor.stopAll()
+
+        /// What the relay is sent for this task, over every launch.
+        var sent: [Bool] = []
+        func launch() -> AgentSupervisor {
+            let s = AgentSupervisor(store: AgentStore(smokeTest: false))
+            s.onCompanionTasksChanged = { [weak s] in
+                if let s, let t = try? phoneTask(s, task) { sent.append(t.membershipComplete) }
+            }
+            s.configureManagedMode(defaults: b.settings); s.restore()
+            if let t = try? phoneTask(s, task) { sent.append(t.membershipComplete) }
+            return s
+        }
+        func finished() -> Int { zip([false] + sent, sent).filter { !$0 && $1 }.count }
+        var wrong: [String] = []
+
+        // 1. The helper still needs Dylan: the hold stays.
+        var app = launch()
+        try await Task.sleep(for: .seconds(1))
+        if finished() != 0 { wrong.append("a relaunch said 'finished' while the helper needs Dylan") }
+        let opened = app.leadAskFiles.keys.filter { $0 != lead }.count
+        if opened != 0 { wrong.append("the launch opened the asks of \(opened) leads with nothing held") }
+
+        // 2. Its question is answered, and Array quits before it can act on that.
+        try expect(app.declareStatus(.init(now: "Using the big fixture", declaredAt: Date()), for: asker), "the answer was refused")
+        app.stopAll()
+        try expect(try phoneTask(app, task)?.membershipComplete == false, "nonvacuity: the quit should come before the release")
+        try await Task.sleep(for: .seconds(1))
+        app = launch()
+        try? await AgentPresenceChecks.eventually("", timeout: 5) { finished() == 1 }
+        if finished() != 1 { wrong.append("everything settled, and the relaunch said 'finished' \(finished()) times") }
+
+        // 3. Later work on the closed ask, and another launch, say nothing more.
+        _ = app.declareStatus(.init(now: "Waiting", needsYou: "One more thing?", declaredAt: Date()), for: asker)
+        try await Task.sleep(for: .seconds(1))
+        _ = app.declareStatus(.init(now: "Never mind", declaredAt: Date()), for: asker)
+        try await Task.sleep(for: .seconds(1))
+        app.stopAll()
+        app = launch()
+        try await Task.sleep(for: .seconds(1))
+        app.stopAll()
+        if finished() != 1 || sent.last != true { wrong.append("'finished' went out \(finished()) times: \(sent)") }
+        try expect(wrong.isEmpty, wrong.joined(separator: "; "))
+        print("Lead ask phone, relaunch passed: a held task stays held while its helper needs Dylan, finishes once after the relaunch that finds it settled, and no other lead's asks are opened")
+    }
+
+    private static func phoneClose() async throws {
+        let b = try bench("lead-ask-phone")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+        /// Read from what the relay is sent, not from the asks file.
+        func task(with agent: AgentID, besides old: Set<UUID> = []) throws -> CompanionTaskSnapshot? {
+            try supervisor.companionTaskSnapshot().tasks.first { !old.contains($0.taskID) && $0.members.contains { $0.agentID == agent.rawValue } }
+        }
+        func says(_ t: CompanionTaskSnapshot?) -> String { t.map { "complete \($0.membershipComplete), \($0.members.map(\.state.rawValue))" } ?? "no task" }
+
+        try await send(b, .sendPrompt(AgentPrompt("Fix the zoom lag\nHOLD-one")))
+        try await running(b, lead, "the first turn")
+        let helper = try await delegate(b, "Benchmark zoom", task: "HOLD-bench measure zoom")
+        try await running(b, helper, "the helper")
+        try release(b, "one")
+        try await AgentPresenceChecks.eventually("lead-ask: the lead's turn did not end: \(supervisor.derivedStreamStatus(for: lead)) queued \(supervisor.queuedMessages(for: lead).count) helper \(supervisor.derivedStreamStatus(for: helper))", timeout: 15) { !supervisor.isRunning(lead) }
+        let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: helper), "array_report", ["summary": "Zoom holds 60 fps"])
+        try expect(!reply.isError, "the report was refused: \(reply.reply)")
+        try release(b, "bench")
+        try await ManagedModeChecks.settled(b, helper)
+        // Every run has settled, but the lead has not had its say: the ask is open.
+        let open = try task(with: helper)
+        try expect(open?.members.count == 2 && open?.members.allSatisfy({ $0.state == .succeeded }) == true,
+                   "nonvacuity: the lead's task should hold both settled runs: \(says(open))")
+        try expect(open?.membershipComplete == false, "the phone would hear of the task before its ask closed: \(says(open))")
+
+        // The lead's next turn ends: the rule closes the first ask, and its task finishes once.
+        try await send(b, .sendPrompt(AgentPrompt("Thanks. Is that all?")))
+        try await AgentPresenceChecks.eventually("lead-ask: the rule did not close the first ask", timeout: 15) {
+            !supervisor.isRunning(lead) && ((try? rawAsks(b))?.first?["closed"] as? [String: Any])?["how"] as? String == "done"
+        }
+        let done = try task(with: helper)
+        try expect(done?.membershipComplete == true && done?.members.allSatisfy({ $0.state == .succeeded }) == true,
+                   "the closed ask's task did not finish: \(says(done))")
+
+        // A dropped ask never reaches the phone.
+        let earlier = Set(try supervisor.companionTaskSnapshot().tasks.map(\.taskID))
+        try await send(b, .sendPrompt(AgentPrompt("Also look at pan HOLD-pan")))
+        try await running(b, lead, "the pan turn")
+        let dropped = try await WorkspaceAgentReportChecks.call(b.configuration(for: lead), "array_status", ["now": "Dropping", "ask": ["close": "dropped", "reason": "Dylan withdrew it"]])
+        try expect(!dropped.isError, "the drop was refused: \(dropped.reply)")
+        try release(b, "pan")
+        try await AgentPresenceChecks.eventually("lead-ask: the pan turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        let quiet = try task(with: lead, besides: earlier)
+        try expect(quiet != nil && quiet?.membershipComplete == false, "a dropped ask's task would alert: \(says(quiet))")
+
+        // The lead closes an ask while its helper still needs Dylan: no early "finished".
+        let beforeAsker = Set(try supervisor.companionTaskSnapshot().tasks.map(\.taskID))
+        try await send(b, .sendPrompt(AgentPrompt("Check the pan numbers\nHOLD-three")))
+        try await running(b, lead, "the pan numbers turn")
+        let asker = try await delegate(b, "Pan numbers", task: "HOLD-ask measure pan")
+        try await running(b, asker, "the asking helper")
+        let asked = try await WorkspaceAgentReportChecks.call(b.configuration(for: asker), "array_status", ["now": "Waiting", "needsYou": "Which fixture, big or huge?"])
+        try expect(!asked.isError, "the helper's question was refused: \(asked.reply)")
+        try release(b, "ask")
+        try await ManagedModeChecks.settled(b, asker)
+        let closing = try await WorkspaceAgentReportChecks.call(b.configuration(for: lead), "array_status", ["now": "Closing", "ask": ["close": "done"]])
+        try expect(!closing.isError, "the close was refused: \(closing.reply)")
+        try release(b, "three")
+        try await AgentPresenceChecks.eventually("lead-ask: the pan numbers turn did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        try await Task.sleep(for: .seconds(1))
+        let waiting = try task(with: asker, besides: beforeAsker)
+        try expect(waiting?.members.allSatisfy({ $0.state == .succeeded }) == true,
+                   "nonvacuity: every run of the closed ask's task should have settled: \(says(waiting))")
+        try expect(waiting?.membershipComplete == false, "the phone would hear 'finished' while the helper needs Dylan: \(says(waiting))")
+        // Its question is answered: the task finishes, once.
+        let answered = try await WorkspaceAgentReportChecks.call(b.configuration(for: asker), "array_status", ["now": "Using the big fixture"])
+        try expect(!answered.isError, "the helper's update was refused: \(answered.reply)")
+        try await AgentPresenceChecks.eventually("lead-ask: the settled ask's task did not finish: \(says(try? task(with: asker, besides: beforeAsker)))", timeout: 10) {
+            (try? task(with: asker, besides: beforeAsker))?.membershipComplete == true
+        }
+        print("Lead ask phone passed: a lead's task stays unfinished while its ask is open, though every run settled; it finishes once when the rule closes the ask; a dropped ask's task stays quiet; a closed ask's task waits for a helper that needs Dylan")
+    }
+
+    static func rawAsks(_ b: Bench) throws -> [[String: Any]] {
+        let url = AgentStore(smokeTest: false).layout.applicationSupportDirectory
+            .appendingPathComponent("lead-asks/\(b.f.agentId.rawValue.uuidString).json")
+        let o = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
+        return o["asks"] as? [[String: Any]] ?? []
+    }
+
+    /// `--lead-ask-archive-check` (S3). Helpers stay while their ask is open,
+    /// and go to History once its Done was seen or an hour on. What is read is
+    /// the drawn sidebar. Helpers from before asks go only with the click.
+    static func runArchive() async throws {
+        try await scenarios([("finished", runArchiveFinished), ("cut off", archiveCutOff), ("refuses", archiveRefuses), ("lead wakeup", archiveLeadWakeup), ("old leftovers", archiveOldLeftovers), ("nested", archiveNested)])
+    }
+
+    private static func runArchiveFinished() async throws {
+        let b = try bench("lead-ask-archive")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        tile.removeFromSuperview()
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+        let window = SidebarParityCapture.KeyWindow(contentRect: tile.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = tile
+        window.orderFrontOffscreenForChecks()
+        defer { line.close(); window.orderOut(nil) }
+        let stills = ProcessInfo.processInfo.environment["ARRAY_STILLS_DIR"].map { URL(fileURLWithPath: $0) }
+        /// The helpers the sidebar draws under the lead, unfolded.
+        var tally = ""
+        func sidebar(_ name: String? = nil) throws -> Set<UUID> {
+            var drawn: Set<UUID> = []
+            for dark in [false, true] {
+                let f = try SidebarHelperHoverChecks.fixture(style: "duplex", dark: dark)
+                defer { f.close() }
+                f.inbox.clock = { Date() }
+                f.inbox.restoreParentFolds([lead.rawValue: true])
+                f.inbox.reload(rows: b.f.delegate.agentInboxRowsForQA())
+                f.inbox.toggleFanout(parentId: lead.rawValue)
+                f.inbox.layoutForQA()
+                if let name, let stills {
+                    try SidebarParityCapture.capture(f.inbox, to: stills.appendingPathComponent("\(name)-\(dark ? "dark" : "light").png"))
+                }
+                drawn = Set(f.inbox.rowIdsForQA)
+                tally = f.inbox.leadCountLinesForQA.first { $0.0 == lead.rawValue }?.1 ?? ""
+            }
+            return drawn
+        }
+        func archived(_ id: AgentID) -> Bool { supervisor.records[id]?.archivedAt != nil }
+        func report(_ id: AgentID, release name: String) async throws {
+            let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: id), "array_report", ["summary": "Finished"])
+            try expect(!reply.isError, "report refused: \(reply.reply)")
+            try release(b, name)
+            try await ManagedModeChecks.settled(b, id)
+        }
+        func leadEnds() async throws {
+            try await AgentPresenceChecks.eventually("lead-ask: the ask did not close after the lead's turn", timeout: 15) {
+                !supervisor.isRunning(lead) && ((try? rawAsks(b))?.allSatisfy { $0["closed"] != nil } ?? false)
+            }
+        }
+
+        var leftovers: [AgentID] = []
+        for i in 0..<4 {
+            let old = supervisor.spawn(role: nil, prompt: nil, cwd: b.f.pbRoot, harness: .claudeCode, model: ManagedModeChecks.model, thinking: "high",
+                                       projectId: b.f.projectPb, projectRoot: b.f.pbRoot, parentAgentID: lead, displayName: "Leftover \(i)")
+            let thread = AgentSupervisor.threadId(for: old), then = Date().addingTimeInterval(-7200)
+            supervisor.qaDeliver(.turnStarted(threadId: thread, turnId: "old"), to: old, now: then)
+            supervisor.qaDeliver(.turnCompleted(threadId: thread, turnId: "old", outcome: .completed, errorMessage: nil), to: old, now: then.addingTimeInterval(60))
+            supervisor.qaDeliver(.sessionStateChanged(.ready), to: old, now: then.addingTimeInterval(60))
+            leftovers.append(old)
+        }
+
+        // 1. The ask is open: a finished helper stays, for work sent back to it.
+        try await send(b, .sendPrompt(AgentPrompt("Fix zoom HOLD-one")))
+        try await running(b, lead, "the lead")
+        let first = try await delegate(b, "Benchmark zoom", task: "HOLD-bench measure")
+        let second = try await delegate(b, "Review zoom", task: "HOLD-review review")
+        try await running(b, first, "the first helper"); try await running(b, second, "the second helper")
+        try await report(first, release: "bench")
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(7200))
+        try expect(!archived(first) && !archived(second), "a helper of an open ask was archived")
+        try expect(try sidebar("sidebar-before").isSuperset(of: ([first, second] + leftovers).map(\.rawValue)), "the sidebar does not draw the helpers before any is archived")
+
+        // 2. Done, not seen: it waits the hour, then leaves the drawn sidebar.
+        try await report(second, release: "review")
+        try release(b, "one")
+        try await leadEnds()
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(3000))
+        try expect(!archived(first) && !archived(second), "a Done nobody saw archived its helpers within the hour")
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(3700))
+        try expect(archived(first) && archived(second), "the finished helpers were not archived after the hour")
+        try expect(try sidebar().isDisjoint(with: [first, second].map(\.rawValue)), "archived helpers are still drawn under their lead")
+        try expect(leftovers.allSatisfy { !archived($0) }, "the sweep took helpers from before asks")
+        try expect(FileManager.default.fileExists(atPath: supervisor.records[first]?.cwd ?? ""), "archiving removed the helper's checkout")
+
+        // 3. One Dylan brings back stays; one the lead uses again comes back.
+        try expect(supervisor.reopen(agentID: first), "the helper cannot come back from History")
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(90_000))
+        try expect(!archived(first), "a helper Dylan brought back was archived again")
+        try expect(supervisor.sendAgentMessage("HOLD-again one more look", from: lead, to: second), "the lead cannot message an archived helper")
+        try await running(b, second, "the archived helper")
+        try expect(!archived(second) && (try sidebar()).contains(second.rawValue), "an archived helper works out of sight")
+        try release(b, "again")
+        try await ManagedModeChecks.settled(b, second)
+
+        // 4. Seen: he opens the asks after Done, and the helper leaves at once.
+        try await send(b, .sendPrompt(AgentPrompt("Tidy the sidebar HOLD-two")))
+        try await running(b, lead, "the second turn")
+        let third = try await delegate(b, "Tidy sidebar", task: "HOLD-tidy tidy")
+        try await running(b, third, "the third helper")
+        try await report(third, release: "tidy")
+        try release(b, "two")
+        try await leadEnds()
+        supervisor.sweepLeadAsks()
+        try expect(!archived(third), "a helper left before its Done was seen")
+        line.open()
+        try expect(line.isOpen, "the asks did not open")
+        // Nothing here asks for it: the app's own 30 s timer does.
+        try await AgentPresenceChecks.eventually("lead-ask: a helper whose Done was seen is still there", timeout: 45) { archived(third) }
+
+        // 4b. One that never reports: its ask ends without claiming Done, and
+        // it leaves the sidebar the same way.
+        line.close()
+        try await send(b, .sendPrompt(AgentPrompt("Try the idea HOLD-three")))
+        try await running(b, lead, "the third turn")
+        let silent = try await delegate(b, "Idea job", task: "HOLD-idea try")
+        try await running(b, silent, "the silent helper")
+        try release(b, "idea")
+        try await ManagedModeChecks.settled(b, silent)
+        try release(b, "three")
+        try await leadEnds()
+        // On disk Ended is a Not met with a mark, which 0.7.68 can read.
+        let over = try rawAsks(b).last?["closed"] as? [String: Any]
+        try expect(over?["how"] as? String == "notMet" && over?["endedByRule"] as? Bool == true, "an ask whose helper never reported is not Ended: \(String(describing: over))")
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(3700))
+        try expect(archived(silent) && !(try sidebar()).contains(silent.rawValue), "a helper that never reported stays in the sidebar")
+        line.open()
+        try expect(line.list?.glance.steps.contains { $0.title.hasPrefix("Idea job") && PlanGlance.word($0.phase) == "Ended" } == true,
+                   "the archived helper that never reported does not read Ended: \(line.list?.glance.steps.map { "\($0.title) \($0.phase)" } ?? [])")
+
+        // 5. Earlier work: Dylan's one click.
+        guard let list = line.list, let chip = list.archiveChip else { throw Failure(description: "lead-ask: no Archive for earlier work") }
+        list.layoutSubtreeIfNeeded()
+        try expect(list.bounds.contains(chip.frame) && chip.frame.width > 0, "Archive is not laid out: \(chip.frame) in \(list.bounds)")
+        try still("earlier-work", tile: tile, line: line, window: window)
+        chip.performClick(nil)
+        try expect(leftovers.allSatisfy(archived), "the click did not archive the earlier work")
+        try expect(try sidebar("sidebar-after").isDisjoint(with: leftovers.map(\.rawValue)), "earlier work is still drawn")
+        // The lead's line counts what is left, not History.
+        let left = supervisor.records.values.filter { $0.parentAgentID == lead && $0.archivedAt == nil }.count
+        try expect(tally == "\(left) done", "the lead's line counts archived helpers: \"\(tally)\" with \(left) in the list")
+        print("Lead ask archive passed: helpers stay while their ask is open, leave the drawn sidebar once Done is seen or an hour on, come back when used, stay when Dylan reopens them; earlier work goes only with the click")
+    }
+}
+
+extension LeadAskChecks {
+    /// `--lead-ask-needs-you-check` (S4). A question stays on the ask it is about,
+    /// whatever the lead says about another, until Dylan answers or the lead
+    /// settles it. A failure is the lead's first, and Dylan's once the lead
+    /// completed a turn without replacing it.
+    static func runNeedsYou() async throws {
+        try await scenarios([("questions", runNeedsYouQuestions), ("taken back", needsYouTakenBack)])
+    }
+
+    private static func runNeedsYouQuestions() async throws {
+        let b = try bench("lead-ask-needs-you")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        tile.removeFromSuperview()
+        tile.frame = NSRect(x: 0, y: 0, width: 960, height: 620)
+        let window = SidebarParityCapture.KeyWindow(contentRect: tile.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = tile
+        window.orderFrontOffscreenForChecks()
+        defer { line.close(); window.orderOut(nil) }
+
+        func status(_ args: [String: Any]) async throws -> [String: Any] {
+            let reply = try await WorkspaceAgentReportChecks.call(b.configuration(for: lead), "array_status", args)
+            try expect(!reply.isError, "array_status refused: \(reply.reply)")
+            return reply.reply["result"] as? [String: Any] ?? [:]
+        }
+        func leadEnds(_ name: String) async throws {
+            try release(b, name)
+            try await AgentPresenceChecks.eventually("lead-ask: the lead's turn \(name) did not end", timeout: 15) { !supervisor.isRunning(lead) }
+        }
+        func says(_ words: [String], _ when: String, not: [String] = []) async throws {
+            func right() -> Bool { words.allSatisfy(line.qaLineText.contains) && !not.contains(where: line.qaLineText.contains) }
+            try? await AgentPresenceChecks.eventually("", timeout: 6) { right() }
+            // Past the line's repaint cadence, so a later repaint counts.
+            try await Task.sleep(for: .milliseconds(600))
+            try expect(right(), "\(when): the line reads \"\(line.qaLineText)\", not \(words) without \(not)")
+        }
+        func asks() throws -> [(id: String, question: String?, closed: String?)] {
+            try rawAsks(b).map { ($0["id"] as? String ?? "", ($0["decision"] as? [String: Any])?["question"] as? String,
+                                  ($0["closed"] as? [String: Any])?["how"] as? String) }
+        }
+        func seen() -> String { (try? asks()).map { "\($0)" } ?? "unreadable" }
+        func still(_ name: String) throws {
+            guard let dir = ProcessInfo.processInfo.environment["ARRAY_STILLS_DIR"].map({ URL(fileURLWithPath: $0) }),
+                  let panel = line.popover.panel, let content = panel.contentView else { return }
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let previous = NSApp.appearance
+            defer { NSApp.appearance = previous }
+            for (label, named) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+                let theme = NSAppearance(named: named)!
+                NSApp.appearance = theme; window.appearance = theme; tile.appearance = theme
+                panel.appearance = theme; content.layoutSubtreeIfNeeded()
+                var result: Result<NSBitmapImageRep, Error>!
+                theme.performAsCurrentDrawingAppearance { result = Result { try UIProbe.bitmap(of: content, id: "lead-ask-\(name)") } }
+                try result.get().representation(using: .png, properties: [:])!.write(to: dir.appendingPathComponent("\(name)-\(label).png"))
+            }
+        }
+
+        // 1. A question keeps its ask open, and stays while the lead works on another.
+        try await send(b, .sendPrompt(AgentPrompt("Get the release out HOLD-one")))
+        try await running(b, lead, "the first turn")
+        _ = try await status(["now": "Waiting on you", "needsYou": "Stable 0.7.66, or stay on Tip?", "options": ["Ship Stable", "Stay on Tip"]])
+        try await leadEnds("one")
+        supervisor.sweepLeadAsks()
+        try await says(["Needs you: Stable 0.7.66"], "the lead asked")
+        try await send(b, .sendPrompt(AgentPrompt("Fix the export HOLD-two")))
+        try await running(b, lead, "the second turn")
+        let told = try await status(["now": "Looking at the export"])
+        try await says(["Needs you: Stable 0.7.66"], "the lead moved on to another ask")
+        let open = told["openAsks"] as? [[String: Any]] ?? []
+        try expect(open.contains { $0["needsYou"] as? String == "Stable 0.7.66, or stay on Tip?" }, "the lead is not told its question is still open: \(told)")
+
+        // 2. Two questions at once, each under its own ask.
+        _ = try await status(["now": "Waiting on you", "needsYou": "Drop the old CSV format?", "options": ["Drop it", "Keep it"]])
+        let both = try asks()
+        try expect(both.count == 2 && both.map(\.question) == ["Stable 0.7.66, or stay on Tip?", "Drop the old CSV format?"], "each question is not on its own ask: \(both)")
+        let bad = try await WorkspaceAgentReportChecks.call(b.configuration(for: lead), "array_status", ["now": "x", "needsYou": "y", "askId": UUID().uuidString])
+        try expect(bad.isError && (try asks()).map(\.question) == both.map(\.question), "a question on no ask of the lead's was recorded")
+        try await AgentPresenceChecks.eventually("lead-ask: the second question is not on the line's asks") { line.glance?.asks.filter { $0.decision != nil }.count == 2 }
+        line.open()
+        let rows = line.list?.glance.steps ?? []
+        for ask in both {
+            let at = rows.firstIndex { $0.askID == ask.id }
+            try expect(at.map { rows.indices.contains($0 + 1) && rows[$0 + 1].title == ask.question && rows[$0 + 1].options.count == 2 } == true,
+                       "the question is not under its ask: \(rows.map(\.title))")
+        }
+        try expect(line.list?.glance.decision == nil, "a question filed on an ask is shown twice")
+        try still("questions")
+        line.close()
+
+        // 3. The lead settles the one it names, and only that one.
+        _ = try await status(["now": "Keeping CSV", "askId": both[1].id])
+        try expect(try asks().map(\.question) == ["Stable 0.7.66, or stay on Tip?", nil], "settling one question touched another: \(seen())")
+
+        // 4. A failure: the lead's while its turn runs, Dylan's once it ends with nothing in its place.
+        let failed = try await delegate(b, "Export job", task: "FAIL-turn export")
+        try await AgentPresenceChecks.eventually("lead-ask: the helper did not fail", timeout: 15) {
+            supervisor.records[failed]?.latestTerminalEvent?.outcome == .failed && !supervisor.isRunning(failed)
+        }
+        func export(_ now: Date = Date()) -> LeadAskLine? { supervisor.leadAskLines(for: lead, now: now).first { $0.id == both[1].id } }
+        try expect(export()?.phase != .needsYou, "a failure went to Dylan before the lead had it: \(String(describing: export()))")
+        try await leadEnds("two")
+        supervisor.sweepLeadAsks()
+        try expect(export()?.phase == .needsYou && export()?.line == "Export job failed, nothing replaced it" && (try asks())[1].closed == nil,
+                   "an unhandled failure does not need Dylan: \(String(describing: export())) \(seen())")
+        try expect(export(Date().addingTimeInterval(25 * 3600))?.phase != .needsYou, "a day-old failure still needs Dylan")
+
+        // 5. A chip answers its own ask: no new ask, the question goes, the failure stays.
+        line.open()
+        try expect(line.list?.answerRails[both[0].id]?.qaPressChip(titled: "Ship Stable") == true, "the answer could not be pressed")
+        try expect(tile.qaComposerDraftText == "Ship Stable" && !line.isOpen, "the chip did not answer into the composer: \(tile.qaComposerDraftText)")
+        try await send(b, .sendPrompt(AgentPrompt("Ship Stable HOLD-answer")))
+        try await running(b, lead, "the answer's turn")
+        try expect(try asks().count == 2 && (try asks())[0].question == nil && (try asks())[0].closed == nil, "the answer is not on its ask: \(seen())")
+        try await says(["Needs you: Export job failed", "Get the release out"], "the answer is being acted on", not: ["Stable 0.7.66"])
+        try await leadEnds("answer")
+        supervisor.sweepLeadAsks()
+        try await AgentPresenceChecks.eventually("lead-ask: the answered ask did not close") { (try? asks().first?.closed) == "done" }
+
+        // 6. A replacement takes the failure off Dylan. A failing check in its report is not a failure.
+        try await send(b, .sendPrompt(AgentPrompt("Try the export again HOLD-three")))
+        try await running(b, lead, "the third turn")
+        _ = try await status(["now": "Again", "ask": ["mergeInto": both[1].id]])
+        let again = try await delegate(b, "Export again", task: "HOLD-again export")
+        try await running(b, again, "the replacement")
+        try await says(["Fix the export"], "a replacement runs", not: ["Needs you"])
+        let report = try await WorkspaceAgentReportChecks.call(b.configuration(for: again), "array_report",
+            ["summary": "Exported", "checks": [["what": "RED before the fix", "result": "fail"]]])
+        try expect(!report.isError, "the report was refused: \(report.reply)")
+        try release(b, "again")
+        try await ManagedModeChecks.settled(b, again)
+        try await says(["Fix the export"], "the replacement reported a failing check", not: ["Needs you"])
+        try await leadEnds("three")
+        print("Lead ask needs-you passed: each question stays on its ask until answered or settled, a chip answers its own ask, a failure is the lead's first and Dylan's only when nothing replaced it")
     }
 }

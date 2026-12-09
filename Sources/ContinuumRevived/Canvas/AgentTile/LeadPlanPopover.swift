@@ -14,7 +14,8 @@ struct PlanGlance: Equatable {
     enum Phase: Equatable { case needsYou, failed, working, idle, done, ended, todo }
     /// `ask`: the row is something Dylan asked for; the rows under it are its jobs.
     /// `note`: a line about the ask above it, such as what the lead understood.
-    enum Owner: Equatable { case lead, you, helper(Int), unassigned, ask, note }
+    /// `question`: what the lead asks Dylan about the ask above it.
+    enum Owner: Equatable { case lead, you, helper(Int), unassigned, ask, note, question }
     struct Helper: Equatable {
         var id: AgentID
         var name: String
@@ -33,6 +34,9 @@ struct PlanGlance: Equatable {
         var askID: String? = nil
         var closed: String? = nil
         var correctable = false
+        /// A question row: the ask it is about, and the answers offered.
+        var questionFor: String? = nil
+        var options: [String] = []
     }
     var leadID: AgentID
     var steps: [Step] = []
@@ -46,12 +50,14 @@ struct PlanGlance: Equatable {
     /// has any ask of its own.
     var asks: [LeadAskLine] = []
     var showsAsks: Bool { asks.contains { !$0.unfiled } }
+    var earlierWork = 0
 
     init(_ m: LeadPlanDrawerModel, leadID: AgentID) {
         self.leadID = leadID
         decision = m.decision
         options = m.options
         asks = m.asks
+        earlierWork = m.earlierWork
         if showsAsks {
             for ask in asks {
                 if !ask.unfiled {
@@ -59,6 +65,9 @@ struct PlanGlance: Equatable {
                     steps.append(.init(title: ask.title, owner: .ask, phase: phase, askID: ask.id, closed: ask.closedWord,
                                        correctable: ask.intent != nil && ask.closedWord == nil))
                     func note(_ text: String) { steps.append(.init(title: text, owner: .note, phase: .todo)) }
+                    if let d = ask.decision {
+                        steps.append(.init(title: d.question, owner: .question, phase: .todo, questionFor: ask.id, options: d.options))
+                    }
                     if ask.closedWord == nil {
                         if let intent = ask.intent {
                             note("Doing: " + intent.doing.joined(separator: "; "))
@@ -164,7 +173,7 @@ struct PlanGlance: Equatable {
     /// whose own orb already says it.
     func ownerWord(_ s: Step) -> String? {
         switch s.owner {
-        case .lead, .ask, .note: nil
+        case .lead, .ask, .note, .question: nil
         case .you: "You"
         case .unassigned: "Not started"
         case .helper(let i): helpers[i].model
@@ -419,7 +428,7 @@ enum PlanOrbs {
         case .helper(let i): .agent(g.helpers[i].id, working: true)
         case .lead: .agent(g.leadID, working: false)
         case .you: .you
-        case .unassigned, .ask, .note: nil
+        case .unassigned, .ask, .note, .question: nil
         }
     }
     static func phase(_ s: PlanGlance.Step, in g: PlanGlance) -> PlanGlance.Phase {
@@ -646,8 +655,15 @@ final class PlanListView: NSView {
     let rail = ComposerReplyOptionRailView(frame: .zero)
     var onReveal: ((AgentID) -> Void)?
     var onChoose: ((String) -> Void)?
+    /// An answer chip on an ask: its id and the answer.
+    var onAnswer: ((String, String) -> Void)?
+    /// The answers to each ask's question, by ask id.
+    private(set) var answerRails: [String: ComposerReplyOptionRailView] = [:]
     /// Correct on an ask: its id and title.
     var onCorrect: ((String, String) -> Void)?
+    var onArchiveEarlier: (() -> Void)?
+    /// "Earlier work": the last row, when there is any.
+    private(set) var archiveChip: ComposerReplyOptionChipButton?
     /// One Correct chip per ask the lead has stated, by ask id.
     private(set) var correctChips: [String: ComposerReplyOptionChipButton] = [:]
     override var isFlipped: Bool { true }
@@ -706,6 +722,18 @@ final class PlanListView: NSView {
             rail.setOptions(g.decision == nil ? [] : g.options.map { AgentReplyOption(label: $0) })
         }
         rail.isHidden = g.decision == nil || g.options.isEmpty
+        let asked = Dictionary(g.steps.compactMap { s in s.options.isEmpty ? nil : s.questionFor.map { ($0, s.options) } }) { a, _ in a }
+        for (id, old) in answerRails where asked[id] == nil { old.removeFromSuperview(); answerRails[id] = nil }
+        for (id, options) in asked {
+            let answers = answerRails[id] ?? makeAnswerRail(id)
+            if answers.qaOptions != options { answers.setOptions(options.map { AgentReplyOption(label: $0) }) }
+        }
+        if g.earlierWork == 0 { archiveChip?.removeFromSuperview(); archiveChip = nil }
+        else if archiveChip == nil {
+            archiveChip = makeChip("Archive", id: "agent.leadAsks.archiveEarlier", action: #selector(archivePressed(_:)))
+            archiveChip?.toolTip = "Move these helpers to History. Their transcripts stay."
+            archiveChip?.setAccessibilityLabel("Move earlier helpers to History")
+        }
         let correctable = Dictionary(g.steps.filter(\.correctable).compactMap { s in s.askID.map { ($0, s.title) } }) { a, _ in a }
         for (id, chip) in correctChips where correctable[id] == nil { chip.removeFromSuperview(); correctChips[id] = nil }
         for (id, title) in correctable {
@@ -720,6 +748,17 @@ final class PlanListView: NSView {
         needsLayout = true
         needsDisplay = true
         window?.invalidateCursorRects(for: self)
+    }
+
+    private func makeAnswerRail(_ ask: String) -> ComposerReplyOptionRailView {
+        let answers = ComposerReplyOptionRailView(frame: .zero)
+        answers.translatesAutoresizingMaskIntoConstraints = true
+        answers.compact = true
+        answers.applyPageZoom(zoom)
+        answers.onSelect = { [weak self] answer in self?.onAnswer?(ask, answer) }
+        addSubview(answers)
+        answerRails[ask] = answers
+        return answers
     }
 
     private func makeChip(_ title: String, id: String, action: Selector) -> ComposerReplyOptionChipButton {
@@ -738,17 +777,18 @@ final class PlanListView: NSView {
     // The surface's theme changes before this view's, so the chips follow this one.
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); applyChipTokens(); needsDisplay = true }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); applyChipTokens() }
-    private func applyChipTokens() { for chip in correctChips.values { chip.applyTokens(theme: effectiveTokenTheme) } }
+    @objc private func archivePressed(_ chip: ComposerReplyOptionChipButton) { onArchiveEarlier?() }
+    private func applyChipTokens() { for chip in Array(correctChips.values) + [archiveChip].compactMap({ $0 }) { chip.applyTokens(theme: effectiveTokenTheme) } }
 
     /// A note wraps, so all of what the lead understood can be read.
     private func noteText(_ s: String, color: NSColor) -> NSAttributedString {
         NSAttributedString(string: s, attributes: [.font: PlanMetrics.meta(zoom), .foregroundColor: color])
     }
     private func height(of s: PlanGlance.Step, width: CGFloat) -> CGFloat {
-        guard s.owner == .note else { return rowHeight }
+        guard s.owner == .note || s.owner == .question else { return rowHeight }
         let box = noteText(s.title, color: .labelColor).boundingRect(with: NSSize(width: max(1, width - 2 * pad), height: .greatestFiniteMagnitude),
                                                                     options: [.usesLineFragmentOrigin, .usesFontLeading])
-        return ceil(box.height) + PlanMetrics.s(Space.s, zoom)
+        return ceil(box.height) + PlanMetrics.s(Space.s, zoom) + (s.questionFor.flatMap { answerRails[$0]?.railHeight } ?? 0)
     }
 
     // Metrics: the popover's inset and row are one step up the `Space` ladder
@@ -802,6 +842,7 @@ final class PlanListView: NSView {
     func alsoRowRect(_ j: Int) -> NSRect {
         NSRect(x: 0, y: alsoTop + alsoHeadHeight + CGFloat(j) * rowHeight, width: bounds.width, height: rowHeight)
     }
+    private var alsoBottom: CGFloat { alsoTop + alsoHeadHeight + CGFloat(alsoShown.count + (alsoMore > 0 ? 1 : 0)) * rowHeight }
     var qaAlsoNames: [String] { alsoShown.map(\.name) }
     var qaAlsoMore: Int { alsoMore }
     /// The owner column's right edge, for the steadiness witness.
@@ -811,14 +852,15 @@ final class PlanListView: NSView {
     /// natural width, between a floor and `maxWidth`.
     func preferredSize(maxWidth: CGFloat) -> NSSize {
         let meta = PlanMetrics.meta(zoom)
-        let notes = glance.steps.contains { $0.owner == .note }
-        let titles = (glance.steps.filter { $0.owner != .note }.map(\.title) + alsoShown.map(\.name)).map { PlanInk.width($0, PlanMetrics.title(zoom)) }.max() ?? 0
+        let notes = glance.steps.contains { $0.owner == .note || $0.owner == .question }
+        let titles = (glance.steps.filter { $0.owner != .note && $0.owner != .question }.map(\.title) + alsoShown.map(\.name)).map { PlanInk.width($0, PlanMetrics.title(zoom)) }.max() ?? 0
         let gap = PlanMetrics.s(Space.l, zoom)
         var w = titleX + titles + gap + ownerWidth + gap + stateWidth + pad
         if let d = glance.decision { w = max(w, questionX + PlanInk.width(d, meta) + pad) }
         w = ceil(min(max(w, PlanMetrics.s(notes ? 480 : 360, zoom)), maxWidth))
         var h = rowsTop + glance.steps.reduce(0) { $0 + height(of: $1, width: w) }
         h += alsoHeadHeight + CGFloat(alsoShown.count + (alsoMore > 0 ? 1 : 0)) * rowHeight
+        if glance.earlierWork > 0 { h += rowHeight }
         return NSSize(width: ceil(w), height: ceil(h + PlanMetrics.s(Space.m, zoom)))
     }
 
@@ -846,6 +888,15 @@ final class PlanListView: NSView {
             let r = rowRect(i), size = chip.intrinsicContentSize
             chip.frame = NSRect(x: bounds.width - pad - stateWidth - PlanMetrics.s(Space.m, zoom) - size.width, y: r.midY - size.height / 2,
                                 width: size.width, height: size.height)
+        }
+        for (i, s) in glance.steps.enumerated() {
+            guard let answers = s.questionFor.flatMap({ answerRails[$0] }) else { continue }
+            let r = rowRect(i)
+            answers.frame = NSRect(x: pad, y: r.maxY - answers.railHeight, width: max(0, r.width - 2 * pad), height: answers.railHeight)
+        }
+        if let chip = archiveChip {
+            let size = chip.intrinsicContentSize
+            chip.frame = NSRect(x: bounds.width - pad - size.width, y: alsoBottom + (rowHeight - size.height) / 2, width: size.width, height: size.height)
         }
         let band = bandRect, m = PlanMetrics.s(Space.m, zoom)
         // The chips start where the question's text starts.
@@ -922,9 +973,9 @@ final class PlanListView: NSView {
                 }
                 continue
             }
-            if s.owner == .note {
+            if s.owner == .note || s.owner == .question {
                 let r = rowRect(i)
-                noteText(s.title, color: PlanInk.secondary(theme)).draw(with: NSRect(x: pad, y: r.minY, width: r.width - 2 * pad, height: r.height),
+                noteText(s.title, color: s.owner == .question ? PlanInk.primary(theme) : PlanInk.secondary(theme)).draw(with: NSRect(x: pad, y: r.minY, width: r.width - 2 * pad, height: r.height),
                                                                        options: [.usesLineFragmentOrigin, .usesFontLeading])
                 continue
             }
@@ -939,6 +990,11 @@ final class PlanListView: NSView {
             }
             PlanInk.text(s.title, x: titleX, midY: mid, maxX: titleMax, font: PlanMetrics.title(zoom),
                          color: s.phase == .done ? PlanInk.secondary(theme) : PlanInk.primary(theme))
+        }
+        if let chip = archiveChip {
+            let n = glance.earlierWork
+            PlanInk.text("Earlier work: \(n) helper\(n == 1 ? "" : "s") no longer running", x: pad, midY: alsoBottom + rowHeight / 2,
+                         maxX: chip.frame.minX - gap, font: meta, color: PlanInk.secondary(theme))
         }
         guard !glance.also.isEmpty else { return }
         PlanInk.text(glance.showsAsks ? "Unfiled" : "Also", x: titleX, midY: alsoTop + alsoHeadHeight / 2, maxX: bounds.width - pad, font: meta, color: PlanInk.secondary(theme))

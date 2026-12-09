@@ -176,6 +176,8 @@ public enum AgentFindRanker {
     }
 
     public static let exactIdScore = 1000
+    /// The short id a tile shows, or any start of an id (`AgentIDPrefix`).
+    public static let idPrefixScore = 950
     public static let exactNameScore = 900
     public static let namePhraseScore = 500
     public static let nameTokenScore = 120
@@ -201,6 +203,8 @@ public enum AgentFindRanker {
                 let id = identity.agentId.rawValue.uuidString.lowercased()
                 if query == id {
                     score += exactIdScore; reasons.append("exact agentId")
+                } else if let prefix = AgentIDPrefix.normalized(query), AgentIDPrefix.matches(prefix, identity.agentId) {
+                    score += idPrefixScore; reasons.append("agentId starts with \(prefix)")
                 } else if query == name {
                     score += exactNameScore; reasons.append("exact name")
                 } else if name.contains(query) {

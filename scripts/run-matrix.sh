@@ -1589,6 +1589,11 @@ if [[ "$MANAGED_MODE_ONLY" -eq 1 ]]; then
   run_app_check .build/debug/Array --lead-ask-ended-check
   run_app_check .build/debug/Array --lead-ask-intent-check
   run_app_check .build/debug/Array --lead-ask-results-check
+  run_app_check .build/debug/Array --lead-ask-state-check
+  run_app_check .build/debug/Array --lead-ask-archive-check
+  run_app_check .build/debug/Array --lead-ask-needs-you-check
+  run_app_check .build/debug/Array --lead-ask-replay-check
+  run_app_check .build/debug/Array --lead-ask-phone-check
   run_app_check .build/debug/Array --managed-lead-plan-check
   run_app_check .build/debug/Array --lead-plan-steady-check
   run_app_check .build/debug/Array --lead-plan-model-check
@@ -1961,6 +1966,11 @@ run_app_check .build/debug/Array --lead-ask-strip-check
 run_app_check .build/debug/Array --lead-ask-ended-check
 run_app_check .build/debug/Array --lead-ask-intent-check
 run_app_check .build/debug/Array --lead-ask-results-check
+run_app_check .build/debug/Array --lead-ask-state-check
+run_app_check .build/debug/Array --lead-ask-archive-check
+run_app_check .build/debug/Array --lead-ask-needs-you-check
+run_app_check .build/debug/Array --lead-ask-replay-check
+run_app_check .build/debug/Array --lead-ask-phone-check
 run_app_check .build/debug/Array --managed-lead-plan-check
 run_app_check .build/debug/Array --lead-plan-steady-check
 run_app_check .build/debug/Array --lead-plan-model-check

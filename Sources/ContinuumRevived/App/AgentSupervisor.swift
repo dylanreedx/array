@@ -1296,10 +1296,20 @@ final class AgentSupervisor {
     var leadAskDirectory: URL { store.layout.applicationSupportDirectory.appendingPathComponent("lead-asks", isDirectory: true) }
     /// `AgentSupervisor+LeadAsks` is the only writer of these two.
     var leadAskFiles: [AgentID: LeadAskFile] = [:]
+    /// `.plans/119` S6: phone tasks held only until a closed ask's work settles,
+    /// as the ledger has them; and the leads due a re-check.
+    var settlingLeadTasks: [AgentID: Set<UUID>] = [:]
+    var leadTaskSyncPending: Set<AgentID> = []
     /// Leads whose running turn Array started, so `LeadAskFile.turnAsk` is its ask.
     var leadsOnAskTurn: Set<AgentID> = []
     /// `.plans/119` S2: an ask Dylan pressed Correct on, and the draft's prefix.
     var leadAskCorrections: [AgentID: (UUID, String)] = [:]
+    /// An answer chip Dylan pressed: the ask it answers, and the answer.
+    var leadAskAnswers: [AgentID: (UUID, String)] = [:]
+    /// When Dylan last opened a lead's asks, or watched its tile say Done.
+    var leadAskSeenAt: [AgentID: Date] = [:]
+    /// Array moved a lead's helpers into or out of History: the sidebar redraws.
+    var onLeadHelpersMoved: (() -> Void)?
     /// The asks each lead is busy with now; in memory, for the strip only.
     var leadWorksOn: [AgentID: Set<UUID>] = [:]
     /// Leads whose saved asks could not be read or moved aside: never written.
@@ -2511,9 +2521,21 @@ final class AgentSupervisor {
             let job = AgentWakeupSchedule(id: UUID(), agent: id, key: key, prompt: prompt, startsAt: starts,
                 nextFireAt: starts ?? Date().addingTimeInterval(interval!), intervalSeconds: interval)
             try scheduler.store.replace(scheduler.store.entries + [job])
+            noteLeadWakeup(job.id, for: id)
         default: throw WorkspaceAPIError(code: .invalidRequest, message: "op must be create, list or delete.")
         }
         return scheduler.store.entries.filter { $0.agent == id }
+    }
+
+    /// This agent's schedules that will still start a turn, or whose turn is queued.
+    func pendingWakeups(of id: AgentID) -> [AgentWakeupSchedule] {
+        (wakeupScheduler?.store.entries ?? []).filter { entry in
+            entry.agent == id && (entry.nextFireAt != nil || entry.pendingDelivery != nil
+                || entry.lastEnqueued.map { last in queuedWorkItemsCache[id]?.contains { $0.id == last } == true } == true)
+        }
+    }
+    func wakeup(delivering item: UUID) -> UUID? {
+        wakeupScheduler?.store.entries.first { $0.pendingDelivery == item || $0.lastEnqueued == item }?.id
     }
 
     func canDeliverScheduledWakeup(to id: AgentID) -> Bool {
@@ -3030,6 +3052,7 @@ final class AgentSupervisor {
         self.warn = warn
         do { self.companionTaskLedger = try CompanionTaskLedger(applicationSupportDirectory: store.layout.applicationSupportDirectory) }
         catch { self.companionTaskTrackingHealthy = false; warn("Companion task tracking unavailable; no task completion can be inferred.") }
+        for (lead, tasks) in companionTaskLedger?.settlingTasks ?? [:] { settlingLeadTasks[AgentID(rawValue: lead)] = tasks }
         self.upsertRecord = upsertRecord ?? { record in try store.upsert(record) }
         if let upsertRecord {
             self.upsertRecordBatch = { records in
@@ -4662,6 +4685,8 @@ final class AgentSupervisor {
         restoreHelperMessageSubscriptions()
         LaunchTimeline.shared.mark("restore.subscriptions")
         settleHelpersCutOffByRestart()
+        // Every helper's state is known: work that settled as Array quit is seen now.
+        for lead in settlingLeadTasks.keys { noteLeadTaskWork(lead) }
         scheduleLegacyHelperTitleRepair(in: report.restored.compactMap { records[$0] })
         if AgentRecordArchiveConfig.enabled(defaults: recordArchiveDefaults) {
             archiveMayHoldRecords = true
@@ -5712,6 +5737,10 @@ final class AgentSupervisor {
             } catch { warn("Queued message start could not be journaled; no runner started."); return false }
         }
         noteLeadTurnStart(id, ask: prepared.leadAskID ?? queuedItemID ?? prepared.queuedSource?.id, text: prompt.text)
+        // That may have taken a lead's helper out of History. `record` was read
+        // before it and is saved below, which would put the helper back.
+        record.archivedAt = records[id]?.archivedAt
+        record.closeRequestedAt = records[id]?.closeRequestedAt
         if !continuingHelperRetry.contains(id) {
             helperProviderRetryCounts[id] = nil
             updateCompanionTasks { ledger in
@@ -5719,6 +5748,7 @@ final class AgentSupervisor {
                 companionAcceptedStarts.insert(id)
                 if companionQueueHydrationPending.contains(id), let run = companionRunBindings[id] { try ledger.markIncomplete(run) }
             }
+            if let run = companionRunBindings[id] { noteLeadTaskRun(id, task: run.taskID, isRoot: taskParent == nil) }
         }
         // A teammate's prompt is named by what they typed, never by the
         // "From Sam" envelope it travels in.
@@ -6565,6 +6595,8 @@ final class AgentSupervisor {
         }
     }
 
+    func isHeldForReadiness(ask: UUID, for id: AgentID) -> Bool { heldForReadiness[id]?.leadAskID == ask }
+
     /// Stop on a held prompt withdraws it. True when there was one.
     private func cancelHeldPrompt(for id: AgentID) -> Bool {
         guard let withdrawn = heldForReadiness.removeValue(forKey: id) else { return false }
@@ -6893,6 +6925,7 @@ final class AgentSupervisor {
     /// snapshot because `stop` mutates `runners`.
     func stopAll() {
         queueSweepTask?.cancel(); queueSweepTask = nil
+        leadTaskSyncPending = []
         relaunchWakePump?.cancel(); relaunchWakePump = nil
         claudeIdleSweep?.cancel(); claudeIdleSweep = nil
         claudeIdleSessions.removeAll()
@@ -8784,7 +8817,10 @@ final class AgentSupervisor {
     private func startHelperWatchdog() {
         helperWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
-            Task { @MainActor in await self.sweepHelperWatchdog() }
+            Task { @MainActor in
+                await self.sweepHelperWatchdog()
+                self.sweepLeadAsks()
+            }
         }
     }
 
@@ -9206,6 +9242,8 @@ final class AgentSupervisor {
         record.declaredStatus = status
         guard persist(record) else { return false }
         onSelfReportChanged?(id)
+        // A helper's "needs you" holds its lead's closed ask, on the strip and the phone.
+        noteLeadPlanActivity(id)
         return true
     }
 
@@ -9499,6 +9537,16 @@ final class AgentSupervisor {
             onCompanionTasksChanged?()
         }
     }
+
+    /// `.plans/119` S6: a lead's task stays unfinished while its ask is open.
+    /// `settlingFor`: the ask closed, and only its live work keeps the hold.
+    func holdCompanionTask(_ taskID: UUID, _ held: Bool, settlingFor lead: AgentID? = nil) {
+        updateCompanionTasks { try $0.holdOpen(taskID: taskID, held, settlingFor: lead?.rawValue) }
+    }
+    func companionTask(of id: AgentID) -> UUID? { companionRunBindings[id]?.taskID }
+    func companionTaskPhase(_ task: UUID) -> (active: Bool, mute: Bool, failed: Bool) { companionTaskLedger?.phase(taskID: task) ?? (false, false, false) }
+    /// Its queue from the last launch is still being read.
+    func isQueueHydrating(_ id: AgentID) -> Bool { companionQueueHydrationPending.contains(id) }
 
     private func companionParentRun(for id: AgentID) -> CompanionTaskRunHandle? {
         var result: CompanionTaskRunHandle?
@@ -12206,12 +12254,15 @@ final class AgentSupervisor {
     static let helperBackgroundRunningStatus = "ended its turn with background work still running"
 
     /// `.plans/119`: something will start this helper's next turn, or it is in
-    /// one: a turn, a pause for usage, a queued or held message, a process or
-    /// helper of its own.
+    /// one: a turn, a pause for usage, a queued or held message, a scheduled
+    /// wakeup, a process or helper of its own.
     func helperMayContinue(_ id: AgentID, now: Date) -> Bool {
         isRunning(id) || usagePauses[id] != nil || queuedWorkItemsCache[id]?.isEmpty == false || heldForReadiness[id] != nil
-            || heldHelperCompletions[id] != nil || idleWaitingFact(for: id, now: now) != nil || helperHasBackgroundWork(id)
+            || heldHelperCompletions[id] != nil || !pendingWakeups(of: id).isEmpty
+            || idleWaitingFact(for: id, now: now) != nil || helperHasBackgroundWork(id)
     }
+    /// The helpers whose results this queued message carries to their lead.
+    func helperWakeHelpers(_ item: UUID) -> [UUID] { helperWakeSenders[item] ?? [] }
 
     /// `.plans/119`: a command or subagent of the lead's own still runs, or its
     /// session began a turn Array has not adopted yet. Not its Array helpers.
@@ -12237,7 +12288,7 @@ final class AgentSupervisor {
     /// A helper result batched, being staged or queued for `id`, or held: the
     /// turn that reads it is still to come. Items already handed to a turn are
     /// that turn's. Run-ledger closure only (`.plans/116` gap 8).
-    private func helperResultsWaiting(_ id: AgentID) -> Bool {
+    func helperResultsWaiting(_ id: AgentID) -> Bool {
         if helperCompletionBatches[id]?.updates.isEmpty == false || helperWakesStaging.contains(id) { return true }
         if (queuedWorkItemsCache[id] ?? []).contains(where: { item in
             if case .prompt(let message) = item { return message.helperCompletion && !message.helperNote }
@@ -12257,11 +12308,14 @@ final class AgentSupervisor {
             if case .prompt(let message) = item { return message.helperCompletion && !message.helperNote }
             return false
         }) { return true }
-        return records.values.contains { child in
-            child.id != id && child.capabilities.locallyManaged
-                && (child.parentAgentID == id || (helperMessageSubscriptions[child.id] ?? []).contains { $0.parent == id })
-                && (isRunning(child.id) || heldHelperCompletions[child.id] != nil)
+        // Only the live ones: the strip asks this for each idle helper, several
+        // times a second, and the records grow to thousands.
+        func isPending(_ child: AgentID) -> Bool {
+            child != id && records[child]?.capabilities.locallyManaged == true
+                && (records[child]?.parentAgentID == id || (helperMessageSubscriptions[child] ?? []).contains { $0.parent == id })
         }
+        return runners.keys.contains(where: isPending) || helperProviderRetryErrors.keys.contains(where: isPending)
+            || heldHelperCompletions.keys.contains(where: isPending)
     }
 
     /// A helper that says it is blocked or needs someone: action, never progress.
@@ -13867,11 +13921,13 @@ final class AgentSupervisor {
     func accept(_ intent: AgentComposerIntent, for agentID: AgentID) async -> IntentAcceptance {
         // `.plans/119`: Dylan's own send to a Managed lead opens an ask before
         // admission, so the turn it starts can find it.
-        // A correction belongs to the ask it corrects.
+        // A correction or an answer belongs to the ask it is about.
         let corrected = leadAskCorrected(by: intent, for: agentID)
-        let leadAsk = corrected ?? openLeadAsk(intent, for: agentID)
+        let answered = corrected == nil ? leadAskAnswered(by: intent, for: agentID) : nil
+        let leadAsk = corrected ?? answered ?? openLeadAsk(intent, for: agentID)
         let result = await accept(intent.neutralizingTypedEnvelopes, for: agentID, sharedAdmission: nil, leadAsk: leadAsk)
         if let corrected { if result == .accepted { recordLeadAskCorrection(intent, ask: corrected, for: agentID) } }
+        else if let answered { if result == .accepted { recordLeadAskAnswer(answered, for: agentID) } }
         else if let leadAsk, result != .accepted { withdrawLeadAsks([leadAsk], for: agentID) }
         // `.plans/116` part 14: a human submission to any top-level agent opens
         // or joins its task, with its mode, so solo and fanned-out work separate.
@@ -14562,6 +14618,9 @@ final class AgentSupervisor {
     /// real stored prompt stamp newer than the latest turn stamp — never merely an
     /// idle persistent runner. Reusing `now` here would renew the grace window on
     /// every menu open and make an ordinary ready session permanently unsnoozable.
+    /// Whether anything keeps this agent out of History (`close` refuses it).
+    func blocksSettlement(_ id: AgentID, now: Date) -> Bool { currentLifecycleFacts(for: id, now: now).blocksSettlement(now: now) }
+
     private func currentLifecycleFacts(for id: AgentID, now: Date) -> AgentLifecycleFacts {
         let turn = turnFacts[id] ?? TurnFacts()
         let hasPendingRequest = !turn.pendingRequests.isEmpty
@@ -14750,8 +14809,11 @@ final class AgentSupervisor {
     /// the stamp is cleared — otherwise the row it was revealed from would still be
     /// in History while its tile sits on the canvas. The close INTENT goes with it:
     /// a reopened agent that is still finishing a turn is not closing any more.
+    ///
+    /// `keep`: a person brought it back, so a lead's finished helper stays. A
+    /// message that wakes one from History does not count as that.
     @discardableResult
-    func reopen(agentID id: AgentID) -> Bool {
+    func reopen(agentID id: AgentID, keep: Bool = true) -> Bool {
         guard var record = records[id] else {
             warn("AgentSupervisor.reopen: no agent \(id.rawValue.uuidString)")
             return false
@@ -14761,6 +14823,7 @@ final class AgentSupervisor {
         record.closeRequestedAt = nil
         setRecord(record, for: id)
         persist(record)
+        if keep { keepLeadHelper(id) }
         return true
     }
 
@@ -16855,6 +16918,7 @@ final class AgentSupervisor {
                 }
             }
             self.companionQueueHydrationPending.remove(id)
+            self.noteLeadTaskWork(id)
             if !messages.isEmpty || previousQueuedAt != self.sidebarQueuedTurnStart(for: id) {
                 self.notifyTurnCapabilitiesChanged(id)
             }
@@ -18652,6 +18716,7 @@ final class AgentSupervisor {
             }
         }
         recordCompanionTaskEvent(event, for: id)
+        if case .turnCompleted(_, _, .failed, _) = event { noteLeadTurnFailed(id) }
         if case let .contextWindowUpdated(_, snapshot) = event {
             contextWindowSnapshots[id] = snapshot
         }

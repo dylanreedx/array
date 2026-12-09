@@ -863,6 +863,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         leadPlanView.leadID = agentID
         leadPlanView.onRevealOwner = { [weak self] helperID in self?.onRevealAgent?(helperID, agentID) }
         leadPlanView.onChoose = { [weak self] answer in self?.v2Composer?.acceptDecisionAnswer(answer) }
+        leadPlanView.onOpen = { [weak supervisor] in supervisor?.noteLeadAsksSeen(agentID) }
+        leadPlanView.onArchiveEarlier = { [weak supervisor] in supervisor?.archiveEarlierWork(of: agentID) }
         // Correct starts a message about that ask. Sent, it corrects the ask
         // rather than opening another (`.plans/119` S2).
         leadPlanView.onCorrect = { [weak self, weak supervisor] ask, title in
@@ -870,6 +872,10 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
             let prefix = AgentSupervisor.correctionPrefix(for: title)
             supervisor?.armLeadAskCorrection(id, prefix: prefix, for: agentID)
             self?.v2Composer?.beginCorrection(prefix + " ")
+        }
+        leadPlanView.onAnswer = { [weak self, weak supervisor] ask, answer in
+            if let id = UUID(uuidString: ask) { supervisor?.armLeadAskAnswer(id, answer: answer, for: agentID) }
+            self?.v2Composer?.acceptDecisionAnswer(answer)
         }
         refreshLeadPlan()
         followsSupervisorPresence = true

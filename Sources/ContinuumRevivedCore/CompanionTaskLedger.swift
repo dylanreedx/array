@@ -68,6 +68,14 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         /// ledger's decoder (and every older build's) cannot read. Nil only in
         /// ledgers written before it existed; load stamps those with load time.
         var touchedAt: Double?
+        /// `.plans/119` S6: a Managed lead's ask that this task serves is still
+        /// open, so the task is not finished whatever its runs say. Optional
+        /// so ledgers written before it still decode.
+        var heldOpen: Bool?
+        /// The lead whose closed ask still has work running or waiting on the
+        /// user: all that keeps the task held. Read back at launch, so only
+        /// such a lead's asks are opened then.
+        var settlingFor: UUID?
     }
     private struct Run: Codable, Equatable {
         var task: UUID
@@ -635,6 +643,36 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         try change { next in next.tasks[run.taskID]?.complete = false }
     }
 
+    /// `.plans/119` S6: hold a task as unfinished while the lead's ask it
+    /// serves is open; release it when the ask closes. Quiet while held.
+    public func holdOpen(taskID: UUID, _ held: Bool, settlingFor lead: UUID? = nil) throws {
+        try change { next in
+            guard let task = next.tasks[taskID], (task.heldOpen ?? false) != held || task.settlingFor != lead else { return }
+            next.tasks[taskID]!.heldOpen = held ? true : nil
+            next.tasks[taskID]!.settlingFor = held ? lead : nil
+        }
+    }
+
+    /// `active`: a run of it still works, waits or is being admitted. `mute`:
+    /// released, it would say neither finished nor failed (a run of it was
+    /// stopped, cut off or lost). `failed`: released, it would say failed.
+    public func phase(taskID: UUID) -> (active: Bool, mute: Bool, failed: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard let task = file.tasks[taskID] else { return (false, true, false) }
+        let states = file.runs.values.lazy.filter { $0.task == taskID }.map(\.member.state)
+        return (!task.admissions.isEmpty || states.contains { [.running, .queued, .needsInput, .needsApproval].contains($0) },
+                !task.complete || states.contains { [.unknown, .cancelled, .interrupted].contains($0) },
+                states.contains(.failed))
+    }
+
+    /// Tasks held only until a closed ask's work settles, by lead.
+    public var settlingTasks: [UUID: Set<UUID>] {
+        lock.lock(); defer { lock.unlock() }
+        return file.tasks.reduce(into: [:]) { result, task in
+            if let lead = task.value.settlingFor { result[lead, default: []].insert(task.key) }
+        }
+    }
+
     public func setBackgroundUnknown(_ run: CompanionTaskRunHandle, unknown: Bool) throws {
         try change { next in
             if unknown { next.tasks[run.taskID]?.unknownBackground.insert(run.runID) }
@@ -666,7 +704,7 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         let runsByTask = Dictionary(grouping: file.runs.values, by: \.task)
         let unsettled = Set(file.tasks.keys.filter { id in
             let task = file.tasks[id]!
-            return !task.complete || !task.admissions.isEmpty || !task.unknownBackground.isEmpty || !task.unknownProviderRuns.isEmpty
+            return !task.complete || task.heldOpen == true || !task.admissions.isEmpty || !task.unknownBackground.isEmpty || !task.unknownProviderRuns.isEmpty
                 || (runsByTask[id] ?? []).contains { !$0.member.state.terminal }
         })
         // Live work always rides: a run working, queued or waiting on a person,
@@ -695,7 +733,7 @@ public final class CompanionTaskLedger: @unchecked Sendable {
         let tasks = selected.sorted { $0.uuidString < $1.uuidString }.map { id in
             let task = file.tasks[id]!
             let members = (runsByTask[id] ?? []).map(\.member).sorted { $0.runID.uuidString < $1.runID.uuidString }
-            return CompanionTaskSnapshot(taskID: id, rootRunID: task.root, membershipComplete: task.complete && task.admissions.isEmpty && task.unknownBackground.isEmpty && task.unknownProviderRuns.isEmpty,
+            return CompanionTaskSnapshot(taskID: id, rootRunID: task.root, membershipComplete: task.complete && task.heldOpen != true && task.admissions.isEmpty && task.unknownBackground.isEmpty && task.unknownProviderRuns.isEmpty,
                                          members: members)
         }
         return .init(publisherID: file.publisherID, revision: file.revision, tasks: tasks)

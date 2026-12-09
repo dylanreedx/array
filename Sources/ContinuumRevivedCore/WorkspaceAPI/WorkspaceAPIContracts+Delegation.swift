@@ -85,6 +85,10 @@ public struct AgentDelegateRequest: Codable, Equatable, Sendable {
     /// `boardId` narrows the search; omitted, every board of the project is read.
     public var cardId: UUID?
     public var boardId: UUID?
+    /// `.plans/119`: the lead's open ask this work is for. Omitted, Array
+    /// files it by the turn it runs in. Kept as text so a wrong id gets a
+    /// clear refusal rather than a decoding error.
+    public var askId: String?
 
     public init(
         task: String,
@@ -101,8 +105,10 @@ public struct AgentDelegateRequest: Codable, Equatable, Sendable {
         idempotencyKey: String? = nil,
         harness: String? = nil,
         cardId: UUID? = nil,
-        boardId: UUID? = nil
+        boardId: UUID? = nil,
+        askId: String? = nil
     ) {
+        self.askId = askId
         self.cardId = cardId
         self.boardId = boardId
         self.retryOf = retryOf
@@ -121,7 +127,7 @@ public struct AgentDelegateRequest: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case effort, contract, task, readOnly, mode, retryOf, title, provider, model, placement, presentationPolicy, presentation, idempotencyKey, harness, cardId, boardId
+        case effort, contract, task, readOnly, mode, retryOf, title, provider, model, placement, presentationPolicy, presentation, idempotencyKey, harness, cardId, boardId, askId
     }
 
     /// Tolerant of the model-facing shape (`presentation`, short names, any
@@ -144,6 +150,7 @@ public struct AgentDelegateRequest: Codable, Equatable, Sendable {
         idempotencyKey = try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
         cardId = try c.decodeIfPresent(UUID.self, forKey: .cardId)
         boardId = try c.decodeIfPresent(UUID.self, forKey: .boardId)
+        askId = try c.decodeIfPresent(String.self, forKey: .askId)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -163,6 +170,7 @@ public struct AgentDelegateRequest: Codable, Equatable, Sendable {
         try c.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
         try c.encodeIfPresent(cardId, forKey: .cardId)
         try c.encodeIfPresent(boardId, forKey: .boardId)
+        try c.encodeIfPresent(askId, forKey: .askId)
     }
 }
 
@@ -342,6 +350,22 @@ public struct AgentMessageRequest: Codable, Equatable, Sendable {
     /// always does; to anyone else (its parent, a peer) it is a note unless
     /// this is true.
     public var wake: Bool?
+    /// `.plans/119`: this message hands the helper new work, a job of its own
+    /// on the lead's ask. Without it, a message is a follow-up inside the
+    /// helper's current job.
+    public var assign: Assign?
+
+    public struct Assign: Codable, Equatable, Sendable {
+        /// The job's name on the lead's asks. Never renamed.
+        public var title: String
+        /// The lead's open ask it is for. Omitted, the ask of the turn it runs in.
+        public var askId: String?
+        public init(title: String, askId: String? = nil) {
+            self.title = title
+            self.askId = askId
+        }
+        public static let titleCeiling = 120
+    }
 
     /// 8 KB of UTF-8. A brief longer than this belongs in a fresh delegation,
     /// not in a turn the child has to read in one go.
@@ -352,8 +376,10 @@ public struct AgentMessageRequest: Codable, Equatable, Sendable {
         text: String,
         presentationPolicy: WorkspacePresentationPolicy = .preserveAll,
         idempotencyKey: String? = nil,
-        wake: Bool? = nil
+        wake: Bool? = nil,
+        assign: Assign? = nil
     ) {
+        self.assign = assign
         self.agentId = agentId
         self.text = text
         self.presentationPolicy = presentationPolicy
@@ -375,11 +401,16 @@ public struct AgentMessageRequest: Codable, Equatable, Sendable {
         if key.isEmpty {
             return "idempotencyKey is required for agent.message: a retry without one would prompt the child twice."
         }
+        if let assign {
+            let title = assign.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if title.isEmpty { return "assign.title is required: it names the new job on your asks." }
+            if title.count > Assign.titleCeiling { return "assign.title is \(title.count) characters; the ceiling is \(Assign.titleCeiling)." }
+        }
         return nil
     }
 
     private enum CodingKeys: String, CodingKey {
-        case agentId, text, presentationPolicy, presentation, idempotencyKey, wake
+        case agentId, text, presentationPolicy, presentation, idempotencyKey, wake, assign
     }
 
     /// Tolerant of the model-facing shape (`presentation`, any subset of
@@ -393,6 +424,7 @@ public struct AgentMessageRequest: Codable, Equatable, Sendable {
             from: c, canonical: .presentationPolicy, short: .presentation, base: .preserveAll)
         idempotencyKey = try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
         wake = try c.decodeIfPresent(Bool.self, forKey: .wake)
+        assign = try c.decodeIfPresent(Assign.self, forKey: .assign)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -402,6 +434,7 @@ public struct AgentMessageRequest: Codable, Equatable, Sendable {
         try c.encode(presentationPolicy, forKey: .presentationPolicy)
         try c.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
         try c.encodeIfPresent(wake, forKey: .wake)
+        try c.encodeIfPresent(assign, forKey: .assign)
     }
 }
 
@@ -510,6 +543,40 @@ public enum AgentMessageFanOut {
             self.delivery = delivery
             self.operationId = operationId
             self.reason = reason
+        }
+    }
+}
+
+/// `.plans/119` S5: the short id a tile shows (its first 8 hex digits), or
+/// any start of an agent id at least `minimumLength` long. The host resolves
+/// it among the agents the caller may reach, never beyond them.
+public enum AgentIDPrefix {
+    public static let minimumLength = 4
+
+    /// The lowercased prefix when `raw` can only be the start of an agent id;
+    /// nil for a full id or anything that is not one.
+    public static func normalized(_ raw: String) -> String? {
+        let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard p.count >= minimumLength, p.count < 36, UUID(uuidString: p) == nil,
+              p.allSatisfy({ $0.isHexDigit || $0 == "-" }) else { return nil }
+        return p
+    }
+
+    public static func matches(_ prefix: String, _ id: AgentID) -> Bool {
+        id.rawValue.uuidString.lowercased().hasPrefix(prefix)
+    }
+
+    /// The one id `prefix` names among `reachable`, or the refusal: none
+    /// matches, or several do (naming them, all reachable).
+    public static func resolve(_ prefix: String, among reachable: [AgentID]) -> Result<AgentID, WorkspaceAPIError> {
+        let hits = reachable.filter { matches(prefix, $0) }
+            .sorted { $0.rawValue.uuidString < $1.rawValue.uuidString }
+        switch hits.count {
+        case 1: return .success(hits[0])
+        case 0: return .failure(WorkspaceAPIError(code: .invalidRequest,
+            message: "No agent you can message has an id starting with \(prefix). Nothing was delivered."))
+        default: return .failure(WorkspaceAPIError(code: .invalidRequest,
+            message: "\(prefix) starts \(hits.count) agents' ids: \(hits.map { $0.rawValue.uuidString }.joined(separator: ", ")). Pass the full id of the one you mean. Nothing was delivered."))
         }
     }
 }

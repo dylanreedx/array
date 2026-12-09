@@ -77,6 +77,8 @@ struct LeadPlanPresentation: Equatable {
     /// `.plans/119`: what Dylan asked this lead for. The strip reads only these
     /// and the decision, never a count.
     var asks: [LeadAskLine] = []
+    /// Helpers from before asks that one click puts in History.
+    var earlierWork = 0
 
     private var rows: [Step] { steps.filter { !$0.isSection } }
     var summary: String {
@@ -304,9 +306,10 @@ extension AgentSupervisor {
                 }
             }
         }
-        let decision = declared?.needsYou
+        let decision = leadLevelQuestion(lead)
         let asks = leadAskLines(for: id, now: now)
-        guard !steps.isEmpty || decision != nil || !asks.isEmpty else { return nil }
+        let earlierWork = earlierWorkHelpers(of: id, now: now).count
+        guard !steps.isEmpty || decision != nil || !asks.isEmpty || earlierWork > 0 else { return nil }
         var title: String?
         if plan.isEmpty || !roster.isEmpty {
             var parts = ["Helpers"]
@@ -318,7 +321,7 @@ extension AgentSupervisor {
         }
         var out = LeadPlanPresentation(steps: steps, collapsed: lead.leadPlanCollapsed, decision: decision,
                                        options: decision == nil ? [] : (declared?.options ?? []), title: title)
-        out.entries = entries; out.tail = tail; out.counts = counts; out.asks = asks
+        out.entries = entries; out.tail = tail; out.counts = counts; out.asks = asks; out.earlierWork = earlierWork
         return out
     }
 
@@ -331,6 +334,8 @@ extension AgentSupervisor {
     /// Stream events and supervisor state changes share one coalesced refresh.
     /// An observer attached later reads the current presentation on attachment.
     func noteLeadPlanActivity(_ id: AgentID) {
+        // The phone's hold on a closed ask reads the same state, with or without a tile.
+        noteLeadTaskWork(id)
         guard !leadPlanObservers.isEmpty else { return }
         let wasIdle = leadPlanActivityPending.isEmpty
         leadPlanActivityPending.insert(id)

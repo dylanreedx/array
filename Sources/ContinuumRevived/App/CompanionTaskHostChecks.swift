@@ -47,7 +47,8 @@ func runCompanionTaskHostChecks() async throws -> String {
     try require(drained.members.contains { $0.runID == childRun.runID && $0.state == .running }, "parent completion must preserve running delegated child")
     try require(runners[2].emit(.turnCompleted(threadId: "private/provider", turnId: "turn-2", outcome: .completed, errorMessage: nil)), "queued result emitted")
     runners[2].releaseRunAfterStop()
-    try await wait { !supervisor.isRunning(parent) }
+    // A Managed lead's answered ask closes between turns. One still open holds its task through the next turn.
+    try await wait { !supervisor.isRunning(parent) && supervisor.leadAskFile(for: parent).asks.allSatisfy { $0.closed != nil } }
     try require(supervisor.send("private new user task", to: parent), "new user task on reused agent")
     try await wait { runners.count == 4 && runners[3].runCount == 1 }
     let next = try supervisor.companionTaskSnapshot()
@@ -59,8 +60,11 @@ func runCompanionTaskHostChecks() async throws -> String {
     let settled = try supervisor.companionTaskSnapshot()
     try require(settled.tasks.first { $0.taskID == task.taskID }!.members.allSatisfy { $0.state == .succeeded }, "old task settles when its actual last member settles")
     try require(settled.tasks.first { $0.taskID == newTask.taskID }!.members.first?.state == .running, "old child must not finish new task")
+    // `.plans/119` S6: a Managed lead's closed ask releases its task once the
+    // last run in it has settled, just after that run ends.
+    try await wait { try supervisor.companionTaskSnapshot().tasks.first { $0.taskID == task.taskID }?.membershipComplete == true }
     // A delayed result from the same current process also needs a turn-ID fence.
-    let revision = settled.revision
+    let revision = try supervisor.companionTaskSnapshot().revision
     try require(runners[3].emit(.turnCompleted(threadId: "private/provider", turnId: "stale-turn", outcome: .completed, errorMessage: nil)), "stale provider result emitted")
     try await Task.sleep(for: .milliseconds(50))
     try require(try supervisor.companionTaskSnapshot().revision == revision, "stale terminal must not alter authoritative task state")

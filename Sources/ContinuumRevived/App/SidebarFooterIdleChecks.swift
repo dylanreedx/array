@@ -127,7 +127,7 @@ enum SidebarFooterIdleChecks {
         let end = try sidebar("done")
         let endFooter = try footerLine("done")
         report.append("finished: sidebar \"\(end.line)\" chips \(end.chips), footer \"\(endFooter)\"")
-        guard end.working == 0, end.done == 2, endFooter.isEmpty else {
+        guard end.working == 0, end.done == 2, endFooter == "Earlier work" else {
             throw Failure(description: "finished: the footer and sidebar disagree: \(report.joined(separator: "; "))")
         }
         var unexpectedEvents: [String] = []
