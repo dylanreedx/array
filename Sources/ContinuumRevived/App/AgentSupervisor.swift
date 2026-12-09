@@ -21842,8 +21842,16 @@ func checkCommandDispatchTruth(
                 guard row.provenance.backend == harness, case let .command(invocation) = row.payload else { return false }
                 return invocation.surface == .providerSlash && row.isEnabled
             }
-            guard activeSlash.isEmpty != canRun else {
-                throw fail("production completion context lost bound runner capability for \(harness), canRun=\(canRun)")
+            // Array keeps no Gemini command list (agy advertises its own), so
+            // Gemini offers no built-in slash rows whatever its runner can do.
+            if harness == .gemini {
+                guard AgentCommandCatalog.baseline(for: harness).isEmpty, activeSlash.isEmpty else {
+                    throw fail("gemini offered built-in slash rows, canRun=\(canRun): \(activeSlash.map(\.title))")
+                }
+            } else {
+                guard activeSlash.isEmpty != canRun else {
+                    throw fail("production completion context lost bound runner capability for \(harness), canRun=\(canRun)")
+                }
             }
         }
     }
