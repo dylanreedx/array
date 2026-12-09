@@ -64,14 +64,6 @@
       "evidence": "Lead explicitly directed deferral at06:36 EST on2026-11-17. Actual archived-base run: ~/array-scratch/release-features/release-0753-file-base-archived-4c9d7495/state.json and file-tile-zoom-check.log; bundle SHA256 a890f072150b830fc95106b9d0350310fb46e1bd33cfd9051c612a294a6f34f1, source attribution from preserved original matrix/candidate logs rather than embedded stamp. Actual unchanged release initial+serial failure: release-0753-selected-awake-d165b363-20261117T103757298988Z/. Reverts restore the entire d165 tracked tree before this exception-only edit; no tolerance change.",
       "added": "2026-11-17",
       "expires": "2026-12-17"
-    },
-    {
-      "leg": "--sidebar-quiet-inbox-check",
-      "kind": "known-red",
-      "reason": "Fails 'the cleared rows are no longer offered to Clear'; not from plan 119.",
-      "evidence": "Same first failure on 3f886b38b (array/integration before plan 119) and on array/observable-intent-stable 106d5d5b2, one run each on 2026-12-08: ~/array-scratch/night-two/known-failures/candidates-main-and-stable.log",
-      "added": "2026-12-08",
-      "expires": "2027-01-07"
     }
   ]
 }

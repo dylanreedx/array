@@ -330,7 +330,16 @@ enum SidebarQuietInboxChecks {
         settings(.quietInbox)
 
         // Clear parks the finished families. Undo restores them.
-        guard let clearButton = sectionCell("Inbox")?.clearButton else { throw Failure(description: "no Clear") }
+        guard let inboxSection = sectionCell("Inbox") else { throw Failure(description: "no Clear") }
+        let clearButton = inboxSection.clearButton
+        // Clear is this window's first press, and AppKit dropped it: the down
+        // reached NSWindow.sendEvent with the sidebar's search field editing
+        // and no view's mouseDown ran, so the leg failed though Clear is wired.
+        // Press the section's blank corner first, through the same event path,
+        // as a person's first click lands in the list before they use it.
+        try Q.click(inboxSection, at: NSPoint(x: 4, y: 4))
+        try expect(!(clearButton.window?.firstResponder is NSTextView),
+                   "the first press into the list must take focus from the search field")
         try Q.click(clearButton)
         inbox.layoutForQA()
         try expect(supervisor.records[lead] != nil && [family, solo, failedHelper, doneHelper].allSatisfy { supervisor.records[$0] != nil },
