@@ -53,6 +53,17 @@ struct LeadAsk: Codable, Equatable {
     var workedAt: Date?
     /// The lead's scheduled wakeups made while it worked on this ask.
     var wakeups: [UUID]?
+    /// Dylan's correction or answer, accepted and still waiting for its turn.
+    /// Cancelling it puts the ask back as it was.
+    var followUp: LeadAskFollowUp?
+}
+
+struct LeadAskFollowUp: Codable, Equatable {
+    var decision: LeadAskDecision?
+    var correction: LeadAskCorrection?
+    var answeredAt: Date?
+
+    init(_ ask: LeadAsk) { (decision, correction, answeredAt) = (ask.decision, ask.correction, ask.answeredAt) }
 }
 
 struct LeadAskIntent: Codable, Equatable {
@@ -227,12 +238,21 @@ extension AgentSupervisor {
         return id
     }
 
-    /// The message was refused, cancelled or withdrawn before any work began.
+    /// The message was refused, cancelled or withdrawn before any work began. Only
+    /// the message that opened an ask takes it along. A correction or an answer
+    /// shares its ask's id, and leaves the ask and its question as they were.
     func withdrawLeadAsks(_ ids: [UUID], for lead: AgentID) {
         guard isAskLead(lead) else { return }
         updateLeadAsks(lead) { file in
-            file.asks.removeAll { ids.contains($0.id) && $0.assignments.isEmpty && $0.intent == nil }
-            for i in file.asks.indices where ids.contains(file.asks[i].id) { file.asks[i].correction = nil }
+            for i in file.asks.indices where ids.contains(file.asks[i].id) {
+                guard let before = file.asks[i].followUp else { continue }
+                file.asks[i].followUp = nil
+                file.asks[i].correction = before.correction
+                file.asks[i].answeredAt = before.answeredAt
+                if file.asks[i].decision == nil { file.asks[i].decision = before.decision }
+            }
+            let kept = Set(leadAskFile(for: lead).asks.filter { $0.followUp != nil }.map(\.id))
+            file.asks.removeAll { ids.contains($0.id) && !kept.contains($0.id) && $0.assignments.isEmpty && $0.intent == nil }
             if let turn = file.turnAsk, !file.asks.contains(where: { $0.id == turn }) { file.turnAsk = nil }
         }
     }
@@ -254,7 +274,7 @@ extension AgentSupervisor {
         let continues = text.hasPrefix(Self.usageContinuationPrompt) || text == Self.stalledContinuationPrompt
         noteLeadWorksOn(lead, ask: ask)
         updateLeadAsks(lead) { file in
-            if let ask, file.asks.contains(where: { $0.id == ask }) { file.turnAsk = ask }
+            if let ask, let i = file.asks.firstIndex(where: { $0.id == ask }) { file.turnAsk = ask; file.asks[i].followUp = nil }
             else if !continues { file.turnAsk = nil }
         }
         leadsOnAskTurn.insert(lead)
@@ -333,7 +353,10 @@ extension AgentSupervisor {
     func noteLeadSteer(_ lead: AgentID, ask: UUID) {
         guard isAskLead(lead), leadAskFile(for: lead).asks.contains(where: { $0.id == ask }) else { return }
         noteLeadWorksOn(lead, ask: ask)
-        updateLeadAsks(lead) { $0.turnAsk = ask }
+        updateLeadAsks(lead) { f in
+            f.turnAsk = ask
+            for i in f.asks.indices where f.asks[i].id == ask { f.asks[i].followUp = nil }
+        }
         leadsOnAskTurn.insert(lead)
     }
 
@@ -689,8 +712,15 @@ extension AgentSupervisor {
         let said = words.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
         updateLeadAsks(lead) { f in
             guard let i = f.asks.firstIndex(where: { $0.id == ask }) else { return }
+            if isWaitingToStart(ask, for: lead) { f.asks[i].followUp = LeadAskFollowUp(f.asks[i]) }
             f.asks[i].correction = LeadAskCorrection(words: said.isEmpty ? words : said, at: Date())
         }
+    }
+
+    /// The message with this id was accepted and no turn has taken it: queued,
+    /// or held for a CLI that is still starting.
+    private func isWaitingToStart(_ item: UUID, for lead: AgentID) -> Bool {
+        queuedMessages(for: lead).contains { $0.id == item } || isHeldForReadiness(ask: item, for: lead)
     }
 
     /// The reply's list: every open ask, so the lead can name one.
@@ -728,7 +758,10 @@ extension AgentSupervisor {
                 guard let i = f.asks.firstIndex(where: { $0.id == target && $0.closed == nil }) else { return }
                 f.asks[i].decision = LeadAskDecision(question: question, options: status.options ?? [], at: status.declaredAt)
                 f.filedQuestion = question
-            } else if let i = f.asks.firstIndex(where: { $0.id == named }) { f.asks[i].decision = nil }
+            } else if let i = f.asks.firstIndex(where: { $0.id == named }) {
+                f.asks[i].decision = nil
+                f.asks[i].followUp?.decision = nil
+            }
         }
     }
 
@@ -737,16 +770,23 @@ extension AgentSupervisor {
         lead.declaredStatus?.needsYou.flatMap { $0 == leadAskFile(for: lead.id).filedQuestion ? nil : $0 }
     }
 
-    /// An answer chip on an ask: the next message that starts with it answers
-    /// that ask instead of opening one.
+    /// An answer chip on an ask: the next message, if it is that answer (with
+    /// or without more after it), answers that ask instead of opening one.
     func armLeadAskAnswer(_ ask: UUID, answer: String, for lead: AgentID) {
         guard isAskLead(lead) else { return }
         leadAskAnswers[lead] = (ask, answer)
     }
 
     func leadAskAnswered(by intent: AgentComposerIntent, for lead: AgentID) -> UUID? {
-        guard let (ask, answer) = leadAskAnswers[lead], let words = Self.askWords(of: intent), words.hasPrefix(answer),
-              leadAskFile(for: lead).asks.contains(where: { $0.id == ask && $0.closed == nil && $0.decision != nil }),
+        guard let (ask, answer) = leadAskAnswers[lead], let words = Self.askWords(of: intent) else { return nil }
+        // "No, keep it" answers "No". "Now look at pan" does not, and any other
+        // message means the chip's answer was not the one he sent.
+        let after = words.dropFirst(answer.count).first
+        guard words.hasPrefix(answer), after.map({ !$0.isLetter && !$0.isNumber }) ?? true else {
+            leadAskAnswers[lead] = nil
+            return nil
+        }
+        guard leadAskFile(for: lead).asks.contains(where: { $0.id == ask && $0.closed == nil && $0.decision != nil }),
               !queuedMessages(for: lead).contains(where: { $0.id == ask }) else { return nil }
         return ask
     }
@@ -755,6 +795,7 @@ extension AgentSupervisor {
         leadAskAnswers[lead] = nil
         updateLeadAsks(lead) { f in
             guard let i = f.asks.firstIndex(where: { $0.id == ask }) else { return }
+            if isWaitingToStart(ask, for: lead) { f.asks[i].followUp = LeadAskFollowUp(f.asks[i]) }
             f.asks[i].decision = nil
             // The lead has not acted on the answer yet.
             f.asks[i].answeredAt = nil

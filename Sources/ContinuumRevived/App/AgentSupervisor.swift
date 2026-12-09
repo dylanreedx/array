@@ -6485,6 +6485,8 @@ final class AgentSupervisor {
         }
     }
 
+    func isHeldForReadiness(ask: UUID, for id: AgentID) -> Bool { heldForReadiness[id]?.leadAskID == ask }
+
     /// Stop on a held prompt withdraws it. True when there was one.
     private func cancelHeldPrompt(for id: AgentID) -> Bool {
         guard let withdrawn = heldForReadiness.removeValue(forKey: id) else { return false }

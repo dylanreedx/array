@@ -254,6 +254,73 @@ extension LeadAskChecks {
         print("Lead ask archive, old leftovers passed: the Archive button is there when they are all that is left")
     }
 
+    // MARK: --lead-ask-needs-you-check
+
+    /// Dylan presses a chip while the lead is busy, then takes it back. The ask
+    /// and its question are as they were. A chip swallows no other message.
+    static func needsYouTakenBack() async throws {
+        let b = try bench("lead-ask-taken-back")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        let tile = try ManagedLeadPlanChecks.mountLead(b)
+        let line = tile.qaLeadPlanView
+        let window = window(tile)
+        defer { line.close(); window.orderOut(nil) }
+        func question(_ id: String) throws -> String? { (try ask(b, id)?["decision"] as? [String: Any])?["question"] as? String }
+        func press(_ chip: String, on id: String) async throws {
+            try await AgentPresenceChecks.eventually("lead-ask: the question is not on the line") { line.glance?.asks.contains { $0.id == id && $0.decision != nil } == true }
+            line.open()
+            try expect(line.list?.answerRails[id]?.qaPressChip(titled: chip) == true, "the answer \(chip) could not be pressed")
+        }
+
+        // One ask the lead never stated, and one it did.
+        try await turn(b, "Get the release out", hold: "one")
+        guard let plain = try rawAsks(b).last?["id"] as? String else { throw Failure(description: "lead-ask: no ask") }
+        _ = try await tool(b, lead, "array_status", ["now": "Waiting on you", "needsYou": "Stable, or stay on Tip?", "options": ["Ship Stable", "Stay on Tip"]])
+        try await leadEnds(b, "one")
+        try await turn(b, "Fix the export", hold: "two")
+        let stated = try await state(b, "The export is broken")
+        _ = try await tool(b, lead, "array_status", ["now": "Waiting on you", "needsYou": "Drop the old CSV format?", "options": ["No", "Yes"], "askId": stated])
+        try await leadEnds(b, "two")
+        try await turn(b, "What else is open?", hold: "busy")
+
+        var wrong: [String] = []
+        try await press("Ship Stable", on: plain)
+        try await send(b, .queue(AgentPrompt("Ship Stable")))
+        guard let item = supervisor.queuedMessages(for: lead).last else { throw Failure(description: "lead-ask: the answer was not queued") }
+        try expect(question(plain) == nil, "nonvacuity: the queued answer left the question open")
+        supervisor.cancelQueuedMessage(item.id, for: lead)
+        await supervisor.qaQueueWritesSettled(for: lead)
+        if try ask(b, plain) == nil { wrong.append("cancelling the queued answer deleted the ask") }
+        else if try question(plain) != "Stable, or stay on Tip?" { wrong.append("cancelling the queued answer lost the question") }
+        try await press("Yes", on: stated)
+        try await send(b, .queue(AgentPrompt("Yes")))
+        supervisor.clearQueuedMessages(for: lead)
+        await supervisor.qaQueueWritesSettled(for: lead)
+        if try question(stated) != "Drop the old CSV format?" { wrong.append("clearing the queue lost the stated ask's question") }
+        try await leadEnds(b, "busy")
+
+        // "No" is pressed, cleared, and something else typed that starts with it.
+        if try question(stated) != nil {
+            try await press("No", on: stated)
+            let before = try rawAsks(b).count
+            try await send(b, .sendPrompt(AgentPrompt("Now look at pan")))
+            try await leadEnds(b)
+            if try rawAsks(b).count != before + 1 { wrong.append("\"Now look at pan\" was taken for the answer \"No\"") }
+            if try question(stated) != "Drop the old CSV format?" { wrong.append("an unrelated message answered the question") }
+        }
+        // An answer that goes through still answers, with words of his own after it.
+        if wrong.isEmpty {
+            try await press("No", on: stated)
+            try await turn(b, "No, keep reading it", hold: "answer")
+            try expect(question(stated) == nil && rawAsks(b).filter { ($0["words"] as? String)?.hasPrefix("No, keep") == true }.isEmpty,
+                       "a pressed answer with more words did not answer its ask")
+            try await leadEnds(b, "answer")
+        }
+        try expect(wrong.isEmpty, wrong.joined(separator: "; "))
+        print("Lead ask needs-you, taken back passed: a cancelled or cleared answer leaves the ask and its question, and a chip swallows no other message")
+    }
+
     // MARK: --lead-ask-ended-check
 
     /// A quit cuts a helper off. A later turn about something else does not end

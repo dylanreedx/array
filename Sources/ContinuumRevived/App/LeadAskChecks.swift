@@ -1291,7 +1291,7 @@ extension LeadAskChecks {
     /// settles it. A failure is the lead's first, and Dylan's once the lead
     /// completed a turn without replacing it.
     static func runNeedsYou() async throws {
-        try await scenarios([("questions", runNeedsYouQuestions)])
+        try await scenarios([("questions", runNeedsYouQuestions), ("taken back", needsYouTakenBack)])
     }
 
     private static func runNeedsYouQuestions() async throws {
