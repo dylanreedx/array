@@ -3,6 +3,18 @@
     <channel>
         <title>Array</title>
         <item>
+            <title>0.7.71</title>
+            <pubDate>Wed, 09 Dec 2026 11:22:42 -0500</pubDate>
+            <link>https://arrayapp.dev</link>
+            <sparkle:version>123</sparkle:version>
+            <sparkle:shortVersionString>0.7.71</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/dylanreedx/array-releases/releases/download/v0.7.71/Array-0.7.71.dmg" length="93592472" type="application/octet-stream" sparkle:edSignature="gp8p8Dvy+k7acd/l/kXYrxLqgE6wTqOnRNDbAjwa7aTLMk6p6SjucvjH/vmhqU3l4ITd+zzrsgZqAIDPv5h7CQ==" />
+            <sparkle:phasedRolloutInterval>3600</sparkle:phasedRolloutInterval>
+            <sparkle:releaseNotesLink>https://github.com/dylanreedx/array-releases/releases/tag/v0.7.71</sparkle:releaseNotesLink>
+        </item>
+        <item>
             <title>0.7.70</title>
             <pubDate>Wed, 09 Dec 2026 09:57:50 -0500</pubDate>
             <link>https://arrayapp.dev</link>
