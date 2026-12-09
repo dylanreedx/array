@@ -443,8 +443,6 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     var imageNextRequestGeneration: UInt64 = 0
     var imageRequestGeneration: [AgentImageAttachmentID: UInt64] = [:]
 
-    private var pendingDirtyMinDocY: CGFloat?
-    private var pendingFullDirty = false
     /// The pasteboard Cmd-C and drawn Copy buttons write. Checks substitute a
     /// private one so a witness never touches the user's clipboard.
     var pasteboardForCopy: NSPasteboard = .general
@@ -595,7 +593,6 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
             cache.removeValue(forKey: key)
         }
         removeDependencies(blockIDs: discardedIDs, preserveImageResources: true)
-        pendingFullDirty = true
         rebuild()
         scrollOffset = min(scrollOffset, maximumScrollOffset)
         releasingDistantLayout()
@@ -854,29 +851,13 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     /// else keeps their offset (clamped).
     func preservingTail(_ change: () -> Void) {
         let stick = isNearBottom
-        let oldScroll = scrollOffset
-        let oldContentHeight = contentHeight
-        pendingDirtyMinDocY = nil
-        pendingFullDirty = false
         change()
         scrollOffset = stick ? maximumScrollOffset : min(scrollOffset, maximumScrollOffset)
         // Here as well as before drawing: a transcript the canvas is not
         // drawing (a resting tile, a far zoom) still takes every update.
         releasingDistantLayout()
         positionGyro()
-        if pendingFullDirty || scrollOffset != oldScroll {
-            needsDisplay = true
-        } else {
-            if let minDocY = pendingDirtyMinDocY {
-                let viewY = max(0, floor(minDocY - scrollOffset) - 2)
-                if viewY < bounds.maxY {
-                    setNeedsDisplay(NSRect(x: 0, y: viewY, width: bounds.width, height: bounds.maxY - viewY))
-                }
-            }
-            if contentHeight != oldContentHeight {
-                setNeedsDisplay(NSRect(x: max(0, bounds.width - 14), y: 0, width: 14, height: bounds.height))
-            }
-        }
+        needsDisplay = true
     }
 
     /// The same band `AssistantProseView` uses: pixel snapping during a camera
@@ -1018,7 +999,6 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
               bounds.width > 0, laidWidth > 0, abs(columnWidth - laidWidth) <= widthHysteresis else { return false }
         let first = entryPlacementStarts[start]
         guard first <= placed.count else { return false }
-        let oldSuffixTop = first < placed.count ? placed[first].y : blocksBottom
         var oldSuffixIDs: Set<AgentNodeID> = []
         for item in placed[first...] {
             oldSuffixIDs.insert(item.blockID)
@@ -1082,9 +1062,6 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
             }
         }
         blocksBottom = y
-        let newSuffixTop = first < placed.count ? placed[first].y : blocksBottom
-        let dirtyTop = min(oldSuffixTop, newSuffixTop)
-        pendingDirtyMinDocY = min(pendingDirtyMinDocY ?? .greatestFiniteMagnitude, dirtyTop)
         pruneTransientImageResources()
         if !runningToolUnits.isEmpty { ToolRowLiveClock.shared.add(self) }
         qaBlockLayoutCount += relaid.count
@@ -1137,7 +1114,6 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     /// Walk the document; lay out only units the cache cannot answer; place all.
     /// Never called from `draw`.
     func rebuild() {
-        pendingFullDirty = true
         guard bounds.width > 0 else { needsDeferredRebuild = true; return }
         // A whole rebuild already reads the latest tool details for the current
         // entries. Keep any queued document; its new rows read them on insertion.
@@ -1604,8 +1580,6 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
     }
 
     private func placeTail() {
-        let oldTailTop = tailLine?.top ?? blocksBottom
-        let hadTailLine = tailLine != nil
         let zoom = renderContext.pageZoom
         var y = blocksBottom
         if tailVisible {
@@ -1620,10 +1594,6 @@ final class AgentTranscriptCanvasView: NSView, AgentTranscriptSurface, NSMenuIte
             y += side
         } else {
             tailLine = nil
-        }
-        let newTailTop = tailLine?.top ?? blocksBottom
-        if hadTailLine || tailLine != nil {
-            pendingDirtyMinDocY = min(pendingDirtyMinDocY ?? .greatestFiniteMagnitude, min(oldTailTop, newTailTop))
         }
         contentHeight = y + insets.bottom
     }

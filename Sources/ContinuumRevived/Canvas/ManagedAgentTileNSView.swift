@@ -5080,21 +5080,12 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         streamPresentationTimer = nil
     }
 
-    @MainActor
-    private static var lastScheduledStreamPresentationFire: TimeInterval = 0
-
     private func scheduleStreamPresentation() {
         guard transcriptDeltaVisibility?.acceptsDeltas != false,
               model.document.version != lastForwardedDocumentVersion,
               streamPresentationTimer == nil else { return }
         let interval = 1.0 / Double(AgentTranscriptUpdateScheduler.maximumVisualUpdatesPerSecond)
-        // Stagger concurrent streaming tiles across 120 Hz frame slices (~6ms apart)
-        // instead of bursting every active tile on one RunLoop wake-up.
-        let now = CACurrentMediaTime()
-        let staggered = max(now + interval, min(now + interval * 1.5, Self.lastScheduledStreamPresentationFire + 0.006))
-        Self.lastScheduledStreamPresentationFire = staggered
-        let delay = max(0, staggered - now)
-        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.streamPresentationTimer = nil
