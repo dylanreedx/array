@@ -955,51 +955,72 @@ extension ProviderModelButton {
             ("light", .aqua, .light),
             ("dark", .darkAqua, .dark),
         ]
+        let zooms: [(suffix: String, zoom: AgentPageZoom)] = [
+            ("100", .default),
+            ("150", AgentPageZoom(percent: 150)),
+        ]
         for mode in modes {
             let appearance = NSAppearance(named: mode.appearance)
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 520, height: 120),
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
-            )
-            window.appearance = appearance
-            window.isOpaque = true
-            let host = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 120))
-            host.wantsLayer = true
-            host.layer?.backgroundColor = AgentSurfaceRole.composer.color.cgColor(for: mode.theme)
-            let footer = AgentComposerFooterView(frame: NSRect(x: 16, y: 44, width: 488, height: AgentComposerFooterView.height))
-            host.addSubview(footer)
-            window.contentView = host
-            footer.apply(AgentLaunchSelection(harness: .gemini, model: "google/gemini-4-neon", thinking: "medium"))
-            footer.applyTokens()
-            host.layoutSubtreeIfNeeded()
-            footer.layoutSubtreeIfNeeded()
-            window.orderFrontOffscreenForChecks()
+            for rung in zooms {
+                let window = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 640, height: 140),
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.appearance = appearance
+                window.isOpaque = true
+                let host = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 140))
+                host.wantsLayer = true
+                host.layer?.backgroundColor = AgentSurfaceRole.composer.color.cgColor(for: mode.theme)
+                let footerHeight = AgentComposerFooterView.height(zoom: rung.zoom)
+                let footer = AgentComposerFooterView(frame: NSRect(x: 16, y: 44, width: 608, height: footerHeight))
+                host.addSubview(footer)
+                window.contentView = host
+                footer.applyPageZoom(rung.zoom)
+                footer.modelButton.applyPageZoom(rung.zoom)
+                footer.effortButton.applyPageZoom(rung.zoom)
+                footer.apply(AgentLaunchSelection(harness: .gemini, model: "google/gemini-4-neon", thinking: "medium"))
+                window.orderFrontOffscreenForChecks()
+                // Clear initial key-view focus so closed stills capture the true
+                // resting state (no focus border or glow, matching sibling pickers).
+                window.makeFirstResponder(nil)
+                footer.applyTokens()
+                host.layoutSubtreeIfNeeded()
+                footer.layoutSubtreeIfNeeded()
+                if (footer.modelButton.layer?.borderWidth ?? 0) != 0 || (footer.modelButton.layer?.shadowOpacity ?? 0) != 0 {
+                    throw SelfCheckError.message("closed model trigger painted focus chrome at rest")
+                }
 
-            let closedRect = NSRect(x: 8, y: 36, width: 320, height: AgentComposerFooterView.height + 16)
-            if let rep = host.bitmapImageRepForCachingDisplay(in: closedRect) {
-                host.cacheDisplay(in: closedRect, to: rep)
-                try rep.representation(using: .png, properties: [:])?
-                    .write(to: directory.appendingPathComponent("composer-closed-\(mode.name).png"))
-            }
-
-            if let button = footer.modelButton as? ProviderModelButton {
-                button.presentPopover()
-                if let picker = button.qaPickerView, let panel = picker.window {
-                    panel.appearance = appearance
-                    picker.appearance = appearance
-                    picker.applyTokens()
-                    picker.layoutSubtreeIfNeeded()
-                    if let rep = picker.bitmapImageRepForCachingDisplay(in: picker.bounds) {
-                        picker.cacheDisplay(in: picker.bounds, to: rep)
-                        try rep.representation(using: .png, properties: [:])?
-                            .write(to: directory.appendingPathComponent("picker-open-\(mode.name).png"))
+                let closedWidth: CGFloat = rung.zoom.percent == 150 ? 440 : 320
+                let closedRect = NSRect(x: 8, y: 36, width: closedWidth, height: footerHeight + 16)
+                if let rep = host.bitmapImageRepForCachingDisplay(in: closedRect) {
+                    host.cacheDisplay(in: closedRect, to: rep)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try png.write(to: directory.appendingPathComponent("composer-closed-\(mode.name)-\(rung.suffix).png"))
+                        if rung.suffix == "100" {
+                            try png.write(to: directory.appendingPathComponent("composer-closed-\(mode.name).png"))
+                        }
                     }
                 }
-                button.dismissPresentedPopover()
+
+                if rung.suffix == "100", let button = footer.modelButton as? ProviderModelButton {
+                    button.presentPopover()
+                    if let picker = button.qaPickerView, let panel = picker.window {
+                        panel.appearance = appearance
+                        picker.appearance = appearance
+                        picker.applyTokens()
+                        picker.layoutSubtreeIfNeeded()
+                        if let rep = picker.bitmapImageRepForCachingDisplay(in: picker.bounds) {
+                            picker.cacheDisplay(in: picker.bounds, to: rep)
+                            try rep.representation(using: .png, properties: [:])?
+                                .write(to: directory.appendingPathComponent("picker-open-\(mode.name).png"))
+                        }
+                    }
+                    button.dismissPresentedPopover()
+                }
+                window.orderOut(nil)
             }
-            window.orderOut(nil)
         }
     }
 }
