@@ -218,8 +218,8 @@ enum FloatingToolbarChecks {
         guard let agentMenu = host.choicesMenu else { throw Failure(description: "Agent opened no menu") }
         try expect(agentMenu.superview === host && !agentMenu.frame.intersects(host.toolbar.frame)
                    && host.bounds.contains(agentMenu.frame), "the Agent menu is not beside the bar inside the canvas")
-        let expected = FloatingToolbarHostView.agentChoices.map(\.0)
-        try expect(agentMenu.rows.map(\.title) == expected && Array(expected.prefix(3)) == ["Claude Code", "Codex", "Pi"],
+        let expected = ["Claude Code", "Codex", "Gemini", "Pi", "Fan Out Selected Tickets…"]
+        try expect(agentMenu.rows.map(\.title) == expected,
                    "the Agent menu rows are \(agentMenu.rows.map(\.title))")
         try expect(agentMenu.owner?.isActive == true, "the Agent button is not marked while its menu is open")
         agentMenu.rows[1].qaPress()
