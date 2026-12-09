@@ -59,8 +59,11 @@ func runCompanionTaskHostChecks() async throws -> String {
     let settled = try supervisor.companionTaskSnapshot()
     try require(settled.tasks.first { $0.taskID == task.taskID }!.members.allSatisfy { $0.state == .succeeded }, "old task settles when its actual last member settles")
     try require(settled.tasks.first { $0.taskID == newTask.taskID }!.members.first?.state == .running, "old child must not finish new task")
+    // `.plans/119` S6: a Managed lead's closed ask releases its task once the
+    // last run in it has settled, just after that run ends.
+    try await wait { try supervisor.companionTaskSnapshot().tasks.first { $0.taskID == task.taskID }?.membershipComplete == true }
     // A delayed result from the same current process also needs a turn-ID fence.
-    let revision = settled.revision
+    let revision = try supervisor.companionTaskSnapshot().revision
     try require(runners[3].emit(.turnCompleted(threadId: "private/provider", turnId: "stale-turn", outcome: .completed, errorMessage: nil)), "stale provider result emitted")
     try await Task.sleep(for: .milliseconds(50))
     try require(try supervisor.companionTaskSnapshot().revision == revision, "stale terminal must not alter authoritative task state")

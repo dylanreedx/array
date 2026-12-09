@@ -18,14 +18,21 @@ func runCompanionTaskLedgerChecks() throws {
     try ledger.observe(.turnStarted(threadId: "private", turnId: "b"), run: b)
     try ledger.observe(.turnCompleted(threadId: "private", turnId: "child", outcome: .completed, errorMessage: nil), run: child)
     // `.plans/119` S6: an open ask holds a settled task unfinished, across a reload.
+    // On a copy: a second ledger on this folder would write its own lines between this one's.
+    let reloaded = {
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("task-ledger-reload-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try FileManager.default.copyItem(at: root, to: copy)
+        return try CompanionTaskLedger(applicationSupportDirectory: copy)
+    }
     let completeA = { try ledger.snapshot().tasks.first { $0.taskID == a.taskID }?.membershipComplete }
     try taskExpect(try completeA() == true, "nonvacuity: the settled task is complete before it is held")
     try ledger.holdOpen(taskID: a.taskID, true)
     try taskExpect(try completeA() == false, "a held task must publish as unfinished")
-    try taskExpect(try CompanionTaskLedger(applicationSupportDirectory: root).snapshot().tasks.first { $0.taskID == a.taskID }?.membershipComplete == false,
+    try taskExpect(try reloaded().snapshot().tasks.first { $0.taskID == a.taskID }?.membershipComplete == false,
                    "the hold must survive a reload")
     try ledger.holdOpen(taskID: a.taskID, true, settlingFor: agent)
-    try taskExpect(try CompanionTaskLedger(applicationSupportDirectory: root).settlingTasks == [agent: [a.taskID]],
+    try taskExpect(try reloaded().settlingTasks == [agent: [a.taskID]],
                    "a reload must know which lead's closed ask the task waits for")
     try ledger.holdOpen(taskID: a.taskID, false)
     try taskExpect(ledger.settlingTasks.isEmpty, "a released task must not wait for anything")
