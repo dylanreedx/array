@@ -108,7 +108,7 @@ enum SidebarFooterIdleChecks {
         guard mid.working == 2, mid.chips == ["working", "working"] else {
             throw Failure(description: "mid-turn: the sidebar did not show two working helpers: \(report.joined(separator: "; "))")
         }
-        guard footer.presentation?.counts.working == 2, midFooter.contains("Unfiled"), !midFooter.contains("idle") else {
+        guard footer.presentation?.counts.working == 2, midFooter == "2 working", !midFooter.contains("idle") else {
             throw Failure(description: "mid-turn: the footer disagrees with the sidebar: \(report.joined(separator: "; "))")
         }
 
@@ -177,7 +177,7 @@ enum SidebarFooterIdleChecks {
             let line = try footerLine(phase)
             report.append("\(phase): \(line)")
             if footer.presentation?.counts.working != (running ? 1 : 0)
-                || line.contains("Unfiled") != running {
+                || (line == "Working") != running {
                 stale.append("\(phase) expected Running=\(running), got \"\(line)\"")
             }
         }

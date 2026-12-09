@@ -179,7 +179,17 @@ struct LeadAskLine: Equatable {
         var now: String?
         /// When a job that is over ended.
         var endedAt: Date?
+
+        var text: String {
+            switch phase {
+            case .failed: "\(title) \(now ?? "failed")"
+            case .idle: "\(title), \(now ?? "no report yet")"
+            default: now.map { "\(title): \($0)" } ?? title
+            }
+        }
     }
+    /// `line` when its helpers reported and the lead has not read it yet.
+    static let resultsIn = "results are in"
     var id: String
     var title: String
     var phase: Phase
@@ -420,7 +430,7 @@ extension AgentSupervisor {
         if running, current == ask.id {
             return lead.declaredStatus.flatMap { $0.declaredAt >= ask.openedAt ? $0.now : nil } ?? "lead is on it"
         }
-        if leadHasResults(of: ask, lead: lead.id, now: now) { return running ? "lead is on the results" : "results are in" }
+        if leadHasResults(of: ask, lead: lead.id, now: now) { return running ? "lead is on the results" : LeadAskLine.resultsIn }
         if !running, ask.closed == nil, let wake = pendingWakeup(for: ask, lead: lead.id) {
             return wake.nextFireAt.map { $0 > now ? "lead checks back " + Self.clockTime($0, now: now) : "lead checks back now" } ?? "lead checks back now"
         }
@@ -1029,21 +1039,14 @@ extension AgentSupervisor {
     }
 
     private static func leadAskLine(id: String, title: String, jobs: [LeadAskLine.Job], leadLine: String?, unfiled: Bool = false) -> LeadAskLine {
-        func text(_ j: LeadAskLine.Job) -> String {
-            switch j.phase {
-            case .failed: "\(j.title) \(j.now ?? "failed")"
-            case .idle: "\(j.title), \(j.now ?? "no report yet")"
-            default: j.now.map { "\(j.title): \($0)" } ?? j.title
-            }
-        }
         let ranked = PlanGlance.pressing(jobs, phase: \.phase)
         func line(_ phase: LeadAskLine.Phase, _ text: String?) -> LeadAskLine {
             .init(id: id, title: title, phase: phase, line: text, jobs: ranked, unfiled: unfiled)
         }
-        if let j = ranked.first, PlanGlance.isAttention(j.phase) { return line(.needsYou, text(j)) }
-        if let j = jobs.last(where: { $0.phase == .working }) { return line(.working, text(j)) }
+        if let j = ranked.first, PlanGlance.isAttention(j.phase) { return line(.needsYou, j.text) }
+        if let j = jobs.last(where: { $0.phase == .working }) { return line(.working, j.text) }
         if let leadLine { return line(.working, leadLine) }
-        if let j = jobs.last(where: { $0.phase == .idle }) { return line(.waiting, text(j)) }
+        if let j = jobs.last(where: { $0.phase == .idle }) { return line(.waiting, j.text) }
         return line(.quiet, nil)
     }
 

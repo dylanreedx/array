@@ -200,7 +200,7 @@ enum ManagedLeadPlanChecks {
         // Urgency is what the status line shows: the step's phase and the
         // "Needs you" pill, which survives every width the row can give.
         func linePhase(_ title: String) -> PlanGlance.Phase? { view.glance?.steps.first { $0.title == title }?.phase }
-        func lineNeedsYou(_ n: Int) -> Bool { view.glance?.needsYou == n && view.sentence.contains("Needs you") }
+        func lineNeedsYou(_ n: Int) -> Bool { view.glance?.needsYou == n && (view.sentence.hasPrefix("Needs you") || view.sentence.contains("need you")) }
         let attentionBefore = view.glance?.needsYou ?? 0
         try await call(helperConfig, "array_status", ["now": "Waiting on decision", "needsYou": "Approve login"])
         try expect(view.presentation?.steps.first { $0.title == "Check login flow" }?.state == .needsYou, "helper needs-you did not repaint lead")
