@@ -441,6 +441,84 @@ extension LeadAskChecks {
         print("Lead ask phone, failed turn passed: a lead's turn that fails before delegating says failed once, its retry finishes once, and a failure with a helper at work stays quiet")
     }
 
+    // MARK: --lead-ask-state-check
+
+    /// The records as 0.7.68 has them (79907f028), frozen.
+    private enum Shipped {
+        struct Job: Codable { var id: UUID, helperId: UUID, title: String, requestId: String, startedAt: Date, retryOf: UUID?, superseded: Bool? }
+        struct Intent: Codable { var understood: String, doing: [String], doneWhen: String, statedAt: Date }
+        struct Correction: Codable { var words: String, at: Date }
+        struct Close: Codable {
+            enum How: String, Codable { case done, notMet, dropped, merged }
+            var how: How, reason: String?, into: UUID?, at: Date, by: String
+        }
+        struct Ask: Codable {
+            var id: UUID, openedAt: Date, words: String
+            var assignments: [Job] = []
+            var intent: Intent? = nil
+            var correction: Correction? = nil
+            var closed: Close? = nil
+            var anchors: [UUID]? = nil
+        }
+        struct File: Codable { var leadCompletedAt: Date?, asks: [Ask] = [], unfiled: [Job] = [], turnAsk: UUID? }
+    }
+
+    /// Questions answered inline under 0.7.68 close, and their number no longer
+    /// breaks the only-open-ask default. A file this build wrote opens there.
+    static func stateRecords() async throws {
+        let b = try bench("lead-ask-records")
+        defer { b.tearDown() }
+        let supervisor = b.supervisor, lead = b.f.agentId
+        _ = try ManagedLeadPlanChecks.mountLead(b)
+        let url = AgentStore(smokeTest: false).layout.applicationSupportDirectory.appendingPathComponent("lead-asks/\(lead.rawValue.uuidString).json")
+        let hour: TimeInterval = 3600, now = Date()
+        // Two answered questions; one opened after the lead's last completed turn.
+        let old = Shipped.Ask(id: UUID(), openedAt: now - 5 * hour, words: "What did we do last night?")
+        let stated = Shipped.Ask(id: UUID(), openedAt: now - 4 * hour, words: "Is zoom done?",
+                                 intent: .init(understood: "Say where zoom is", doing: ["Answer"], doneWhen: "Answered", statedAt: now - 4 * hour))
+        let cut = Shipped.Ask(id: UUID(), openedAt: now - hour, words: "Fix the export")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try AtomicWriter(prettyPrint: false).write(Shipped.File(leadCompletedAt: now - 3 * hour, asks: [old, stated, cut], turnAsk: cut.id), to: url)
+        supervisor.leadAskFiles[lead] = nil
+        try expect(supervisor.leadAskFile(for: lead).asks.count == 3, "a file 0.7.68 wrote was not read")
+        supervisor.sweepLeadAsks()
+        var wrong: [String] = []
+        func how(_ id: UUID, at date: Date? = nil) -> LeadAskClose.How? { supervisor.leadAskFile(for: lead).asks.first { $0.id == id }?.closed?.how }
+        if how(old.id) != .done || how(stated.id) != .done { wrong.append("questions answered under 0.7.68 stay open") }
+        if how(cut.id) != nil { wrong.append("a message whose turn never completed closed as \(String(describing: how(cut.id)))") }
+        if supervisor.leadAskForDelegation(lead: lead, retryOf: nil) != cut.id { wrong.append("work for the only open ask does not go to it") }
+
+        // Stopped, and Dylan moved on: it ends, a day later, and claims nothing.
+        try await turn(b, "Look at pan", hold: "stop")
+        supervisor.stop(lead)
+        try await AgentPresenceChecks.eventually("lead-ask: the lead did not stop", timeout: 15) { !supervisor.isRunning(lead) }
+        let stopped = supervisor.leadAskFile(for: lead).asks.last!.id
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(23 * hour))
+        if how(stopped) != nil { wrong.append("a stopped message closed within the day") }
+        supervisor.sweepLeadAsks(now: Date().addingTimeInterval(25 * hour))
+        if how(stopped) != .ended { wrong.append("a message whose turn was stopped stays open for good") }
+
+        // Back to 0.7.68, and forward again.
+        let back = Self.endedFile(b, url: url)
+        do {
+            let read: Shipped.File = try AtomicWriter(prettyPrint: false).read(at: try back())
+            if read.asks.first?.closed?.how != .notMet { wrong.append("0.7.68 reads an Ended ask as \(String(describing: read.asks.first?.closed?.how))") }
+        } catch { wrong.append("0.7.68 cannot read a file with an Ended ask: \(error)") }
+        let again: LeadAskFile = try AtomicWriter(prettyPrint: false).read(at: try back())
+        if again.asks.first?.closed?.how != .ended { wrong.append("this build does not read its own Ended back") }
+        try expect(wrong.isEmpty, wrong.joined(separator: "; "))
+        print("Lead ask state, records passed: 0.7.68's answered questions close, a cut-off one does not, a stopped message ends after a day, and 0.7.68 can read an Ended ask")
+    }
+    private static func endedFile(_ b: Bench, url: URL) -> () throws -> URL {
+        {
+            var file = LeadAskFile()
+            file.asks = [LeadAsk(id: UUID(), openedAt: Date(), words: "x", closed: LeadAskClose(how: .ended, at: Date(), by: "rule"))]
+            let copy = url.deletingLastPathComponent().appendingPathComponent("ended-copy.json")
+            try AtomicWriter(prettyPrint: false).write(file, to: copy)
+            return copy
+        }
+    }
+
     // MARK: --lead-ask-ended-check
 
     /// A quit cuts a helper off. A later turn about something else does not end

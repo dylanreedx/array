@@ -683,7 +683,7 @@ extension LeadAskChecks {
     /// lead has had its say; done after; an acknowledgement does not reopen it;
     /// the strip says Done once and then goes.
     static func runState() async throws {
-        try await scenarios([("rule", runStateRule)])
+        try await scenarios([("rule", runStateRule), ("records", stateRecords)])
     }
 
     private static func runStateRule() async throws {

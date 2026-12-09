@@ -101,10 +101,36 @@ struct LeadAskClose: Codable, Equatable {
     var into: UUID?
     var at: Date
     var by: String
+
+    /// 0.7.68 refuses a whole file with a `how` it does not know, so `ended` is
+    /// written as the nearest one it does, with a field it skips.
+    private enum CodingKeys: String, CodingKey { case how, endedByRule, reason, into, at, by }
+    init(how: How, reason: String? = nil, into: UUID? = nil, at: Date, by: String) {
+        (self.how, self.reason, self.into, self.at, self.by) = (how, reason, into, at, by)
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        how = try c.decodeIfPresent(Bool.self, forKey: .endedByRule) == true ? .ended : c.decode(How.self, forKey: .how)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        into = try c.decodeIfPresent(UUID.self, forKey: .into)
+        at = try c.decode(Date.self, forKey: .at)
+        by = try c.decode(String.self, forKey: .by)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(how == .ended ? How.notMet : how, forKey: .how)
+        if how == .ended { try c.encode(true, forKey: .endedByRule) }
+        try c.encodeIfPresent(reason, forKey: .reason)
+        try c.encodeIfPresent(into, forKey: .into)
+        try c.encode(at, forKey: .at)
+        try c.encode(by, forKey: .by)
+    }
 }
 
 /// `<application support>/lead-asks/<leadId>.json`.
 struct LeadAskFile: Codable, Equatable {
+    /// 2 since asks close by themselves. Nil: 0.7.68 wrote it last.
+    var version: Int?
     /// When the lead last completed a turn. A stopped or failed one is no chance to act.
     var leadCompletedAt: Date?
     var asks: [LeadAsk] = []
@@ -152,7 +178,7 @@ struct LeadAskLine: Equatable {
 }
 
 extension AgentSupervisor {
-    /// Nothing closes an ask yet, so the oldest fall off the file.
+    /// Past this the oldest closed asks, and the oldest unfiled jobs, fall off the file.
     static let leadAskFileLimit = 100
     /// A settled ask stays in the popover this long. A job with no report that
     /// nothing will continue stays on the strip no longer than this.
@@ -181,8 +207,28 @@ extension AgentSupervisor {
                 }
             }
         }
+        if loaded.version == nil { adoptLeadAsks(&loaded, of: lead) }
         leadAskFiles[lead] = loaded
         return loaded
+    }
+
+    /// What 0.7.68 did not record. An ask with no job was answered by the lead's
+    /// own turn, if the lead has completed one since; one still queued is kept
+    /// open by the rule. A wakeup the lead set then may be for any open ask.
+    private func adoptLeadAsks(_ file: inout LeadAskFile, of lead: AgentID) {
+        file.version = 2
+        guard let record = records[lead] else { return }
+        let last = record.latestTerminalEvent.flatMap { $0.outcome == .succeeded ? $0.endedAt : nil }
+        let completed = [last, file.leadCompletedAt].compactMap { $0 }.max()
+        let finishedLast = last.map { $0 >= record.latestTurnAt ?? .distantPast } ?? false
+        let wakeups = pendingWakeups(of: lead).filter { $0.intervalSeconds == nil }.map(\.id)
+        for i in file.asks.indices where file.asks[i].closed == nil {
+            let ask = file.asks[i]
+            if !wakeups.isEmpty { file.asks[i].wakeups = wakeups }
+            if ask.assignments.isEmpty, ask.answeredAt == nil, let completed, completed > ask.openedAt, ask.id != file.turnAsk || finishedLast {
+                file.asks[i].answeredAt = completed
+            }
+        }
     }
 
     /// The one writer.
@@ -195,7 +241,12 @@ extension AgentSupervisor {
         let changed = file.asks.filter { old[$0.id] != $0 } + before.asks.filter { left[$0.id] != $0 }
         syncLeadTasks(recheck.union(changed.flatMap { $0.tasks ?? [] }), lead: lead, in: &file)
         guard file != before else { return }
-        file.asks = file.asks.suffix(Self.leadAskFileLimit)
+        var extra = file.asks.count - Self.leadAskFileLimit
+        if extra > 0 { file.asks.removeAll { ask in
+            guard extra > 0, ask.closed != nil else { return false }
+            extra -= 1
+            return true
+        } }
         file.unfiled = file.unfiled.suffix(Self.leadAskFileLimit)
         leadAskFiles[lead] = file
         defer { noteLeadPlanActivity(lead) }
@@ -374,22 +425,19 @@ extension AgentSupervisor {
     /// that turn is not Dylan's.
     func noteLeadTurnEnd(_ lead: AgentID, completed: Bool) {
         guard isAskLead(lead) else { return }
-        if completed, let turn = currentLeadAsk(lead) {
-            updateLeadAsks(lead) { f in
-                // The turn answered its ask and the ones split from the same message.
-                var answered: Set<UUID> = [turn], next = [turn]
-                while let id = next.popLast() {
-                    for other in f.asks.first(where: { $0.id == id })?.anchors ?? [] where answered.insert(other).inserted { next.append(other) }
-                }
-                for i in f.asks.indices where answered.contains(f.asks[i].id) { f.asks[i].answeredAt = Date() }
-            }
-        }
         if completed {
-            let about = leadWorksOn[lead] ?? []
+            let about = leadWorksOn[lead] ?? [], turn = currentLeadAsk(lead)
             updateLeadAsks(lead) { f in
                 let now = Date()
                 if !f.asks.isEmpty || !f.unfiled.isEmpty { f.leadCompletedAt = now }
                 for i in f.asks.indices where about.contains(f.asks[i].id) { f.asks[i].workedAt = now }
+                // The turn answered its ask and the ones split from the same message.
+                guard let turn else { return }
+                var answered: Set<UUID> = [turn], next = [turn]
+                while let id = next.popLast() {
+                    for other in f.asks.first(where: { $0.id == id })?.anchors ?? [] where answered.insert(other).inserted { next.append(other) }
+                }
+                for i in f.asks.indices where answered.contains(f.asks[i].id) { f.asks[i].answeredAt = now }
             }
         }
         leadsOnAskTurn.remove(lead)
@@ -1063,7 +1111,12 @@ extension AgentSupervisor {
               pendingWakeup(for: ask, lead: lead.id) == nil else { return nil }
         let ended = leadCompletedAt(lead) ?? .distantPast
         let jobs = ask.assignments.filter { $0.superseded != true }
-        if jobs.isEmpty { return ask.answeredAt == nil ? nil : .done }
+        if jobs.isEmpty {
+            if ask.answeredAt != nil { return .done }
+            // Its turn was stopped or failed, and Dylan moved on.
+            let last = leadAskFile(for: lead.id).turnAsk == ask.id ? max(ask.openedAt, lead.latestTurnAt ?? .distantPast) : ask.openedAt
+            return now.timeIntervalSince(last) > Self.leadAskRecentWindow && !helperMayContinue(lead.id, now: now) ? .ended : nil
+        }
         var how = LeadAskClose.How.done
         let newest = ask.assignments.map(\.startedAt).max()
         for a in jobs {
