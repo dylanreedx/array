@@ -16,12 +16,15 @@ public struct AgentDelegationContext: Codable, Equatable, Sendable {
     public var chooserWriteInProgress: Bool?
     /// Snapshot before first prompt; absent on legacy/off helpers. Retry inherits.
     public var contextDietRequested: Bool?
+    /// Set while the helper's checkout is returned: the commit its branch held,
+    /// so the next turn can recreate the checkout even if the branch was deleted.
+    public var returnedCheckoutTip: String?
 
     /// Actual persisted keys; the workspace exposure census audits this nested
     /// host-owned record as well as AgentRecord itself.
     enum CodingKeys: String, CodingKey, CaseIterable {
         case brief, baseHead, retryOf, createdWorktree, checkoutNotice, contract
-        case chooserWriteRequest, chooserWriteInProgress, contextDietRequested
+        case chooserWriteRequest, chooserWriteInProgress, contextDietRequested, returnedCheckoutTip
     }
 
     public init(brief: String, baseHead: String?, retryOf: AgentID?, createdWorktree: Bool, checkoutNotice: String?, contract: AgentDelegationContract? = nil,

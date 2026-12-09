@@ -361,6 +361,94 @@ public struct WorktreeManager: Sendable {
         return report
     }
 
+    // MARK: - A finished helper's checkout
+
+    /// What `reclaimFinishedCheckout` did with one helper checkout.
+    public enum FinishedCheckoutOutcome: Equatable, Sendable {
+        /// The worktree is gone. `branchDeleted` is false when the branch holds
+        /// commits no other branch has, or the caller kept it; those stay in the
+        /// shared object store. `tip` is where the branch pointed, so
+        /// `recreateCheckout` can bring the checkout back.
+        case removed(branchDeleted: Bool, tip: String)
+        /// Still on disk, and why. Its `.build` went when it had one.
+        case kept(reason: String, buildRemoved: Bool)
+        /// Nothing to do: the directory is gone, or git does not list it.
+        case untouched
+    }
+
+    /// Returns a finished helper's checkout to the repository, keeping all work.
+    ///
+    /// The caller has already decided the helper is finished and that no live
+    /// agent launches in or under `path`. Here: git must list `path` as a worktree
+    /// on `branch`. Its `.build` goes first, since it is ignored output and is
+    /// most of a checkout's size. Then a clean tree with no other worktree inside
+    /// is removed with `git worktree remove` (never `--force`), and the branch is
+    /// deleted only when every commit on it is on another branch. Anything else
+    /// is kept, with the reason. `deletesEmptyBranch: false` keeps the branch
+    /// for a caller that cannot record `tip`.
+    public func reclaimFinishedCheckout(repo: URL, path: URL, branch: String, deletesEmptyBranch: Bool = true) -> FinishedCheckoutOutcome {
+        guard FileManager.default.fileExists(atPath: path.path),
+              let listed = try? list(repo: repo) else { return .untouched }
+        let target = Self.resolved(path)
+        guard listed.contains(where: { !$0.isMain && Self.resolved($0.path) == target && $0.branch == branch }) else {
+            return .untouched
+        }
+        let build = path.appendingPathComponent(".build", isDirectory: true)
+        var buildRemoved = false
+        if (try? build.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+           FileManager.default.fileExists(atPath: build.path) {
+            buildRemoved = (try? FileManager.default.removeItem(at: build)) != nil
+        }
+        func kept(_ reason: String) -> FinishedCheckoutOutcome { .kept(reason: reason, buildRemoved: buildRemoved) }
+        // `worktree remove` deletes ignored files, and `.worktrees/` is ignored:
+        // a helper's own helpers would go with it.
+        if listed.contains(where: { Self.resolved($0.path).hasPrefix(target + "/") }) {
+            return kept("another worktree lives inside it")
+        }
+        do {
+            let status = try runGit(["status", "--porcelain", "--untracked-files=all"], repo: path)
+            if !status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return kept("it has uncommitted changes")
+            }
+            let tip = try runGit(["rev-parse", "--verify", "refs/heads/\(branch)"], repo: repo)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Commits on this branch that no other local or remote branch has.
+            let unique = try runGit(["rev-list", "--count", "refs/heads/\(branch)", "--not",
+                                     "--exclude=\(branch)", "--branches", "--remotes"], repo: repo)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            try remove(repo: repo, path: path, force: false)
+            guard unique == "0", deletesEmptyBranch else { return .removed(branchDeleted: false, tip: tip) }
+            // Deleted only if it still points where it was counted.
+            let deleted = (try? runGit(["update-ref", "-d", "refs/heads/\(branch)", tip], repo: repo)) != nil
+            return .removed(branchDeleted: deleted, tip: tip)
+        } catch {
+            return kept("git refused: \(error)")
+        }
+    }
+
+    /// Brings back a helper checkout that is gone, whoever removed it: the same path,
+    /// on the same branch, or on that branch cut again at `tip` when it was
+    /// deleted for having nothing of its own.
+    public func recreateCheckout(repo: URL, path: URL, branch: String, tip: String?) throws {
+        try requireRepository(repo)
+        if FileManager.default.fileExists(atPath: path.path) { throw WorktreeError.worktreeExists(path.path) }
+        // Deleted by hand rather than by `worktree remove`: git still holds the
+        // record, and with it the branch. `prune` drops only records whose
+        // directory is gone.
+        let target = Self.resolved(path)
+        if try list(repo: repo).contains(where: { Self.resolved($0.path) == target }) {
+            try prune(repo: repo)
+        }
+        if try branchExists(repo: repo, branch: branch) {
+            _ = try runGit(["worktree", "add", path.path, branch], repo: repo)
+        } else if let tip {
+            _ = try runGit(["worktree", "add", "-b", branch, path.path, tip], repo: repo)
+        } else {
+            throw WorktreeError.gitFailed(arguments: ["worktree", "add", path.path], exitCode: 128,
+                                          stderr: "branch \(branch) is gone and no commit was recorded for it")
+        }
+    }
+
     /// A comparable form of a worktree path.
     ///
     /// macOS temp roots live under a `/var` -> `/private/var` symlink, and git reports

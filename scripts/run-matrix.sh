@@ -1611,6 +1611,7 @@ run_app_check .build/debug/Array --helper-usage-check
   run_app_check .build/debug/Array --orchestration-request-policy-check
   run_app_check .build/debug/Array --part-contract-check
   run_app_check .build/debug/Array --helper-worktree-check
+  run_app_check .build/debug/Array --helper-checkout-reclaim-check
   run_app_check .build/debug/Array --helper-tile-lifecycle-check
   run_app_check .build/debug/Array --helper-tile-cap-check
   run_app_check .build/debug/Array --helper-tile-auto-fold-check
@@ -1991,6 +1992,7 @@ run_app_check .build/debug/Array --orchestration-request-policy-check
 run_app_check .build/debug/Array --part-contract-check
 run_app_check .build/debug/Array --board-upkeep-check
 run_app_check .build/debug/Array --helper-worktree-check
+run_app_check .build/debug/Array --helper-checkout-reclaim-check
 run_app_check .build/debug/Array --helper-tile-lifecycle-check
 run_app_check .build/debug/Array --helper-tile-cap-check
 run_app_check .build/debug/Array --helper-tile-auto-fold-check
