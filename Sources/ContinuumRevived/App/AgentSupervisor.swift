@@ -5388,6 +5388,9 @@ final class AgentSupervisor {
         observed: Bool,
         createdAt: Date
     ) -> AgentRecord? {
+        // The claim below adopts the durable parent, so a parent write still
+        // waiting on the streaming debounce (its turn-start stamp) goes first.
+        if streamingRecordPersistTasks[parentAgentID] != nil, let live = records[parentAgentID] { persist(live) }
         do {
             return try withAgentStoreLock {
                 // The durable parent is authoritative. Falling back to the
