@@ -5680,6 +5680,20 @@ enum ContinuumApp {
             NSApp.run()
         }
 
+        if CommandLine.arguments.contains("--composer-glyph-ink-check") {
+            _ = NSApplication.shared
+            Task { @MainActor in
+                do {
+                    print("ContinuumRevivedComposerGlyphInkChecks passed: \(try ComposerGlyphInkChecks.run())")
+                    Foundation.exit(0)
+                } catch {
+                    fputs("FAIL: \(error)\n", stderr)
+                    Foundation.exit(1)
+                }
+            }
+            NSApp.run()
+        }
+
         if CommandLine.arguments.contains("--composer-outline-check") {
             _ = NSApplication.shared
             Task { @MainActor in

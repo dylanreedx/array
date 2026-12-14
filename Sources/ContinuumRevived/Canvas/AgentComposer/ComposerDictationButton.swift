@@ -23,8 +23,8 @@ final class ComposerDictationButton: NSControl, TokenThemed, AgentPageZoomScalab
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        // The mic glyph is taller than it is wide; never let it overhang its box.
-        iconView.imageScaling = .scaleProportionallyDown
+        // The image is drawn at the button's size (`updateIcon`): never rescale it.
+        iconView.imageScaling = .scaleNone
         iconView.setAccessibilityElement(false)
         addSubview(iconView)
         setAccessibilityElement(true)
@@ -46,9 +46,15 @@ final class ComposerDictationButton: NSControl, TokenThemed, AgentPageZoomScalab
     override func layout() {
         super.layout()
         layer?.applyCapsule()
-        let side = CGFloat(pageZoom.scaled(16))
+        // The image is the button's own square with the mic's ink centred on
+        // it (`CanvasSymbolImage.inkCentredImage`); laid on the button's
+        // pixel grid, the ink sits on the button's centre.
+        let canvas = iconView.image?.size ?? bounds.size
+        let scale = ChoiceLabelMetrics.scale(of: self)
         iconView.frame = NSRect(
-            x: floor((bounds.width - side) / 2), y: floor((bounds.height - side) / 2), width: side, height: side)
+            x: ChoiceLabelMetrics.centredOrigin(container: bounds.width, length: canvas.width, scale: scale),
+            y: ChoiceLabelMetrics.centredOrigin(container: bounds.height, length: canvas.height, scale: scale),
+            width: canvas.width, height: canvas.height)
     }
 
     /// The glyph is an `NSImageView`, itself a control: left to the default
@@ -153,7 +159,11 @@ final class ComposerDictationButton: NSControl, TokenThemed, AgentPageZoomScalab
         case .listening, .finalizing: symbol = "mic.fill"
         case .error: symbol = "mic.slash"
         }
-        iconView.image = CanvasSymbolImage.image(named: symbol, pointSize: CGFloat(pageZoom.scaled(12)), weight: .regular)
+        // The mic used to be fitted into a 16 pt box; that fit is kept.
+        iconView.image = CanvasSymbolImage.inkCentredImage(
+            named: symbol, pointSize: CGFloat(pageZoom.scaled(12)), weight: .regular,
+            fitting: CGFloat(pageZoom.scaled(16)), canvas: ComposerInside.controlHeight(zoom: pageZoom))
+        needsLayout = true
     }
 
     var qaSymbolState: DictationState { dictationState }

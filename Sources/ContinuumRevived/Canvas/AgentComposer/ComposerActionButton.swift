@@ -37,6 +37,8 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
             titleLabel.isHidden = isCompact || insideShape == .circle
             invalidateIntrinsicContentSize()
             needsLayout = true
+            // Icon-only and labelled draw different glyph images.
+            if insideShape != nil { applyTokens() }
         }
     }
 
@@ -150,8 +152,14 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
         if insideShape != nil {
             layer?.applyCapsule()
             if insideIconOnly {
-                iconView.frame = NSRect(x: floor((bounds.width - iconSize) / 2), y: iconY,
-                                        width: iconSize, height: iconSize)
+                // The icon-only glyph is the button's own square with the ink
+                // centred on it (`applyInsideTokens`); on the button's pixel
+                // grid, the arrow or square sits on the circle's centre.
+                let canvas = iconView.image?.size ?? NSSize(width: insideSide, height: insideSide)
+                iconView.frame = NSRect(
+                    x: ChoiceLabelMetrics.centredOrigin(container: bounds.width, length: canvas.width, scale: scale),
+                    y: ChoiceLabelMetrics.centredOrigin(container: bounds.height, length: canvas.height, scale: scale),
+                    width: canvas.width, height: canvas.height)
                 return
             }
             let titleWidth = measuredTitleWidth
@@ -324,7 +332,15 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
         titleLabel.textColor = foreground.nsColor(for: theme)
         iconView.contentTintColor = foreground.nsColor(for: theme)
         let symbol = isStop ? "stop.fill" : presentation.symbolName
-        iconView.image = CanvasSymbolImage.image(named: symbol, pointSize: CGFloat(pageZoom.scaled(isStop ? 9 : 11)), weight: .semibold)
+        let pointSize = CGFloat(pageZoom.scaled(isStop ? 9 : 11))
+        // Icon-only, the glyph keeps the 12 pt fit it always had, ink-centred
+        // on the circle; the labelled capsule keeps the plain symbol beside its word.
+        let image = insideIconOnly
+            ? CanvasSymbolImage.inkCentredImage(
+                named: symbol, pointSize: pointSize, weight: .semibold, fitting: insideGlyphSide, canvas: insideSide)
+            : CanvasSymbolImage.image(named: symbol, pointSize: pointSize, weight: .semibold)
+        if iconView.image !== image { iconView.image = image; needsLayout = true }
+        iconView.imageScaling = insideIconOnly ? .scaleNone : .scaleProportionallyDown
         alphaValue = dimsWhenDisabled && !isEnabled ? Self.disabledAlpha : 1
     }
 
@@ -343,6 +359,8 @@ final class ComposerActionButton: NSControl, TokenThemed, AgentPageZoomScalable 
         titleLabel.font = .token(.label, zoom: pageZoom)
         invalidateIntrinsicContentSize()
         needsLayout = true
+        // The inside glyph image is drawn at the zoomed size.
+        if insideShape != nil { applyTokens() }
     }
 
     private func applyPresentation() {
