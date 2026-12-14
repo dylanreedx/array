@@ -1016,6 +1016,12 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
         messagePrompts.append(prompt)
         return .allowForSession
     }
+    // The `agent.stop all` above paused this child's queue, and since 0.7.73 a
+    // stopped helper HOLDS messages until a person resumes it (delivery "held").
+    // Resume it the way the rail's Resume does, so this section witnesses the
+    // live-child delivery path.
+    supervisor.resumeQueueByPerson(childId)
+    try await waitChildIdle()
     let beforeMessage = baselines()
     let logLinesBefore = childPromptLog().split(separator: "\n").count
     let delivered = try result(

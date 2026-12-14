@@ -430,14 +430,16 @@ extension AppDelegate {
 
         // 14. When the row is short the mic yields to the provider controls,
         //     and the chord still dictates. The inside controls are compact
-        //     enough that 320 pt at 100% fits the mic, so the row is made
-        //     genuinely short: the 320 pt floor at 150% text.
+        //     enough that this fixture's footer fits the mic even at the 320 pt
+        //     floor at the 150% maximum text (row 263 pt, mic needs 96 + 138.5),
+        //     so the row is made genuinely short: 282 pt at 150% text (row 225: under the 234.5 the mic
+        //     needs, over the 216 the pill needs).
         let wide = tileView.frame
         _ = tileView.setPageZoom(AgentPageZoom(percent: 150))
-        tileView.frame.size.width = 320
+        tileView.frame.size.width = 282
         tileView.layoutSubtreeIfNeeded()
         tileView.layoutSubtreeIfNeeded()
-        try expect(button.isHidden, "at the 320 pt floor at 150% the mic must yield to the provider controls")
+        try expect(button.isHidden, "on a short row at 150% the mic must yield to the provider controls")
         try chord()
         spin()
         try expect(composer.dictationState == .listening, "⇧⌘D must still dictate when the mic has yielded")
