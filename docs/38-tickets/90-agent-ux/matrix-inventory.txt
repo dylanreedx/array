@@ -313,6 +313,7 @@ check --long-transcript-performance-check
 check --managed-agent-model-spawn-check
 check --managed-agent-page-zoom-check
 check --managed-codex-hooks-check
+check --managed-mode-gemini-check
 check --managed-codex-launch-check
 check --managed-compaction-tools-check
 check --managed-duckherd-check
@@ -994,6 +995,7 @@ leg run_app_check .build/debug/Array --long-transcript-performance-check
 leg run_app_check .build/debug/Array --managed-agent-model-spawn-check
 leg run_app_check .build/debug/Array --managed-agent-page-zoom-check
 leg run_app_check .build/debug/Array --managed-codex-hooks-check
+leg run_app_check .build/debug/Array --managed-mode-gemini-check
 leg run_app_check .build/debug/Array --managed-codex-launch-check
 leg run_app_check .build/debug/Array --managed-compaction-tools-check
 leg run_app_check .build/debug/Array --managed-lead-context-transition-check
