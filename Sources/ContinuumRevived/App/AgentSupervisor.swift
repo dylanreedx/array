@@ -3343,15 +3343,10 @@ final class AgentSupervisor {
             thinking: record.thinking,
             catalog: catalog
         ) {
-        case .resolved(let modelId, _):
-            var config = GeminiAgentRunner.Config(
-                model: modelId,
-                catalogModel: record.model,
-                cwd: URL(fileURLWithPath: record.lastObservedWhere, isDirectory: true),
-                sessionId: record.providerSessionId,
-                workspaceMCP: workspaceMCP,
-                processOwner: AgentProcessAttribution.ownerTag(for: record.id)
-            )
+        case .resolved:
+            guard var config = geminiRunnerConfig(for: record, workspaceMCP: workspaceMCP, catalog: catalog) else {
+                return RefusingAgentRunner(reason: "Gemini could not resolve model \(record.model).")
+            }
             // Resolved per process launch, off the main thread (see codexRunnerConfig).
             config.hostInstructions = { hostInstructions.geminiText() }
             return GeminiAgentRunner(config: config)
@@ -3372,7 +3367,7 @@ final class AgentSupervisor {
         ) else {
             return nil
         }
-        return GeminiAgentRunner.Config(
+        var config = GeminiAgentRunner.Config(
             model: modelId,
             catalogModel: record.model,
             cwd: URL(fileURLWithPath: record.lastObservedWhere, isDirectory: true),
@@ -3380,6 +3375,12 @@ final class AgentSupervisor {
             workspaceMCP: workspaceMCP,
             processOwner: AgentProcessAttribution.ownerTag(for: record.id)
         )
+        // A runner is built per launch from the record as `send` captures it,
+        // so `record.mode` here is the mode this process runs under.
+        if record.parentAgentID == nil, record.mode == .managed {
+            config.managedLeadBrief = ManagedLeadHookState.brief
+        }
+        return config
     }
 
     /// What a claude-backed runner is built with. The catalogue's provider
@@ -13694,7 +13695,7 @@ final class AgentSupervisor {
 
     func effectiveMode(for id: AgentID) -> AgentMode {
         guard let record = records[id], record.parentAgentID == nil,
-              record.harness == .claudeCode || record.harness == .codex else { return .free }
+              record.harness == .claudeCode || record.harness == .codex || record.harness == .gemini else { return .free }
         return isRunning(id) ? (runningModes[id] ?? record.mode) : record.mode
     }
 
@@ -13957,11 +13958,15 @@ final class AgentSupervisor {
         managedHookStates.removeValue(forKey: id)
         guard persist(record) else { return false }
         setRecord(record, for: id)
-        if record.harness == .claudeCode || record.harness == .codex { pendingModeRestarts.insert(id) }
+        if record.harness == .claudeCode || record.harness == .codex || record.harness == .gemini {
+            pendingModeRestarts.insert(id)
+        }
         // Codex already starts a fresh app-server and resumes codexThreadId on
         // every submitted turn. send snapshots the new policy in runningModes;
         // the existing trusted hooks consult that snapshot, not this live record.
-        // Pi retains free execution behavior.
+        // Gemini's agy keeps one process per agent; the restart above makes the
+        // next turn resume the session with the new mode's systemPrompt text
+        // (`geminiRunnerConfig`). Pi retains free execution behavior.
         NotificationCenter.default.post(name: Self.managedModeDidChange, object: self, userInfo: ["agentID": id])
         return true
     }

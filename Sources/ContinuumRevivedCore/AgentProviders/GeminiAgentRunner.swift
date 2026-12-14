@@ -339,6 +339,12 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
         /// launch like Claude's and Codex's. Joined after the workspace guidance
         /// in agy's one `systemPrompt.append`.
         public var hostInstructions: @Sendable () -> String? = { nil }
+        /// The Managed lead brief, set only for a top-level lead whose captured
+        /// mode is Managed. agy has no SessionStart hook, so the brief rides the
+        /// session's `systemPrompt.append` instead of Claude/Codex's
+        /// `additionalContext`. A mode change relaunches the process, and the
+        /// relaunched session carries the new mode's text.
+        public var managedLeadBrief: String?
 
         public init(
             model: String,
@@ -367,11 +373,12 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
     /// `_meta.antigravity.systemPrompt.append` and read from a session's
     /// `_meta` (agy 1.5.26 logs "'append' key must be a string" otherwise).
     /// Carries what Claude's `--append-system-prompt` carries: the workspace
-    /// guidance (a lean helper's rides its MCP instructions instead), then
-    /// the host text. Nil when there is neither.
-    public static func systemPromptMeta(workspaceMCP: WorkspaceMCPConfiguration?, hostInstructions: String?) -> [String: Any]? {
+    /// guidance (a lean helper's rides its MCP instructions instead), then a
+    /// Managed lead's brief, then the host text. Nil when there is none.
+    public static func systemPromptMeta(workspaceMCP: WorkspaceMCPConfiguration?, managedLeadBrief: String? = nil,
+                                        hostInstructions: String?) -> [String: Any]? {
         let guidance = workspaceMCP.map { $0.leanHelper ? [] : [WorkspaceMCPConfiguration.agentGuidance(lightHelpers: false)] } ?? []
-        let appended = (guidance + (hostInstructions.map { [$0] } ?? [])).joined(separator: "\n\n")
+        let appended = (guidance + [managedLeadBrief, hostInstructions].compactMap { $0 }).joined(separator: "\n\n")
         return appended.isEmpty ? nil : ["antigravity": ["systemPrompt": ["append": appended]]]
     }
 
@@ -833,7 +840,8 @@ public final class GeminiAgentRunner: AgentIdleExitReporting, @unchecked Sendabl
 
             let mcpServers = config.workspaceMCP?.geminiACPMCPServers ?? []
             let systemMeta = Self.systemPromptMeta(
-                workspaceMCP: config.workspaceMCP, hostInstructions: config.hostInstructions())
+                workspaceMCP: config.workspaceMCP, managedLeadBrief: config.managedLeadBrief,
+                hostInstructions: config.hostInstructions())
             var establishedSessionId: String?
             var lostSession = false
 
