@@ -176,6 +176,7 @@ check --companion-task-ledger-check
 check --companion-task-publication-check
 check --completion-awareness-check
 check --composer-dictation-check
+check --composer-glyph-ink-check
 check --composer-image-components-check
 check --composer-inside-check
 check --composer-key-routing-check
@@ -863,6 +864,7 @@ leg run_app_check .build/debug/Array --companion-sync-health-check
 leg run_app_check .build/debug/Array --companion-task-host-check
 leg run_app_check .build/debug/Array --completion-awareness-check
 leg run_app_check .build/debug/Array --composer-dictation-check
+leg run_app_check .build/debug/Array --composer-glyph-ink-check
 leg run_app_check .build/debug/Array --composer-image-components-check
 leg run_app_check .build/debug/Array --composer-inside-check
 leg run_app_check .build/debug/Array --composer-key-routing-check

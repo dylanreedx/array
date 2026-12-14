@@ -2051,6 +2051,8 @@ run_app_check .build/debug/Array --border-census-check
 # it while one edge of the composer read half as strong as the others.
 run_app_check .build/debug/Array --composer-outline-check
 run_app_check .build/debug/Array --composer-inside-check
+# The mic, Send and Stop glyphs: rendered ink centred, not image frames.
+run_app_check .build/debug/Array --composer-glyph-ink-check
 run_app_check .build/debug/Array --corner-style-check
 # Channel split: the bare binary must resolve the DEV store ("Array Dev").
 run_app_check .build/debug/Array --app-support-channel-check
