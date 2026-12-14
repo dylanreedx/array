@@ -1603,6 +1603,7 @@ if [[ "$MANAGED_MODE_ONLY" -eq 1 ]]; then
   run_app_check .build/debug/Array --managed-codex-launch-check
   run_app_check .build/debug/Array --managed-codex-hooks-check
   run_app_check .build/debug/Array --managed-mode-gemini-check
+  run_app_check .build/debug/Array --harness-parity-check
   run_app_check .build/debug/Array --first-helper-isolation-check
   run_app_check .build/debug/Array --helper-retry-check
 run_app_check .build/debug/Array --helper-context-diet-check
@@ -1981,6 +1982,7 @@ run_app_check .build/debug/Array --codex-process-isolation-check
 run_app_check .build/debug/Array --managed-codex-launch-check
 run_app_check .build/debug/Array --managed-codex-hooks-check
 run_app_check .build/debug/Array --managed-mode-gemini-check
+run_app_check .build/debug/Array --harness-parity-check
 run_app_check .build/debug/Array --first-helper-isolation-check
 run_leg python3 scripts/check-fake-cli-leaks-test.py
 run_leg python3 scripts/check-fake-cli-leaks-test.py --real-bench .build/debug/Array

@@ -235,6 +235,7 @@ check --gemini-stop-check
 check --gesture-defer-tools-check
 check --gesture-replay-parity-check
 check --gesture-telemetry-check
+check --harness-parity-check
 check --header-click-focus-check
 check --held-helper-truth-check
 check --helper-checkout-reclaim-check
@@ -313,7 +314,6 @@ check --long-transcript-performance-check
 check --managed-agent-model-spawn-check
 check --managed-agent-page-zoom-check
 check --managed-codex-hooks-check
-check --managed-mode-gemini-check
 check --managed-codex-launch-check
 check --managed-compaction-tools-check
 check --managed-duckherd-check
@@ -321,6 +321,7 @@ check --managed-duckherd-live-check
 check --managed-lead-context-transition-check
 check --managed-lead-plan-check
 check --managed-lead-tool-loading-check
+check --managed-mode-gemini-check
 check --managed-mode-hooks-check
 check --managed-mode-launch-check
 check --managed-mode-persistence-check
@@ -918,6 +919,7 @@ leg run_app_check .build/debug/Array --gemini-stop-check
 leg run_app_check .build/debug/Array --gesture-defer-tools-check
 leg run_app_check .build/debug/Array --gesture-replay-parity-check
 leg run_app_check .build/debug/Array --gesture-telemetry-check
+leg run_app_check .build/debug/Array --harness-parity-check
 leg run_app_check .build/debug/Array --header-click-focus-check
 leg run_app_check .build/debug/Array --held-helper-truth-check
 leg run_app_check .build/debug/Array --helper-checkout-reclaim-check
@@ -995,12 +997,12 @@ leg run_app_check .build/debug/Array --long-transcript-performance-check
 leg run_app_check .build/debug/Array --managed-agent-model-spawn-check
 leg run_app_check .build/debug/Array --managed-agent-page-zoom-check
 leg run_app_check .build/debug/Array --managed-codex-hooks-check
-leg run_app_check .build/debug/Array --managed-mode-gemini-check
 leg run_app_check .build/debug/Array --managed-codex-launch-check
 leg run_app_check .build/debug/Array --managed-compaction-tools-check
 leg run_app_check .build/debug/Array --managed-lead-context-transition-check
 leg run_app_check .build/debug/Array --managed-lead-plan-check
 leg run_app_check .build/debug/Array --managed-lead-tool-loading-check
+leg run_app_check .build/debug/Array --managed-mode-gemini-check
 leg run_app_check .build/debug/Array --managed-mode-hooks-check
 leg run_app_check .build/debug/Array --managed-mode-launch-check
 leg run_app_check .build/debug/Array --managed-mode-persistence-check
