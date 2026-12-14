@@ -321,10 +321,10 @@ extension AppDelegate {
         _ = settlePill()
 
         // 10. The mic button starts a session without taking the keyboard, and
-        //     Send while live finishes instead of sending. The mic shares Send's
-        //     slot (2026-12-01 "Inside"): with words in the draft the slot is
-        //     Send, so empty the draft to reach the mic.
-        try expect(button.isHidden, "with words in the draft and no session the mic must give its slot to Send")
+        //     Send while live finishes instead of sending. The mic stays shown
+        //     with words in the draft (0.7.73 feedback); empty the draft so the
+        //     session's words are the only ones.
+        try expect(!button.isHidden, "with words in the draft and no session the mic must stay shown")
         composer.textView.selectAll(nil)
         composer.textView.deleteBackward(nil)
         spin()
@@ -398,11 +398,10 @@ extension AppDelegate {
         spin()
         try expect(composer.dictationState == .idle, "Esc must end the recovered session")
 
-        // 13. One slot, two jobs (2026-12-01 "Inside"): with words in the draft
-        //     and no session the slot is Send; an empty draft gives it back to
-        //     the mic.
-        try expect(!text.isEmpty && button.isHidden && tileView.qaPageZoomActionButton?.isHidden == false,
-                   "with a draft and no session the slot must be Send, not the mic")
+        // 13. With words in the draft and no session the mic stays beside the
+        //     action (0.7.73 feedback); an empty draft keeps the mic.
+        try expect(!text.isEmpty && !button.isHidden && tileView.qaPageZoomActionButton?.isHidden == false,
+                   "with a draft and no session both the mic and the action must show")
         composer.textView.selectAll(nil)
         composer.textView.deleteBackward(nil)
         spin()
@@ -412,7 +411,7 @@ extension AppDelegate {
         let action = tileView.qaPageZoomActionButton
         try expect(!button.isHidden
                    && (action?.presentation.primaryAction == .send ? action?.isHidden == true : action?.isHidden == false),
-                   "an empty draft must give the slot back to the mic (draft '\(composer.qaDraftText)', mic hidden \(button.isHidden), action \(tileView.qaPageZoomActionButton.map { "\($0.presentation.primaryAction) hidden \($0.isHidden)" } ?? "nil"), state \(composer.dictationState))")
+                   "an empty draft must show the mic (draft '\(composer.qaDraftText)', mic hidden \(button.isHidden), action \(tileView.qaPageZoomActionButton.map { "\($0.presentation.primaryAction) hidden \($0.isHidden)" } ?? "nil"), state \(composer.dictationState))")
 
         // 13b. Settings off: no button, and the chord is the text system's again.
         defaults.set(false, forKey: DictationConfig.enabledKey)

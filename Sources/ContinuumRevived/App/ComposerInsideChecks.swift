@@ -13,8 +13,9 @@ import ContinuumRevivedCore
 /// 2. at rest nothing draws an outline (box, editor, pickers, mic), and the
 ///    pickers paint no fill; focusing the editor puts the focus ring on the box;
 /// 3. Stop is the neutral circle, never the failed red;
-/// 4. one slot, two jobs: mic on an empty draft, Send once text is typed,
-///    Stop while working (mic beside it only while the draft is empty);
+/// 4. the mic is always there while dictation is offered and fits: alone on
+///    an empty draft, with Send beside it once text is typed, with Stop
+///    beside it while working (draft or not);
 /// 5. the busy draft's split Steer control: Stop, then one accent capsule with
 ///    the menu chevron inside it, and the chevron opens Array's choice menu;
 /// 6. narrow tiles collapse the harness to its mark before the model loses
@@ -140,17 +141,21 @@ enum ComposerInsideChecks {
         settle()
         try expect((box.layer?.borderWidth ?? 1) == 0, "the ring must leave with focus")
 
-        // 4a. Ready, empty draft: the slot is the mic.
+        // 4a. Ready, empty draft: the mic alone.
         try expect(!mic.isHidden && action.isHidden,
-                   "an empty ready draft must show the mic in Send's slot (mic hidden \(mic.isHidden), send hidden \(action.isHidden))")
-        // 4b. Typing through the text system turns the slot into Send.
+                   "an empty ready draft must show the mic alone (mic hidden \(mic.isHidden), send hidden \(action.isHidden))")
+        // 4b. Typing through the text system adds Send beside the mic; the mic stays.
         _ = app.focusBroker.requestFocus(.tile(tileId), reason: .userClick)
         settle()
         try expect(composer.textView.window?.firstResponder === composer.textView, "the editor must take focus to type")
         composer.qaTypeForChecks("fix the login bug")
         settle()
-        try expect(mic.isHidden && !action.isHidden && action.presentation.primaryAction == .send && action.isEnabled,
-                   "typing must turn the slot into an enabled Send (mic hidden \(mic.isHidden), action \(action.presentation.title))")
+        try expect(!mic.isHidden && !action.isHidden && action.presentation.primaryAction == .send && action.isEnabled,
+                   "typing must keep the mic and add an enabled Send (mic hidden \(mic.isHidden), action \(action.presentation.title))")
+        let rowGap = (row as? NSStackView)?.spacing ?? -1
+        try expect(abs(inBox(action).minX - inBox(mic).maxX - rowGap) < 0.5
+                   && abs(inBox(action).midY - inBox(mic).midY) < 0.5,
+                   "Send must sit on the mic's trailing side at the row's spacing, centred with it (mic \(inBox(mic)), send \(inBox(action)))")
         try expect(contained(action), "Send must be inside the box frame")
         try expect(hex(action.layer?.backgroundColor) == hex(AccentToken.accentInput.color.cgColor(for: theme)),
                    "Send must be the row's one accent")
@@ -161,7 +166,7 @@ enum ComposerInsideChecks {
         composer.textView.selectAll(nil)
         composer.textView.deleteBackward(nil)
         settle()
-        try expect(!mic.isHidden && action.isHidden, "clearing the draft must give the slot back to the mic")
+        try expect(!mic.isHidden && action.isHidden, "clearing the draft must leave the mic alone")
 
         // 3 + 4c. Working, empty draft: Stop (neutral), mic beside it.
         tileView.qaApplyTurnSnapshotForChecks(working)
@@ -178,7 +183,8 @@ enum ComposerInsideChecks {
         // 5. Working with a draft: Stop + one split Steer capsule, chevron inside.
         composer.qaTypeForChecks("also check the iOS build")
         settle()
-        try expect(mic.isHidden, "a typed busy draft must hide the mic")
+        try expect(!mic.isHidden && inBox(mic).maxX <= inBox(action).minX + 0.5,
+                   "a typed busy draft must keep the mic, before Stop")
         try expect(!sendChoice.isHidden && sendChoice.qaPrimaryTitle == "Steer", "a typed busy draft must offer Steer")
         try expect(action.isCompact && action.presentation.primaryAction == .stop, "Stop must stay, as a circle, beside Steer")
         let capsule = sendChoice.primaryButton.convert(sendChoice.primaryButton.bounds, to: box)
@@ -253,7 +259,7 @@ enum ComposerInsideChecks {
         try expect(mic.isHidden && !action.isHidden && action.presentation.primaryAction == .send,
                    "with dictation off the slot must be Send (disabled until there is text)")
 
-        return "controls inside the box; no resting outline; ring on focus; neutral Stop; mic→Send→Stop slot; split Steer with the shared menu; unified provider+model trigger (model kept a name to \(modelLostAt.map { "\(Int($0)) pt" } ?? "320 pt")); stall chips one step off the box"
+        return "controls inside the box; no resting outline; ring on focus; neutral Stop; mic always shown beside Send/Stop; split Steer with the shared menu; unified provider+model trigger (model kept a name to \(modelLostAt.map { "\(Int($0)) pt" } ?? "320 pt")); stall chips one step off the box"
     }
 
     private static func allSubviews(of view: NSView) -> [NSView] {

@@ -5338,23 +5338,18 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
         applyMicSendSlot()
     }
 
-    /// N4 (Dylan's 11-19 reference), "one button with two jobs": the mic and
-    /// Send share one slot inside the composer box. While the draft is empty
-    /// the slot is the mic; once there is text it is Send; while a turn works
-    /// Stop shows, with the mic beside it only while the draft is empty. A live
-    /// session keeps the mic (its pill grows out of it) and so does a failed
-    /// one (the mic says what to fix and opens the setting); Send still shows
-    /// beside it whenever there is a draft. Dictation stays on ⇧⌘D whenever the
-    /// mic is not shown, and each control keeps its own tooltip and VoiceOver
-    /// label.
+    /// The mic and Send/Stop inside the composer box. Whenever dictation is
+    /// offered and fits the footer the mic is always shown: a draft with text
+    /// must still be dictatable into (Dylan, 0.7.73: the mic vanishing once text
+    /// was typed "is not ideal"). Send shows beside it, on the mic's trailing
+    /// side, whenever there is a draft; Stop shows beside it whenever a turn
+    /// works. With an empty ready draft the mic stands alone. Where the mic is
+    /// not offered or does not fit, Send always shows (disabled until there is
+    /// text) and dictation stays on ⇧⌘D. Each control keeps its own tooltip and
+    /// VoiceOver label.
     private func applyMicSendSlot() {
         guard let button = v2ActionButton else { return }
-        let keepsMic: Bool
-        switch v2DictationButton.dictationState {
-        case .preparing, .listening, .finalizing, .error: keepsMic = true
-        case .idle: keepsMic = false
-        }
-        let micShown = ComposerDictationController.isOffered && dictationFitsFooter && (!slotHasDraft || keepsMic)
+        let micShown = ComposerDictationController.isOffered && dictationFitsFooter
         let actionShown = button.presentation.primaryAction != .send || slotHasDraft || !micShown
         if v2DictationButton.isHidden == micShown { v2DictationButton.isHidden = !micShown }
         if button.isHidden == actionShown { button.isHidden = !actionShown }
@@ -5362,6 +5357,8 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
 
     /// Decided from the row's width and the other controls' fixed widths, never
     /// from the mic's own visibility, so hiding it cannot flip the decision.
+    /// The mic and the action button are both counted, because both can show
+    /// at once (mic + Send with a draft, mic + Stop while working).
     private func fitDictationButton(rowWidth: CGFloat) {
         guard let actionButton = v2ActionButton, let row = v2FooterRow, rowWidth > 0 else { return }
         let gap = row.spacing
