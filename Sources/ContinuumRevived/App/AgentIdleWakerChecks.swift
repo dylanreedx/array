@@ -181,6 +181,39 @@ enum AgentIdleWakerChecks {
         let appWakes = wakes().count
         print("open-app wake check: launchd app tracked=\(appWasTracked), waitingOnChild=\(appCausedWaiting), wakes=\(appWakes)")
 
+        // An Array the agent launched (dev-app.sh) starts a daemon, as its tmux
+        // server does: the real binary, the agent's environment, and a child
+        // launchd adopts. In 0.7.73 the daemon kept the agent's tag, was listed
+        // as its job, and woke it on exit.
+        let daemonPIDFile = root.appendingPathComponent("daemon-pid")
+        var probeEnvironment = environment
+        if let keep = ProcessInfo.processInfo.environment["CONTINUUM_QA_KEEP_AGENT_ENVIRONMENT"] {
+            probeEnvironment["CONTINUUM_QA_KEEP_AGENT_ENVIRONMENT"] = keep
+        }
+        let arrayBinary = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        try runFixtureCommand(arrayBinary, [AgentEnvironmentBoundary.daemonProbeFlag, daemonPIDFile.path],
+                              environment: probeEnvironment)
+        let daemon = try await fixtureProcess(daemonPIDFile, executable: URL(fileURLWithPath: arrayBinary), reader: reader)
+        defer {
+            if AgentProcessControl.isSameProcess(daemon.pid, startedAt: daemon.startedAt) { kill(daemon.pid, SIGTERM) }
+        }
+        let daemonAge = Date().timeIntervalSince(daemon.startedAt)
+        try await Task.sleep(for: .seconds(max(0, AgentProcessAttribution.minimumJobAge - daemonAge) + 0.2))
+        await refresh(tracker)
+        let daemonTagged = daemon.ownerTag == tag
+        let daemonTracked = tracker.jobs(for: agent).contains { $0.pids.contains(daemon.pid) }
+        kill(daemon.pid, SIGTERM)
+        guard await until({ !AgentProcessControl.isSameProcess(daemon.pid, startedAt: daemon.startedAt) }) else {
+            throw Failure(description: "the launched app's daemon did not exit")
+        }
+        await refresh(tracker)
+        try await Task.sleep(for: .seconds(2 * supervisor.idleWaker.batchWindow))
+        let daemonWakes = wakes().count - appWakes
+        print("open-app wake check: launched Array's daemon ppid=\(daemon.parentPid) tagged=\(daemonTagged), tracked=\(daemonTracked), wakes=\(daemonWakes)")
+        guard daemon.parentPid == 1, !daemonTagged, !daemonTracked, daemonWakes == 0 else {
+            throw Failure(description: "a daemon started by an Array the agent launched must not be the agent's job or wake it")
+        }
+
         // The same binary now stands in for a shell-launched Xcode build tool.
         // Its stop file lets it exit normally after the tracker lists it.
         let toolchain = root.appendingPathComponent("ToolchainFixture.app/Contents/Developer/usr/bin")

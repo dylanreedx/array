@@ -132,8 +132,11 @@ that the exit status is unknown. An eligible wake enters the normal managed
 turn path (**SRC-01**). Busy or held agents and CLI-owned background work
 stay quiet. GUI processes handed off to LaunchServices stay out of the agent's
 job list. A job whose root stays alive after losing attribution also stays
-quiet. The witnesses are
-`--idle-waker-check` and `--agent-idle-waker-open-app-check`.
+quiet. A Claude CLI's own stdin-fed helpers (its `git fsmonitor--daemon`, stdio
+MCP servers) are never jobs, and an Array the agent launched drops the agent's
+tag at startup, so its tmux server never wakes the agent. The witnesses are
+`--idle-waker-check`, `--agent-idle-waker-open-app-check` and CoreChecks
+`--agent-process-tracking-check`.
 
 The stale board task nudge (`BoardUpkeep`, 2026-11-23) is an internal agent
 message too, so it has no path ID: it adds no Mac banner, sound, badge, phone

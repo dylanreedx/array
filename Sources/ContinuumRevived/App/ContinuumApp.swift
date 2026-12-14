@@ -813,6 +813,10 @@ enum ContinuumApp {
     @MainActor
     static func main() {
         OrphanedAgentReaperChecks.runAsSleeperIfAsked()
+        // Before anything is spawned: whatever this app starts is its own, not
+        // the work of an agent that launched it.
+        AgentEnvironmentBoundary.dropInheritedOwnership()
+        AgentEnvironmentBoundary.runDaemonProbeIfAsked()
         // Before anything that could start a process: a live leg needs its opt-in.
         LiveCheckGate.enforce(legs: LiveCheckGate.appLegs)
         if CommandLine.arguments.contains("--live-check-guard-check") {
