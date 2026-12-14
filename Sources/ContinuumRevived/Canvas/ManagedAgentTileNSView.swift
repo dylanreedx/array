@@ -1624,7 +1624,7 @@ final class ManagedAgentTileNSView: TileNSView, CornerStyled {
     /// new thread, and the flip-back reader is claude's. Pi has no TUI resume.
     private var supportsTerminalFace: Bool {
         guard terminalFaceEnvironment != nil, let agentID = attachedAgentID ?? projectedAgentID else { return false }
-        return agentSource?.records[agentID]?.harness == .claudeCode
+        return agentSource?.records[agentID]?.harness?.supports(.terminalFace) == true
     }
 
     private func refreshFaceSwitch() {

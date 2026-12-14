@@ -726,15 +726,24 @@ private struct SettingsAccountRows: View {
     @State private var renameTarget: SettingsAccountRow?
     @State private var renameText = ""
 
+    static func accountName(_ harness: AgentHarness) -> String {
+        switch harness {
+        case .claudeCode: return "Claude"
+        case .codex: return "Codex"
+        case .gemini: return "Gemini"
+        case .pi: return "Pi"
+        }
+    }
+
     var body: some View {
         let _ = model.revision
         let rows = model.accountRows?() ?? []
         VStack(alignment: .leading, spacing: 10) {
-            ForEach([AgentHarness.claudeCode, .codex], id: \.self) { harness in
+            ForEach(AgentHarness.allCases.filter { $0.supports(.accountSwitching) }, id: \.self) { harness in
                 let mine = rows.filter { $0.harness == harness }
                 if !mine.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(harness == .claudeCode ? "Claude" : "Codex")
+                        Text(Self.accountName(harness))
                             .font(.callout.weight(.semibold))
                             .foregroundStyle(.secondary)
                         ForEach(mine, id: \.id) { row in
@@ -753,13 +762,13 @@ private struct SettingsAccountRows: View {
                             Toggle(isOn: Binding(get: { isOn() }, set: { set($0) })) {
                                 SettingsRowLabel(
                                     title: "Move to another account when one runs out",
-                                    help: "If the selected account reaches its limit, Array picks the signed-in account with the most room for every \(harness == .claudeCode ? "Claude" : "Codex") agent. Running turns finish on their original account.")
+                                    help: "If the selected account reaches its limit, Array picks the signed-in account with the most room for every \(Self.accountName(harness)) agent. Running turns finish on their original account.")
                             }
                             .toggleStyle(.switch)
                             .settingsRenderedText("account.fallback.\(harness.rawValue)", isOn() ? "fallback on" : "fallback off", model: model)
                         }
                         if let add = model.onAddAccount {
-                            Button(harness == .claudeCode ? "Add Claude account…" : "Add Codex account…") { add(harness) }
+                            Button("Add \(Self.accountName(harness)) account…") { add(harness) }
                                 .settingsRenderedText("account.add.\(harness.rawValue)", "add", model: model)
                         }
                     }

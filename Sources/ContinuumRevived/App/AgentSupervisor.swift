@@ -1649,7 +1649,7 @@ final class AgentSupervisor {
         standardsOfferedAtLaunch[id] = standards
         var workspaceMCP = workspaceMCPConfigurationProvider?(id, record.harness ?? .pi, standards)
         // Only Claude reads the always-load pin; a helper is Free and parented.
-        if record.mode == .managed, record.parentAgentID == nil, record.harness == .claudeCode {
+        if record.mode == .managed, record.parentAgentID == nil, record.harness?.supports(.managedToolPinning) == true {
             if chooserEnabled(for: id) {
                 workspaceMCP = workspaceMCP?.choosingTasks().alwaysLoading(ManagedLeadHookState.alwaysLoadedTools + ["array_plan"])
                 ManagedChooserCoverage.shared.prepare(root: record.checkoutRoot)
@@ -3937,7 +3937,7 @@ final class AgentSupervisor {
     /// A live or pooled runner keeps its own login. Otherwise the agent is
     /// shown with the account its next launch will use.
     func account(forAgent id: AgentID) -> AgentAccount? {
-        guard let harness = records[id]?.harness, harness != .pi else { return nil }
+        guard let harness = records[id]?.harness, harness.supports(.accounts) else { return nil }
         if hasLiveRunner(id), let live = runnerAccounts[id], live.harness == harness { return live }
         return activeAccount(for: harness)
     }
@@ -4019,7 +4019,7 @@ final class AgentSupervisor {
     /// Called whenever a turn's state may have changed: ends a switch nothing
     /// waits on, and tells Settings either way.
     private func reconcileAccountSwitches() {
-        for harness in [AgentHarness.claudeCode, .codex] where accountSwitchStartedAt[harness] != nil {
+        for harness in AgentHarness.allCases where harness.supports(.accountSwitching) && accountSwitchStartedAt[harness] != nil {
             if agentsFinishingOnPreviousAccount(harness).isEmpty {
                 accountSwitchStartedAt[harness] = nil
                 accountSwitchNotes[harness] = nil
@@ -4034,7 +4034,7 @@ final class AgentSupervisor {
     /// Tells Settings and tiles when an agent has moved account, or its process
     /// started or ended, whatever caused it.
     private func announceAccountPlacement(_ id: AgentID) {
-        guard let harness = records[id]?.harness, harness != .pi else { return }
+        guard let harness = records[id]?.harness, harness.supports(.accounts) else { return }
         let placement = "\(account(forAgent: id)?.id ?? "") \(hasLiveRunner(id))"
         guard announcedAccounts[id] != placement else { return }
         announcedAccounts[id] = placement
@@ -4114,7 +4114,7 @@ final class AgentSupervisor {
     /// make the conversation resumable there when it last ran elsewhere.
     private func accountLaunch(_ launch: AgentRunnerLaunch) -> AgentRunnerLaunch {
         let id = launch.record.id
-        guard let harness = launch.record.harness, harness != .pi else { return launch }
+        guard let harness = launch.record.harness, harness.supports(.accounts) else { return launch }
         let active = activeAccount(for: harness)
         if harness == .claudeCode, let previous = runnerAccounts[id], previous.id != active.id {
             let location = Self.claudeSessionLocation(for: launch.record)
@@ -4153,7 +4153,7 @@ final class AgentSupervisor {
     /// What a launch of this record would decide now (`ManagedStrictLead`).
     private var launchedStrict: [AgentID: Bool] = [:]
     private func strictDecision(for record: AgentRecord) -> Bool {
-        record.harness == .claudeCode && record.parentAgentID == nil && record.mode == .managed
+        record.harness?.supports(.managedStrictLead) == true && record.parentAgentID == nil && record.mode == .managed
             && !chooserEnabled(for: record.id)
             && ManagedStrictLead.isEnabled(defaults: managedModeDefaults)
     }
@@ -4256,7 +4256,7 @@ final class AgentSupervisor {
     /// Settings ▸ Agents ▸ Accounts: per CLI, the account in use first, then
     /// the other saved logins.
     func settingsAccountRows() -> [SettingsAccountRow] {
-        [AgentHarness.claudeCode, .codex].flatMap { harness -> [SettingsAccountRow] in
+        AgentHarness.allCases.filter { $0.supports(.accountSwitching) }.flatMap { harness -> [SettingsAccountRow] in
             let active = activeAccount(for: harness)
             let finishing = agentsFinishingOnPreviousAccount(harness)
             let previousLabel = finishing.first.flatMap { runnerAccounts[$0]?.label }
@@ -4316,7 +4316,7 @@ final class AgentSupervisor {
 
     @discardableResult
     func refreshAccountUsage(account: AgentAccount, minimumInterval: TimeInterval, now: Date = Date()) -> Bool {
-        guard account.harness != .pi, !accountUsageInFlight.contains(account.id),
+        guard account.harness.supports(.accounts), !accountUsageInFlight.contains(account.id),
               AgentModelCatalog.refreshDue(
                 lastStartedAt: accountUsageLastStarted[account.id], minimumInterval: minimumInterval, now: now)
         else { return false }
@@ -4341,7 +4341,7 @@ final class AgentSupervisor {
         var seen: Set<String> = []
         var harnesses: Set<AgentHarness> = []
         for record in records.values {
-            guard let harness = record.harness, harness != .pi else { continue }
+            guard let harness = record.harness, harness.supports(.accounts) else { continue }
             harnesses.insert(harness)
             let id = record.id
             if hasLiveRunner(id), let live = runnerAccounts[id], seen.insert(live.id).inserted {
@@ -4423,7 +4423,7 @@ final class AgentSupervisor {
     /// probe can report exhaustion before a runner stops, so use the same
     /// app-wide switch here before admitting the launch.
     func delegationQuotaRefusal(for harness: AgentHarness) -> String? {
-        guard harness != .pi else { return nil }
+        guard harness.supports(.usageLimits) else { return nil }
         let picked = activeAccount(for: harness)
         if signedOutAccounts.contains(picked.id) {
             return "\(picked.label) is signed out. Choose a signed-in \(harness.rawValue) account in Settings."
@@ -6703,7 +6703,7 @@ final class AgentSupervisor {
     var awaitsSessionDiscovery: () -> Bool = { false }
 
     private func waitsForSessionDiscovery(_ record: AgentRecord) -> Bool {
-        (record.harness == .claudeCode || record.harness == .codex)
+        record.harness?.supports(.externalSessionDiscovery) == true
             && record.capabilities.locallyManaged && awaitsSessionDiscovery()
     }
 
@@ -7192,7 +7192,7 @@ final class AgentSupervisor {
     /// sees. The app holds the agent here so no runner of Array's starts beside
     /// that claude; `endTerminalFace` lets go, as it does for a shown face.
     func holdForTerminalFace(_ id: AgentID) {
-        guard records[id]?.harness == .claudeCode, terminalFaceAgents.insert(id).inserted else { return }
+        guard records[id]?.harness?.supports(.terminalFace) == true, terminalFaceAgents.insert(id).inserted else { return }
         if let idle = idleSessionRunners.removeValue(forKey: id) {
             idleReapTokens[id] = nil
             idle.stop()
@@ -7208,7 +7208,7 @@ final class AgentSupervisor {
     /// claude's (`.plans/79` BUILD decision 4).
     func terminalFaceReadiness(for id: AgentID) -> TerminalFaceReadiness {
         guard let record = records[id] else { return .unavailable("This agent is not available here.") }
-        guard record.harness == .claudeCode else {
+        guard record.harness?.supports(.terminalFace) == true else {
             return .unavailable("Only Claude Code agents have a Terminal face.")
         }
         guard record.capabilities.locallyManaged else {
@@ -7239,7 +7239,7 @@ final class AgentSupervisor {
     /// process is still writing. `reattaching` is the relaunch case: no runner
     /// can exist yet, and the queue and requests belonged to the last launch.
     func beginTerminalFace(for id: AgentID, reattaching: Bool = false) -> TerminalFaceLaunch? {
-        guard let record = records[id], record.harness == .claudeCode else { return nil }
+        guard let record = records[id], record.harness?.supports(.terminalFace) == true else { return nil }
         if reattaching {
             guard runners[id] == nil else { return nil }
         } else {
@@ -10041,7 +10041,7 @@ final class AgentSupervisor {
         switch record.harness {
         case .claudeCode: ids.insert(record.providerSessionId ?? claudeSessionId(for: record.id))
         case .codex: if let thread = record.codexThreadId, !thread.isEmpty { ids.insert(thread) }
-        default: break
+        case .gemini, .pi, nil: break
         }
         if let link = record.externalSession { ids.insert(link.sessionId) }
         return ids
@@ -11322,7 +11322,7 @@ final class AgentSupervisor {
             row = "Renamed to “\(new)” by \(name)"
             phrase = other == record.parentAgentID ? "renamed by your lead, “\(name)”" : "renamed by the agent “\(name)”"
         }
-        if let phrase, record.harness == .claudeCode || record.harness == .codex {
+        if let phrase, record.harness?.supports(.titleChangeNotice) == true {
             let known = record.pendingTitleNotice?.from ?? old
             record.pendingTitleNotice = known == new ? nil : AgentTitleNotice(from: known, to: new, by: phrase)
         } else {
@@ -11338,7 +11338,7 @@ final class AgentSupervisor {
     /// waits for the next turn.
     private func takeTitleChangeLine(into prompt: AgentPrompt, for id: AgentID) -> AgentPrompt {
         guard var record = records[id], let notice = record.pendingTitleNotice,
-              record.harness == .claudeCode || record.harness == .codex,
+              record.harness?.supports(.titleChangeNotice) == true,
               !prompt.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") else { return prompt }
         record.pendingTitleNotice = nil
         persist(record)
@@ -12156,7 +12156,7 @@ final class AgentSupervisor {
     }
 
     private func openUsagePause(for id: AgentID, error: String?, now: Date) -> Bool {
-        guard let record = records[id], let harness = record.harness, harness != .pi, record.supersededBy == nil,
+        guard let record = records[id], let harness = record.harness, harness.supports(.usageLimits), record.supersededBy == nil,
               record.capabilities.locallyManaged, !stopRequestedAgents.contains(id),
               var stop = AgentUsageLimitStop.classify(errorMessage: error, now: now) else { return false }
         stop.message = error
@@ -12254,7 +12254,7 @@ final class AgentSupervisor {
     }
 
     private func usageResumeTiming(_ id: AgentID, _ pause: AgentUsagePause, now: Date) -> (account: AgentAccount, readyAt: Date?)? {
-        guard pause.harness != .pi else { return nil }
+        guard pause.harness.supports(.usageLimits) else { return nil }
         let next = activeAccount(for: pause.harness)
         if signedOutAccounts.contains(next.id) { return (next, nil) }
         if let held = pause.accountId, held != next.id {
@@ -12301,7 +12301,7 @@ final class AgentSupervisor {
     private func nextFallbackOpening(now: Date) -> Date? {
         guard accountFallbackOn else { return nil }
         let waiting = Set(usagePauses.values.filter(\.resumesAutomatically).map(\.harness))
-        return waiting.subtracting([.pi]).flatMap { harness -> [Date] in
+        return waiting.filter { $0.supports(.usageLimits) }.flatMap { harness -> [Date] in
             let picked = activeAccount(for: harness)
             guard !accountLimitResets(picked.id, now: now).isEmpty else { return [] }
             return alternateAccounts(to: picked).compactMap { account in
@@ -12425,7 +12425,7 @@ final class AgentSupervisor {
             return head + ". The helper resumes on the same session when \(target.label) has room."
         }
         let base = pause.leadStatus(now: now)
-        guard pause.harness != .pi, let held else { return base }
+        guard pause.harness.supports(.usageLimits), let held else { return base }
         if let room = fallbackAccount(from: held, now: now) {
             return base + ". That is account \(name)'s limit only: \(room.label) has room (Settings > Agents > Accounts, or leave it to resume). It resumes on the same session; do not restart it."
         }
@@ -12443,7 +12443,7 @@ final class AgentSupervisor {
             usageFreed.remove(id)
         }
         // A spent pick with agents waiting moves as soon as another account can.
-        for harness in Set(usagePauses.values.filter(\.resumesAutomatically).map(\.harness)) where harness != .pi {
+        for harness in Set(usagePauses.values.filter(\.resumesAutomatically).map(\.harness)) where harness.supports(.usageLimits) {
             releaseRecoveredPin(harness, now: now)
             let picked = activeAccount(for: harness)
             _ = switchAccountForUsage(from: picked, resets: accountLimitResets(picked.id, now: now), now: now)
@@ -13695,7 +13695,7 @@ final class AgentSupervisor {
 
     func effectiveMode(for id: AgentID) -> AgentMode {
         guard let record = records[id], record.parentAgentID == nil,
-              record.harness == .claudeCode || record.harness == .codex || record.harness == .gemini else { return .free }
+              record.harness?.supports(.managedLead) == true else { return .free }
         return isRunning(id) ? (runningModes[id] ?? record.mode) : record.mode
     }
 
@@ -13733,13 +13733,13 @@ final class AgentSupervisor {
     private var chooserFinalizedRequests = Set<UUID>()
 
     func chooserEnabled(for id: AgentID) -> Bool {
-        guard let record = records[id], record.harness == .claudeCode,
+        guard let record = records[id], record.harness?.supports(.managedChooser) == true,
               record.parentAgentID == nil, effectiveMode(for: id) == .managed else { return false }
         if isRunning(id) { return chooserAtLaunch.contains(id) }
         return ManagedChooser.isEnabled(defaults: managedModeDefaults)
     }
     func chooserHookPolicy(for record: AgentRecord) -> String? {
-        guard record.harness == .claudeCode, record.parentAgentID == nil,
+        guard record.harness?.supports(.managedChooser) == true, record.parentAgentID == nil,
               chooserAtLaunch.contains(record.id),
               (runningModes[record.id] ?? record.mode) == .managed else { return nil }
         if chooserWriteFences[record.id]?.isEmpty == false { return "latched" }
@@ -13943,7 +13943,7 @@ final class AgentSupervisor {
             return record.latestTurnAt != nil || record.providerSessionId != nil || record.pendingSessionForkFrom != nil
         case .codex:
             return record.codexThreadId != nil
-        default:
+        case .gemini, .pi, nil:
             return false
         }
     }
@@ -13958,7 +13958,7 @@ final class AgentSupervisor {
         managedHookStates.removeValue(forKey: id)
         guard persist(record) else { return false }
         setRecord(record, for: id)
-        if record.harness == .claudeCode || record.harness == .codex || record.harness == .gemini {
+        if record.harness?.supports(.managedLead) == true {
             pendingModeRestarts.insert(id)
         }
         // Codex already starts a fresh app-server and resumes codexThreadId on
@@ -13973,7 +13973,7 @@ final class AgentSupervisor {
 
     func managedHookReply(for record: AgentRecord, payload: [String: Any]) -> [String: Any]? {
         guard record.parentAgentID == nil,
-              let harness = record.harness, harness == .claudeCode || harness == .codex,
+              let harness = record.harness, harness.managedLeadBriefChannel == .sessionStartHook,
               (runningModes[record.id] ?? record.mode) == .managed else { return nil }
         var state = managedHookStates[record.id] ?? ManagedLeadHookState()
         state.briefedSessions = records[record.id]?.managedBriefedSessions ?? []
@@ -17328,7 +17328,7 @@ final class AgentSupervisor {
     private func recipientHasUsage(_ id: AgentID) -> Bool {
         guard let record = records[id], let harness = record.harness else { return false }
         if usagePauses[id] != nil { return false }
-        guard harness != .pi else { return true }
+        guard harness.supports(.usageLimits) else { return true }
         return !accountIsLimited(activeAccount(for: harness).id)
     }
 

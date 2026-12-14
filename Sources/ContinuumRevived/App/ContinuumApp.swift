@@ -18535,7 +18535,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// passes the folder (CLAUDE_CONFIG_DIR / CODEX_HOME) and nothing else.
     private func signInToAccount(_ accountId: String) {
         guard let account = agentSupervisor.accounts.first(where: { $0.id == accountId }),
-              account.harness != .pi else { return }
+              account.harness.supports(.accounts) else { return }
         // Personal too: its own `auth login` in its own folder, not a bare
         // `claude` the user has to drive to /login.
         settingsModal?.close()
@@ -28206,7 +28206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Canv
     /// the supervisor's, by capability, so the server and the host agree on
     /// whether `wait_agents` exists for this agent.
     func workspaceMCPConfiguration(for agentID: AgentID, harness: AgentHarness, projectStandards: Bool) -> WorkspaceMCPConfiguration? {
-        guard harness == .claudeCode || harness == .codex || harness == .gemini,
+        guard harness.supports(.workspaceMCP),
               let executable = Self.workspaceMCPExecutablePath() else { return nil }
         return workspaceMCPHost.configuration(for: agentID, serverExecutable: executable,
                                               resultDelivery: agentSupervisor.resultDelivery(for: agentID),
