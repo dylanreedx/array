@@ -319,6 +319,12 @@ preview. Dylan's explicit design direction in this chat governs this rule.
    and [the rename note](docs/internals/workspace-agent-rename.md). A proactive
    agent rename never replaces a name the user typed.
 
+12. **Hand-listing harnesses.** `harness == .claudeCode || harness == .codex`
+   is how Gemini shipped without Managed mode. Ask the capability table
+   (`AgentHarness.support(_:)`) instead, and treat a new harness as done only
+   when `--harness-parity-check` is green. See "Adding a harness" in
+   [docs/internals/providers.md](docs/internals/providers.md).
+
 ## Running the app while Dylan is using it
 
 Two installs, split by ROLE. Never by project — see hazard 9.

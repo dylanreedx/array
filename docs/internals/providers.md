@@ -141,6 +141,48 @@ actual child replies, parent tool calls and answers, selected record identities,
 and delegation chips; a cross-harness follow-up asks the child's own runner for
 a second answer. Missing auth, unavailable models and exhausted usage fail visibly.
 
+## Adding a harness
+
+Gemini shipped in 0.7.69 with Managed mode still limited to Claude Code and
+Codex. Each feature chose its harnesses with a hand-written list
+(`harness == .claudeCode || harness == .codex`), so leaving Gemini out broke no
+build and turned no check red.
+
+Feature decisions now live in one table: `AgentHarnessCapability` and
+`AgentHarness.support(_:)` in
+`Sources/ContinuumRevivedCore/Agents/AgentHarnessCapabilities.swift`. Each entry
+is an exhaustive `switch` with no `default:`, so a new `AgentHarness` case does
+not compile until every feature is decided for it. A feature it does not get
+returns `.unsupported("reason")`, never a bare false. Code asks the table
+(`harness.supports(.managedLead)`) and never lists harnesses itself. Text that
+names the delegate targets is generated from it
+(`AgentHarness.delegateTargetPhrase`). The exception is
+`array-workspace-tools.json`, which pi also reads, so it stays static and the
+parity leg checks it.
+
+Runner plumbing stays with the runner: argv flags, transcript formats, hook
+payloads, session-file locations. Where that plumbing `switch`es over
+`AgentHarness`, list every case instead of using `default:`.
+
+To add a harness:
+
+1. Add the case. Fix every compile error by deciding each capability, the lead
+   brief channel, `HelperDefaultTier.costClass` and
+   `HarnessParityChecks.fixtureCatalogue`.
+2. Add its name to the `array_delegate` `harness` enum and guideline in
+   `array-workspace-tools.json` if it is a delegate target.
+3. Run `.build/debug/Array --harness-parity-check` in isolated state. It
+   iterates `AgentHarness.allCases` and drives the real surfaces: Managed policy
+   and the supervisor's effective mode, the SessionStart brief and edit-deny
+   hook, the workspace MCP gate, accounts and Settings account rows, the
+   Terminal face, delegation through the workspace API, the delegate schema as
+   the MCP binary serves it and as the JSON file holds it, the generated text,
+   and the New Agent palette. It prints a harness × surface table and fails on
+   any undecided cell or any surface that disagrees with the table.
+
+The harness is done when that parity table is fully decided and the leg is
+green, not when its runner works.
+
 ## Scheduled wakeups
 
 Claude's native `CronCreate`, `CronDelete`, `CronList` and `ScheduleWakeup`
