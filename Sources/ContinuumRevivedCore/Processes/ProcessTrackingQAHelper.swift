@@ -49,6 +49,25 @@ public enum ProcessTrackingQAHelper {
             do { try shell.run() } catch { Foundation.exit(70) }
             shell.waitUntilExit()
             Foundation.exit(0)
+        case "supervising-claude":
+            // Run with argv[0] `claude`: after the startup window, one helper
+            // fed over this CLI's own stdin (as Claude ties its fsmonitor
+            // daemon to itself) and one tool call on /dev/null, as Claude runs
+            // its Bash calls. Sleeps until the witness stops its group.
+            usleep(2_500_000)
+            let helper = Process()
+            helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+            helper.arguments = ["-c", "exec 3<&0; /bin/sleep 60 & wait"]
+            helper.standardInput = FileHandle.standardInput
+            let tool = Process()
+            tool.executableURL = URL(fileURLWithPath: "/bin/sh")
+            tool.arguments = ["-c", "/bin/sleep 61; true"]
+            tool.standardInput = FileHandle.nullDevice
+            do { try helper.run(); try tool.run() } catch { Foundation.exit(70) }
+            try? "\(helper.processIdentifier)".write(toFile: output + "/helper.pid", atomically: true, encoding: .utf8)
+            try? "\(tool.processIdentifier)".write(toFile: output + "/tool.pid", atomically: true, encoding: .utf8)
+            sleep(60)
+            Foundation.exit(0)
         case "list-fds":
             let open = (0..<1024).filter { fcntl(Int32($0), F_GETFD) != -1 }
             try? open.map(String.init).joined(separator: " ").write(toFile: output, atomically: true, encoding: .utf8)
