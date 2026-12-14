@@ -42,6 +42,7 @@ check --agent-observer-independence-check
 check --agent-paused-elsewhere-check
 check --agent-presence-check
 check --agent-process-tracker-check
+check --agent-process-tracking-check
 check --agent-prompt-image-contract-check
 check --agent-queue-drain-check
 check --agent-record-archive-check
@@ -1349,6 +1350,7 @@ leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-awareness-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-character-roster-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-character-theme-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-composer-draft-store-check
+leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-process-tracking-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-prompt-image-contract-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-report-contract-check
 leg run_leg .build/debug/ContinuumRevivedCoreChecks --agent-tool-detail-store-check

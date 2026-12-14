@@ -1858,6 +1858,10 @@ run_leg .build/debug/ContinuumRevivedCoreChecks --restored-bash-title-check
 # classifier case (a URL-shaped shell token) lives in the awareness checks.
 run_leg .build/debug/ContinuumRevivedCoreChecks --agent-awareness-check
 run_leg .build/debug/ContinuumRevivedCoreChecks --untrusted-input-check
+# Which agent owns a running process, its ports and Stop, over real processes.
+# A Claude CLI's stdin-fed helpers (its git fsmonitor daemon, stdio MCP
+# servers) are never an agent's background job; its tool calls still are.
+run_leg .build/debug/ContinuumRevivedCoreChecks --agent-process-tracking-check
 # Live-usage profile 2026-11-12: the activity fold copied every agent entry per
 # event (a rebuild went quadratic in agents). Scaling ratio at 575 vs 2,300 agents.
 run_leg .build/debug/ContinuumRevivedCoreChecks --activity-snapshot-scaling-check

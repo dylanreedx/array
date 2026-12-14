@@ -22,12 +22,16 @@ public struct ProcessSample: Equatable, Sendable {
     /// one of its descendants.
     public var hosted: Bool
     public var listeningPorts: [UInt16]
+    /// Standard input is a pipe or a socket rather than a file, `/dev/null` or a
+    /// terminal: whoever started the process still holds the other end.
+    public var stdinIsChannel: Bool
 
     public init(
         pid: Int32, parentPid: Int32, startedAt: Date, executablePath: String,
         arguments: [String], ownerTag: String?, ownerFace: String? = nil, listeningPorts: [UInt16] = [],
-        installTag: String? = nil, hosted: Bool = false
+        installTag: String? = nil, hosted: Bool = false, stdinIsChannel: Bool = false
     ) {
+        self.stdinIsChannel = stdinIsChannel
         self.installTag = installTag
         self.hosted = hosted
         self.pid = pid
@@ -90,7 +94,10 @@ public struct AgentBackgroundJob: Equatable, Sendable, Identifiable {
 /// managed CLI is launched with (inherited through `setsid` and adoption), and,
 /// for a process that does not show it, its nearest tagged ancestor.
 /// LaunchServices also passes on the shell environment, so an app bundle
-/// outside the agent's process tree starts a separate ownership boundary.
+/// outside the agent's process tree starts a separate ownership boundary. That
+/// boundary cannot see a daemon the app starts once it re-parents to launchd,
+/// which is why Array drops the tag from its own environment at launch
+/// (`AgentEnvironmentBoundary`).
 public enum AgentProcessAttribution {
     public static let ownerEnvironmentKey = "ARRAY_AGENT_ID"
     /// Which face of the agent's tile started the process. Set to `terminal`
@@ -107,6 +114,10 @@ public enum AgentProcessAttribution {
     /// (Codex's node wrapper execs its native binary immediately); a tool call
     /// cannot be issued before a model has answered.
     public static let cliInternalWindow: TimeInterval = 2
+
+    /// QA only: `CONTINUUM_QA_LEGACY_SUPERVISED_HELPERS=1` lists a Claude
+    /// CLI's stdin-fed helpers as jobs again (0.7.73), for the RED arm.
+    static let qaLegacySupervisedHelpers = ProcessInfo.processInfo.environment["CONTINUUM_QA_LEGACY_SUPERVISED_HELPERS"] == "1"
 
     /// Every process an agent owns, by owner tag. Processes under `hostPid`
     /// that carry no tag and have no tagged ancestor (terminal tiles, the app's
@@ -176,9 +187,23 @@ public enum AgentProcessAttribution {
         // The agent's own CLI processes: the one the host launched, plus what
         // that CLI execs into at once, plus the host's helpers.
         var cliPids: Set<Int32> = []
+        // Helpers the CLI supervises over their stdin, and everything under them.
+        var supervised: Set<Int32> = []
         func markInternal(_ sample: ProcessSample) {
             cliPids.insert(sample.pid)
+            let toolShellsReadNull = isClaudeCLI(sample)
             for child in children[sample.pid] ?? [] where owners[child.pid] != nil {
+                // Claude starts every tool call (Bash, background Bash, Monitor)
+                // with stdin on /dev/null. A child it still feeds through stdin
+                // is its own: a stdio MCP server, a hook, or the `git
+                // fsmonitor--daemon` it ties to itself with `exec 3<&0 … kill 0`,
+                // started whenever it first watches a repo and alive for an hour.
+                // Codex is left out: its non-terminal exec sessions take a piped
+                // stdin, so the same shape there is a command the model ran.
+                if toolShellsReadNull && child.stdinIsChannel && !qaLegacySupervisedHelpers {
+                    supervised.insert(child.pid)
+                    continue
+                }
                 let isHelper = internalPathPrefixes.contains { child.executablePath.hasPrefix($0) }
                     || isCodexCodeModeHost(child, launchedBy: sample)
                 let isImmediate = child.startedAt.timeIntervalSince(sample.startedAt) < cliInternalWindow
@@ -191,10 +216,16 @@ public enum AgentProcessAttribution {
         for sample in samples where sample.parentPid == hostPid && owners[sample.pid] != nil {
             markInternal(sample)
         }
+        var supervisedQueue = Array(supervised)
+        while let next = supervisedQueue.popLast() {
+            for child in children[next] ?? [] where owners[child.pid] != nil && supervised.insert(child.pid).inserted {
+                supervisedQueue.append(child.pid)
+            }
+        }
 
         var result: [String: [AgentBackgroundJob]] = [:]
         for sample in samples {
-            guard let owner = owners[sample.pid], !cliPids.contains(sample.pid) else { continue }
+            guard let owner = owners[sample.pid], !cliPids.contains(sample.pid), !supervised.contains(sample.pid) else { continue }
             if internalPathPrefixes.contains(where: { sample.executablePath.hasPrefix($0) }) { continue }
             let parentOwner = owners[sample.parentPid]
             let underCLI = cliPids.contains(sample.parentPid)
@@ -248,10 +279,14 @@ public enum AgentProcessAttribution {
     }
 
     static func isHeadlessClaude(_ sample: ProcessSample) -> Bool {
+        isClaudeCLI(sample) && sample.arguments.contains { $0 == "-p" || $0 == "--print" }
+    }
+
+    /// The native install runs from `versions/<x.y.z>`, so argv names it too.
+    static func isClaudeCLI(_ sample: ProcessSample) -> Bool {
         func name(_ path: String) -> String { (path as NSString).lastPathComponent }
-        let isClaude = name(sample.executablePath) == "claude"
+        return name(sample.executablePath) == "claude"
             || sample.arguments.prefix(2).contains { name($0) == "claude" || $0.hasSuffix("/claude-code/cli.js") }
-        return isClaude && sample.arguments.contains { $0 == "-p" || $0 == "--print" }
     }
 
     /// What the panel, the diagnostics log and the inbox say; nil for none.

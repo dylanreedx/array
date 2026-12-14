@@ -15,6 +15,8 @@ func runAgentProcessTrackingChecks() {
     checkPollBackoff()
     checkAttributionShapes()
     checkCodexRuntimeHelper()
+    checkClaudeSupervisedHelpers()
+    checkLiveClaudeSupervisedHelper()
     checkLabels()
     checkOtherListeningApps()
     checkLiveProcesses()
@@ -63,6 +65,107 @@ private func checkCodexRuntimeHelper() {
         expect(jobs([runtime[0], survivor]).first?.rootPid == 202,
                "a command remains visible when the runtime helper exits")
     }
+}
+
+/// 0.7.73 woke idle agents for `git -c protocol.ext.allow=never …` finishing.
+/// Claude Code starts a `git fsmonitor--daemon` for its own file watching,
+/// whenever it first watches a repo, and ties its life to the CLI with a
+/// stdin watcher (`exec 3<&0 … kill 0`). It is a direct child of the CLI, as a
+/// tool shell is, and long past the startup window. What tells them apart is
+/// stdin: Claude runs every tool call on /dev/null and feeds its own helpers
+/// over a channel. The table is the one `ps` showed on 2026-12-14.
+private func checkClaudeSupervisedHelpers() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let t0 = now.addingTimeInterval(-3600)
+    let host: Int32 = 100
+    let claudeTag = "DDDDDDDD-0000-4000-8000-000000000004"
+    let codexTag = "EEEEEEEE-0000-4000-8000-000000000005"
+    let bundle = "/Applications/Array.app/Contents/"
+    func p(_ pid: Int32, _ parent: Int32, _ offset: TimeInterval, _ args: [String], tag: String?,
+           path: String? = nil, stdin channel: Bool = false, ports: [UInt16] = []) -> ProcessSample {
+        ProcessSample(pid: pid, parentPid: parent, startedAt: t0.addingTimeInterval(offset), executablePath: path ?? args[0],
+                      arguments: args, ownerTag: tag, listeningPorts: ports, stdinIsChannel: channel)
+    }
+    let git = ["/usr/bin/git", "-c", "protocol.ext.allow=never",
+               "-c", "core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f",
+               "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", "fsmonitor--daemon", "run"]
+    let watcher = ["/bin/sh", "-c",
+                   "exec 3<&0; \"$@\" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper", "sh"] + git
+    let snapshot = "source /Users/me/.claude/shell-snapshots/s.sh 2>/dev/null || true && eval "
+    let samples = [
+        p(host, 1, 0, [bundle + "MacOS/Array"], tag: nil),
+        // The native install: argv says claude, the executable is its version.
+        p(700, host, 0, ["/Users/me/.local/bin/claude", "-p", "--input-format", "stream-json"], tag: claudeTag,
+          path: "/Users/me/.local/share/claude/versions/2.1.346", stdin: true),
+        p(701, 700, 0.3, [bundle + "MacOS/array-workspace-mcp"], tag: claudeTag, stdin: true),
+        // The fsmonitor watcher, 20 minutes in, and the two processes it forks.
+        p(702, 700, 1200, watcher, tag: claudeTag, stdin: true),
+        p(703, 702, 1200.01, git, tag: claudeTag),
+        p(704, 702, 1200.01, ["/bin/sh", "-c", watcher[2], "sh"], tag: claudeTag, stdin: true),
+        // A stdio MCP server the CLI started lazily.
+        p(705, 700, 900, ["node", "/Users/me/mcp/server.js"], tag: claudeTag, stdin: true),
+        // Tool calls: a dev server, a run_in_background build, both on /dev/null.
+        p(710, 700, 1500, ["/bin/zsh", "-c", snapshot + "'npm run dev' \\< /dev/null"], tag: nil),
+        p(711, 710, 1501, ["node", "/opt/homebrew/bin/npm", "run", "dev"], tag: claudeTag),
+        p(712, 711, 1502, ["node", "/repo/node_modules/.bin/next", "dev"], tag: claudeTag, ports: [3000]),
+        p(720, 700, 1800, ["/bin/zsh", "-c", snapshot + "'swift build' \\< /dev/null"], tag: nil),
+        p(721, 720, 1800.1, ["swift-build"], tag: claudeTag, path: "/usr/bin/swift-build"),
+        // A watcher the agent setsid'd: launchd's child now, found by its tag.
+        p(730, 1, 2000, ["/opt/homebrew/bin/fswatch", "-r", "src"], tag: claudeTag),
+        // Codex: its non-terminal exec session reads a pipe and is still a job.
+        p(800, host, 0, ["/vendor/aarch64-apple-darwin/bin/codex", "app-server"], tag: codexTag, stdin: true),
+        p(801, 800, 600, ["/bin/zsh", "-lc", "npm run dev"], tag: codexTag, stdin: true),
+        p(802, 801, 600.1, ["node", "/repo/node_modules/.bin/vite"], tag: codexTag, ports: [5173]),
+    ]
+    let jobs = AgentProcessAttribution.jobs(in: samples, hostPid: host, internalPathPrefixes: [bundle], now: now)
+    let claude = jobs[claudeTag] ?? []
+    expect(claude.map(\.rootPid) == [710, 720, 730],
+           "claude: the CLI's stdin-fed helpers (fsmonitor watcher, MCP server) are not jobs; its tool calls and the setsid'd watcher are; got \(claude.map { ($0.rootPid, $0.label) })")
+    expect(!claude.contains { $0.label.hasPrefix("git") || $0.pids.contains(703) },
+           "claude: no job may name or contain the fsmonitor daemon")
+    expect(claude.first?.label == "next dev" && claude.first?.ports == [3000] && claude.first?.detached == false,
+           "claude: the dev server keeps its label, port and attachment")
+    expect(claude.last?.detached == true, "claude: the setsid'd watcher stays detached")
+    let codex = jobs[codexTag] ?? []
+    expect(codex.map(\.rootPid) == [801] && codex.first?.ports == [5173],
+           "codex: a piped exec session is a command the model ran and stays a job; got \(codex.map(\.rootPid))")
+}
+
+/// The same rule through the production reader: a stand-in `claude` (this
+/// binary under that argv[0]) feeds one late child over its stdin and starts
+/// another on /dev/null, the way its tool calls run. Only the second is a job.
+private func checkLiveClaudeSupervisedHelper() {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("array-supervised-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let tag = AgentProcessAttribution.ownerTag(for: AgentID(rawValue: UUID()))
+    let helperBinary = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+    let cli = try! ProcessGroupChild.spawn(
+        executable: helperBinary, arguments: [ProcessTrackingQAHelper.flag, "supervising-claude", directory.path],
+        environment: PiAgentRunner.childEnvironment(processOwner: tag), currentDirectory: nil, standardInput: .pipe,
+        argv0: directory.appendingPathComponent("claude").path)
+    defer { cli.terminateGroup(graceSeconds: 0.2) }
+    func pid(_ name: String) -> Int32? {
+        (try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8))
+            .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+    let reader = ProcessTableReader()
+    var jobs: [AgentBackgroundJob] = []
+    let deadline = Date().addingTimeInterval(15)
+    while Date() < deadline {
+        jobs = reader.agentJobs(internalPathPrefixes: [])[tag] ?? []
+        if let tool = pid("tool.pid"), jobs.contains(where: { $0.rootPid == tool }) { break }
+        usleep(200_000)
+    }
+    usleep(300_000)
+    jobs = reader.agentJobs(internalPathPrefixes: [])[tag] ?? []
+    guard let helper = pid("helper.pid"), let tool = pid("tool.pid") else {
+        expect(false, "live supervised: the stand-in CLI must start both children")
+        return
+    }
+    expect(jobs.map(\.rootPid) == [tool],
+           "live supervised: only the /dev/null tool call is a job, not the stdin-fed helper \(helper); got \(jobs.map { ($0.rootPid, $0.label) })")
 }
 
 private func checkAttributionShapes() {

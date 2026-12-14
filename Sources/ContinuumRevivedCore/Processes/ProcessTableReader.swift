@@ -16,6 +16,8 @@ public final class ProcessTableReader {
     private var identities: [Key: Identity] = [:]
     private var keysByPid: [Int32: Key] = [:]
     private var retainedOwners: [Key: String] = [:]
+    /// Read once per process: what a process was started with on stdin.
+    private var stdinChannels: [Key: Bool] = [:]
     private let uid = getuid()
 
     public init() {}
@@ -61,6 +63,7 @@ public final class ProcessTableReader {
         }
         identities = identities.filter { seen.contains($0.key) }
         retainedOwners = retainedOwners.filter { seen.contains($0.key) }
+        stdinChannels = stdinChannels.filter { seen.contains($0.key) }
         keysByPid = sampledKeys
         return samples
     }
@@ -92,6 +95,17 @@ public final class ProcessTableReader {
             ports.insert(UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport)))
         }
         return ports.sorted()
+    }
+
+    /// Whether `pid`'s fd 0 is a pipe or a socket.
+    public static func stdinIsChannel(_ pid: Int32) -> Bool {
+        let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard size > 0 else { return false }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / stride + 8)
+        let got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fds.count * stride))
+        guard got > 0, let stdin = fds.prefix(Int(got) / stride).first(where: { $0.proc_fd == 0 }) else { return false }
+        return stdin.proc_fdtype == PROX_FDTYPE_PIPE || stdin.proc_fdtype == PROX_FDTYPE_SOCKET
     }
 
     /// Every listening process this user owns, for "what is on :3000?".
@@ -209,8 +223,14 @@ extension ProcessTableReader {
         }
         let hostPorts = Set(Self.listeningPorts(hostPid))
         for index in samples.indices where owners[samples[index].pid] != nil {
-            samples[index].listeningPorts = Self.listeningPorts(samples[index].pid)
+            let pid = samples[index].pid
+            samples[index].listeningPorts = Self.listeningPorts(pid)
                 .filter { !hostPorts.contains($0) }
+            if let key = keysByPid[pid] {
+                let channel = stdinChannels[key] ?? Self.stdinIsChannel(pid)
+                stdinChannels[key] = channel
+                samples[index].stdinIsChannel = channel
+            }
         }
         return (AgentProcessAttribution.jobs(
             in: samples, hostPid: hostPid, internalPathPrefixes: internalPathPrefixes, now: now, minimumAge: minimumAge),
