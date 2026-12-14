@@ -329,11 +329,13 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
         AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.claude)
         AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.codex)
         AgentModelCatalog.shared.resetForQA(snapshot: .init(harness: .pi, readiness: .ready, models: AgentCatalogQAFixture.pi))
+        AgentModelCatalog.shared.resetForQA(snapshot: AgentCatalogQAFixture.gemini)
         api.approvalHandler = { _ in .allowForSession }
         for managed in [false, true] {
             modePolicy.set(managed, forKey: AgentManagedModeConfig.enabledKey)
             supervisor.configureManagedMode(defaults: modePolicy)
-            for (source, target) in [(AgentHarness.claudeCode, AgentHarness.codex), (.claudeCode, .pi), (.codex, .claudeCode), (.claudeCode, .claudeCode)] {
+            for (source, target) in [(AgentHarness.claudeCode, AgentHarness.codex), (.claudeCode, .pi), (.codex, .claudeCode), (.claudeCode, .claudeCode),
+                                     (.claudeCode, .gemini), (.gemini, .claudeCode)] {
                 let model = AgentModelCatalog.shared.snapshot(for: source).seedModel!
                 let parent = supervisor.spawn(role: nil, prompt: nil, cwd: pbRoot, harness: source, model: model, thinking: "low", projectId: projectPb, projectRoot: pbRoot)
                 try expect(supervisor.effectiveMode(for: parent) == (managed ? .managed : .free), "cross parent must use the selected app-wide policy")
@@ -349,8 +351,17 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
                 let handle = "cross-\(source.rawValue)-\(target.rawValue)".replacingOccurrences(of: " ", with: "-")
                 var payload: [String: Any] = ["task": "cross harness task", "idempotencyKey": handle, "presentation": ["camera": "preserve"]]
                 if target != source { payload["harness"] = target.rawValue }
-                let expectedModel = source == .codex ? AgentCatalogQAFixture.claude.models.last! : (target == .claudeCode ? "anthropic/claude-sonnet-5-5" : target == .codex ? "openai-codex/gpt-5.4-mini" : AgentModelCatalog.shared.snapshot(for: target).seedModel!)
+                var expectedModel = source == .codex ? AgentCatalogQAFixture.claude.models.last! : (target == .claudeCode ? "anthropic/claude-sonnet-5-5" : target == .codex ? "openai-codex/gpt-5.4-mini" : AgentModelCatalog.shared.snapshot(for: target).seedModel!)
                 if source == .codex { payload["model"] = expectedModel }
+                // Gemini: the exact catalogue family plus effort, which is how
+                // agy's gemini-4-neon-medium is named through the API.
+                let geminiModel = "google/gemini-4-neon"
+                if target == .gemini {
+                    try expect(AgentCatalogQAFixture.gemini.models.contains(geminiModel), "the Gemini fixture lists \(geminiModel)")
+                    payload["model"] = geminiModel
+                    payload["effort"] = "medium"
+                    expectedModel = geminiModel
+                }
                 let tilesBefore = agentTileCount()
                 let created = try result(api.dispatch(agentId: parent, requestId: handle, op: "agent.delegate", payload: payload), "cross harness delegation")
                 let replay = try result(api.dispatch(agentId: parent, requestId: handle + "-retry", op: "agent.delegate", payload: payload), "cross retry")
@@ -358,6 +369,7 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
                 let childId = AgentID(rawValue: UUID(uuidString: created["childAgentId"]!.string!)!)
                 var child = supervisor.records[childId]!
                 try expect(child.harness == target && child.model == expectedModel, "child owns selected harness and catalogue model: \(source.rawValue)->\(target.rawValue) wanted \(expectedModel), got \(child.harness?.rawValue ?? "nil") \(child.model)")
+                try expect(target != .gemini || child.thinking == "medium", "Gemini child keeps the requested effort: \(child.thinking)")
                 try expect(child.mode == .free, "cross helper must remain able to edit in both lead modes")
                 if managed {
                     try expect(child.tileId == nil && created["tileId"] == nil && agentTileCount() == tilesBefore,

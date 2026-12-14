@@ -76,13 +76,40 @@ guidance), tmux, git CLT. `OnboardingPanel.liveProbes` is the single source.
   headless tile (claude `--permission-mode bypassPermissions`, codex full
   access, pi role tools).
 
+## Managed mode on Gemini
+
+A top-level Gemini agent is a Managed lead when Managed mode is on, like Claude
+Code and Codex; its helpers and every Pi agent stay Free
+(`AgentManagedModeConfig.mode`). agy has no hooks, so the lead brief
+(`ManagedLeadHookState.brief`) rides the session's
+`_meta.antigravity.systemPrompt.append` after the workspace guidance
+(`AgentSupervisor.geminiRunnerConfig`), only for a lead whose launch-time mode is
+Managed. A mode switch marks the idle `agy acp` process for restart, so the next
+turn resumes the same session from a new process carrying the new mode's text.
+Claude-only parts (task chooser, always-loaded tools, Duckherd, strict lead) do
+not apply. Witness: `--managed-mode-gemini-check`.
+
+**Edit blocking is not covered.** A Gemini lead is told it cannot edit; nothing
+stops it. Claude denies edit tools natively and Codex through its PreToolUse
+hook. agy has no hook, and Array launches `agy acp --dangerously-skip-permissions`.
+Dropping the flag and answering `session/request_permission` with `reject_once`
+for edit tools is not proven offline: the only captured agy permission frame
+(agy 1.5.26 fixture) is for an MCP tool, raised even with the flag on, which the
+flag's own help ("Auto-approve all tool permission requests") does not predict;
+no edit-tool permission frame has ever been captured; and shell writes through
+`run_command` would bypass a tool-name deny, as they did for Claude before its
+sandbox. A deny that might not hold is not shipped (compare `ManagedStrictLead`
+on Codex).
+
 ## Cross-harness delegation
 
-`array_delegate` accepts optional `harness` (`Claude Code`, `Codex`, `Pi`) and
+`array_delegate` accepts optional `harness` (`Claude Code`, `Codex`, `Gemini`, `Pi`) and
 `model`. With neither, the child inherits the parent's harness and model. A
 new harness without a model uses that CLI catalogue's `seedModel` (its reported
 default, or its first listed model). Explicit models must be exact, fully
-qualified entries in the selected harness's live catalogue. `provider` remains
+qualified entries in the selected harness's live catalogue. Gemini's catalogue
+groups `agy models`' effort variants: agy's `gemini-4-neon-medium` is model
+`google/gemini-4-neon` with `effort` `medium`. `provider` remains
 a legacy alias; conflicting selectors are invalid requests.
 
 The API returns structured `unsupported` errors before creation for uninstalled,
@@ -98,8 +125,8 @@ parent's harness. `array_message_agent` and MCP `wait_agents` resolve by agent
 identity and operation handle. The offline
 `--workspace-api-cross-harness-delegation-check` drives the production mount and
 workspace API with catalogue fixtures and scripted runners; it performs no real
-model turns. The shared pi/MCP tool catalogue describes these selectors to all
-three harnesses.
+model turns. The shared pi/MCP tool catalogue describes these selectors to every
+harness.
 
 Live delegation acceptance is separately opt-in and spends real provider usage:
 `ARRAY_DELEGATION_LIVE=1 scripts/check-cross-harness-live.sh`. It is never part of

@@ -591,7 +591,7 @@
         "Reuse idempotencyKey for transport retries. For a new attempt, use retryOf and a new key.",
         "If the result is partial with retryOp 'agent.reveal', the child EXISTS: call array_reveal_agent with its childAgentId; do not delegate again.",
         "On cancelled or outcome_unknown, call array_get_operation with the operationId (or your idempotencyKey) before doing anything else.",
-        "Optionally pass harness (Claude Code, Codex or Pi) and an exact fully qualified model from that harness's live catalogue. Omit both to inherit; a different harness without model uses its own catalogue default. Unready or exhausted harnesses and unknown models are refused; no silent CLI fallback.",
+        "Optionally pass harness (Claude Code, Codex, Gemini or Pi) and an exact fully qualified model from that harness's live catalogue. Omit both to inherit; a different harness without model uses its own catalogue default. Unready or exhausted harnesses and unknown models are refused; no silent CLI fallback.",
         "Continue independent work or end your turn: Array delivers the helper's result to you by itself, as a message when you are idle or inside the turn you are running. Never poll, sleep or message the helper to check on it.",
         "Pass cardId when the work has a board task: Array assigns the helper, moves the task to Doing, names it in the helper's first prompt and posts its report there. It never moves the task to Done."
       ],
@@ -617,6 +617,7 @@
             "enum": [
               "Claude Code",
               "Codex",
+              "Gemini",
               "Pi"
             ],
             "description": "Child CLI; omit to inherit yours. Must be installed and signed in."
@@ -647,7 +648,7 @@
           },
           "model": {
             "type": "string",
-            "description": "Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default."
+            "description": "Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default. Gemini ids are google/ plus the agy model family, with effort passed separately: agy's gemini-4-neon-medium is model google/gemini-4-neon, effort medium."
           },
           "placement": {
             "type": "object",

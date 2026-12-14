@@ -533,7 +533,7 @@
         "name" : "array_board_manage"
       },
       {
-        "description" : "Create a child agent in Array, inheriting your checkout and, by default, harness and model, and place its tile beside you on the canvas. Returns the real childAgentId, tileId, per-step statuses (creation, attachment, durability, presentation) and childRunning. Requires an idempotencyKey: the same key with the same payload never creates a second child. Under Agent permissions Ask first, the first delegation in a session asks the user (scope_approval_required if declined); under Free it does not. Errors are structured (unsupported, permission_denied, idempotency_conflict, outcome_unknown); concurrent Managed helpers get separate worktrees.\n\nGuidelines:\n- Delegate only when the user asked for it; discussing delegation is not an instruction to spawn.\n- Reuse idempotencyKey for transport retries. For a new attempt, use retryOf and a new key.\n- If the result is partial with retryOp 'agent.reveal', the child EXISTS: call array_reveal_agent with its childAgentId; do not delegate again.\n- On cancelled or outcome_unknown, call array_get_operation with the operationId (or your idempotencyKey) before doing anything else.\n- Optionally pass harness (Claude Code, Codex or Pi) and an exact fully qualified model from that harness's live catalogue. Omit both to inherit; a different harness without model uses its own catalogue default. Unready or exhausted harnesses and unknown models are refused; no silent CLI fallback.\n- Continue independent work or end your turn: Array delivers the helper's result to you by itself, as a message when you are idle or inside the turn you are running. Never poll, sleep or message the helper to check on it.",
+        "description" : "Create a child agent in Array, inheriting your checkout and, by default, harness and model, and place its tile beside you on the canvas. Returns the real childAgentId, tileId, per-step statuses (creation, attachment, durability, presentation) and childRunning. Requires an idempotencyKey: the same key with the same payload never creates a second child. Under Agent permissions Ask first, the first delegation in a session asks the user (scope_approval_required if declined); under Free it does not. Errors are structured (unsupported, permission_denied, idempotency_conflict, outcome_unknown); concurrent Managed helpers get separate worktrees.\n\nGuidelines:\n- Delegate only when the user asked for it; discussing delegation is not an instruction to spawn.\n- Reuse idempotencyKey for transport retries. For a new attempt, use retryOf and a new key.\n- If the result is partial with retryOp 'agent.reveal', the child EXISTS: call array_reveal_agent with its childAgentId; do not delegate again.\n- On cancelled or outcome_unknown, call array_get_operation with the operationId (or your idempotencyKey) before doing anything else.\n- Optionally pass harness (Claude Code, Codex, Gemini or Pi) and an exact fully qualified model from that harness's live catalogue. Omit both to inherit; a different harness without model uses its own catalogue default. Unready or exhausted harnesses and unknown models are refused; no silent CLI fallback.\n- Continue independent work or end your turn: Array delivers the helper's result to you by itself, as a message when you are idle or inside the turn you are running. Never poll, sleep or message the helper to check on it.",
         "inputSchema" : {
           "properties" : {
             "contract" : {
@@ -549,6 +549,7 @@
               "enum" : [
                 "Claude Code",
                 "Codex",
+                "Gemini",
                 "Pi"
               ],
               "type" : "string"
@@ -559,7 +560,7 @@
               "type" : "string"
             },
             "model" : {
-              "description" : "Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default.",
+              "description" : "Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default. Gemini ids are google/ plus the agy model family, with effort passed separately: agy's gemini-4-neon-medium is model google/gemini-4-neon, effort medium.",
               "type" : "string"
             },
             "placement" : {
@@ -2408,7 +2409,7 @@
         "name" : "array_board_manage"
       },
       {
-        "description" : "Create a child agent in Array, inheriting your checkout and, by default, harness and model, and place its tile beside you on the canvas. Returns the real childAgentId, tileId, per-step statuses (creation, attachment, durability, presentation) and childRunning. Requires an idempotencyKey: the same key with the same payload never creates a second child. Under Agent permissions Ask first, the first delegation in a session asks the user (scope_approval_required if declined); under Free it does not. Errors are structured (unsupported, permission_denied, idempotency_conflict, outcome_unknown); concurrent Managed helpers get separate worktrees.\n\nGuidelines:\n- Delegate only when the user asked for it; discussing delegation is not an instruction to spawn.\n- Reuse idempotencyKey for transport retries. For a new attempt, use retryOf and a new key.\n- If the result is partial with retryOp 'agent.reveal', the child EXISTS: call array_reveal_agent with its childAgentId; do not delegate again.\n- On cancelled or outcome_unknown, call array_get_operation with the operationId (or your idempotencyKey) before doing anything else.\n- Optionally pass harness (Claude Code, Codex or Pi) and an exact fully qualified model from that harness's live catalogue. Omit both to inherit; a different harness without model uses its own catalogue default. Unready or exhausted harnesses and unknown models are refused; no silent CLI fallback.\n- Continue independent work or end your turn: Array delivers the helper's result to you by itself, as a message when you are idle or inside the turn you are running. Never poll, sleep or message the helper to check on it.",
+        "description" : "Create a child agent in Array, inheriting your checkout and, by default, harness and model, and place its tile beside you on the canvas. Returns the real childAgentId, tileId, per-step statuses (creation, attachment, durability, presentation) and childRunning. Requires an idempotencyKey: the same key with the same payload never creates a second child. Under Agent permissions Ask first, the first delegation in a session asks the user (scope_approval_required if declined); under Free it does not. Errors are structured (unsupported, permission_denied, idempotency_conflict, outcome_unknown); concurrent Managed helpers get separate worktrees.\n\nGuidelines:\n- Delegate only when the user asked for it; discussing delegation is not an instruction to spawn.\n- Reuse idempotencyKey for transport retries. For a new attempt, use retryOf and a new key.\n- If the result is partial with retryOp 'agent.reveal', the child EXISTS: call array_reveal_agent with its childAgentId; do not delegate again.\n- On cancelled or outcome_unknown, call array_get_operation with the operationId (or your idempotencyKey) before doing anything else.\n- Optionally pass harness (Claude Code, Codex, Gemini or Pi) and an exact fully qualified model from that harness's live catalogue. Omit both to inherit; a different harness without model uses its own catalogue default. Unready or exhausted harnesses and unknown models are refused; no silent CLI fallback.\n- Continue independent work or end your turn: Array delivers the helper's result to you by itself, as a message when you are idle or inside the turn you are running. Never poll, sleep or message the helper to check on it.",
         "inputSchema" : {
           "properties" : {
             "contract" : {
@@ -2424,6 +2425,7 @@
               "enum" : [
                 "Claude Code",
                 "Codex",
+                "Gemini",
                 "Pi"
               ],
               "type" : "string"
@@ -2434,7 +2436,7 @@
               "type" : "string"
             },
             "model" : {
-              "description" : "Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default.",
+              "description" : "Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default. Gemini ids are google/ plus the agy model family, with effort passed separately: agy's gemini-4-neon-medium is model google/gemini-4-neon, effort medium.",
               "type" : "string"
             },
             "placement" : {
@@ -4365,6 +4367,7 @@
                 "enum" : [
                   "Claude Code",
                   "Codex",
+                  "Gemini",
                   "Pi"
                 ],
                 "type" : "string"
@@ -4375,7 +4378,7 @@
                 "type" : "string"
               },
               "model" : {
-                "description" : "Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default.",
+                "description" : "Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default. Gemini ids are google/ plus the agy model family, with effort passed separately: agy's gemini-4-neon-medium is model google/gemini-4-neon, effort medium.",
                 "type" : "string"
               },
               "placement" : {
@@ -4438,7 +4441,7 @@
             "Reuse idempotencyKey for transport retries. For a new attempt, use retryOf and a new key.",
             "If the result is partial with retryOp 'agent.reveal', the child EXISTS: call array_reveal_agent with its childAgentId; do not delegate again.",
             "On cancelled or outcome_unknown, call array_get_operation with the operationId (or your idempotencyKey) before doing anything else.",
-            "Optionally pass harness (Claude Code, Codex or Pi) and an exact fully qualified model from that harness's live catalogue. Omit both to inherit; a different harness without model uses its own catalogue default. Unready or exhausted harnesses and unknown models are refused; no silent CLI fallback.",
+            "Optionally pass harness (Claude Code, Codex, Gemini or Pi) and an exact fully qualified model from that harness's live catalogue. Omit both to inherit; a different harness without model uses its own catalogue default. Unready or exhausted harnesses and unknown models are refused; no silent CLI fallback.",
             "Continue independent work or end your turn: Array delivers the helper's result to you by itself, as a message when you are idle or inside the turn you are running. Never poll, sleep or message the helper to check on it."
           ],
           "promptSnippet" : "Delegate a task to a new child agent that appears on the Array canvas"
@@ -6458,6 +6461,7 @@
                 "enum" : [
                   "Claude Code",
                   "Codex",
+                  "Gemini",
                   "Pi"
                 ],
                 "type" : "string"
@@ -6468,7 +6472,7 @@
                 "type" : "string"
               },
               "model" : {
-                "description" : "Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default.",
+                "description" : "Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default. Gemini ids are google/ plus the agy model family, with effort passed separately: agy's gemini-4-neon-medium is model google/gemini-4-neon, effort medium.",
                 "type" : "string"
               },
               "placement" : {
@@ -6531,7 +6535,7 @@
             "Reuse idempotencyKey for transport retries. For a new attempt, use retryOf and a new key.",
             "If the result is partial with retryOp 'agent.reveal', the child EXISTS: call array_reveal_agent with its childAgentId; do not delegate again.",
             "On cancelled or outcome_unknown, call array_get_operation with the operationId (or your idempotencyKey) before doing anything else.",
-            "Optionally pass harness (Claude Code, Codex or Pi) and an exact fully qualified model from that harness's live catalogue. Omit both to inherit; a different harness without model uses its own catalogue default. Unready or exhausted harnesses and unknown models are refused; no silent CLI fallback.",
+            "Optionally pass harness (Claude Code, Codex, Gemini or Pi) and an exact fully qualified model from that harness's live catalogue. Omit both to inherit; a different harness without model uses its own catalogue default. Unready or exhausted harnesses and unknown models are refused; no silent CLI fallback.",
             "Continue independent work or end your turn: Array delivers the helper's result to you by itself, as a message when you are idle or inside the turn you are running. Never poll, sleep or message the helper to check on it."
           ],
           "promptSnippet" : "Delegate a task to a new child agent that appears on the Array canvas"
