@@ -14,7 +14,12 @@ fi
 scratch="$(mktemp -d /tmp/array-prepass.XXXXXX)"
 trap 'rm -rf "$scratch"' EXIT
 cp scripts/checks/candidate-prepass-main.swift "$scratch/main.swift"
-swiftc -DARRAY_CHECKS Sources/ContinuumRevived/App/CandidatePrepass.swift "$scratch/main.swift" -o "$scratch/check" </dev/null
+# The production locator alone stands in as the Core module CandidatePrepass imports.
+swiftc -parse-as-library -emit-library -static -emit-module -module-name ContinuumRevivedCore \
+    Sources/ContinuumRevivedCore/ResourceBundleLocator.swift \
+    -emit-module-path "$scratch/ContinuumRevivedCore.swiftmodule" -o "$scratch/libContinuumRevivedCore.a" </dev/null
+swiftc -DARRAY_CHECKS -I "$scratch" -L "$scratch" -lContinuumRevivedCore \
+    Sources/ContinuumRevived/App/CandidatePrepass.swift "$scratch/main.swift" -o "$scratch/check" </dev/null
 git init -q "$scratch/repo"
 mkdir -p "$scratch/repo/scripts" "$scratch/repo/docs/internals"
 echo '{"version":1,"mappedLegs":0,"checks":[],"exceptions":[],"targetedOnly":[]}' > "$scratch/repo/scripts/check-coverage-manifest.json"

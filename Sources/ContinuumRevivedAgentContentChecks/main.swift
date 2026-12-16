@@ -552,9 +552,29 @@ func runAgentContentBuiltModuleChecks() {
     guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath() else {
         fail("cannot resolve this executable's own path — the built-module gate must read the build that produced it")
     }
-    let buildDirectory = executable
-        .deletingLastPathComponent()
-        .appendingPathComponent("ContinuumRevivedAgentContent.build", isDirectory: true)
+    // The native build system keeps them beside the executable
+    // (<arch>/<config>/<target>.build). Swift Build links into
+    // out/Products/<config> and keeps them under out/Intermediates.noindex.
+    // The layout comes from the executable's own path, never from whichever
+    // directory happens to exist, so leftovers of the other one are never read.
+    let productsDirectory = executable.deletingLastPathComponent()
+    let buildDirectory: URL
+    if productsDirectory.deletingLastPathComponent().lastPathComponent == "Products" {
+#if arch(arm64)
+        let architecture = "arm64"
+#else
+        let architecture = "x86_64"
+#endif
+        buildDirectory = productsDirectory
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+                "Intermediates.noindex/continuum-revived.build/\(productsDirectory.lastPathComponent)/ContinuumRevivedAgentContent-t.build/Objects-normal/\(architecture)",
+                isDirectory: true)
+    } else {
+        buildDirectory = productsDirectory
+            .appendingPathComponent("ContinuumRevivedAgentContent.build", isDirectory: true)
+    }
     let dependencyFiles = ((try? FileManager.default.contentsOfDirectory(at: buildDirectory, includingPropertiesForKeys: nil)) ?? [])
         .filter { $0.pathExtension == "d" }
         .sorted { $0.path < $1.path }

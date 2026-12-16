@@ -69,7 +69,10 @@ public struct AgentDelegateRequest: Codable, Equatable, Sendable {
     /// Exact catalogue id. Omitted: inherit for the same harness, otherwise use its seed.
     public var model: String?
     /// An effort the selected harness's live catalogue lists for the selected
-    /// model. Omitted: the same thinking a helper got before this field existed.
+    /// model. One it does not list is not refused: the child still starts on the
+    /// same model and the result's `coordinationNote` reports the launch choice
+    /// (the CLI default, or for Gemini its advertised variant). Omitted: the same
+    /// thinking a helper got before this field existed.
     public var effort: String?
     /// What the child owns and owes, stored with its brief. Omitted: none.
     public var contract: AgentDelegationContract?

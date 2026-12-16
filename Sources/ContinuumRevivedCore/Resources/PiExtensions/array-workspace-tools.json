@@ -624,7 +624,7 @@
           },
           "effort": {
             "type": "string",
-            "description": "Optional effort advertised by the selected harness live catalogue for the selected model. Unknown or unavailable efforts are refused."
+            "description": "Optional effort advertised by the selected harness live catalogue for the selected model. An effort the catalogue does not list is not refused. The child still starts on the same model and the result's coordinationNote reports the launch choice, which is the CLI default effort, or for Gemini the advertised variant (medium when offered, otherwise the first listed)."
           },
           "retryOf": {
             "type": "string",

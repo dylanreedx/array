@@ -2116,9 +2116,12 @@ class TileNSView: NSView, TokenThemed {
     /// Ceiling companion to `chromeScaleBucket(for:)`: rounds UP to the next
     /// geometric step so dividing a screen-size cap by this bucket never
     /// overshoots the natural screen height while staying quantized during zoom.
+    /// Twice as fine as the floor's steps: the cap gives back at most one step of
+    /// the 28/24 headroom above the label font, and a quarter octave (0.84) is
+    /// more than that headroom (0.857), so text fell under its role size.
     static func chromeScaleCapBucket(for zoom: Double) -> Double {
         guard zoom.isFinite, zoom > 0 else { return 1 }
-        let steps = max(1, chromeScaleStepsPerOctave)
+        let steps = max(1, chromeScaleStepsPerOctave * 2)
         let bucketed = pow(2, ((log2(zoom) * steps).rounded(.up)) / steps)
         return bucketed.isFinite && bucketed > 0 ? max(zoom, bucketed) : zoom
     }

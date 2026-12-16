@@ -213,6 +213,7 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
     // The launches whose runner was actually given a prompt, in order. A runner
     // can be built and never run (composer capability inspection).
     let effortRuns = EffortRunLog()
+    let geminiRuns = GeminiRunLog()
     let supervisor = AgentSupervisor(store: AgentStore(
         applicationSupportDirectory: URL(fileURLWithPath: appSupportPath, isDirectory: true)
             .appendingPathComponent("workspace-api-delegation-check", isDirectory: true)), makeRunner: { launch -> AgentRunning in
@@ -225,13 +226,19 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
                 default: break
                 }
             }
+            // Gemini: the wire model id the production runner config resolves for this launch.
+            let geminiWire = launch.record.harness == .gemini
+                ? AgentSupervisor.geminiRunnerConfig(for: launch.record, workspaceMCP: launch.workspaceMCP)?.model : nil
             if let lead = launch.record.parentAgentID, effortLeads.contains(lead) {
                 let id = launch.record.id
                 let config = effortLaunches[id]?.last
                 return EffortFixtureRunner(
                     codexThread: launch.record.harness == .codex ? "effort-thread-\(id.rawValue.uuidString)" : nil,
                     compactions: effortCompactions,
-                    onPrompt: { if let config { effortRuns.add(config, for: id) } })
+                    onPrompt: {
+                        if let config { effortRuns.add(config, for: id) }
+                        if let geminiWire { geminiRuns.add(geminiWire, for: id) }
+                    })
             }
             let runner = ScriptedAgentRunner(script: [.turnStarted(threadId: "fixture", turnId: "done"),
                                                       .turnCompleted(threadId: "fixture", turnId: "done", outcome: .completed, errorMessage: nil)])
@@ -498,13 +505,6 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
             }
             return AgentID(rawValue: uuid)
         }
-        func refusal(_ reply: WorkspaceAPIService.Reply, _ what: String) -> String? {
-            guard case let .error(error) = reply, error.code == .unsupported else {
-                check(false, "\(what): expected an unsupported refusal, got \(reply)")
-                return nil
-            }
-            return error.message
-        }
         func settle(_ id: AgentID, launch: Int, _ what: String) async -> EffortLaunch? {
             let ok = await waitUntil(timeout: 10, pollInterval: 0.02) {
                 (effortLaunches[id]?.count ?? 0) >= launch && !supervisor.isRunning(id)
@@ -555,6 +555,8 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
             effortLeads.insert(lead)
             return lead
         }
+        // The note must report a launch choice and never claim the child already ran.
+        func noteIsHonest(_ note: String) -> Bool { note.contains("will launch") && !note.contains("ran at") && !note.contains("has run") }
         let effortLeadIds: [AgentHarness: AgentID] = [.claudeCode: try effortLead(.claudeCode), .codex: try effortLead(.codex)]
         for (source, target) in [(AgentHarness.claudeCode, AgentHarness.claudeCode), (.codex, .codex), (.claudeCode, .codex), (.codex, .claudeCode)] {
             let lead = effortLeadIds[source]!
@@ -633,22 +635,93 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
                 }
             }
 
-            // Unlisted, and a model the catalogue gives no effort data: refused, nothing created.
-            let recordsBefore = supervisor.records.count, tilesBefore = agentTileCount()
-            if let message = refusal(delegateEffort(lead, with(["effort": "unlisted-effort"])), "\(pair) unlisted effort") {
-                check(message.contains("unlisted-effort") && accepted.allSatisfy { message.contains($0) },
-                      "\(pair): the refusal must name the value and every accepted one \(accepted): \(message)")
+            // Unlisted, and a model the catalogue gives no effort data: not refused.
+            // The helper runs once at the CLI's default (no effort reaches argv), on
+            // the same harness and model, the caller is told, the preference is kept.
+            func noteOf(_ reply: WorkspaceAPIService.Reply) -> String {
+                guard case let .result(object) = reply else { return "" }
+                return object["coordinationNote"]?.string ?? ""
             }
-            if let bare = AgentModelCatalog.shared.snapshot(for: target).models.first(where: { AgentModelCatalog.shared.efforts(for: $0, harness: target) == nil }) {
-                if let message = refusal(delegateEffort(lead, with(["effort": "high", "model": bare])), "\(pair) no effort data") {
-                    check(message.contains("no effort data") && message.contains(bare), "\(pair): a model without effort data must be refused clearly: \(message)")
+            func expectFallback(_ extra: [String: Any], _ effort: String, _ what: String, model expectedModel: String) async {
+                let reply = delegateEffort(lead, with(extra.merging(["effort": effort]) { $1 }))
+                guard let child = childId(reply, what) else { return }
+                let note = noteOf(reply)
+                check(note.contains(effort) && note.contains("default effort") && noteIsHonest(note), "\(what): the caller must be told the launch choice: \(note)")
+                check(supervisor.records[child]?.model == expectedModel && supervisor.records[child]?.harness == target,
+                      "\(what): same harness and model, got \(String(describing: supervisor.records[child]?.harness)) \(String(describing: supervisor.records[child]?.model))")
+                check(supervisor.records[child]?.thinking == effort, "\(what): the requested preference stays on the record")
+                // The runner that RAN the one prompt, not the first one constructed.
+                if let launch = await settleRun(child, after: 0, what) {
+                    check(effortRuns.runs(of: child).count == 1, "\(what): exactly one prompt must run")
+                    check(launch.effort == nil && launch.effortArguments.isEmpty && !launch.argv(effort: launch.effort).contains { $0.contains(effort) },
+                          "\(what): no effort may reach the CLI; launch effort \(String(describing: launch.effort)), argv effort \(launch.effortArguments)")
                 }
+            }
+            await expectFallback([:], "unlisted-effort", "\(pair) unlisted effort", model: model)
+            await expectFallback([:], "ultra", "\(pair) future effort not yet offered", model: model)
+            if let bare = AgentModelCatalog.shared.snapshot(for: target).models.first(where: { AgentModelCatalog.shared.efforts(for: $0, harness: target) == nil }) {
+                await expectFallback(["model": bare], "high", "\(pair) no effort data", model: bare)
             } else {
                 check(false, "\(pair): the fixture catalogue must hold a model without effort data")
             }
-            check(supervisor.records.count == recordsBefore && agentTileCount() == tilesBefore,
-                  "\(pair): refused efforts must create no helper record or tile")
+            // A listed effort: no fallback note, and the effort itself reaches the CLI.
+            let listedReply = delegateEffort(lead, with(["effort": "high"]))
+            check(!noteOf(listedReply).contains("is not offered") && !noteOf(listedReply).contains("default effort"),
+                  "\(pair): a listed effort must not report a fallback: \(noteOf(listedReply))")
+            if let listedChild = childId(listedReply, "\(pair) listed effort control") {
+                expectEffort(await settleRun(listedChild, after: 0, "\(pair) listed effort control"), "high", resumed: false, "\(pair) listed effort control")
+            }
         }
+
+        // Gemini: an effort the model does not advertise resolves to the advertised
+        // variant (medium when offered, otherwise the first listed), stored on the
+        // record. A standalone model with no variants launches as itself.
+        let geminiLead = try effortLead(.gemini)
+        let geminiFixture = AgentCatalogQAFixture.gemini
+        func geminiDelegate(_ model: String, _ effort: String, _ what: String) async -> (note: String, record: AgentRecord?, wire: [String]) {
+            let reply = delegateEffort(geminiLead, ["harness": "Gemini", "model": model, "effort": effort])
+            guard let child = childId(reply, what) else { return ("", nil, []) }
+            let settled = await waitUntil(timeout: 10, pollInterval: 0.02) { geminiRuns.runs(of: child).count >= 1 && !supervisor.isRunning(child) }
+            check(settled, "\(what): the Gemini child must run and settle")
+            check(geminiRuns.runs(of: child).count == 1, "\(what): exactly one prompt must run, saw \(geminiRuns.runs(of: child).count)")
+            if case let .result(object) = reply { return (object["coordinationNote"]?.string ?? "", supervisor.records[child], geminiRuns.runs(of: child)) }
+            return ("", supervisor.records[child], geminiRuns.runs(of: child))
+        }
+        let neon = "google/gemini-4-neon"
+        let neonLevels = geminiFixture.effortLevels[neon] ?? []
+        check(neonLevels.contains("medium") && !neonLevels.contains("ultra"), "Gemini fixture: \(neon) must list medium and not ultra, got \(neonLevels)")
+        // Advertised variants include medium: an unlisted effort lands on medium.
+        let withMedium = await geminiDelegate(neon, "ultra", "gemini unavailable effort, medium advertised")
+        check(withMedium.record?.model == neon && withMedium.record?.harness == .gemini, "gemini fallback keeps harness and model")
+        check(withMedium.record?.thinking == "medium", "gemini fallback stores the advertised medium variant, got \(String(describing: withMedium.record?.thinking))")
+        check(withMedium.wire == ["gemini-4-neon-medium"], "gemini fallback must launch the medium wire id, got \(withMedium.wire)")
+        check(withMedium.note.contains("ultra") && withMedium.note.contains("medium variant") && noteIsHonest(withMedium.note),
+              "gemini fallback note must report the medium variant without claiming completion: \(withMedium.note)")
+        // No medium advertised: the first listed variant.
+        var noMedium = geminiFixture.effortLevels
+        noMedium[neon] = ["high", "low"]
+        AgentModelCatalog.shared.resetForQA(snapshot: .init(harness: .gemini, readiness: .ready, models: geminiFixture.models,
+            displayNames: geminiFixture.displayNames, contextWindows: geminiFixture.contextWindows, effortLevels: noMedium, defaultModel: geminiFixture.defaultModel))
+        let firstListed = await geminiDelegate(neon, "ultra", "gemini unavailable effort, no medium")
+        check(firstListed.record?.thinking == "high" && firstListed.wire == ["gemini-4-neon-high"],
+              "gemini without medium must use the first advertised variant, got \(String(describing: firstListed.record?.thinking)) \(firstListed.wire)")
+        check(firstListed.note.contains("high variant"), "gemini note must name the first-listed variant: \(firstListed.note)")
+        // Standalone: no variants to choose from.
+        AgentModelCatalog.shared.resetForQA(snapshot: geminiFixture)
+        let standaloneModel = "google/gemini-pro-orchestrator-neon"
+        if geminiFixture.models.contains(standaloneModel), (geminiFixture.effortLevels[standaloneModel] ?? []).isEmpty {
+            let standalone = await geminiDelegate(standaloneModel, "high", "gemini unavailable effort, standalone")
+            check(standalone.record?.model == standaloneModel && standalone.wire == ["gemini-pro-orchestrator-neon"],
+                  "a standalone Gemini model launches as itself, got \(String(describing: standalone.record?.model)) \(standalone.wire)")
+            check(standalone.note.contains("no effort variants") && noteIsHonest(standalone.note),
+                  "standalone Gemini note must say there are no variants: \(standalone.note)")
+        } else {
+            check(false, "Gemini fixture must hold a standalone model \(standaloneModel)")
+        }
+        // A listed Gemini effort is not a fallback.
+        let listed = await geminiDelegate(neon, "high", "gemini listed effort")
+        check(listed.wire == ["gemini-4-neon-high"] && listed.record?.thinking == "high" && !listed.note.contains("is not offered"),
+              "a listed Gemini effort must launch that variant with no fallback note: \(listed.wire) \(listed.note)")
 
         // Stale: the CLI stops listing a helper's stored effort after delegation.
         for target in [AgentHarness.claudeCode, .codex] {
@@ -693,7 +766,7 @@ func runWorkspaceAPIDelegationChecks(crossHarness: Bool = false, inspectLaunch: 
             AgentModelCatalog.shared.resetForQA(snapshot: fixture)
         }
         try expect(effortFailures.isEmpty, "delegate effort:\n" + effortFailures.joined(separator: "\n"))
-        print("delegate effort: a listed effort reaches Claude and Codex on the first, resumed, compaction, post-compaction and retryOf launches; a retry inherits the failed helper's effort unless it names one, and a stale inherited effort is left off; omitted effort keeps today's argv; unlisted and no-data efforts are refused with nothing created; a stale effort is left off the launch")
+        print("delegate effort: a listed effort reaches Claude and Codex on the first, resumed, compaction, post-compaction and retryOf launches; a retry inherits the failed helper's effort unless it names one, and a stale inherited effort is left off; omitted effort keeps today's argv; unlisted, future and no-data efforts launch once at the CLI default on the same model with the fallback reported; Gemini lands on its advertised medium or first variant, or its standalone model; a stale effort is left off the launch")
 
         AgentModelCatalog.shared.resetForQA(snapshot: .init(harness: .codex, readiness: .loggedOut, models: []))
         _ = try failure(dispatch("agent.delegate", ["task": "unready", "idempotencyKey": "unready", "harness": "Codex"]), .unsupported, "signed out harness")
@@ -1841,6 +1914,13 @@ final class EffortCompactionCounter: @unchecked Sendable {
 }
 
 /// The launch config of every runner that was given a prompt, per agent.
+private final class GeminiRunLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var models: [AgentID: [String]] = [:]
+    func runs(of id: AgentID) -> [String] { lock.withLock { models[id] ?? [] } }
+    func add(_ model: String, for id: AgentID) { lock.withLock { models[id, default: []].append(model) } }
+}
+
 private final class EffortRunLog: @unchecked Sendable {
     private let lock = NSLock()
     private var launches: [AgentID: [EffortLaunch]] = [:]

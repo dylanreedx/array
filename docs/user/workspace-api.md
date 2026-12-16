@@ -189,7 +189,7 @@ Create a child agent in Array, inheriting your checkout and, by default, harness
 | `title` | Optional. Short human label for the child's tile. |
 | `idempotencyKey` | Required. Stable key for this delegation. Reuse for transport retries; new attempts need a new key. |
 | `harness` | Optional. Child CLI; omit to inherit yours. Must be installed and signed in. Values: `Claude Code`, `Codex`, `Gemini`, `Pi`. |
-| `effort` | Optional. Optional effort advertised by the selected harness live catalogue for the selected model. Unknown or unavailable efforts are refused. |
+| `effort` | Optional. Optional effort advertised by the selected harness live catalogue for the selected model. An effort the catalogue does not list is not refused. The child still starts on the same model and the result's coordinationNote reports the launch choice, which is the CLI default effort, or for Gemini the advertised variant (medium when offered, otherwise the first listed). |
 | `retryOf` | Optional. Failed/stopped child of yours to continue; carries its brief, effort, contract, changed files and report. |
 | `contract` | Optional. owns, shared, mustNotTouch, checks, decisions: string lists; costLimit, report: strings. Paths checkout-relative. Overlap with live siblings is advice in the result. |
 | `model` | Optional. Exact fully qualified id from the selected CLI catalogue. Omit to inherit on the same harness, or use a different harness's own default. Gemini ids are google/ plus the agy model family, with effort passed separately: agy's gemini-4-neon-medium is model google/gemini-4-neon, effort medium. |

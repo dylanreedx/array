@@ -182,12 +182,12 @@ enum ComposerBottomRender {
     private static func makeSamples(in dir: URL) throws -> Samples {
         let w = 1600, h = 1000
         let image = NSImage(size: NSSize(width: w, height: h), flipped: true) { rect in
-            NSColor(white: 0.97, alpha: 1).setFill(); rect.fill()
-            NSColor(white: 0.88, alpha: 1).setFill()
+            SurfaceToken.tileBody.color.nsColor(for: .light).setFill(); rect.fill()
+            LineToken.separator.color.nsColor(for: .light).setFill()
             NSBezierPath(rect: NSRect(x: 0, y: 0, width: rect.width, height: 110)).fill()
-            NSColor(calibratedRed: 0.32, green: 0.46, blue: 0.86, alpha: 0.85).setFill()
+            AccentToken.accentWorking.color.nsColor(for: .light).withAlphaComponent(0.85).setFill()
             NSBezierPath(roundedRect: NSRect(x: 120, y: 200, width: rect.width - 240, height: 320), xRadius: 24, yRadius: 24).fill()
-            NSColor(white: 0.84, alpha: 1).setFill()
+            LineToken.separator.color.nsColor(for: .light).setFill()
             for i in 0..<4 {
                 NSBezierPath(roundedRect: NSRect(x: 120, y: 580 + CGFloat(i) * 90, width: rect.width * 0.6, height: 44),
                              xRadius: 12, yRadius: 12).fill()

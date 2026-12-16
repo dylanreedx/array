@@ -20,6 +20,7 @@ func runCodexAgentBackendChecks() {
     runCodexBackendPolicyChecks()
     runCodexCatalogUnionChecks()
     runCodexLoginProbeStderrChecks()
+    runCodexProbeKeepsEffortsChecks()
     runCodexModelListFixtureChecks()
 }
 
@@ -676,4 +677,68 @@ private func runCodexLoginProbeStderrChecks() {
            "codex login probe: a nonzero exit must read as logged out regardless of text, got \(catalog.snapshot(for: .codex).readiness)")
 
     print("AgentModelCatalog codex login-probe checks passed: the real subprocess path reads stderr-only 'Logged in' as signed in, silence and nonzero exits as signed out, stdout still honored")
+}
+
+/// The production probe (`probeCodexBackend(command:)`, real subprocess, real
+/// cache read through CODEX_HOME) must keep model/list's effort metadata and
+/// default when the models cache is merged in, and `snapshot(for:)` must serve
+/// them. The cache deliberately disagrees with the live answer: live wins. With
+/// no model/list the cache's `supported_reasoning_levels[].effort` is the fallback.
+private func runCodexProbeKeepsEffortsChecks() {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("codex-probe-efforts-\(UUID().uuidString)")
+    let home = dir.appendingPathComponent("home")
+    try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    func cli(_ name: String, modelList: Bool) -> PiAgentRunner.ResolvedCommand {
+        let url = dir.appendingPathComponent(name)
+        let listBody = modelList
+            ? #"result = {"data": [{"model": "m1", "displayName": "M1", "isDefault": True, "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "custom-deep"}]}, {"model": "m2", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}]}"#
+            : #"print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32601, "message": "no"}}), flush=True); continue"#
+        let script = """
+        #!/usr/bin/env python3
+        import json, sys
+        if sys.argv[1:] == ["login", "status"]:
+            print("Logged in using ChatGPT", file=sys.stderr); sys.exit(0)
+        for line in sys.stdin:
+            request = json.loads(line)
+            if request["method"] == "initialize":
+                result = {}
+            elif request["method"] == "model/list":
+                \(listBody)
+            else:
+                continue
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        """
+        try? script.write(to: url, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return PiAgentRunner.ResolvedCommand(executable: url.path, prefixArgs: [])
+    }
+    let cache = #"{"models": [{"slug": "m1", "display_name": "Cache M1", "context_window": 1000, "supported_reasoning_levels": [{"effort": "cache-only"}]}, {"slug": "m3", "supported_reasoning_levels": [{"effort": "medium"}, {"effort": "future-x"}]}]}"#
+    try? cache.write(to: home.appendingPathComponent("models_cache.json"), atomically: true, encoding: .utf8)
+    let previous = getenv("CODEX_HOME").map { String(cString: $0) }
+    setenv("CODEX_HOME", home.path, 1)
+    defer { if let previous { setenv("CODEX_HOME", previous, 1) } else { unsetenv("CODEX_HOME") } }
+
+    let catalog = AgentModelCatalog()
+    catalog.resetForQA(options: ["frozen/id"])
+    catalog.probeCodexBackend(command: cli("live", modelList: true), timeout: 5)
+    let live = catalog.snapshot(for: .codex)
+    expect(live.models == ["openai-codex/m1", "openai-codex/m2"],
+           "codex probe efforts: live model/list owns membership, got \(live.models)")
+    expect(live.effortLevels["openai-codex/m1"] == ["low", "custom-deep"] && live.effortLevels["openai-codex/m2"] == ["high"],
+           "codex probe efforts: live efforts must survive the cache merge, snapshot served \(live.effortLevels)")
+    expect(live.defaultModel == "openai-codex/m1", "codex probe efforts: live default must survive the merge, got \(String(describing: live.defaultModel))")
+    expect(live.contextWindows["openai-codex/m1"] == 1000 && live.displayNames["openai-codex/m1"] == "M1",
+           "codex probe efforts: the cache still supplies context windows and live wins names")
+    expect(catalog.efforts(for: "openai-codex/m1", harness: .codex) == ["low", "custom-deep"],
+           "codex probe efforts: efforts(for:) must serve the live list")
+
+    catalog.resetForQA(options: ["frozen/id"])
+    catalog.probeCodexBackend(command: cli("nolist", modelList: false), timeout: 5)
+    let cached = catalog.snapshot(for: .codex)
+    expect(cached.models == ["openai-codex/m1", "openai-codex/m3"] && cached.effortLevels["openai-codex/m3"] == ["medium", "future-x"]
+           && cached.effortLevels["openai-codex/m1"] == ["cache-only"],
+           "codex probe efforts: cache-only fallback must read supported_reasoning_levels, got \(cached.models) \(cached.effortLevels)")
+    print("AgentModelCatalog codex probe efforts checks passed: live efforts and default survive the cache merge and snapshot; cache-only fallback reads its own levels")
 }

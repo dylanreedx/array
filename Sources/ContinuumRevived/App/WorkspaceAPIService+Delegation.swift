@@ -165,14 +165,28 @@ extension WorkspaceAPIService {
             return completion(fail(.unsupported, "\(childHarness.rawValue) does not offer the requested child model. \(Self.modelHint(request.model, in: catalog.models))Use an exact fully qualified id from its live catalogue: \(offered.isEmpty ? "none offered" : offered). No other CLI was tried."))
         }
 
-        func effortRefusal() -> String? {
+        /// An effort the live catalogue does not list for this exact model never
+        /// blocks delegation. The child starts on the same harness and model and
+        /// the caller is told which launch choice was made. The requested value
+        /// stays recorded as the preference. Claude and Codex drop an unlisted
+        /// effort at launch so the CLI default applies. Gemini instead resolves to
+        /// the advertised variant (`GeminiCLIBackend.resolveModelArgument`: medium
+        /// when offered, otherwise the first listed) and stores that variant.
+        func effortFallbackNote() -> String? {
             guard let effort = request.effort else { return nil }
-            guard let accepted = AgentModelCatalog.shared.efforts(for: childModel, harness: childHarness), !accepted.isEmpty else {
-                return "The live catalogue has no effort data for \(childModel); explicit effort is unavailable. Omit effort to use the CLI default."
+            let accepted = AgentModelCatalog.shared.efforts(for: childModel, harness: childHarness) ?? []
+            if accepted.contains(effort) { return nil }
+            let listed = accepted.isEmpty ? "lists no effort levels" : "lists \(accepted.joined(separator: ", "))"
+            let prefix = "Effort '\(effort)' is not offered for \(childModel) (\(childHarness.rawValue) \(listed))."
+            if childHarness == .gemini {
+                if case .resolved(_, let chosen?) = GeminiCLIBackend.resolveModelArgument(
+                    forCatalogId: childModel, thinking: effort, catalog: AgentModelCatalog.shared.snapshot(for: .gemini)) {
+                    return "\(prefix) The child will launch with the advertised \(chosen) variant of the same model and that variant is stored as its effort."
+                }
+                return "\(prefix) This Gemini model has no effort variants so the child will launch as that single model."
             }
-            return accepted.contains(effort) ? nil : "Unsupported effort '\(effort)' for \(childModel). Accepted values: \(accepted.joined(separator: ", "))."
+            return "\(prefix) The child will launch on the same model at \(childHarness.rawValue)'s default effort."
         }
-        if let reason = effortRefusal() { return completion(fail(.unsupported, reason)) }
 
         // 4. Grant (§14.1). Delegation is outside the Phase 1 preset: the first
         //    request per agent session goes through the trusted approval UI.
@@ -254,7 +268,7 @@ extension WorkspaceAPIService {
             return completion(fail(.unsupported, "The selected child model is no longer offered by \(childHarness.rawValue). Delegate again with an exact catalogue id."))
         }
 
-        if let reason = effortRefusal() { return completion(fail(.unsupported, reason)) }
+        let effortNote = effortFallbackNote()
 
         // Approval may have let the old helper resume or disappear.
         var prompt = request.task
@@ -341,6 +355,7 @@ extension WorkspaceAPIService {
             result.coordinationNote = supervisor.resultDelivery(for: agentId) == .push
                 ? "Array delivers this helper's result to you; never poll it."
                 : "Collect this helper's result with a short wait_agents; never poll."
+            if let effortNote { result.coordinationNote = (result.coordinationNote ?? "") + " " + effortNote }
             result.checkoutRoot = child?.checkoutRoot
             result.worktreeBranch = child?.worktreeBranch
             result.checkoutNotice = child?.delegationContext?.checkoutNotice

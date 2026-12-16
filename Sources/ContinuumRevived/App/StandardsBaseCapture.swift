@@ -12,7 +12,8 @@ import Foundation
 /// base commit (b33595b8, before `array_standards`); `--standards-resolution-check`
 /// takes it again on this build and requires equality. To retake it after a
 /// deliberate catalog change, run this file's `capture` on the commit the
-/// change starts from — never on the change itself.
+/// change starts from — never on the change itself. Catalog changes that have
+/// already shipped are taken by auditing every difference in the head capture.
 @MainActor
 enum StandardsBaseCapture {
     struct Failure: Error, CustomStringConvertible { let description: String }
@@ -62,6 +63,10 @@ enum StandardsBaseCapture {
                              (config.tokenFilePath, "<token-file>"), (config.claudeMCPConfigPath, "<config-file>")]
         }
         replacements += [(f.tempRoot.standardizedFileURL.resolvingSymlinksInPath().path, "<tmp>"), (f.tempRoot.path, "<tmp>")]
+        // Pi's `ARRAY_INSTALL` names this run's app-support directory.
+        if let support = ProcessInfo.processInfo.environment["CONTINUUM_APP_SUPPORT"], !support.isEmpty {
+            replacements.append((support, "<app-support>"))
+        }
         // Claude's config file is JSON, where `/` is written `\/`.
         replacements += replacements.map { ($0.0.replacingOccurrences(of: "/", with: "\\/"), $0.1) }
         func normalized(_ value: Any) -> Any {

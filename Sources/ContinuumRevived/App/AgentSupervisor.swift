@@ -19758,11 +19758,13 @@ final class AgentSupervisor {
 
     nonisolated static func isImmediatePersistWorthy(_ event: AgentRuntimeEvent) -> Bool {
         switch event {
-        case .turnCompleted, .childAgentSpawned, .runtimeError, .compactionChanged:
+        // A turn start is once per turn, and its latestTurnAt is what a relaunch
+        // reads to know the turn was cut off; a delayed save loses it in a crash.
+        case .turnStarted, .turnCompleted, .childAgentSpawned, .runtimeError, .compactionChanged:
             return true
         case let .sessionStateChanged(state):
             return state == .ready || state == .stopped || state == .error
-        case .turnStarted, .itemStarted, .itemCompleted,
+        case .itemStarted, .itemCompleted,
              .contentDelta, .requestOpened, .requestResolved, .userInputRequested,
              .userInputResolved, .tokenUsageUpdated, .contextWindowUpdated,
              .semanticSignal:
@@ -26101,9 +26103,8 @@ private func checkAgentBlockRendererRegistry<Failure: Error>(
 /// The records are written straight to an `AgentStore` in a temp root — nothing in
 /// this process ever held them — so `restore()` is observed adopting state it did not
 /// create, which is exactly what a relaunch is. The provider is a
-/// `ScriptedAgentRunner` behind `ScriptedRunnerQueue`, so "no agent auto-started"
-/// is asserted as ZERO RUNNERS EVER CONSTRUCTED rather than as a nil dictionary
-/// entry.
+/// `ScriptedAgentRunner`. The factory records every construction so the check
+/// can detect any runner built during restore.
 ///
 /// What stays a source scan, and why: the two production sites are the boot walk in
 /// `startWorkspace` and `wireManagedAgentTile`, both `AppDelegate` methods over a
@@ -26124,7 +26125,9 @@ func runAgentRestoreChecks() async throws {
     defer { try? FileManager.default.removeItem(at: root) }
     let store = AgentStore(applicationSupportDirectory: root)
     let config = AgentModelConfig.resolvedFromDefaults()
-    let liveCwd = FileManager.default.currentDirectoryPath
+    let liveRoot = root.appendingPathComponent("live-project-root", isDirectory: true)
+    try FileManager.default.createDirectory(at: liveRoot, withIntermediateDirectories: true)
+    let liveCwd = liveRoot.path
     // Never created, so the stale-record branch is about a genuinely missing
     // directory and not about permissions.
     let missingCwd = root.appendingPathComponent("gone-project-root", isDirectory: true).path
@@ -26215,10 +26218,17 @@ func runAgentRestoreChecks() async throws {
         .contentDelta(threadId: "provider-thread", turnId: "t1", streamKind: .assistant, delta: "resumed"),
         .turnCompleted(threadId: "provider-thread", turnId: "t1", outcome: .completed, errorMessage: nil)
     ]
-    let queue = ScriptedRunnerQueue([ScriptedAgentRunner(script: turn)])
+    // Attaching the tiled agent can build an idle runner for command completion.
+    // Give the continued turn to the headless agent regardless of factory call order.
+    var runnersMade: [(agentID: AgentID, runner: ScriptedAgentRunner)] = []
     let supervisor = AgentSupervisor(
         store: store,
-        makeRunner: { queue.next($0.record) },
+        makeRunner: { launch in
+            let id = launch.record.id
+            let runner = ScriptedAgentRunner(script: id == headless.id ? turn : [])
+            runnersMade.append((id, runner))
+            return runner
+        },
         codexRestoredContextSnapshot: { record in
             record.id == codexExact.id ? repairedExactSnapshot : nil
         })
@@ -26321,8 +26331,8 @@ func runAgentRestoreChecks() async throws {
 
     // MARK: 3 · nothing auto-started
 
-    guard queue.handedOut.isEmpty else {
-        throw fail("restore constructed \(queue.handedOut.count) runner(s) — a relaunched agent must be idle until prompted")
+    guard runnersMade.isEmpty else {
+        throw fail("restore constructed \(runnersMade.count) runner(s) — a relaunched agent must be idle until prompted")
     }
     for (label, id) in [
         ("tiled", tiled.id),
@@ -26623,12 +26633,28 @@ func runAgentRestoreChecks() async throws {
     guard await waitUntil(timeout: 5, pollInterval: 0.02, { supervisor.subscriberCount(for: headless.id) == 1 }) else {
         throw fail("the subscriber did not register on the restored agent")
     }
-    supervisor.send("continue please", to: headless.id)
-    guard await waitUntil(timeout: 10, pollInterval: 0.02, { inbox.events.count == turn.count }) else {
-        throw fail("a prompt to a restored agent did not run: \(inbox.events.count) of \(turn.count) events")
+    guard supervisor.send("continue please", to: headless.id) else {
+        throw fail("the restored headless agent refused its next prompt")
     }
-    guard queue.handedOut.count == 1, queue.handedOut[0].prompts == ["continue please"] else {
-        throw fail("the restored agent's prompt did not reach a runner: \(queue.handedOut.map(\.prompts))")
+    guard await waitUntil(timeout: 10, pollInterval: 0.02, {
+        inbox.events.contains { event in
+            if case .turnCompleted(_, "t1", .completed, nil) = event { return true }
+            return false
+        }
+    }) else {
+        throw fail("the restored headless agent did not complete the scripted turn: \(inbox.events)")
+    }
+    // The supervisor supplies the session state and normalizes the thread ID.
+    guard inbox.events.contains(where: { event in
+        if case .contentDelta(_, "t1", .assistant, "resumed") = event { return true }
+        return false
+    }) else {
+        throw fail("the restored headless agent did not deliver the scripted reply: \(inbox.events)")
+    }
+    let promptedRunners = runnersMade.filter { $0.runner.runCount > 0 }
+    guard promptedRunners.count == 1, promptedRunners[0].agentID == headless.id,
+          promptedRunners[0].runner.prompts == ["continue please"] else {
+        throw fail("only the restored headless agent's runner should receive the continuation prompt")
     }
     guard try store.load(id: headless.id)?.lastActivityAt ?? .distantPast > headless.lastActivityAt else {
         throw fail("running a restored agent did not move its stored lastActivityAt")
@@ -28224,14 +28250,24 @@ private func checkCodexProviderSubagentRouting(
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("continuum-codex-subagent-routing-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }
+    let project = root.appendingPathComponent("project", isDirectory: true)
+    try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+    // Exercise provider-owned membership in Free mode. A Managed lead with no
+    // ask deliberately publishes its task as incomplete to keep the phone quiet.
+    let suiteName = "array.qa.codex-subagent-routing.\(UUID().uuidString)"
+    guard let defaults = QAIsolatedDefaults(isolatedSuiteName: suiteName) else {
+        throw fail("Codex routing: could not create the isolated defaults suite")
+    }
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    defaults.set(false, forKey: AgentManagedModeConfig.enabledKey)
     let runner = ProviderSubagentFixtureRunner()
     let supervisor = AgentSupervisor(
         store: AgentStore(applicationSupportDirectory: root),
         makeRunner: { _ in runner })
+    supervisor.configureManagedMode(defaults: defaults)
     let config = AgentModelConfig.resolvedFromDefaults(harness: .codex)
     let parentID = supervisor.spawn(
-        role: nil, prompt: nil,
-        cwd: URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true),
+        role: nil, prompt: nil, cwd: project,
         harness: .codex, model: config.model, thinking: config.thinking)
     let parentInbox = EventInbox()
     let parentTask = Task { @MainActor in
@@ -28282,12 +28318,15 @@ private func checkCodexProviderSubagentRouting(
     }
     let taskBeforeRelease = try supervisor.companionTaskSnapshot().tasks
     guard taskBeforeRelease.count == 1, let task = taskBeforeRelease.first,
-          task.members.count == 3, task.membershipComplete,
+          task.members.count == 3,
           let root = task.members.first(where: { $0.agentID == parentID.rawValue }), root.state == .succeeded,
           let child = task.members.first(where: { $0.agentID == childID.rawValue }), child.state == .running,
           let grandchild = task.members.first(where: { $0.agentID == grandchildID.rawValue }), grandchild.state == .running,
-          child.parentRunID == root.runID, grandchild.parentRunID == child.runID else {
+          task.rootRunID == root.runID, child.parentRunID == root.runID, grandchild.parentRunID == child.runID else {
         throw fail("Codex task ownership: parent result lost running provider child/grandchild membership")
+    }
+    guard task.membershipComplete else {
+        throw fail("Codex task ownership: the resolved provider family still published incomplete membership")
     }
     runner.releaseDescendantEvents()
     guard await waitUntil(timeout: 5, pollInterval: 0.02, {
@@ -28308,10 +28347,14 @@ private func checkCodexProviderSubagentRouting(
         return false
     }) else { throw fail("Codex routing: descendant content leaked into the parent transcript") }
 
+    let expectedRunIDs = Set(task.members.map(\.runID))
     guard await waitUntil(timeout: 5, pollInterval: 0.02, {
-        (try? supervisor.companionTaskSnapshot().tasks.first?.members.allSatisfy { $0.state == .succeeded }) == true
-    }) else { throw fail("Codex task ownership: actual descendant results did not settle their task members") }
-    return "structured Codex provider activity adopted one read-only child plus a nested grandchild and routed each provider thread only to its own transcript"
+        guard let tasks = try? supervisor.companionTaskSnapshot().tasks,
+              tasks.count == 1, let settled = tasks.first, settled.taskID == task.taskID,
+              settled.membershipComplete, Set(settled.members.map(\.runID)) == expectedRunIDs else { return false }
+        return settled.members.allSatisfy { $0.state == .succeeded }
+    }) else { throw fail("Codex task ownership: descendant results did not settle the same three runs with complete membership") }
+    return "structured Codex provider activity adopted one read-only child plus a nested grandchild, kept their transcripts separate, and settled all three runs in one complete task"
 }
 
 /// A runner factory that hands a distinct runner to each agent and remembers which
@@ -32083,6 +32126,16 @@ private func checkPerAgentProviderSettings(
           foreignSupervisor.providerSettings(for: legacyEffortID) == .init(model: secondModel, thinking: legacyEffort),
           try store.load(id: legacyEffortID)?.thinking == legacyEffort else {
         throw fail("provider-settings: the custom footer's model-only change overwrote or rejected an off-catalog effort")
+    }
+    // Gemini's effort is part of the launched model id, so there a model-only
+    // change does move to a variant the new model lists.
+    let geminiFooter = AgentComposerFooterView(frame: footer.frame)
+    geminiFooter.apply(AgentLaunchSelection(harness: .gemini, model: "google/gemini-4-neon", thinking: "xhigh"))
+    var geminiWrite: (model: String?, thinking: String?)?
+    geminiFooter.onSettingsWrite = { model, thinking in geminiWrite = (model, thinking); return true }
+    guard geminiFooter.qaPickModel("google/gemini-4-carbon"),
+          geminiWrite?.model == "google/gemini-4-carbon", geminiWrite?.thinking == "medium" else {
+        throw fail("provider-settings: a Gemini model-only change must replace an effort the new model does not list — wrote \(String(describing: geminiWrite))")
     }
     _ = foreignSupervisor.setProviderSettings(agentID: agentId, thinking: pickedThinking)
 

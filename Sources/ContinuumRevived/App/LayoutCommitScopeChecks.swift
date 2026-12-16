@@ -114,6 +114,16 @@ enum LayoutCommitScopeChecks {
             return (reads, ms, changed, m.delegate.qaLastLayoutCommitProjects)
         }
 
+        // Nearby zones hydrate incrementally after mount. Tidy canvas arranges only
+        // loaded zones, so wait for the set to stop growing before settling.
+        var liveCount = -1
+        for _ in 0..<25 where m.canvas.allTilesInWorldFrames().count != liveCount {
+            liveCount = m.canvas.allTilesInWorldFrames().count
+            fixture.drain(0.4)
+        }
+        check(m.canvas.allTilesInWorldFrames().contains { $0.title == "extra 0" },
+              "\(label): the nearby extra project never loaded, so its canvas is not under test")
+
         // Settle every zone once, so the measured tidy below only has work in one.
         _ = m.delegate.qaPerformPaletteAction(.tidyCanvas)
         m.canvas.layoutSubtreeIfNeeded()

@@ -465,7 +465,10 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
             return
         }
         var effectiveThinking = thinking
-        if let model, thinking == nil {
+        // Only Gemini replaces an effort on a model-only change: its effort is part
+        // of the launched model id. Elsewhere the stored value stays as the
+        // preference and the runner drops an unlisted one at launch.
+        if let model, thinking == nil, selectedHarness == .gemini {
             let nextEfforts = AgentModelConfig.thinkingOptions(for: model, harness: selectedHarness)
             if !nextEfforts.isEmpty, !nextEfforts.contains(settings.thinking) {
                 effectiveThinking = nextEfforts.contains(AgentModelConfig.defaultThinking)

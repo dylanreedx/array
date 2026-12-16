@@ -45,7 +45,7 @@ private enum FakeAppServerStep {
     /// Read one incoming JSON-RPC request line (ANY method — the fake does not
     /// validate the method name, only order) and reply with `result` (or
     /// `error` when non-nil).
-    case expectRequest(result: [String: Any] = [:], error: [String: Any]? = nil)
+    case expectRequest(result: [String: Any] = [:], error: [String: Any]? = nil, before: [String: Any]? = nil)
     /// Read and discard one incoming notification line (e.g. `initialized`).
     case expectNotification
     /// Emit one notification, unprompted, after `delayMs`.
@@ -62,9 +62,10 @@ private enum FakeAppServerStep {
 
     var jsonValue: [String: Any] {
         switch self {
-        case let .expectRequest(result, error):
+        case let .expectRequest(result, error, before):
             var value: [String: Any] = ["kind": "expect_request", "result": result]
             if let error { value["error"] = error }
+            if let before { value["before"] = before }
             return value
         case .expectNotification:
             return ["kind": "expect_notification"]
@@ -157,6 +158,8 @@ for action in scenario:
             f.write(json.dumps(obj) + "\n")
         log_received(obj.get("method", ""), (obj.get("params") or {}).get("threadId"))
         if kind == "expect_request":
+            if action.get("before") is not None:
+                send(action["before"])
             reply = {"id": obj.get("id")}
             if action.get("error") is not None:
                 reply["error"] = action["error"]
@@ -676,6 +679,74 @@ private func runCodexAgentRunnerAppServerChecks() {
         expectFullAccessLaunches(in: fakeRoot, count: 2, label: "stale resume recovery")
         try? FileManager.default.removeItem(at: fakeRoot)
     }
+
+    // 2c′. A Codex-rejected effort must not strand the turn: exactly one
+    // retry of turn/start on the same thread without effort, in the same
+    // process, and no duplicate work. Unrelated invalid-params and a second
+    // rejection must NOT retry / fall back to exec.
+    func effortScenario(rejections: [[String: Any]], threadId: String, startedBefore: Bool = false, malformedReply: Bool = false) -> [FakeAppServerStep] {
+        var steps: [FakeAppServerStep] = [
+            .expectRequest(result: [:]), .expectNotification, .expectRequest(result: [:]),
+            .expectRequest(result: ["thread": ["id": threadId]]),
+        ]
+        let early: [String: Any]? = startedBefore
+            ? ["method": "turn/started", "params": ["threadId": threadId, "turn": ["id": "effort-turn"]]] : nil
+        steps += rejections.map { .expectRequest(error: $0, before: early) }
+        if malformedReply { steps = Array(steps.prefix(4)) + [.expectRequest(result: [:])] }
+        else if rejections.count < 2 {
+            steps += [
+                .expectRequest(result: ["turn": ["id": "effort-turn"]]),
+                .emit(method: "turn/completed",
+                      params: ["threadId": threadId, "turn": ["id": "effort-turn", "status": "completed"]], delayMs: 20),
+            ]
+        }
+        return steps
+    }
+    func effortRun(label: String, rejections: [[String: Any]], expectThrow: Bool, expectedTurnStarts: Int, expectCompleted: Bool, expectedLaunches: Int = 1, startedBefore: Bool = false, malformedReply: Bool = false) {
+        let (script, fakeRoot) = try! makeFakeAppServer(
+            scenario: effortScenario(rejections: rejections, threadId: "effort-thread", startedBefore: startedBefore, malformedReply: malformedReply),
+            asExecutableNamed: "codex")
+        let fakeDir = script.deletingLastPathComponent()
+        var caught: Error?
+        let collector = EventCollector()
+        withEnvironmentOverride([
+            "CONTINUUM_CODEX_TRANSPORT": "app-server",
+            "PATH": "\(fakeDir.path):\(ProcessInfo.processInfo.environment["PATH"] ?? "")",
+        ]) {
+            let runner = CodexAgentRunner(config: .init(model: "gpt-5.6-sol", effort: "xhigh", cwd: cwd, threadId: nil))
+            do { try runner.run(prompt: "hello") { collector.append($0) } } catch { caught = error }
+        }
+        expect((caught != nil) == expectThrow, "effort rejection (\(label)): throw expectation mismatch, got \(String(describing: caught))")
+        expect(collector.snapshot().contains { if case .turnCompleted(_, "effort-turn", .completed, _) = $0 { return true } else { return false } } == expectCompleted,
+               "effort rejection (\(label)): completed-turn expectation mismatch")
+        let log = (try? String(contentsOf: fakeRoot.appendingPathComponent("requests.log"), encoding: .utf8)) ?? ""
+        let turns = log.split(separator: "\n").compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
+            .filter { $0["method"] as? String == "turn/start" }
+        expect(turns.count == expectedTurnStarts, "effort rejection (\(label)): expected \(expectedTurnStarts) turn/start, got \(turns.count)")
+        if let first = turns.first {
+            expect((first["params"] as? [String: Any])?["effort"] as? String == "xhigh", "effort rejection (\(label)): first turn/start must carry the stored effort")
+        }
+        if turns.count == 2 {
+            let second = turns[1]["params"] as? [String: Any] ?? [:]
+            expect(second["effort"] == nil && second["threadId"] as? String == "effort-thread",
+                   "effort rejection (\(label)): retry must omit effort and stay on the same thread")
+        }
+        let launches = ((try? String(contentsOf: fakeRoot.appendingPathComponent("argv.log"), encoding: .utf8)) ?? "").split(separator: "\n").count
+        expect(launches == expectedLaunches, "effort rejection (\(label)): expected \(expectedLaunches) launch(es), saw \(launches)")
+        try? FileManager.default.removeItem(at: fakeRoot)
+    }
+    let effortError: [String: Any] = ["code": -32602, "message": "Invalid params: unsupported reasoning effort 'xhigh'"]
+    effortRun(label: "retry", rejections: [effortError], expectThrow: false, expectedTurnStarts: 2, expectCompleted: true)
+    effortRun(label: "second rejection", rejections: [effortError, effortError], expectThrow: true, expectedTurnStarts: 2, expectCompleted: false)
+    effortRun(label: "unrelated invalid params", rejections: [["code": -32602, "message": "Invalid params: bad input item"]],
+              expectThrow: false, expectedTurnStarts: 1, expectCompleted: false, expectedLaunches: 2)  // definitive non-effort rejection: no retry; the pre-existing pre-acceptance startup exec fallback still runs
+    effortRun(label: "best-effort wording is not the effort parameter",
+              rejections: [["code": -32602, "message": "Invalid params: best effort delivery unsupported"]],
+              expectThrow: false, expectedTurnStarts: 1, expectCompleted: false, expectedLaunches: 2)
+    effortRun(label: "turn started before rejection", rejections: [effortError], expectThrow: true,
+              expectedTurnStarts: 1, expectCompleted: false, startedBefore: true)
+    effortRun(label: "reply without turn id", rejections: [], expectThrow: true,
+              expectedTurnStarts: 1, expectCompleted: false, malformedReply: true)
 
     // 2d. stop(): item 4's `turn/interrupt`, not just the group-wide SIGTERM.
     // The fake never sends `turn/completed` on its own — it only does so

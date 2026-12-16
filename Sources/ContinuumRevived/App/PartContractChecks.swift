@@ -185,6 +185,9 @@ enum PartContractChecks {
             failures.append("the base shape fixture is unreadable"); return
         }
         let now = try await PartContractShape.capture()
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("part-contract-head-shape.json")
+        try JSONSerialization.data(withJSONObject: now, options: [.sortedKeys, .prettyPrinted]).write(to: out)
+        print("part-contract: omitted-contract shape written to \(out.path)")
         for harness in ["claude", "codex"] {
             guard let was = base[harness], let isNow = now[harness] as? [String: Any] else {
                 failures.append("\(harness): missing omitted-contract shape"); continue

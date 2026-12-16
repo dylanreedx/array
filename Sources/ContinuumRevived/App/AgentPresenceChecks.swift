@@ -762,6 +762,33 @@ enum AgentPresenceChecks {
                 }
             }
             try await Task.sleep(for: .milliseconds(100))
+            // Read the disk while the first launch still owes its delayed saves:
+            // a crash here is what the restore below stands for.
+            let disk = AgentStore(applicationSupportDirectory: root)
+            let unsaved = try working.filter { try disk.load(id: $0.value)?.latestTurnAt == nil }
+                .map { "\($0.key)" }.sorted()
+            try expect(unsaved.isEmpty, "restore: latestTurnAt was not on disk before relaunch for \(unsaved)")
+        }
+        // One write for a turn start, none for the tokens that follow it.
+        do {
+            let store = AgentStore(applicationSupportDirectory: root.appendingPathComponent("writes"))
+            var writes = 0
+            let supervisor = AgentSupervisor(store: store, makeRunner: { _ in ScriptedAgentRunner(script: []) },
+                                             upsertRecord: { writes += 1; try store.upsert($0) })
+            defer { supervisor.stopAll() }
+            let agent = supervisor.spawn(role: nil, prompt: nil, cwd: root, harness: .claudeCode,
+                                         model: "anthropic/claude-haiku-4-5-20251001", thinking: "low")
+            let spawned = writes
+            supervisor.qaDeliver(.turnStarted(threadId: "w", turnId: "t"), to: agent)
+            let atStart = writes - spawned
+            try expect(atStart == 1 && (try store.load(id: agent))?.latestTurnAt != nil,
+                       "restore: a turn start wrote \(atStart) record(s) at once, expected 1 with latestTurnAt")
+            for _ in 0..<500 {
+                supervisor.qaDeliver(.contentDelta(threadId: "w", turnId: "t", streamKind: .assistant, delta: "x"), to: agent)
+            }
+            let streamed = writes - spawned - atStart
+            try expect(streamed == 0, "restore: 500 streamed deltas wrote the record \(streamed) time(s)")
+            print("presence: restore: record writes: turn start \(atStart), 500 deltas \(streamed)")
         }
         let after = AgentSupervisor(store: AgentStore(applicationSupportDirectory: root),
                                     makeRunner: { _ in ScriptedAgentRunner(script: []) })

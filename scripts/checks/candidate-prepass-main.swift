@@ -22,6 +22,19 @@ func waitResult(_ start: (@escaping @Sendable (CandidatePrepassOutcome) -> Void)
     require(done.wait(timeout: .now() + 35) == .success, "completion")
     return result.get()!
 }
+// The hand-copied app bundle resolves in both SwiftPM layouts.
+let beside = Bundle.main.executableURL!.deletingLastPathComponent()
+let bundle = beside.appendingPathComponent("continuum-revived_ContinuumRevived.bundle")
+for layout in ["", "Contents/Resources/"] {
+    let resource = bundle.appendingPathComponent(layout + "GatePrepass/evaluator.py")
+    try FileManager.default.createDirectory(at: resource.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data().write(to: resource)
+    require(CandidatePrepass.bundledEvaluator()?.standardizedFileURL.resolvingSymlinksInPath()
+            == resource.standardizedFileURL.resolvingSymlinksInPath(), "bundle layout: " + (layout.isEmpty ? "flat" : layout))
+    try FileManager.default.removeItem(at: bundle)
+}
+require(CandidatePrepass.bundledEvaluator() == nil, "absent bundle resolves nothing")
+print("PASS candidate-prepass: bundled evaluator resolves flat and Contents/Resources layouts")
 let off = CandidatePrepass(support: support)
 let disabled = waitResult { callback in
     require(!off.candidateReady(candidate, completion: callback), "default off")

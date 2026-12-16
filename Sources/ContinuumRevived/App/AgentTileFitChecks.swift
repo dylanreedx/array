@@ -255,11 +255,15 @@ enum AgentTileFitChecks {
                                "\(label): the content frame \(content) runs past the tile \(view.bounds)")
                         let controls = view.qaComposerControlFrames
                         let names = Set(controls.map(\.name))
-                        // The footer drops effort, then the mic, by measured fit; prompt,
-                        // model and Send always stay.
-                        for required in ["prompt", "send", "model"] {
+                        // The footer drops effort, then the mic, by measured fit; prompt
+                        // and model always stay.
+                        for required in ["prompt", "model"] {
                             expect(names.contains(required), "\(label): the composer shows no \(required) control (shown: \(names.sorted()))")
                         }
+                        // With an empty draft the mic may stand alone; where it is
+                        // not shown, Send is.
+                        expect(names.contains("send") || names.contains("mic"),
+                               "\(label): the composer shows no send or mic control (shown: \(names.sorted()))")
                         var composer: [String: String] = [:]
                         for (name, frame) in controls {
                             composer[name] = NSStringFromRect(frame)
@@ -268,6 +272,24 @@ enum AgentTileFitChecks {
                                    "\(label): composer \(name) \(frame) is outside the tile's body \(body.bounds.size)")
                         }
                         row["composer"] = composer
+                        // With a draft, Send must be there, pressable and inside the body.
+                        if phase == "live" {
+                            view.qaSetComposerDraftForChecks("A draft")
+                            view.layoutSubtreeIfNeeded()
+                            let drafted = view.qaComposerControlFrames
+                            if let send = drafted.first(where: { $0.name == "send" }) {
+                                expect(send.frame.minX >= -0.5 && send.frame.maxX <= body.bounds.width + 0.5
+                                       && send.frame.minY >= -0.5 && send.frame.maxY <= body.bounds.height + 0.5,
+                                       "\(label): drafted send \(send.frame) is outside the tile's body \(body.bounds.size)")
+                                expect(view.qaPageZoomActionButton?.isEnabled == true
+                                       && view.qaPageZoomActionButton?.presentation.primaryAction == .send,
+                                       "\(label): a draft does not leave an enabled Send")
+                            } else {
+                                expect(false, "\(label): a draft shows no send control (shown: \(drafted.map(\.name).sorted()))")
+                            }
+                            view.qaSetComposerDraftForChecks("")
+                            view.layoutSubtreeIfNeeded()
+                        }
                         row["phase"] = phase
                         rows.append(row)
                     }

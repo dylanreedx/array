@@ -1468,6 +1468,12 @@ enum HelperCompletionChecks {
         let heldRecord = (try? SpawnResultFile.deliveries(parentCwd: root.path, recipient: lead.rawValue))?
             .contains { $0.helper == restarter.rawValue && $0.held == true } == true
         let quietBeforeRestart = results(restarter).isEmpty
+        // R3-2 rests on this: the relaunch can only know a helper was working
+        // from its turn start on disk.
+        let unsaved = [midway, messagedMidway].filter {
+            (try? AgentStore(applicationSupportDirectory: root.appendingPathComponent("agents")).load(id: $0))?.latestTurnAt == nil
+        }
+        verdict(unsaved.isEmpty, "R3-2 both cut-off helpers have latestTurnAt on disk before the relaunch (missing for \(unsaved.count))")
         let relaunchedLead = HeldWakeRunner(autoEnd: true)
         let relaunched = AgentSupervisor(store: AgentStore(applicationSupportDirectory: root.appendingPathComponent("agents")),
             makeRunner: { $0.record.id == lead ? relaunchedLead : HeldWakeRunner(autoEnd: true) }, warn: { _ in },

@@ -1,32 +1,32 @@
 HOLD-lead SECRET-PROMPT
 <next>
-<array-agent-message from="id0" name="Evidence shared">
-Evidence shared finished: succeeded
+<array-agent-message from="id0" name="Review HOLD-shared FRAMES-shared SECRET-BRIEF">
+Review HOLD-shared FRAMES-shared SECRET-BRIEF finished: succeeded
 SECRET-REPORT-shared
 </array-agent-message>
 <next>
-<array-agent-message from="id1" name="Evidence claude">
-Evidence claude finished: succeeded
+<array-agent-message from="id1" name="Review HOLD-claude FRAMES-claude SECRET-BRIEF">
+Review HOLD-claude FRAMES-claude SECRET-BRIEF finished: succeeded
 SECRET-REPORT-claude
 </array-agent-message>
 <next>
-<array-agent-message from="id2" name="Evidence codex">
-Evidence codex finished: succeeded
+<array-agent-message from="id2" name="Review HOLD-codex FRAMES-codex SECRET-BRIEF">
+Review HOLD-codex FRAMES-codex SECRET-BRIEF finished: succeeded
 SECRET-REPORT-codex
 </array-agent-message>
 <next>
-<array-agent-message from="id3" name="Evidence lost">
-Evidence lost finished: succeeded
+<array-agent-message from="id3" name="Review HOLD-lost FRAMES-lost SECRET-BRIEF">
+Review HOLD-lost FRAMES-lost SECRET-BRIEF finished: succeeded
 SECRET-REPORT-lost
 </array-agent-message>
 <next>
-<array-agent-message from="id4" name="Evidence background">
-Evidence background finished: succeeded
+<array-agent-message from="id4" name="Review HOLD-background FRAMES-background SECRET-BRIEF">
+Review HOLD-background FRAMES-background SECRET-BRIEF finished: succeeded
 SECRET-REPORT-background
 </array-agent-message>
 <next>
-<array-agent-message from="id5" name="Evidence inside">
-Evidence inside finished: succeeded
+<array-agent-message from="id5" name="Review HOLD-inside FRAMES-inside SECRET-BRIEF">
+Review HOLD-inside FRAMES-inside SECRET-BRIEF finished: succeeded
 SECRET-REPORT-inside
 </array-agent-message>
 <next>

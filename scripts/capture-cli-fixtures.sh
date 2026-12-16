@@ -106,26 +106,22 @@ if [[ "$MODE" == check-offline ]]; then
     failed=0
     for cli in claude codex pi; do
         shopt -s nullglob
-        metadata_files=("$FIXTURE_DIR/$cli-"*.meta.json)
+        captures=("$FIXTURE_DIR/$cli-"*.meta.json "$FIXTURE_DIR/$cli-"*.jsonl)
         shopt -u nullglob
-        if [[ "${#metadata_files[@]}" -ne 1 ]]; then
-            echo "expected one committed $cli metadata file in $FIXTURE_DIR" >&2
+        if [[ "${#captures[@]}" -eq 0 ]]; then
+            echo "no committed $cli capture in $FIXTURE_DIR" >&2
             failed=1
             continue
         fi
-        metadata="${metadata_files[0]}"
-        version="$(python3 - "$metadata" <<'PY'
-import json, pathlib, sys
-print(json.loads(pathlib.Path(sys.argv[1]).read_text()).get("version", ""))
-PY
-)"
-        if [[ -z "$version" ]]; then
-            echo "missing committed version in $metadata" >&2
-            failed=1
-            continue
-        fi
-        echo "Checking committed $cli $version fixture (installed CLI not consulted)"
-        check_capture "$cli" "$version" || failed=1
+        # Both halves name a version, so an orphan of either kind fails below.
+        while IFS= read -r version; do
+            echo "Checking committed $cli $version fixture (installed CLI not consulted)"
+            check_capture "$cli" "$version" || failed=1
+        done < <(for file in "${captures[@]}"; do
+            name="${file##*/$cli-}"
+            name="${name%.meta.json}"
+            echo "${name%.jsonl}"
+        done | sort -u)
     done
     exit "$failed"
 fi

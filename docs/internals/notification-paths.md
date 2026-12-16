@@ -328,13 +328,25 @@ finding) is never held: its wake is headed `finished: needs you: <what>` (or
 delegated and message-only helpers alike; the no-progress watchdog alerts a
 message-only helper's lead too. Message subscriptions are durable rows beside
 the delivery records (`.deliveries/subscriptions/`), removed when the message
-settles and read back at restore. A delegated or messaged helper whose turn
-was still running when the previous launch ended gets ONE recorded
-`.turnCompleted(interrupted)` at restore, so its lead receives one delivery
-headed `finished: stopped: Array restarted while this helper was working…`;
-that terminal event is persisted, so a later relaunch does not repeat it, and it
-reaches **SRC-01** as an ordinary interrupted turn (quiet for Mac sounds). A
-pending batch for a deleted lead, or one Array can no longer push into, is
+settles and read back at restore. The supervisor saves `latestTurnAt` to the
+agent record immediately on `.turnStarted`. At restore, a locally managed
+helper linked to a lead by delegation or a saved message subscription gets one
+recorded `.turnCompleted(interrupted)` if its saved start is newer than its
+last terminal event or it has no terminal event. Its lead gets the usual
+**SRC-01** delivery headed `finished: stopped: Array restarted while this
+helper was working…`. The persisted terminal event prevents a repeat on later
+relaunches. Settled turns keep their outcomes. The interruption is silent for
+Mac sounds and phone alerts (H-06). A failed record write is logged, and a
+turn without a saved start produces no restart delivery.
+
+In the passing runs, `--helper-completion-check` (R3-2) found both start
+stamps on disk before relaunch and saw one delivery each for a delegated and
+a messaged helper, with zero on a second relaunch. `--agent-presence-check`
+recorded one write at turn start and zero across 500 streaming deltas. At
+restore it marked unfinished Claude and Codex children interrupted and
+preserved finished outcomes.
+
+A pending batch for a deleted lead, or one Array can no longer push into, is
 dropped instead of re-arming the flush timer every 0.1 s. Each lead's journal is
 read once per launch (staged and held rows), where delivered rows older than
 seven days are pruned; archiving an agent prunes delivered rows naming it as

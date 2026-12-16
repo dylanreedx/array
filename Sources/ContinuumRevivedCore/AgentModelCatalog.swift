@@ -109,15 +109,15 @@ public final class AgentModelCatalog: @unchecked Sendable {
             case .claudeCode:
                 if claudeBackendModels.isEmpty, qa {
                     let fixture = AgentCatalogQAFixture.claude
-                    return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: fixture.models, displayNames: fixture.displayNames, refreshedAt: refreshedAt, defaultModel: fixture.defaultModel)
+                    return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: fixture.models, displayNames: fixture.displayNames, effortLevels: fixture.effortLevels, refreshedAt: refreshedAt, defaultModel: fixture.defaultModel)
                 }
-                return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: claudeBackendModels, displayNames: claudeBackendDisplayNames, refreshedAt: refreshedAt, defaultModel: claudeBackendDefault)
+                return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: claudeBackendModels, displayNames: claudeBackendDisplayNames, effortLevels: advertisedEfforts[.claudeCode] ?? [:], refreshedAt: refreshedAt, defaultModel: claudeBackendDefault)
             case .codex:
                 if codexBackendModels.isEmpty, qa {
                     let fixture = AgentCatalogQAFixture.codex
-                    return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: fixture.models, displayNames: fixture.displayNames, refreshedAt: refreshedAt, defaultModel: fixture.defaultModel)
+                    return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: fixture.models, displayNames: fixture.displayNames, effortLevels: fixture.effortLevels, refreshedAt: refreshedAt, defaultModel: fixture.defaultModel)
                 }
-                return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: codexBackendModels, displayNames: codexBackendDisplayNames, contextWindows: codexBackendContextWindows, refreshedAt: refreshedAt, defaultModel: codexBackendDefault)
+                return AgentHarnessCatalogSnapshot(harness: harness, readiness: readiness, models: codexBackendModels, displayNames: codexBackendDisplayNames, contextWindows: codexBackendContextWindows, effortLevels: advertisedEfforts[.codex] ?? [:], refreshedAt: refreshedAt, defaultModel: codexBackendDefault)
             case .gemini:
                 if geminiBackendModels.isEmpty, qa {
                     let fixture = AgentCatalogQAFixture.gemini
@@ -237,6 +237,7 @@ public final class AgentModelCatalog: @unchecked Sendable {
         var models: [String] = []
         var names: [String: String] = [:]
         var windows: [String: Int] = [:]
+        var efforts: [String: [String]] = [:]
         for entry in entries {
             guard (entry["visibility"] as? String) != "hide",
                   let slug = entry["slug"] as? String, !slug.isEmpty else { continue }
@@ -245,11 +246,14 @@ public final class AgentModelCatalog: @unchecked Sendable {
             models.append(id)
             if let name = entry["display_name"] as? String, !name.isEmpty { names[id] = name }
             if let window = entry["context_window"] as? Int, window > 0 { windows[id] = window }
+            if let levels = entry["supported_reasoning_levels"] as? [[String: Any]] {
+                efforts[id] = levels.compactMap { $0["effort"] as? String }
+            }
         }
         guard !models.isEmpty else { return nil }
         return AgentHarnessCatalogSnapshot(
             harness: .codex, readiness: .ready, models: models,
-            displayNames: names, contextWindows: windows)
+            displayNames: names, contextWindows: windows, effortLevels: efforts)
     }
 
     /// Parse one `codex app-server` model/list result. Unlike the disk cache,
@@ -754,7 +758,8 @@ public final class AgentModelCatalog: @unchecked Sendable {
                 live = AgentHarnessCatalogSnapshot(
                     harness: .codex, readiness: .ready, models: live.models,
                     displayNames: cached.displayNames.merging(live.displayNames) { _, live in live },
-                    contextWindows: cached.contextWindows)
+                    contextWindows: cached.contextWindows,
+                    effortLevels: live.effortLevels, defaultModel: live.defaultModel)
             }
             apply(codexCatalog: live)
             return

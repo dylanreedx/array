@@ -9,7 +9,9 @@ import Foundation
 ///
 /// Uses only APIs that predate contracts, so the same file builds at the base
 /// commit: `scripts/fixtures/part-contract-omitted-shape.json` was captured
-/// there, and `--part-contract-check` compares today's shape with it.
+/// there, and `--part-contract-check` compares today's shape with it. It has
+/// since taken the lean helper start: no appended system prompt on Claude, and
+/// the helper tool allowlist on Codex.
 @MainActor
 enum PartContractShape {
     static func capture() async throws -> [String: Any] {

@@ -1136,7 +1136,7 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         let footer = NSTextField(labelWithString: Self.standardFooter)
         footerLabel = footer
         footer.font = .systemFont(ofSize: 10.5, weight: .medium)
-        footer.textColor = .secondaryLabelColor
+        footer.textColor = TextToken.textSecondary.paletteColor
         footer.alignment = .center
         footer.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1751,7 +1751,7 @@ final class LaunchProfilePalette: NSObject, NSTableViewDataSource, NSTableViewDe
         if fileEmptyLabel == nil, let scroll = tableView?.enclosingScrollView, let host = scroll.superview {
             let label = NSTextField(labelWithString: "")
             label.font = .systemFont(ofSize: 10.5, weight: .medium)
-            label.textColor = .secondaryLabelColor
+            label.textColor = TextToken.textSecondary.paletteColor
             label.alignment = .center
             label.translatesAutoresizingMaskIntoConstraints = false
             host.addSubview(label)
@@ -2222,6 +2222,14 @@ struct PaletteFileRow {
     }
 }
 
+private extension TextToken {
+    /// Follows the drawing appearance, as the semantic label colours did.
+    var paletteColor: NSColor {
+        let token = color
+        return NSColor(name: nil) { token.nsColor(for: $0.tokenTheme) }
+    }
+}
+
 final class CommandCenterItemCell: NSTableCellView {
     static let rowHeight: CGFloat = 46
     private let titleField = NSTextField(labelWithString: "")
@@ -2229,19 +2237,23 @@ final class CommandCenterItemCell: NSTableCellView {
     private var file: PaletteFileRow?
     private var accessory: NSView?
     private var ageLabel: NSTextField?
+    private weak var iconView: NSImageView?
+    private weak var shortcutLabel: NSTextField?
+    private var isSelectableRow = true
 
     init(item: CommandCenterItem, shortcut: String? = nil, creationPreview: String? = nil) {
         super.init(frame: .zero)
         let combinedSubtitle = [item.subtitle, creationPreview].compactMap { $0 }.joined(separator: " · ")
         let shortcutLabel = NSTextField(labelWithString: shortcut ?? "")
         shortcutLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
-        shortcutLabel.textColor = .secondaryLabelColor
+        shortcutLabel.textColor = TextToken.textSecondary.paletteColor
         shortcutLabel.alignment = .right
+        self.shortcutLabel = shortcutLabel
         shortcutLabel.isHidden = shortcut == nil
         shortcutLabel.translatesAutoresizingMaskIntoConstraints = false
         build(symbol: item.iconSystemName, selectable: item.row.isSelectable, trailing: shortcutLabel, trailingMinWidth: 34)
         titleField.stringValue = item.title
-        titleField.textColor = item.row.isSelectable ? .labelColor : .tertiaryLabelColor
+        titleField.textColor = (item.row.isSelectable ? TextToken.textPrimary : .textSecondary).paletteColor
         subtitleField.stringValue = combinedSubtitle
         subtitleField.isHidden = combinedSubtitle.isEmpty
         setAccessibilityLabel(item.title)
@@ -2263,7 +2275,7 @@ final class CommandCenterItemCell: NSTableCellView {
         // the name) sits in its own fixed column to the left of it, so plates line up.
         let ageLabel = NSTextField(labelWithString: file.age ?? "")
         ageLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        ageLabel.textColor = .secondaryLabelColor
+        ageLabel.textColor = TextToken.textSecondary.paletteColor
         ageLabel.alignment = .right
         ageLabel.translatesAutoresizingMaskIntoConstraints = false
         ageLabel.widthAnchor.constraint(equalToConstant: 56).isActive = true
@@ -2284,6 +2296,7 @@ final class CommandCenterItemCell: NSTableCellView {
         trailing.translatesAutoresizingMaskIntoConstraints = false
         build(symbol: FileKindIcon.symbol(forPath: file.path), selectable: true, trailing: trailing, trailingMinWidth: 0)
         refreshFileText()
+        refreshColours()
         let who = file.agent.map { ", made by \($0.name)" } ?? ""
         setAccessibilityLabel(file.name + who)
         setAccessibilityHelp(file.folder)
@@ -2295,14 +2308,16 @@ final class CommandCenterItemCell: NSTableCellView {
     /// text at 42, name 13.5 medium over a 11.5 line, 14pt trailing inset.
     private func build(symbol: String, selectable: Bool, trailing: NSView, trailingMinWidth: CGFloat) {
         let image = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
-        image.contentTintColor = selectable ? .labelColor : .tertiaryLabelColor
+        image.contentTintColor = (selectable ? TextToken.textPrimary : .textSecondary).paletteColor
         image.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
         image.translatesAutoresizingMaskIntoConstraints = false
+        iconView = image
+        isSelectableRow = selectable
 
         titleField.font = .systemFont(ofSize: 13.5, weight: .medium)
         titleField.lineBreakMode = .byTruncatingTail
         subtitleField.font = .systemFont(ofSize: 11.5)
-        subtitleField.textColor = .secondaryLabelColor
+        subtitleField.textColor = TextToken.textSecondary.paletteColor
         subtitleField.lineBreakMode = .byTruncatingMiddle
 
         let stack = NSStackView(views: [titleField, subtitleField])
@@ -2330,8 +2345,8 @@ final class CommandCenterItemCell: NSTableCellView {
 
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet {
-            guard backgroundStyle != oldValue, file != nil else { return }
-            refreshFileText()
+            guard backgroundStyle != oldValue else { return }
+            refreshColours()
             (accessory as? AgentIdentityChipView)?.isEmphasized = backgroundStyle == .emphasized
         }
     }
@@ -2340,12 +2355,21 @@ final class CommandCenterItemCell: NSTableCellView {
     /// contrast colour, as every other palette row's text does.
     private func refreshFileText() {
         guard let file else { return }
-        let emphasized = backgroundStyle == .emphasized
         titleField.stringValue = file.name
         subtitleField.stringValue = file.folder
-        titleField.textColor = emphasized ? .alternateSelectedControlTextColor : .labelColor
-        subtitleField.textColor = emphasized ? .alternateSelectedControlTextColor.withAlphaComponent(0.8) : .secondaryLabelColor
-        ageLabel?.textColor = emphasized ? .alternateSelectedControlTextColor.withAlphaComponent(0.8) : .secondaryLabelColor
+    }
+
+    private func refreshColours() {
+        let emphasized = backgroundStyle == .emphasized
+        let primary = emphasized ? .alternateSelectedControlTextColor
+            : (isSelectableRow ? TextToken.textPrimary : .textSecondary).paletteColor
+        let secondary = emphasized ? .alternateSelectedControlTextColor.withAlphaComponent(0.8)
+            : TextToken.textSecondary.paletteColor
+        titleField.textColor = primary
+        iconView?.contentTintColor = primary
+        subtitleField.textColor = secondary
+        shortcutLabel?.textColor = secondary
+        ageLabel?.textColor = secondary
     }
 }
 
@@ -2791,7 +2815,7 @@ extension LaunchProfilePalette {
                 host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
                 host.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 760, height: 620))
                 host.contentView?.wantsLayer = true
-                host.contentView?.layer?.backgroundColor = (dark ? NSColor(white: 0.12, alpha: 1) : NSColor(white: 0.93, alpha: 1)).cgColor
+                host.contentView?.layer?.backgroundColor = SurfaceToken.tileChrome.color.cgColor(for: dark ? .dark : .light)
                 host.orderFrontOffscreenForChecks()
                 let palette = LaunchProfilePalette(defaults: defaults)
                 palette.show(near: host, profiles: qaBuiltInProfiles(), jumpTiles: qaIntentTiles())

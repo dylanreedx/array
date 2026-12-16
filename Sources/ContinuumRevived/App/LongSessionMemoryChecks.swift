@@ -91,17 +91,6 @@ enum LongSessionMemoryChecks {
         return events
     }
 
-    /// The text one turn streams: what a transcript legitimately keeps.
-    static func contentBytes(of script: [AgentRuntimeEvent]) -> Int {
-        script.reduce(0) { total, event in
-            switch event {
-            case let .contentDelta(_, _, _, delta): return total + delta.utf8.count
-            case let .itemStarted(_, _, _, title): return total + (title?.utf8.count ?? 0)
-            default: return total
-            }
-        }
-    }
-
     // MARK: - Run
 
     static func run() async throws -> String {
@@ -130,9 +119,12 @@ enum LongSessionMemoryChecks {
 
         // Turns are numbered per agent so every runner streams that agent's
         // next turn; the supervisor builds a runner per turn, as it does for claude.
-        final class WeakRunner { weak var runner: ScriptedAgentRunner?; init(_ r: ScriptedAgentRunner) { runner = r } }
-        var runnersMade: [WeakRunner] = []
-        var turnByAgent: [AgentID: Int] = [:]
+        struct TrackedRunner {
+            let agentID: AgentID
+            weak var runner: ScriptedAgentRunner?
+        }
+        var runnersMade: [TrackedRunner] = []
+        var completedTurns: [AgentID: Int] = [:]
         var streamedContent = 0
         var slotByAgent: [AgentID: Int] = [:]
         let delegate = AppDelegate()
@@ -143,15 +135,26 @@ enum LongSessionMemoryChecks {
             store: AgentStore(applicationSupportDirectory: agentsSupport),
             makeRunner: { launch in
                 let id = launch.record.id
-                let turn = turnByAgent[id, default: 0]
-                turnByAgent[id] = turn + 1
+                let turn = completedTurns[id, default: 0]
                 let script = turnScript(agent: slotByAgent[id] ?? 99, turn: turn)
-                streamedContent += contentBytes(of: script)
                 let runner = ScriptedAgentRunner(script: script)
-                runnersMade.append(WeakRunner(runner))
+                runnersMade.append(TrackedRunner(agentID: id, runner: runner))
                 return runner
             })
         let supervisor = delegate.agentSupervisor
+        let observer = supervisor.addDeliveredEventObserver { id, event in
+            switch event {
+            case let .contentDelta(_, _, _, delta):
+                streamedContent += delta.utf8.count
+            case let .itemStarted(_, _, _, title):
+                streamedContent += title?.utf8.count ?? 0
+            case let .turnCompleted(_, turnID, .completed, _) where turnID.hasPrefix("turn-"):
+                completedTurns[id, default: 0] += 1
+            default:
+                break
+            }
+        }
+        defer { supervisor.removeDeliveredEventObserver(observer) }
 
         var nextSlot = 0
         var live: [(tile: Tile, agent: AgentID)] = []
@@ -201,6 +204,7 @@ enum LongSessionMemoryChecks {
         let started = Date()
         for hour in 0..<hours {
             for round in 0..<turnsPerHour {
+                let expectedCompletions = live.map { completedTurns[$0.agent, default: 0] + 1 }
                 for entry in live {
                     let accepted = supervisor.send("Keep going on step \(round) of hour \(hour).", to: entry.agent)
                     try expect(accepted,
@@ -210,6 +214,10 @@ enum LongSessionMemoryChecks {
                     live.allSatisfy { !supervisor.isRunning($0.agent) }
                 }
                 try expect(idle, "hour \(hour) round \(round): every agent finishes its turn")
+                for (entry, expected) in zip(live, expectedCompletions) {
+                    try expect(completedTurns[entry.agent] == expected,
+                               "hour \(hour) round \(round): \(entry.tile.title) delivered its scripted completion")
+                }
                 turnCount += live.count
             }
             // The session churns: two tiles close the way their × does, two
@@ -226,19 +234,33 @@ enum LongSessionMemoryChecks {
                 parentAgentID: live[0].agent, displayName: "Helper \(hour)")
             slotByAgent[helper] = 900 + hour
             helpers.append(helper)
-            _ = await waitUntil(timeout: 30, pollInterval: 0.05) { !supervisor.isRunning(helper) }
+            let helperIdle = await waitUntil(timeout: 30, pollInterval: 0.05) { !supervisor.isRunning(helper) }
+            try expect(helperIdle && completedTurns[helper] == 1,
+                       "hour \(hour): the helper delivered its scripted completion")
             canvas.layoutSubtreeIfNeeded()
             await settle()
             // A finished turn's runner goes with its turn. Each runner held the
             // supervisor's side-channel closures, which held the runner: every
             // turn of every agent leaked its runner and translator (0.7.52).
-            let liveRunners = runnersMade.filter { $0.runner != nil }.count
+            // Command completion may cache one unstarted runner per agent.
+            // Count every retained turn runner against the existing limit.
+            var liveRunners = 0
+            var preparedAgents: Set<AgentID> = []
+            for tracked in runnersMade {
+                guard let runner = tracked.runner else { continue }
+                if runner.runCount > 0 {
+                    liveRunners += 1
+                } else {
+                    try expect(preparedAgents.insert(tracked.agentID).inserted,
+                               "hour \(hour + 1): multiple unstarted runners retained for \(tracked.agentID)")
+                }
+            }
             try expect(liveRunners <= live.count + helpers.count,
                        "hour \(hour + 1): finished turns free their runners, \(liveRunners) of \(runnersMade.count) still alive")
             let bytes = mallocBytesInUse() - baseline
             samples.append(bytes)
             contentAtHour.append(streamedContent)
-            print("long-session memory: hour \(hour + 1): +\(mb(bytes)) over baseline, \(turnCount) turns, \(liveRunners) runners alive, \(Int(Date().timeIntervalSince(started)))s")
+            print("long-session memory: hour \(hour + 1): +\(mb(bytes)) over baseline, \(turnCount) turns, \(liveRunners) turn runners alive, \(Int(Date().timeIntervalSince(started)))s")
             // Diagnosis only: hold still so `heap <pid>` can census this hour.
             let pauses = (ProcessInfo.processInfo.environment["ARRAY_LONG_SESSION_PAUSE_AFTER_HOURS"] ?? "")
                 .split(separator: ",").compactMap { Int($0) }
@@ -291,9 +313,6 @@ enum LongSessionMemoryChecks {
                    "closed tiles free their resting hosts: \(RestingHost.qaLiveWindowCount) host windows for \(live.count) open tiles")
         print("long-session memory: \(released) blocks released across \(canvases.count) transcripts, \(RestingHost.qaLiveWindowCount) resting hosts")
 
-        let streamed = turnByAgent.values.reduce(0, +)
-        try expect(streamed >= turnCount,
-                   "every turn streamed through a runner: \(streamed) runs for \(turnCount) turns")
         // Warm-up is the first two hours: the first transcripts, caches and
         // views, and what the first idle settles (resting chrome, tool detail).
         // After it, what grows must be the transcripts' own text and its
@@ -306,7 +325,8 @@ enum LongSessionMemoryChecks {
         let steadyHours = max(1, samples.count - warmHours)
         let perHour = ((samples.last ?? 0) - warm) / steadyHours
         let contentPerHour = ((contentAtHour.last ?? 0) - (warmHours > 0 ? contentAtHour[warmHours - 1] : 0)) / steadyHours
-        let ratio = contentPerHour > 0 ? Double(perHour) / Double(contentPerHour) : 0
+        try expect(contentPerHour > 0, "scripted turns delivered text during the memory measurement")
+        let ratio = Double(perHour) / Double(contentPerHour)
         let report = "\(agentCount) agents, \(turnCount) turns over \(samples.count) simulated hours: warm-up +\(mb(warm)), then +\(mb(perHour))/hour for \(mb(contentPerHour))/hour of streamed text (\(String(format: "%.1f", ratio))x; hours: \(samples.map(mb).joined(separator: ", ")))"
         print("long-session memory: \(report)")
         try expect(ratio < steadyBudgetRatio,

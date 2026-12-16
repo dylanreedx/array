@@ -356,6 +356,10 @@ public final class CodexAgentRunner: @unchecked Sendable {
     private var appServerPrimaryThreadID: String?
     private var appServerLiveChildThreads: Set<String> = []
     private var appServerTurnAccepted = false
+    /// Queue-confined. A `turn/start` that may have reached Codex without a
+    /// definitive rejection (timeout, closed pipe) or that was already retried
+    /// without effort: exec must never replay it.
+    private var appServerTurnUncertain = false
     private var providerSubagentActivityHandler: (@Sendable (ProviderSubagentActivity) -> Void)?
     /// Child threads with a turn open, by provider thread id → turn id.
     private var appServerChildTurns: [String: String] = [:]
@@ -399,7 +403,7 @@ public final class CodexAgentRunner: @unchecked Sendable {
                 // Startup compatibility fallback only. Once Codex accepted
                 // `turn/start`, replaying the prompt through exec could repeat
                 // filesystem or network side effects.
-                let canFallback = queue.sync { !appServerTurnAccepted && !stopRequested }
+                let canFallback = queue.sync { !appServerTurnAccepted && !appServerTurnUncertain && !stopRequested }
                 guard canFallback else { throw error }
             }
         }
@@ -627,7 +631,8 @@ public final class CodexAgentRunner: @unchecked Sendable {
             try runOnceAppServer(mode: .resume, threadId: config.threadId, prompt: prompt, onEvent: onEvent)
             return
         } catch let error as CodexAppServerTransport.RPCError
-            where CodexCLIBackend.isUnknownSessionFailure(appServerErrorMessage: error.message) {
+            where error.method == "thread/resume"
+                && CodexCLIBackend.isUnknownSessionFailure(appServerErrorMessage: error.message) {
             // Self-heal: a stored id whose rollout was deleted/archived/cleaned.
             // Same shape as exec's self-heal — the rejected resume's state is
             // deliberately dropped, and a fresh translator/thread starts clean.
@@ -671,6 +676,7 @@ public final class CodexAgentRunner: @unchecked Sendable {
             appServerChildHeardAt.removeAll()
             appServerParentEndedAt = nil
             appServerTurnAccepted = false
+            appServerTurnUncertain = false
             appServerTurnOutcome = nil
             appServerTranslator.onSubagentAnnouncement = { [weak self] parent, child, item, label in
                 guard let self else { return }
@@ -733,6 +739,11 @@ public final class CodexAgentRunner: @unchecked Sendable {
                     self.steerDispositionHandler?(id, .consumed)
                 }
                 let events = self.appServerTranslator.translate(line: line)
+                // Primary-thread activity before `turn/start` is answered means
+                // Codex may already be running the turn: never resend or replay.
+                if !events.isEmpty, providerThreadID == self.appServerPrimaryThreadID {
+                    self.appServerTurnUncertain = true
+                }
                 for event in events {
                     if case .turnCompleted(let eventThreadId, let eventTurnId, _, _) = event {
                         if eventThreadId == self.appServerPrimaryThreadID,
@@ -904,9 +915,30 @@ public final class CodexAgentRunner: @unchecked Sendable {
             "approvalPolicy": "never",
         ]
         if let effort = config.effort { turnParams["effort"] = effort }
-        let turnResult = try transport.sendRequest(method: "turn/start", params: turnParams, timeout: 15)
+        let turnResult: [String: Any]
+        do {
+            turnResult = try transport.sendRequest(method: "turn/start", params: turnParams, timeout: 15)
+        } catch let rejected as CodexAppServerTransport.RPCError
+            where config.effort != nil && Self.isEffortRejection(rejected) {
+            // Codex itself refused the optional effort. Stop check, activity
+            // check and the one-retry reservation are a single queue step.
+            let reserved: Bool = queue.sync {
+                guard !stopRequested, !appServerTurnUncertain, appServerTurnOutcome == nil else { return false }
+                appServerTurnUncertain = true
+                return true
+            }
+            guard reserved else { throw rejected }
+            turnParams["effort"] = nil
+            turnResult = try transport.sendRequest(method: "turn/start", params: turnParams, timeout: 15)
+        } catch {
+            if !(error is CodexAppServerTransport.RPCError) { queue.sync { appServerTurnUncertain = true } }
+            throw error
+        }
         guard let turn = turnResult["turn"] as? [String: Any], let turnId = turn["id"] as? String, !turnId.isEmpty
-        else { throw RunError.appServerFailed("turn/start returned no turn id") }
+        else {
+            queue.sync { appServerTurnUncertain = true }
+            throw RunError.appServerFailed("turn/start returned no turn id")
+        }
 
         let semaphore = DispatchSemaphore(value: 0)
         queue.sync {
@@ -970,6 +1002,14 @@ public final class CodexAgentRunner: @unchecked Sendable {
             throw RunError.appServerFailed(errorMessage ?? "turn failed")
         }
         finished = (resolvedThreadId, turnId)
+    }
+
+    /// A definitive invalid-params rejection that names the effort setting.
+    static func isEffortRejection(_ error: CodexAppServerTransport.RPCError) -> Bool {
+        error.method == "turn/start" && error.code == -32602
+            && error.message.lowercased().range(
+                of: #"reasoning[ _]effort|[`'"]effort[`'"]|\beffort\s*:|[./]effort\b|\bfield effort\b"#,
+                options: .regularExpression) != nil
     }
 
     private static func uptime() -> TimeInterval { ProcessInfo.processInfo.systemUptime }

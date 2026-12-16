@@ -93,7 +93,7 @@ enum HelperRetryWorktreeChecks {
     }
 
     static func firstHelperIsolation() async throws {
-        let b = try bench("first-helper-isolation"); defer { b.tearDown() }
+        let b = try bench("first-helper-isolation", efforts: [AgentModelConfig.defaultThinking, "high"]); defer { b.tearDown() }
         let root = try managedRepository(b)
         b.settings.set(true, forKey: "agents.managedMode.isolateEveryHelper")
         b.supervisor.configureManagedMode(defaults: b.settings)
@@ -156,10 +156,26 @@ enum HelperRetryWorktreeChecks {
         let countAfterResume = try worktreeCount(root)
         let retained = try String(contentsOf: oneRoot.appendingPathComponent("resume-private.txt"), encoding: .utf8)
         try expect(countAfterResume == countBeforeResume && retained == "private", "resume minted a checkout or lost dirty helper files")
-        // Retry keeps the old dirty checkout and launches a distinct child.
+        // A plain retry of a stopped Claude helper continues THAT agent: same id,
+        // same dirty checkout, no new worktree (65eb10496).
         b.supervisor.stop(one)
-        let retryReply = try await request(b, task: "HOLD retry isolated helper", retry: one)
+        let countBeforeContinue = try worktreeCount(root)
+        try FileManager.default.removeItem(at: captureFile(b, one))
+        let continuedReply = try await request(b, task: "HOLD continue isolated helper", retry: one)
+        let continuedChild = try child(continuedReply)
+        try expect(continuedChild == one, "a plain retry of a stopped helper spawned another agent instead of continuing it")
+        let continuedCapture = try await capture(b, one)
+        try expect(continuedCapture["cwd"] as? String == oneRoot.path, "a continued retry changed checkout")
+        let countAfterContinue = try worktreeCount(root)
+        try expect(countAfterContinue == countBeforeContinue, "a continued retry minted a checkout")
+        let continuedPrivate = try String(contentsOf: oneRoot.appendingPathComponent("resume-private.txt"), encoding: .utf8)
+        try expect(continuedPrivate == "private", "a continued retry lost the helper's dirty state")
+        // Naming another effort is a real replacement: it keeps the old dirty
+        // checkout and launches a distinct child in its own checkout.
+        b.supervisor.stop(one)
+        let retryReply = try await request(b, task: "HOLD retry isolated helper", retry: one, effort: "high")
         let retried = try child(retryReply)
+        try expect(retried != one, "a retry naming another effort continued the old agent")
         let retryCapture = try await capture(b, retried)
         let retryRoot = URL(fileURLWithPath: retryCapture["cwd"] as! String)
         try expect(![root, childRoot, oneRoot, twoRoot, nestedRoot].contains(retryRoot), "retry reused a writable checkout")
