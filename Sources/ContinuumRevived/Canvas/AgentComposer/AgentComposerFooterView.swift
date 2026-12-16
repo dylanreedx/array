@@ -127,9 +127,9 @@ final class AgentComposerFooterView: NSView, TokenThemed, AgentPageZoomScalable 
         // Held so `applyPageZoom` can rescale them: a constant baked into an
         // activated anchor cannot be re-derived any other way.
         buttonHeightConstraints = [
-            harnessButton.heightAnchor.constraint(equalToConstant: Self.height(zoom: pageZoom)),
-            modelButton.heightAnchor.constraint(equalToConstant: Self.height(zoom: pageZoom)),
-            effortButton.heightAnchor.constraint(equalToConstant: Self.height(zoom: pageZoom)),
+            harnessButton.heightAnchor.constraint(equalToConstant: rowHeight),
+            modelButton.heightAnchor.constraint(equalToConstant: rowHeight),
+            effortButton.heightAnchor.constraint(equalToConstant: rowHeight),
         ]
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: leadingAnchor),

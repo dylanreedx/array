@@ -6366,30 +6366,17 @@ enum UIProbeGeometry {
                     let footer = tile.qaProviderFooterView
                     footer.layoutSubtreeIfNeeded()
                     let zoomLabel = "\(label).zoom=\(percent)"
-                    // The row has hundreds of points to spare here, so the tier
-                    // must be the full one: the human display name on the model
-                    // trigger, the spelled-out effort, and a visible harness.
-                    guard footer.qaFitsCurrentTitles, !footer.effortButton.isHidden else {
-                        throw fail("\(zoomLabel): a 3-control footer on a \(Int(footer.bounds.width))pt row hid a control or rejected its own titles")
+                    try checkFooterCurrentTitles(footer, label: zoomLabel)
+                    guard !footer.effortButton.isHidden, footer.effortButton.frame.width > 0 else {
+                        throw fail("\(zoomLabel): effort is missing from the wide footer row")
                     }
                     guard footer.modelButton.qaRenderedTitle == "GPT-5.6 Sol",
-                          footer.effortButton.qaRenderedTitle == "High",
-                          footer.harnessButton.qaRenderedTitle == "Pi" else {
-                        throw fail("\(zoomLabel): wide row abbreviated its trigger titles (harness '\(footer.harnessButton.qaRenderedTitle)', model '\(footer.modelButton.qaRenderedTitle)', effort '\(footer.effortButton.qaRenderedTitle)'); \(footer.qaFitTiersDescription)")
-                    }
-                    // The finding itself: each label's own cell must be able to
-                    // draw that title inside the frame the button granted it.
-                    for (name, button) in [
-                        ("provider", footer.harnessButton),
-                        ("model", footer.modelButton),
-                        ("effort", footer.effortButton),
-                    ] {
-                        try checkChoiceTitleDrawsWithoutTruncation(button, name: name, label: zoomLabel)
+                          footer.effortButton.qaRenderedTitle == "High" else {
+                        throw fail("\(zoomLabel): wide row abbreviated its trigger titles (model '\(footer.modelButton.qaRenderedTitle)', effort '\(footer.effortButton.qaRenderedTitle)'); \(footer.qaFitTiersDescription)")
                     }
                     // And the row really did have room: a truncating control with
                     // surplus space beside it is the user-visible defect.
-                    let used = footer.harnessButton.frame.width
-                        + footer.modelButton.frame.width + footer.effortButton.frame.width
+                    let used = footer.modelButton.frame.width + footer.effortButton.frame.width
                     guard footer.bounds.width - used > 200 else {
                         throw fail("\(zoomLabel): the wide-row probe no longer has surplus width (row \(footer.bounds.width), controls \(used)) and cannot witness truncation-with-room-to-spare")
                     }
@@ -6403,6 +6390,7 @@ enum UIProbeGeometry {
     /// Component Lab baseline intentionally remains on the rollback tile until P5.5,
     /// so this non-pixel gate covers the live v2 seam at all required widths/themes.
     private static func checkLiveV2AgentTileLayout() throws {
+        try checkCompactFooterProviderSwitch()
         let effortGeometryTileWidths = Set([CGFloat(320), 480, 560])
         for width in [CGFloat(320), 480, 560, 640, 900] {
             for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
@@ -6444,10 +6432,15 @@ enum UIProbeGeometry {
                       tile.qaLocationContentFitsBounds else {
                     throw fail("\(label): integrated Home/Where/What lost its content or fixed external-marker lane")
                 }
-                guard tile.qaStatusRowPlacement == .aboveComposer,
-                      tile.qaCompositionIdentifiers == [
-                          "agentTile.statusRow", "agentTile.composer", "agentTile.providerControls"
-                      ],
+                // The editor and the provider controls are one box (87786c76e): the
+                // column holds the status row, then the box, and the box holds the
+                // editor above the controls row.
+                guard let box = tile.qaComposerForChecks?.superview,
+                      tile.qaStatusRowPlacement == .aboveComposer,
+                      tile.qaCompositionIdentifiers == ["agentTile.statusRow", "agentTile.composerBox"],
+                      box.identifier?.rawValue == "agentTile.composerBox",
+                      box.subviews.compactMap({ $0.identifier?.rawValue }) == ["agentTile.composer", "agentTile.providerControls"],
+                      tile.qaProviderFooterView.isDescendant(of: box),
                       !tile.qaStatusThinkingIndicatorVisible else {
                     throw fail("\(label): default production order or compact-row thinking-indicator boundary regressed (placement=\(tile.qaStatusRowPlacement.rawValue), order=\(tile.qaCompositionIdentifiers), status=\(tile.qaStatusThinkingIndicatorVisible))")
                 }
@@ -6517,10 +6510,11 @@ enum UIProbeGeometry {
         belowTile.layoutSubtreeIfNeeded()
         guard belowTile.qaStatusRowPlacement == .belowComposer,
               belowTile.qaCompositionIdentifiers == [
-                  "agentTile.composer", "agentTile.statusRow",
-                  "agentTile.statusProviderSpacing", "agentTile.providerControls"
-              ] else {
-            throw fail("managedAgent.v2 placement alternate did not preserve composer → status → deliberate spacing → provider controls")
+                  "agentTile.composerBox", "agentTile.statusRow", "agentTile.statusProviderSpacing"
+              ],
+              belowTile.qaComposerForChecks?.superview?.subviews.compactMap({ $0.identifier?.rawValue })
+                  == ["agentTile.composer", "agentTile.providerControls"] else {
+            throw fail("managedAgent.v2 placement alternate did not preserve composer box (editor + provider controls) → status → deliberate spacing")
         }
     }
 
@@ -6912,19 +6906,74 @@ enum UIProbeGeometry {
         }
     }
 
+    private static func checkCompactFooterProviderSwitch() throws {
+        let frame = NSRect(x: 0, y: 0, width: TileGeometry.minimumSize(for: .managedAgent).width, height: 560)
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        let tile = ManagedAgentTileNSView(tile: Tile(
+            id: UUID(), kind: .managedAgent, title: "Provider switch",
+            frame: TileFrame(x: 0, y: 0, width: Double(frame.width), height: Double(frame.height)),
+            zPosition: .fromLegacyRank(1), runtimeRef: nil, metadata: TileMetadata(launchProfileId: "managed")))
+        window.contentView = tile
+        let piModels = AgentModelCatalog.shared.snapshot(for: .pi).models
+        let codexModels = AgentModelCatalog.shared.snapshot(for: .codex).models
+        guard let piModel = piModels.first, let codexModel = codexModels.first else {
+            throw fail("compact provider rail: Pi and Codex must both have fixture models")
+        }
+        tile.applyLaunchSelection(.init(harness: .pi, model: piModel, thinking: "medium"))
+        tile.layoutSubtreeIfNeeded()
+        let footer = tile.qaProviderFooterView
+        try checkFooterCurrentTitles(footer, label: "compact provider rail")
+        var writes: [AgentLaunchSelection] = []
+        footer.onLaunchSelectionWrite = { harness, model, thinking in
+            writes.append(.init(harness: harness, model: model, thinking: thinking))
+            return true
+        }
+        guard let button = footer.modelButton as? ProviderModelButton,
+              button.accessibilityPerformPress(), let picker = button.qaPickerView else {
+            throw fail("compact provider rail: the installed model trigger did not present its picker")
+        }
+        defer { button.dismissPresentedPopover() }
+        guard picker.qaSelectedProviderID == AgentHarness.pi.rawValue,
+              picker.qaVisibleModelIDs == piModels else {
+            throw fail("compact provider rail: the picker did not open on Pi's models")
+        }
+        picker.selectProviderForQA(AgentHarness.codex.rawValue)
+        guard picker.qaSelectedProviderID == AgentHarness.codex.rawValue,
+              picker.qaVisibleModelIDs == codexModels, writes.isEmpty else {
+            throw fail("compact provider rail: selecting Codex must show its models before writing a selection")
+        }
+        picker.chooseModelForQA(codexModel)
+        guard writes.count == 1, let selection = writes.first,
+              selection.harness == .codex, selection.model == codexModel,
+              footer.qaLaunchSelection == selection, !button.presentedPopoverIsVisible else {
+            throw fail("compact provider rail: choosing the Codex model must switch the next-turn harness and dismiss the picker")
+        }
+    }
+
     private static func checkFooterCurrentTitles(_ footer: AgentComposerFooterView, label: String) throws {
         footer.layoutSubtreeIfNeeded()
         guard !footer.qaHasVisibleContextLabel else {
             throw fail("\(label): footer kept the visible inert Next turn label instead of leaving next-turn context to the picker accessibility labels")
         }
-        guard !footer.harnessButton.isHidden,
-              footer.harnessButton.frame.width > 0 else {
-            throw fail("\(label): provider picker is unreachable; a Pi agent must be able to switch harness at every supported tile width")
+        // The model trigger carries the harness mark and opens the rail.
+        let rail = (footer.modelButton as? ProviderModelButton)?.explicitGroupsProvider?()
+        let harness = footer.qaLaunchSelection.harness
+        guard footer.harnessButton.isHidden,
+              !footer.modelButton.isHidden, !footer.modelButton.frame.isEmpty,
+              let rail, rail.selectedGroupID == harness.rawValue,
+              let currentGroup = rail.groups.first(where: { $0.id == harness.rawValue }),
+              let iconKey = currentGroup.iconKey, footer.modelButton.selectedIcon == .provider(iconKey),
+              rail.groups.contains(where: { group in
+                  guard let other = AgentHarness(rawValue: group.id), other != harness else { return false }
+                  return group.models.contains { $0.enabled && AgentHarnessConfig.isProviderCompatible(model: $0.id, harness: other) }
+              }) else {
+            throw fail("\(label): provider picker is unreachable; the provider-marked model trigger must stay visible and its rail must offer the current harness and another at every supported tile width (modelHidden=\(footer.modelButton.isHidden), width=\(footer.modelButton.frame.width), icon=\(footer.modelButton.selectedIcon != nil), groups=\(rail?.groups.map(\.id) ?? []), selected=\(rail?.selectedGroupID ?? "-"))")
         }
         guard footer.qaFitsCurrentTitles else {
             throw fail("\(label): the footer's own measured fit rejects its current titles — the fit tiers (full → abbreviated) must converge at every gate width")
         }
-        for (name, button) in [("provider", footer.harnessButton), ("model", footer.modelButton), ("effort", footer.effortButton)] where !button.isHidden {
+        for (name, button) in [("model", footer.modelButton), ("effort", footer.effortButton)] where !button.isHidden {
             guard button.frame.width >= button.intrinsicContentSize.width - 0.5 else {
                 throw fail("\(label): \(name) picker squeezed below its measured width (frame \(button.frame.width), needs \(button.intrinsicContentSize.width)) — its title will ellipsize")
             }
