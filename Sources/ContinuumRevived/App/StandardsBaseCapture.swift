@@ -63,9 +63,14 @@ enum StandardsBaseCapture {
                              (config.tokenFilePath, "<token-file>"), (config.claudeMCPConfigPath, "<config-file>")]
         }
         replacements += [(f.tempRoot.standardizedFileURL.resolvingSymlinksInPath().path, "<tmp>"), (f.tempRoot.path, "<tmp>")]
-        // Pi's `ARRAY_INSTALL` names this run's app-support directory.
+        // Pi's `ARRAY_INSTALL` names this run's app-support directory as the app
+        // standardizes it, so a `//` or a symlink in the variable (the matrix
+        // builds it from a TMPDIR ending in `/`) must normalize the same way.
         if let support = ProcessInfo.processInfo.environment["CONTINUUM_APP_SUPPORT"], !support.isEmpty {
-            replacements.append((support, "<app-support>"))
+            let url = URL(fileURLWithPath: support, isDirectory: true)
+            for path in [support, url.standardizedFileURL.path, url.standardizedFileURL.resolvingSymlinksInPath().path] {
+                replacements.append((path, "<app-support>"))
+            }
         }
         // Claude's config file is JSON, where `/` is written `\/`.
         replacements += replacements.map { ($0.0.replacingOccurrences(of: "/", with: "\\/"), $0.1) }
