@@ -105,12 +105,15 @@ class Peer:
             "defaultsSuite": "dev.arrayapp.macos.qa.pair." + harness.root.name + "." + label}
         self.process = None; self.log = None; self.last_marker = None
         self.tmux_env = dict(harness.env, TMUX_TMPDIR=str((self.root / "tmux").resolve()))
+        self.tmux = shutil.which("tmux")
+        self.tmux_socket = None
         harness.peers.append(self)
-        assert shutil.which("tmux"), "tmux is required to verify the isolated physical socket namespace"
-        result = subprocess.run(["tmux", "-f", "/dev/null", "start-server", ";", "set-option", "-g", "exit-empty", "off", ";", "display-message", "-p", "#{socket_path}"],
+        assert self.tmux, "tmux is required to verify the isolated physical socket namespace"
+        result = subprocess.run([self.tmux, "-f", "/dev/null", "start-server", ";", "set-option", "-g", "exit-empty", "off", ";", "display-message", "-p", "#{socket_path}"],
             env=self.tmux_env, capture_output=True, text=True, timeout=10, check=True)
         socket_path = Path(result.stdout.strip()).resolve()
-        assert socket_path.is_relative_to((self.root / "tmux").resolve()), "tmux escaped disposable namespace"
+        assert socket_path.is_relative_to((self.root / "tmux").resolve()) and socket_path.is_socket(), "tmux escaped disposable namespace"
+        self.tmux_socket = socket_path
     def start(self):
         assert self.process is None or self.process.poll() is not None
         self.config["instance"] = str(uuid.uuid4())
@@ -171,8 +174,8 @@ class Peer:
             assert self.process.poll() is not None, "owned QA peer did not stop"
         if self.process: self.harness.qa_pids.discard(self.process.pid)
         if self.log and not self.log.closed: self.log.close()
-        if shutil.which("tmux"):
-            subprocess.run(["tmux", "kill-server"], env=self.tmux_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        if self.tmux_socket is not None:
+            subprocess.run([self.tmux, "-S", str(self.tmux_socket), "kill-server"], env=self.tmux_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
 
 
 class Harness:
@@ -251,7 +254,10 @@ class Harness:
         kinds = [item["kind"] for item in first_b["items"]]
         assert kinds.count("agreement") == kinds.count("agentObservation") == 1, f"publication duplicated or missing: {kinds}"
         assert first_a["bindings"] == 1 and first_b["bindings"] == 0
-        assert first_a["runnerConstructions"] == first_b["runnerConstructions"] == 0
+        assert first_a["runnerConstructions"] == first_b["runnerConstructions"] == 0, (
+            f"sharing constructed runners before any prompt (host={first_a['runnerConstructions']}, "
+            f"recipient={first_b['runnerConstructions']})"
+        )
         self.pass_step("production-mounted source-zone review publishes real HTTP portable content/layout and exact host binding, with zero recipient executor creation")
         a.call("edit", text="PAIR A agreement revision"); self.converge(a, b)
         b.call("edit", text="PAIR B agreement revision"); edited_a, edited_b = self.converge(a, b)

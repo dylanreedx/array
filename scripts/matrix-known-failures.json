@@ -90,14 +90,6 @@
       "expires": "2026-12-18"
     },
     {
-      "leg": "--tile-project-scope-check",
-      "kind": "known-red",
-      "reason": "Two of ten scenarios fail. One of two terminals is live on switch-back, and A2 queue dispatch adds zero tiles. Both runs report missing command claude, so successful dispatch remains unverified.",
-      "evidence": "Clean 3135ea798 control vs approved preview for 188f77c66 in ~/array-scratch/release-0774-gate/preview-regression-evidence.ycizv43y/signature-comparison.txt. Compare the release log with the cited signature. A changed failure signature blocks 0.7.74.",
-      "added": "2026-12-16",
-      "expires": "2026-12-18"
-    },
-    {
       "leg": "--shared-area-zone-check",
       "kind": "known-red",
       "reason": "Both hit probes on note 0's title strip resolve to ModeSegmentedControl at the same tile and window geometry. Later assertions are unverified.",

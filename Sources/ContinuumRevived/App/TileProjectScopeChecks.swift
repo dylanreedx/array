@@ -413,10 +413,18 @@ enum TileProjectScopeChecks {
     /// The live terminals of both projects, each with a surface.
     private static func liveTerminalRuntimes(_ fixture: Fixture, _ step: String) throws -> [GhosttyTerminalRuntime] {
         let m = try fixture.requireMounted(step)
-        let runtimes = [terminalA1, terminalA2].compactMap { (m.canvas.tileView(for: $0) as? TerminalTileNSView)?.runtime }
+        func currentRuntimes() -> [GhosttyTerminalRuntime] {
+            [terminalA1, terminalA2].compactMap { (m.canvas.tileView(for: $0) as? TerminalTileNSView)?.runtime }
+        }
+        // On a cold switch the focused zone builds first. The other visible
+        // zone replaces its loading views through the paced hydration queue.
+        let surfaced = pump(until: 5) {
+            let runtimes = currentRuntimes()
+            return runtimes.count == 2 && runtimes.allSatisfy { $0.qaTerminalView?.surface != nil }
+        }
+        let runtimes = currentRuntimes()
         try expect(runtimes.count == 2, "\(step): \(runtimes.count) of 2 terminals are live")
-        try expect(pump(until: 5) { runtimes.allSatisfy { $0.qaTerminalView?.surface != nil } },
-                   "\(step): the two terminals did not both get a surface")
+        try expect(surfaced, "\(step): the two terminals did not both get a surface")
         return runtimes
     }
 
@@ -430,8 +438,10 @@ enum TileProjectScopeChecks {
         let leaked = departing.filter { $0.qaTerminalView?.surface != nil }
         try expect(leaked.isEmpty, "switching away left \(leaked.count) departed terminal surface(s) alive with no controller")
         try fixture.switchTo(Fixture.workspaceA)
-        _ = try liveTerminalRuntimes(fixture, "switch back")
-        return ["departedFreed": departing.count]
+        let restored = try liveTerminalRuntimes(fixture, "switch back")
+        try expect(!restored.contains { runtime in departing.contains { $0 === runtime } },
+                   "switch back reused a departed terminal runtime")
+        return ["departedFreed": departing.count, "restored": restored.count]
     }
 
     /// The quit teardown with A1 armed: A2's surface is freed before
@@ -600,9 +610,12 @@ enum TileProjectScopeChecks {
         let fakeClaude = fakeBin.appendingPathComponent("claude")
         try "#!/bin/sh\nexit 0\n".write(to: fakeClaude, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeClaude.path)
-        let originalPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        setenv("PATH", fakeBin.path + ":" + originalPath, 1)
-        defer { setenv("PATH", originalPath, 1) }
+        guard let dispatchSpawner = a2.tileSpawner else {
+            throw Failure(message: "precondition: project A2 has no ticket dispatch spawner")
+        }
+        let previousFixtureDirectory = dispatchSpawner.agentTerminalFixtureDirectory
+        dispatchSpawner.agentTerminalFixtureDirectory = fakeBin
+        defer { dispatchSpawner.agentTerminalFixtureDirectory = previousFixtureDirectory }
         let a1Before = canvasTileIds(fixture, Fixture.projectA1)
         let a2Before = canvasTileIds(fixture, Fixture.projectA2)
         m.delegate.qaDispatchTicket(

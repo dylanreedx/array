@@ -1158,6 +1158,8 @@ extension SessionObserver {
             project: project,
             managedSessionStore: managedSessionStore
         )
+        // Restart resolves the agent launch profile before rebinding the live pane.
+        spawner.agentTerminalFixtureDirectory = binDir
         // Matches the real `AppDelegate` wiring (`ContinuumApp.swift`'s
         // `terminalSessionTargetProvider = { .project(projectId:) }`) so
         // `restartTerminalTile`'s `tmuxWrappedProfileIfAvailable` takes the
@@ -1240,21 +1242,6 @@ extension SessionObserver {
         // production `writeStatus` closure's `listSessions().first(where: {
         // $0.tileId == tileId })` lookup ambiguous — directory-read order, not
         // creation order — after a normal exit+restart).
-
-        // C4: prepend `binDir` (the sentinel "claude" binary's directory) onto
-        // this process's real PATH so `LaunchProfileRegistry.resolve`'s
-        // `ToolDetector` — driven by `restartTerminalTile` exactly as
-        // production does, unmocked — finds it deterministically regardless
-        // of whatever "claude" a developer machine may or may not have
-        // installed. The rebind-to-alive-pane branch below (`existingWindowTarget`
-        // is the real live pane already seeded above) never actually execs
-        // this resolved command, but resolution must still succeed for
-        // `restartTerminalTile` to reach that branch, and the resolved spec's
-        // `agentKind` is what makes the new descriptor's `agentDescriptor`
-        // non-nil (required by the production `writeStatus` closure's nil-check).
-        let originalPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        setenv("PATH", "\(binDir.path):\(originalPath)", 1)
-        defer { setenv("PATH", originalPath, 1) }
 
         let restartOutcome = spawner.restartTerminalTile(tileId: tileId)
         guard case let .restarted(restartedRuntime) = restartOutcome else {

@@ -1359,6 +1359,7 @@ final class AgentSupervisor {
     var browserArtifactRoot: URL { store.layout.applicationSupportDirectory.appendingPathComponent("agent-browser-artifacts", isDirectory: true) }
     private let makeRunner: (AgentRunnerLaunch) -> AgentRunning
     private let usesProductionRunner: Bool
+    private let qaUnboundCommandCapabilities: AgentSessionCommandCapabilities?
     private let warn: (String) -> Void
     /// The production writer is `AgentStore.upsert`. The optional seam exists only
     /// for deterministic checks that need to model an AtomicWriter throw before or
@@ -3143,6 +3144,7 @@ final class AgentSupervisor {
     init(
         store: AgentStore,
         makeRunner: ((AgentRunnerLaunch) -> AgentRunning)? = nil,
+        qaUnboundCommandCapabilities: AgentSessionCommandCapabilities? = nil,
         warn: @escaping (String) -> Void = { fputs($0 + "\n", stderr) },
         upsertRecord: ((AgentRecord) throws -> Void)? = nil,
         nameTitlerCommand: (@Sendable (AgentHarness) -> PiAgentRunner.ResolvedCommand?)? = nil,
@@ -3170,6 +3172,7 @@ final class AgentSupervisor {
         self.runLedger = ManagedRunLedger(support: store.layout.applicationSupportDirectory)
         self.makeRunner = makeRunner ?? AgentSupervisor.productionRunner
         self.usesProductionRunner = makeRunner == nil
+        self.qaUnboundCommandCapabilities = qaUnboundCommandCapabilities
         self.warn = warn
         do { self.companionTaskLedger = try CompanionTaskLedger(applicationSupportDirectory: store.layout.applicationSupportDirectory) }
         catch { self.companionTaskTrackingHealthy = false; warn("Companion task tracking unavailable; no task completion can be inferred.") }
@@ -15994,6 +15997,8 @@ final class AgentSupervisor {
             case .gemini: capabilities = AgentSessionCommandCapabilities(interpretsLeadingSlash: false, canDelegateCommands: true)
             case .pi, .codex, nil: capabilities = .oneShotProse
             }
+        } else if let qaUnboundCommandCapabilities {
+            capabilities = qaUnboundCommandCapabilities
         } else {
             // A custom factory (checks and recorded launches) can supply a
             // different transport. Inspect it once without preparing a launch.
@@ -20156,6 +20161,8 @@ final class ScriptedAgentRunner: AgentRunning, @unchecked Sendable {
     }
 
     var keepsSessionAliveBetweenTurns: Bool { persistentBetweenTurns }
+    static let unboundCommandCapabilities: AgentSessionCommandCapabilities = .oneShotProse
+    var commandCapabilities: AgentSessionCommandCapabilities { Self.unboundCommandCapabilities }
     var canAcceptAnotherTurn: Bool {
         persistentBetweenTurns && lock.withLock { stopCountStorage == 0 }
     }

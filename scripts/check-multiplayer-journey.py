@@ -84,7 +84,7 @@ Never touches /Applications/Array.app, ~/Desktop/Array Dev.app, ~/Documents,
 the default tmux socket, a real CLI login or the Keychain, and never takes focus.
 """
 from __future__ import annotations
-import argparse, base64, json, os, random, shutil, socket, statistics, string, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import argparse, base64, json, os, random, shlex, shutil, socket, statistics, string, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -98,12 +98,12 @@ STAGING_ADMIN_TOKEN_FILE = Path.home() / ".config/array/relay-staging-admin-toke
 STATE = Path.home() / "array-scratch/mp-journey"
 PEOPLE: dict = {}
 # --tmux: terminals keep tmux session persistence, as a person's app does.
-# Each app's tmux lives in its own TMUX_TMPDIR under the state folder.
+# Each app's tmux lives in its own TMUX_TMPDIR under /tmp.
 TMUX_PERSISTENCE = False
 # --old-guest NAME: the bundles a 0.7.38 build made under that journey name
 # ("Array NAME B.app"), opened as a person whose Array predates live tiles.
 OLD_GUEST = None
-TMUX_DIRS: list = []
+TMUX_SERVERS: dict[Path, str | None] = {}
 
 
 def tmux_env(folder):
@@ -111,34 +111,6 @@ def tmux_env(folder):
     env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
     env["TMUX_TMPDIR"] = str(folder)
     return env
-
-
-def tmux_socket(folder):
-    """The socket a tmux client in this namespace reaches, or "" with no server.
-    A server held on a consent prompt answers nothing: then the socket file it
-    made is the answer."""
-    try:
-        out = subprocess.run(["tmux", "display-message", "-p", "#{socket_path}"], env=tmux_env(folder),
-                             capture_output=True, text=True, timeout=10)
-        if out.returncode == 0: return out.stdout.strip()
-    except subprocess.TimeoutExpired:
-        pass
-    found = list(Path(folder).glob("tmux-*/default"))
-    return str(found[0]) if found else ""
-
-
-def stop_tmux_namespace(folder):
-    """Ends every tmux process of this namespace, and nothing else's: a held
-    server cannot answer kill-server, so its processes are matched by their
-    TMUX_TMPDIR and stopped."""
-    try: subprocess.run(["tmux", "kill-server"], env=tmux_env(folder), capture_output=True, timeout=10)
-    except subprocess.TimeoutExpired: pass
-    pids = subprocess.run(["pgrep", "-x", "tmux"], capture_output=True, text=True).stdout.split()
-    for pid in pids:
-        environment = subprocess.run(["ps", "eww", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout.split()
-        if f"TMUX_TMPDIR={folder}" in environment:
-            try: os.kill(int(pid), 9)
-            except (OSError, ValueError): pass
 
 
 def configure(name: str):
@@ -162,6 +134,11 @@ LIVENESS_WINDOW = 105
 FINAL_BUDGET_MS, MEDIAN_BUDGET_MS = 700, 500
 # Terminal budgets on a local relay (`.plans/114-terminal-sharing/README.md`).
 ECHO_MEDIAN_MS, ECHO_MAX_MS, STEADY_RATE, FLOOD_BEHIND_SECONDS = 120, 400, 20, 1.0
+PLAIN_SHELL_COMMAND = (
+    'exec env -i HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" TERM="$TERM" PATH=/usr/bin:/bin:/usr/sbin:/sbin '
+    '${CONTINUUM_ARRAY_MANAGED_AGENT+CONTINUUM_ARRAY_MANAGED_AGENT="$CONTINUUM_ARRAY_MANAGED_AGENT"} '
+    "PS1='avery$ ' /bin/bash --noprofile --norc"
+)
 
 
 class Failed(AssertionError):
@@ -197,22 +174,24 @@ class Person:
         self.side = side
         # Terminal mode: tmux on, in this app's own TMUX_TMPDIR (never the
         # default socket), so a shared terminal streams through its pane.
-        self.terminal_tmux = tmux
+        self.terminal_tmux = tmux or TMUX_PERSISTENCE
         self.bundle_name, self.bundle_id, self.name, self.role = PEOPLE[side]
         self.app = APPS / f"{self.bundle_name}.app"
         self.root = STATE / (folder or side)
         self.project = project or (self.root / "project")
         self.endpoint, self.env_extra = endpoint, env_extra
         self.mailbox = self.root / "mailbox"
-        # With --tmux, a fresh /tmp namespace for this app's tmux server.
-        self.tmux = Path(tempfile.mkdtemp(prefix="mpj-tmux-", dir="/tmp")) if TMUX_PERSISTENCE else self.root / "tmux"
-        if TMUX_PERSISTENCE: TMUX_DIRS.append(self.tmux)
+        self.tmux = Path(tempfile.mkdtemp(prefix="mpj-tmux-", dir="/tmp")).resolve()
+        tmux_binary = shutil.which("tmux") if self.terminal_tmux else None
+        self.tmux_binary = str(Path(tmux_binary).resolve()) if tmux_binary else None
+        TMUX_SERVERS[self.tmux] = self.tmux_binary
+        self.tmux_socket = self.tmux / "server.sock"
         self.next = 1
         self.launch()
 
     def launch(self):
         shutil.rmtree(self.mailbox, ignore_errors=True)
-        for sub in ("support", "tmux", "mailbox", "exchange"): (self.root / sub).mkdir(parents=True, exist_ok=True)
+        for sub in ("support", "mailbox", "exchange", "home", "xdg", "tmp"): (self.root / sub).mkdir(parents=True, exist_ok=True)
         Path(self.project).mkdir(parents=True, exist_ok=True)
         os.chmod(self.root, 0o700)
         self.next = 1
@@ -221,33 +200,57 @@ class Person:
                   "driver": str(self.mailbox), "name": self.name}
         (self.root / "preview.json").write_text(json.dumps(config))
         subprocess.run(["defaults", "delete", self.bundle_id], capture_output=True)
-        env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE", "ARRAY_AGENT_ID")}
+        home, xdg = self.root / "home", self.root / "xdg"
+        shell = self.root / "no-rc-shell"
+        # tmux spawns the pane from its server's environment. Ghostty's direct
+        # login shell also goes through this wrapper, with the same scratch home.
+        shell.write_text(f"#!/bin/sh\nexport HOME={shlex.quote(str(home))} XDG_CONFIG_HOME={shlex.quote(str(xdg))}\n"
+                         "unset BASH_ENV ENV\nexec /bin/bash --noprofile --norc \"$@\"\n")
+        shell.chmod(0o700)
+        app_env = {
+            **self.env_extra,
+            "HOME": str(home), "CFFIXED_USER_HOME": str(home), "XDG_CONFIG_HOME": str(xdg), "SHELL": str(shell),
+            "TMPDIR": str(self.root / "tmp"),
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "CONTINUUM_PROJECT_ROOT": str(self.project), "CONTINUUM_APP_SUPPORT": str(self.root / "support"),
+            "CONTINUUM_MULTIPLAYER_PREVIEW": str(self.root / "preview.json"),
+            "CONTINUUM_MULTIPLAYER_PREVIEW_REAL_CLIS": "0",
+            "CONTINUUM_QA_TERMINAL_CLI_DIR": str(self.root / "bin"),
+            "ARRAY_SKIP_USER_GHOSTTY_CONFIG": "1",
+            "TMUX_TMPDIR": str(self.tmux),
+        }
+        env = tmux_env(self.tmux)
+        env.pop("ARRAY_AGENT_ID", None)
+        if "CONTINUUM_ARRAY_MANAGED_AGENT" in env:
+            app_env["CONTINUUM_ARRAY_MANAGED_AGENT"] = env["CONTINUUM_ARRAY_MANAGED_AGENT"]
+        tmux_path = ""
         if self.terminal_tmux:
-            # The app's tmux server, started here first with no config: a user's
-            # ~/.tmux.conf can block a new server's first client (a plugin
-            # manager's `run`), and this namespace's server is always new.
-            tenv = {**env, "TMUX_TMPDIR": str(self.tmux)}
-            # A relaunch finds it running already.
-            if subprocess.run(["tmux", "has-session", "-t", "journey-hold"], env=tenv, capture_output=True, timeout=10).returncode != 0:
-                subprocess.run(["tmux", "-f", "/dev/null", "new-session", "-d", "-s", "journey-hold"], env=tenv, check=True, timeout=10)
-            sock = subprocess.run(["tmux", "display-message", "-p", "-t", "journey-hold", "#{socket_path}"], env=tenv,
-                                  capture_output=True, text=True, timeout=10).stdout.strip()
-            if not os.path.realpath(sock).startswith(os.path.realpath(self.tmux) + "/"):
+            if not self.tmux_binary:
+                raise Failed("tmux is required to start the journey's private server")
+            tenv = {**env, "HOME": str(home), "XDG_CONFIG_HOME": str(xdg), "SHELL": str(shell)}
+            command = [self.tmux_binary, "-S", str(self.tmux_socket)]
+            if not self.tmux_socket.exists():
+                subprocess.run([*command, "-f", "/dev/null", "start-server", ";",
+                                "set-option", "-g", "default-shell", str(shell), ";",
+                                "new-session", "-d", "-s", "journey-hold", "/bin/sleep", "86400"],
+                               env=tenv, check=True, timeout=10)
+            sock = subprocess.run([*command, "display-message", "-p", "-t", "journey-hold", "#{socket_path}"], env=tenv,
+                                  capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+            if Path(sock).resolve() != self.tmux_socket:
                 raise Failed(f"the journey's tmux server is outside its namespace: {sock}")
-        args = ["open", "-n", "-g",
-                "--env", f"CONTINUUM_PROJECT_ROOT={self.project}",
-                "--env", f"CONTINUUM_APP_SUPPORT={self.root / 'support'}",
-                "--env", f"CONTINUUM_MULTIPLAYER_PREVIEW={self.root / 'preview.json'}",
-                "--env", f"TMUX_TMPDIR={self.tmux}"]
-        for key, value in self.env_extra.items(): args += ["--env", f"{key}={value}"]
+            print(f"==> {self.name}'s private tmux socket: {sock}", flush=True)
+            # Pin every app client, including Ghostty's login and the stream
+            # tap, to the socket just verified by the harness.
+            client = self.tmux / "tmux"
+            client.write_text(f"#!/bin/sh\nunset TMUX TMUX_PANE\nexec {shlex.join(command)} \"$@\"\n")
+            client.chmod(0o700)
+            tmux_path = str(client)
+        args = ["open", "-n", "-g"]
+        for key, value in app_env.items(): args += ["--env", f"{key}={value}"]
         args += ["--stdout", str(self.root / "app.log"), "--stderr", str(self.root / "app.log"),
-                 str(self.app), "--args", "-ApplePersistenceIgnoreState", "YES"]
-        if self.terminal_tmux:
-            args += ["-continuum.terminal.tmux.enabled", "YES", "-continuum.terminal.tmux.path", ""]
-        elif not TMUX_PERSISTENCE:
-            # As the matrix's app legs run: no tmux, so a terminal tile
-            # (mode B shares one as a private card) restores without one.
-            args += ["-continuum.terminal.tmux.enabled", "NO", "-continuum.terminal.tmux.path", ""]
+                 str(self.app), "--args", "-ApplePersistenceIgnoreState", "YES",
+                 "-continuum.terminal.tmux.enabled", "YES" if self.terminal_tmux else "NO",
+                 "-continuum.terminal.tmux.path", tmux_path]
         subprocess.run(args, env=env, check=True)
         self.ready()
 
@@ -466,8 +469,7 @@ def mode_b(host, guest, check, eventually, endpoint, env_extra, people):
     # on its own. The terminal above, never opted in, stays a card.
     live = host.call("spawnKind", kind="terminal")["tile"]
     eventually(lambda: host_pane_text(host, live) is not None, "B6b: the new terminal runs in the host's own tmux namespace", 45)
-    host.call("termSend", tile=live, text="exec env -i HOME=\"$HOME\" TERM=\"$TERM\" PATH=/usr/bin:/bin:/usr/sbin:/opt/homebrew/bin "
-              "PS1='avery$ ' /bin/bash --noprofile --norc")
+    host.call("termSend", tile=live, text=PLAIN_SHELL_COMMAND)
     eventually(lambda: (host_pane_text(host, live) or "").rstrip().endswith("avery$"), "B6b: a plain bash runs in it", 20)
     host.call("termSend", tile=live, text=f"printf '\033[31mP%s\033[0m\n' ORTAL-{token}")
     host.call("moveTileTo", tile=live, x=region["x"] + 60, y=region["y"] + 60)
@@ -817,10 +819,8 @@ def kinds_journey(host, guest, check, eventually, legs=frozenset({"note", "file"
         terminal = host.call("spawnKind", kind="terminal")["tile"]
         eventually(lambda: host.call("hostKind", tile=terminal).get("text", "").strip() != "", "terminal: the host's shell starts", 45)
         if TMUX_PERSISTENCE:
-            # Whatever tmux the host started lives in its own /tmp namespace.
-            sock = tmux_socket(host.tmux)
-            check(not sock or os.path.realpath(sock).startswith(os.path.realpath(str(host.tmux)) + "/"),
-                  "terminal: the host's tmux socket is inside its own TMUX_TMPDIR", sock)
+            check(host_pane_text(host, terminal) is not None,
+                  "terminal: the host's tmux socket is inside its own TMUX_TMPDIR", str(host.tmux_socket))
         host.call("hostKind", tile=terminal, type=f"echo first-{token}")
         s = host.call("shareKind", tile=terminal, slug=f"kinds-terminal-{token}")
         check("secrets" in s.get("warning", "") and not s.get("publishedAfterFirstPress"),
@@ -878,14 +878,17 @@ def host_pane_text(host, tile):
     """The host's pane as tmux holds it, read in the host app's own tmux
     namespace. The socket is checked to be inside it; the default server is
     never touched."""
-    env, root = tmux_env(host.tmux), os.path.realpath(host.tmux)
+    env = tmux_env(host.tmux)
+    command = [host.tmux_binary, "-S", str(host.tmux_socket)]
     for name in (f"array-view-{tile.upper()}", f"array-{tile.upper()}"):
-        r = subprocess.run(["tmux", "display-message", "-p", "-t", name, "#{socket_path} #{pane_id}"], env=env, capture_output=True, text=True)
+        r = subprocess.run([*command, "display-message", "-p", "-t", name, "#{socket_path} #{pane_id}"],
+                           env=env, capture_output=True, text=True, timeout=10)
         if r.returncode != 0 or " " not in r.stdout.strip(): continue
         sock, pane = r.stdout.strip().rsplit(" ", 1)
-        if not os.path.realpath(sock).startswith(root + "/"): raise Failed(f"tmux socket {sock} is outside {root}")
+        if Path(sock).resolve() != host.tmux_socket: raise Failed(f"tmux socket {sock} is outside {host.tmux}")
         # -J: a soft-wrapped line as one line, as a terminal's own text read has it.
-        return subprocess.run(["tmux", "capture-pane", "-p", "-J", "-t", pane], env=env, capture_output=True, text=True).stdout
+        return subprocess.run([*command, "capture-pane", "-p", "-J", "-t", pane], env=env,
+                              capture_output=True, text=True, timeout=10, check=True).stdout
     return None
 
 
@@ -926,8 +929,7 @@ def terminal_journey(host, guest, check, eventually, stills=None):
     eventually(lambda: host_pane_text(host, terminal) is not None, "terminal: the host's terminal runs in its own tmux namespace", 30)
     # A known shell: the user's own (plugins, prompt themes) would make the
     # timings and screens theirs, and a plugin can swallow a fast Return.
-    host.call("termSend", tile=terminal, text="exec env -i HOME=\"$HOME\" TERM=\"$TERM\" PATH=/usr/bin:/bin:/usr/sbin:/opt/homebrew/bin "
-              "PS1='avery$ ' /bin/bash --noprofile --norc")
+    host.call("termSend", tile=terminal, text=PLAIN_SHELL_COMMAND)
     eventually(lambda: (host_pane_text(host, terminal) or "").rstrip().endswith("avery$"), "terminal: a plain bash runs in it", 20,
                lambda: json.dumps(screen_lines(host_pane_text(host, terminal))[-3:]))
     # Before the share: what a late joiner must land on.
@@ -1471,11 +1473,14 @@ def main():
                 except OSError: pass
         for folder in STATE.glob("*"):
             subprocess.run(["pkill", "-f", str(folder / "bin")], capture_output=True)
-            if (folder / "tmux").exists():
-                subprocess.run(["tmux", "kill-server"], env={**{k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")},
-                               "TMUX_TMPDIR": str(folder / "tmux")}, capture_output=True)
-        for folder in TMUX_DIRS:
-            stop_tmux_namespace(folder)
+        for folder, binary in TMUX_SERVERS.items():
+            if binary and (folder / "server.sock").exists():
+                try:
+                    subprocess.run([binary, "-S", str(folder / "server.sock"), "kill-server"], env=tmux_env(folder),
+                                   capture_output=True, timeout=10, check=True)
+                except (OSError, subprocess.SubprocessError) as error:
+                    check(False, "cleanup: the journey's private tmux server stops", str(error))
+                    continue
             shutil.rmtree(folder, ignore_errors=True)
         # Delete what this run created on the relay, apps already quit so
         # nothing re-creates it. A run that cannot is a failed run.

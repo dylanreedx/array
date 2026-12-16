@@ -600,6 +600,8 @@ enum SharedAreaPeerRuntime {
             census.runners.append(value); return value
         }
         delegate.agentSupervisor = AgentSupervisor(store: agents, makeRunner: harness != nil ? AgentSupervisor.productionRunner : scripted,
+            // Mounting the source composer reads these facts before the first turn.
+            qaUnboundCommandCapabilities: harness == nil ? ScriptedAgentRunner.unboundCommandCapabilities : nil,
             nameTitlerCommand: { _ in nil }, claudeSessionTitle: { _, _ in nil }, codexRestoredContextSnapshot: { _ in nil },
             // As production does: live agent views snapshot at this boundary.
             transcriptStore: AgentTranscriptStore(root: support.appendingPathComponent("transcripts", isDirectory: true)))
