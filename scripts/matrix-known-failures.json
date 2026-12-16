@@ -4,18 +4,18 @@
     {
       "leg": "--empty-workspace-creation-check",
       "kind": "known-red",
-      "reason": "The fixture's empty-workspace palette omits the already-registered Beta project; red since 2026-09-09, a fixture defect, not the product.",
-      "evidence": "Classified KNOWN-RED in the 0.7.49 and 0.7.50 gates (.plans/release-0750-artifacts.md).",
-      "added": "2026-11-15",
-      "expires": "2026-12-15"
+      "reason": "The empty-workspace palette omits the already-registered project Beta on both builds.",
+      "evidence": "Clean 3135ea798 control vs approved preview for 188f77c66 in ~/array-scratch/release-0774-gate/preview-regression-evidence.ycizv43y/signature-comparison.txt. Compare the release log with the cited signature. A changed failure signature blocks 0.7.74.",
+      "added": "2026-12-16",
+      "expires": "2026-12-18"
     },
     {
       "leg": "--subagent-sidebar-open-check",
       "kind": "known-red",
-      "reason": "The subagent's WORLD frame lands at (3788, 440), not beside its lead at (3040, 458), in all four cases; red since at least 0.7.49, a placement defect not yet fixed.",
-      "evidence": "Classified pre-existing by hand in the 0.7.49 and 0.7.50 gates (.plans/release-0750-artifacts.md); the same four failures, red in the parallel group and again on serial retry, in the fast-ship proof gate at 0ae0c265.",
-      "added": "2026-11-15",
-      "expires": "2026-12-15"
+      "reason": "One case fails on both builds. The native subagent with its lead in its zone and tmux persistence off pops out at lead styling height 52.0.",
+      "evidence": "Clean 3135ea798 control vs approved preview for 188f77c66 in ~/array-scratch/release-0774-gate/preview-regression-evidence.ycizv43y/signature-comparison.txt. Compare the release log with the cited signature. A changed failure signature blocks 0.7.74.",
+      "added": "2026-12-16",
+      "expires": "2026-12-18"
     },
     {
       "leg": "--perf-budget-zoom-check",
@@ -64,6 +64,62 @@
       "evidence": "Lead explicitly directed deferral at06:36 EST on2026-11-17. Actual archived-base run: ~/array-scratch/release-features/release-0753-file-base-archived-4c9d7495/state.json and file-tile-zoom-check.log; bundle SHA256 a890f072150b830fc95106b9d0350310fb46e1bd33cfd9051c612a294a6f34f1, source attribution from preserved original matrix/candidate logs rather than embedded stamp. Actual unchanged release initial+serial failure: release-0753-selected-awake-d165b363-20261117T103757298988Z/. Reverts restore the entire d165 tracked tree before this exception-only edit; no tolerance change.",
       "added": "2026-11-17",
       "expires": "2026-12-17"
+    },
+    {
+      "leg": "--border-census-check",
+      "kind": "known-red",
+      "reason": "The inboxFamily, inboxOptionalChrome, and sidebar InboxLeadIconPlate strokes are 1.5 pt against the 1.0 pt limit.",
+      "evidence": "Clean 3135ea798 control vs approved preview for 188f77c66 in ~/array-scratch/release-0774-gate/preview-regression-evidence.ycizv43y/signature-comparison.txt. Compare the release log with the cited signature. A changed failure signature blocks 0.7.74.",
+      "added": "2026-12-16",
+      "expires": "2026-12-18"
+    },
+    {
+      "leg": "--corner-style-check",
+      "kind": "known-red",
+      "reason": "The same 17 corner violations appear on both builds (10 Rounded and 7 Sharp), in InboxLeadIconPlate paths and ComposerInsideCardView corners and shadows.",
+      "evidence": "Clean 3135ea798 control vs approved preview for 188f77c66 in ~/array-scratch/release-0774-gate/preview-regression-evidence.ycizv43y/signature-comparison.txt. Compare the release log with the cited signature. A changed failure signature blocks 0.7.74.",
+      "added": "2026-12-16",
+      "expires": "2026-12-18"
+    },
+    {
+      "leg": "--app-switch-cost-check",
+      "kind": "known-red",
+      "reason": "Switch 3 misses auto-settle and leaves Agent 0 active in the card variant. Seven switches at 2,300 agents show zero disk rebuilds, store reads, and row builds. Worst times were 3.4 ms in the parallel control and 6.0 ms in the isolated preview.",
+      "evidence": "Clean 3135ea798 control vs approved preview for 188f77c66 in ~/array-scratch/release-0774-gate/preview-regression-evidence.ycizv43y/signature-comparison.txt. Compare the release log with the cited signature. A changed failure signature blocks 0.7.74.",
+      "added": "2026-12-16",
+      "expires": "2026-12-18"
+    },
+    {
+      "leg": "--tile-project-scope-check",
+      "kind": "known-red",
+      "reason": "Two of ten scenarios fail. One of two terminals is live on switch-back, and A2 queue dispatch adds zero tiles. Both runs report missing command claude, so successful dispatch remains unverified.",
+      "evidence": "Clean 3135ea798 control vs approved preview for 188f77c66 in ~/array-scratch/release-0774-gate/preview-regression-evidence.ycizv43y/signature-comparison.txt. Compare the release log with the cited signature. A changed failure signature blocks 0.7.74.",
+      "added": "2026-12-16",
+      "expires": "2026-12-18"
+    },
+    {
+      "leg": "--shared-area-zone-check",
+      "kind": "known-red",
+      "reason": "Both hit probes on note 0's title strip resolve to ModeSegmentedControl at the same tile and window geometry. Later assertions are unverified.",
+      "evidence": "Clean 3135ea798 control vs approved preview for 188f77c66 in ~/array-scratch/release-0774-gate/preview-regression-evidence.ycizv43y/signature-comparison.txt. Compare the release log with the cited signature. A changed failure signature blocks 0.7.74.",
+      "added": "2026-12-16",
+      "expires": "2026-12-18"
+    },
+    {
+      "leg": "--shared-agent-chrome-check",
+      "kind": "known-red",
+      "reason": "Guest editor, pickers, and action fail composer containment with box (0, 0, 496, 76) and action (460, 8, 28, 28). Later assertions are unverified.",
+      "evidence": "Clean 3135ea798 control vs approved preview for 188f77c66 in ~/array-scratch/release-0774-gate/preview-regression-evidence.ycizv43y/signature-comparison.txt. Compare the release log with the cited signature. A changed failure signature blocks 0.7.74.",
+      "added": "2026-12-16",
+      "expires": "2026-12-18"
+    },
+    {
+      "leg": "--shared-tile-parity-check",
+      "kind": "known-red",
+      "reason": "Browser parity alone fails. The guest lacks + and ×, with 11 host vs 8 guest elements and 4.5% light and 4.4% dark pixel differences at 2048×1104. Both runs skip terminal parity.",
+      "evidence": "Clean 3135ea798 control vs approved preview for 188f77c66 in ~/array-scratch/release-0774-gate/preview-regression-evidence.ycizv43y/signature-comparison.txt. Compare the release log with the cited signature. A changed failure signature blocks 0.7.74.",
+      "added": "2026-12-16",
+      "expires": "2026-12-18"
     }
   ]
 }
