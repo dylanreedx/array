@@ -932,8 +932,17 @@ def terminal_journey(host, guest, check, eventually, stills=None):
     host.call("termSend", tile=terminal, text=PLAIN_SHELL_COMMAND)
     eventually(lambda: (host_pane_text(host, terminal) or "").rstrip().endswith("avery$"), "terminal: a plain bash runs in it", 20,
                lambda: json.dumps(screen_lines(host_pane_text(host, terminal))[-3:]))
-    # Before the share: what a late joiner must land on.
+    # The input acknowledgement only means the keystrokes were queued.
+    # Establish the screen a late joiner must inherit before sharing it.
+    marker = f"PRE-{token}"
     host.call("termSend", tile=terminal, text=f"printf 'P%s\\n' RE-{token}")
+
+    def host_marker_visible():
+        return (marker in screen_lines(host_pane_text(host, terminal))
+                and marker in screen_lines(host.call("termHost", tile=terminal, timeout=5).get("text")))
+
+    readiness = "terminal: the pre-share marker is visible in the host's pane and terminal tile"
+    check(wait_for(host_marker_visible, readiness, 20), readiness)
     s = host.call("shareKind", tile=terminal, slug=f"terminal-{token}")
     check(bool(s.get("warning")) and not s.get("publishedAfterFirstPress"),
           "terminal: the first Copy warns that output may contain secrets, and shares nothing", json.dumps(s.get("warning")))
@@ -943,7 +952,7 @@ def terminal_journey(host, guest, check, eventually, stills=None):
     result = guest.call("open", url=s["url"], expectTile=False, timeout=150)
     check(result["outcome"] == "opened", "terminal: the guest opens the link", json.dumps(result))
     eventually(lambda: guest.call("termGuest").get("present"), "terminal: one shared terminal lands on the guest's canvas", 60)
-    late = guest.call("termWatch", marker=f"PRE-{token}", timeout=45)
+    late = guest.call("termWatch", marker=marker, timeout=45)
     check(late.get("seenAt") is not None, "late joiner: the guest's first picture already holds what ran before the share",
           json.dumps(late)[-300:])
     if late.get("seenAt"): print(f"TERMINAL join: first screen {1000 * (late['seenAt'] - opened_at):.0f} ms after the open began")

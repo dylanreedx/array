@@ -179,7 +179,6 @@ final class SharedTerminalMirrorView: NSView {
     // MARK: Drawing
 
     private func apply(_ steps: [TerminalStreamFollower.Step]) {
-        guard !steps.isEmpty else { return }
         if surfaceEnded {
             // The surface's pipe ended under it: start over on a new one.
             surfaceEnded = false
@@ -188,6 +187,7 @@ final class SharedTerminalMirrorView: NSView {
             readState()
             return
         }
+        guard !steps.isEmpty else { return }
         for step in steps {
             switch step {
             case .write(let bytes):
@@ -195,7 +195,11 @@ final class SharedTerminalMirrorView: NSView {
                 feed?.write(bytes)
                 framesApplied += 1; bytesApplied += bytes.count
             case .reset(let frame):
-                if frame.columns != columns || frame.rows != rows { columns = frame.columns; rows = frame.rows; resize() }
+                if frame.columns != columns || frame.rows != rows {
+                    columns = frame.columns; rows = frame.rows
+                    feed?.updateStartupGrid(columns: columns, rows: rows)
+                    resize()
+                }
                 if let colours = frame.palette, colours != palette { palette = colours; needsDisplay = true }
                 ensureSurface()
                 // Start over: a full reset, the host's colours, then the screen.
@@ -224,13 +228,30 @@ final class SharedTerminalMirrorView: NSView {
 
     private func ensureSurface() {
         guard terminal == nil, window != nil, let context = GhosttyRuntimeContext.current, let app = try? context.app else { return }
-        let feed = TerminalMirrorFeed()
+        let feed = TerminalMirrorFeed(columns: columns, rows: rows)
         guard let path = feed.path else { return }
         self.feed = feed
-        // `env -i`: nothing of this Mac's environment; bash with no profile or
-        // rc: nothing of its configuration. The background `cat` drains what
-        // the terminal answers (it would otherwise fill the pty and stall it).
-        let script = "stty raw -echo 2>/dev/null; exec 3<&0; /bin/cat <&3 >/dev/null & exec /bin/cat \"$0\""
+        // Ghostty queues resizes to its I/O thread. Its public size already
+        // reports the requested grid while the terminal can still parse output
+        // at the old size, scrolling the top of the first keyframe offscreen.
+        // Open the feed once Ghostty reports the applied grid through CSI 18 t.
+        // A newer keyframe can update the expected grid while the child starts.
+        let script = #"""
+        /bin/stty raw -echo 2>/dev/null || exit 1
+        grid_path="${0%/*}/grid"
+        deadline=$((SECONDS + 3))
+        while (( SECONDS < deadline )); do
+            printf '\033[18t'
+            if IFS= read -r -d t -t 1 reply && IFS= read -r grid < "$grid_path" && [[ "$reply" == $'\033[8;'"$grid" ]]; then
+                /bin/rm -f "$grid_path"
+                exec 3<&0
+                /bin/cat <&3 >/dev/null &
+                exec /bin/cat "$0"
+            fi
+            /bin/sleep 0.025
+        done
+        exit 1
+        """#
         let profile = LaunchProfile(command: "/usr/bin/env",
                                     arguments: ["-i", "PATH=/usr/bin:/bin", "/bin/bash", "--noprofile", "--norc", "-c", script, path],
                                     cwd: NSTemporaryDirectory(), title: "Shared terminal")
@@ -363,27 +384,40 @@ final class TerminalMirrorFeed: @unchecked Sendable {
     private var descriptor: Int32 = -1
     private var closed = false
 
-    init() {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("array-mirror-\(UUID().uuidString.prefix(8))")
+    init(columns: Int, rows: Int) {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("array-mirror-\(UUID().uuidString)")
+        guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                        attributes: [.posixPermissions: 0o700])) != nil else {
+            self.folder = nil; path = nil
+            return
+        }
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try "\(rows);\(columns)\n".write(to: folder.appendingPathComponent("grid"), atomically: true, encoding: .utf8)
             let fifo = folder.appendingPathComponent("feed").path
             guard mkfifo(fifo, 0o600) == 0 else { throw CocoaError(.fileWriteUnknown) }
             self.folder = folder; path = fifo
         } catch {
+            try? FileManager.default.removeItem(at: folder)
             self.folder = nil; path = nil
         }
+    }
+
+    func updateStartupGrid(columns: Int, rows: Int) {
+        guard let grid = folder?.appendingPathComponent("grid"), FileManager.default.fileExists(atPath: grid.path) else { return }
+        try? "\(rows);\(columns)\n".write(to: grid, atomically: true, encoding: .utf8)
     }
 
     func write(_ data: Data) {
         guard !data.isEmpty else { return }
         queue.async { [self] in
-            guard !closed, openIfNeeded() else { return }
+            guard !closed else { return }
+            guard openIfNeeded() else { closeNow(); return }
             data.withUnsafeBytes { raw in
                 var offset = 0
                 while offset < raw.count {
                     let written = Darwin.write(descriptor, raw.baseAddress! + offset, raw.count - offset)
-                    if written < 0 { if errno == EINTR { continue }; closeNow(); return }
+                    if written < 0, errno == EINTR { continue }
+                    guard written > 0 else { closeNow(); return }
                     offset += written
                 }
             }
@@ -395,7 +429,8 @@ final class TerminalMirrorFeed: @unchecked Sendable {
     private func openIfNeeded() -> Bool {
         if descriptor >= 0 { return true }
         guard let path else { return false }
-        for _ in 0..<500 {
+        let deadline = DispatchTime.now() + .seconds(5)
+        while DispatchTime.now() < deadline {
             let fd = open(path, O_WRONLY | O_NONBLOCK)
             if fd >= 0 {
                 _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
@@ -403,15 +438,17 @@ final class TerminalMirrorFeed: @unchecked Sendable {
                 descriptor = fd
                 return true
             }
-            if closed { return false }
+            guard errno == ENXIO || errno == EINTR else { return false }
             usleep(10_000)
         }
         return false
     }
 
-    func close() { queue.async { [self] in closed = true; closeNow() } }
+    func close() { queue.async { [self] in closeNow() } }
 
     private func closeNow() {
+        guard !closed else { return }
+        closed = true
         if descriptor >= 0 { Darwin.close(descriptor); descriptor = -1 }
         if let folder { try? FileManager.default.removeItem(at: folder) }
     }
